@@ -890,6 +890,11 @@ impl<
                 "internal error: resize rollback missing current deployment".to_owned(),
             ));
         };
+        if let Some(hosts) = self.work_coordinators_for(&plan.pipeline_key) {
+            hosts
+                .begin_abort()
+                .map_err(RolloutExecutionError::RollbackFailed)?;
+        }
         let previous_generation = previous.baseline_generation;
         let mut rollback_errors = Vec::new();
 
@@ -1042,6 +1047,11 @@ impl<
                 "internal error: replace rollback missing current deployment".to_owned(),
             ));
         };
+        if let Some(hosts) = self.work_coordinators_for(&plan.pipeline_key) {
+            hosts
+                .begin_abort()
+                .map_err(RolloutExecutionError::RollbackFailed)?;
+        }
         let target_generation = plan.target_deployment.baseline_generation;
         let mut rollback_errors = Vec::new();
         // Switched cores whose previous instance could not be restored keep
@@ -1278,7 +1288,7 @@ impl<
                 if self.instance_exit(key).is_some() {
                     return Ok(false);
                 }
-                match self.request_instance_shutdown_until(key, drain_deadline, reason) {
+                match self.request_rollout_instance_shutdown_until(key, drain_deadline, reason) {
                     Ok(()) => Ok(true),
                     Err(_) if self.instance_exit(key).is_some() => Ok(false),
                     Err(error) => Err(error),
