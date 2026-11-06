@@ -6,7 +6,7 @@ use super::{
     authority::{AdmissionState, Lease},
     *,
 };
-use futures::{Future, future::LocalBoxFuture};
+use futures::{Future, FutureExt, future::LocalBoxFuture};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use tokio::sync::Notify;
 mod fleet;
@@ -32,6 +32,7 @@ pub(super) type PrepareFn = Box<
             CoordinatorLimits,
             CapabilityProfile,
             Arc<serde_json::Value>,
+            Option<DurableOptions>,
             Arc<dyn Fn(String) + Send + Sync>,
         ) -> Result<(CoordinatorBinding, CoordinatorTask), CoordinatorError>
         + Send,
@@ -64,7 +65,7 @@ struct Member {
     owned: AtomicUsize,
 }
 
-struct Domain {
+pub(super) struct Domain {
     profile: CapabilityProfile,
     members: Mutex<BTreeMap<ParticipantSession, Arc<Member>>>,
     nonce: AtomicU64,
@@ -77,7 +78,8 @@ struct Domain {
     exits: Notify,
     limits: CoordinatorLimits,
     status: Mutex<CoordinatorStatus>,
-    admission: Arc<AdmissionState>,
+    pub(super) admission: Arc<AdmissionState>,
+    progress: std::sync::OnceLock<ProgressWriter>,
     stopped: watch::Sender<bool>,
     remaining: AtomicUsize,
     failure: Arc<dyn Fn(String) + Send + Sync>,
@@ -86,7 +88,7 @@ struct Domain {
 }
 
 impl Domain {
-    fn fail(&self, message: String) {
+    pub(super) fn fail(&self, message: String) {
         let unexpected = self.admission.invalidate();
         if unexpected {
             (self.failure)(message);
@@ -103,7 +105,7 @@ impl Domain {
         self.fail("coordinator stopped".into());
     }
 
-    fn check(&self) -> Result<(), CoordinatorError> {
+    pub(super) fn check(&self) -> Result<(), CoordinatorError> {
         if self.admission.is_valid() {
             Ok(())
         } else {
@@ -717,6 +719,17 @@ pub struct WorkParticipant<P: WorkProtocol> {
 }
 
 impl<P: WorkProtocol> WorkParticipant<P> {
+    /// Dedicated conditional progress path, available only with durable authority.
+    pub fn progress_writer(&self) -> Result<ProgressWriter, CoordinatorError> {
+        self.domain.check()?;
+        self.domain
+            .progress
+            .get()
+            .cloned()
+            .ok_or(CoordinatorError::Invalid(
+                "no durable progress writer declared",
+            ))
+    }
     /// Out-of-band authority loss, for selecting alongside long-running I/O.
     #[must_use]
     pub fn authority_loss(&self) -> watch::Receiver<bool> {
@@ -1079,6 +1092,7 @@ pub(super) fn prepare<P, F>(
     limits: CoordinatorLimits,
     profile: CapabilityProfile,
     settings: Arc<serde_json::Value>,
+    authority: Option<DurableOptions>,
     factory: F,
     failure: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<(CoordinatorBinding, CoordinatorTask), CoordinatorError>
@@ -1103,6 +1117,7 @@ where
     let (stopped, mut stop_rx) = watch::channel(false);
     let domain = Arc::new(Domain {
         profile,
+        progress: std::sync::OnceLock::new(),
         members: Mutex::new(BTreeMap::new()),
         nonce: AtomicU64::new(sessions.iter().map(|s| s.nonce).max().unwrap_or(0)),
         operation: AtomicU64::new(0),
@@ -1169,67 +1184,96 @@ where
         run: Box::new(move || {
             Box::pin(async move {
                 let _guard = guard;
-                let runtime = CoordinatorRuntime {
-                    key,
-                    domain: Arc::clone(&domain),
-                    ready: Some(ready_tx),
-                    catalogs: catalog_tx,
-                    requests,
-                    notices: Arc::clone(&notices),
-                    lifecycle: Some(lifecycle_rx),
-                    registry: registry_rx,
-                    limits,
-                };
-                let mut fleet = Fleet::new(
-                    Arc::clone(&domain),
-                    ports,
-                    registry,
-                    lifecycle_tx,
-                    notices,
-                    participants,
-                );
-                let provider = factory().run(runtime);
-                tokio::pin!(provider);
-                loop {
-                    let outcome = tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => return match provider.await {
-                            Err(CoordinatorError::Unavailable) if domain.admission.is_stopping() => Ok(()),
-                            result => result,
-                        },
-                        _ = async {
-                            if let Some(&(deadline, _)) = fleet.release_deadlines.first() {
-                                tokio::time::sleep_until(deadline).await;
-                            } else {
-                                std::future::pending::<()>().await;
+                let (backend, worker): (Box<dyn AssignmentBackend>, Option<durable::Worker>) =
+                    if let Some(options) = authority {
+                        let (backend, writer, worker) =
+                            durable::start(options, Arc::downgrade(&domain)).await?;
+                        domain.progress.set(writer).map_err(|_| {
+                            CoordinatorError::Failed("progress writer initialized twice".into())
+                        })?;
+                        (backend, Some(worker))
+                    } else {
+                        (Box::new(InMemoryBackend::new(limits.catalog_items)), None)
+                    };
+                let result = std::panic::AssertUnwindSafe(async {
+                    let runtime = CoordinatorRuntime {
+                        key,
+                        domain: Arc::clone(&domain),
+                        ready: Some(ready_tx),
+                        catalogs: catalog_tx,
+                        requests,
+                        notices: Arc::clone(&notices),
+                        lifecycle: Some(lifecycle_rx),
+                        registry: registry_rx,
+                        limits,
+                    };
+                    let mut fleet = Fleet::new(
+                        Arc::clone(&domain),
+                        ports,
+                        registry,
+                        lifecycle_tx,
+                        notices,
+                        participants,
+                        backend,
+                    );
+                    let provider = factory().run(runtime);
+                    tokio::pin!(provider);
+                    loop {
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => return match provider.await {
+                                Err(CoordinatorError::Unavailable) if domain.admission.is_stopping() => Ok(()),
+                                result => result,
+                            },
+                            _ = async {
+                                if let Some(&(deadline, _)) = fleet.release_deadlines.first() {
+                                    tokio::time::sleep_until(deadline).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                let error = CoordinatorError::Failed("work coordinator release deadline expired".into());
+                                return stop_failed_host(&domain, error, provider).await;
                             }
-                        } => {
-                            let error = CoordinatorError::Failed("work coordinator release deadline expired".into());
+                            _ = domain.exits.notified() => fleet.sweep_exits(),
+                            control = controls.recv() => fleet.command(control.ok_or(CoordinatorError::Unavailable)?).await,
+                            result = async { match &mut fleet.backend_pending { Some(pending) => pending.await, None => std::future::pending().await } } => fleet.backend_completed(result),
+                            result = async { match &mut fleet.provider_pending { Some(pending) => pending.await, None => std::future::pending().await } } => fleet.provider_completed(result),
+                            result = &mut provider => return match result {
+                                Ok(()) | Err(CoordinatorError::Unavailable)
+                                    if domain.admission.is_stopping() && *stop_rx.borrow() => Ok(()),
+                                result => {
+                                    let error = result.err().unwrap_or_else(|| CoordinatorError::Failed("provider returned before shutdown".into()));
+                                    domain.fail(error.to_string());
+                                    Err(error)
+                                }
+                            },
+                            catalog = catalogs.recv() => {
+                                let catalog = catalog.ok_or(CoordinatorError::Unavailable)?;
+                                let result = fleet.catalog(catalog.revision, catalog.works.into_vec());
+                                let _ = catalog.receipt.send(result);
+                                Ok(())
+                            }
+                        };
+                        if let Err(error) = outcome.and_then(|()| fleet.progress()) {
                             return stop_failed_host(&domain, error, provider).await;
                         }
-                        _ = domain.exits.notified() => fleet.sweep_exits(),
-                        control = controls.recv() => fleet.command(control.ok_or(CoordinatorError::Unavailable)?).await,
-                        result = async { match &mut fleet.provider_pending { Some(pending) => pending.await, None => std::future::pending().await } } => fleet.provider_completed(result),
-                        result = &mut provider => return match result {
-                            Ok(()) | Err(CoordinatorError::Unavailable)
-                                if domain.admission.is_stopping() && *stop_rx.borrow() => Ok(()),
-                            result => {
-                                let error = result.err().unwrap_or_else(|| CoordinatorError::Failed("provider returned before shutdown".into()));
-                                domain.fail(error.to_string());
-                                Err(error)
-                            }
-                        },
-                        catalog = catalogs.recv() => {
-                            let catalog = catalog.ok_or(CoordinatorError::Unavailable)?;
-                            let result = fleet.catalog(catalog.revision, catalog.works.into_vec());
-                            let _ = catalog.receipt.send(result);
-                            Ok(())
-                        }
-                    };
-                    if let Err(error) = outcome.and_then(|()| fleet.progress()) {
-                        return stop_failed_host(&domain, error, provider).await;
+                        tokio::task::yield_now().await;
                     }
-                    tokio::task::yield_now().await;
+                })
+                .catch_unwind()
+                .await;
+                domain.fail("work coordinator host exited".into());
+                let cleanup = match worker {
+                    Some(worker) => worker.shutdown().await,
+                    None => Ok(()),
+                };
+                match result {
+                    Ok(result) => {
+                        cleanup?;
+                        result
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
                 }
             })
         }),
