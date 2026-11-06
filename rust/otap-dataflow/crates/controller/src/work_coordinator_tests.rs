@@ -407,6 +407,7 @@ fn register_coordinated_control(
     runtime: &Arc<ControllerRuntime<()>>,
     key: &PipelineKey,
     core: usize,
+    generation: u64,
     full: bool,
 ) -> RuntimeCtrlMsgReceiver<()> {
     let (owner, bindings) = {
@@ -427,7 +428,7 @@ fn register_coordinated_control(
             key.pipeline_group_id().as_ref(),
             key.pipeline_id().as_ref(),
             core,
-            0,
+            generation,
         ),
         control_sender: Arc::new(tx),
         context_bindings: bindings,
@@ -437,7 +438,7 @@ fn register_coordinated_control(
     rx
 }
 
-/// Scenario: a committed coordinator fails with a full control queue, and another full instance registers late.
+/// Scenario: a committed coordinator serves multiple generations, including a full control queue and a late registration.
 /// Guarantees: each receives one shutdown with the original cause when space returns, while a ready peer stops immediately and a sibling keeps serving.
 #[tokio::test]
 async fn coordinator_failure_redelivers_shutdown_to_full_control_queues() {
@@ -447,8 +448,8 @@ async fn coordinator_failure_redelivers_shutdown_to_full_control_queues() {
     let key = PipelineKey::new("g1".into(), "p1".into());
     let owner =
         Arc::clone(&runtime.state.lock().expect("state").logical_pipelines[&key].work_coordinators);
-    let mut full = register_coordinated_control(&runtime, &key, 0, true);
-    let mut ready = register_coordinated_control(&runtime, &key, 1, false);
+    let mut full = register_coordinated_control(&runtime, &key, 0, 1, true);
+    let mut ready = register_coordinated_control(&runtime, &key, 1, 0, false);
     let mut sibling = register_runtime_instance(
         &runtime,
         "g1",
@@ -458,15 +459,15 @@ async fn coordinator_failure_redelivers_shutdown_to_full_control_queues() {
         RuntimeInstanceLifecycle::Active,
     );
 
-    runtime.fail_coordinated_deployment(&key, 0, &owner, "discovery failed".into());
+    runtime.fail_coordinated_deployment(&key, &owner, "discovery failed".into());
     let RuntimeControlMsg::Shutdown { deadline, reason } =
         ready.try_recv().expect("ready peer stopped immediately")
     else {
         panic!("expected shutdown");
     };
     assert_eq!(reason, "discovery failed");
-    let mut late = register_coordinated_control(&runtime, &key, 2, true);
-    runtime.fail_coordinated_deployment(&key, 0, &owner, "duplicate failure".into());
+    let mut late = register_coordinated_control(&runtime, &key, 2, 2, true);
+    runtime.fail_coordinated_deployment(&key, &owner, "duplicate failure".into());
     // Neither queue has had a free slot since the first dispatch attempt.
     for (rx, expected_deadline) in [(&mut late, None), (&mut full, Some(deadline))] {
         assert!(matches!(
@@ -515,13 +516,13 @@ fn coordinator_failure_expires_redelivery_to_a_full_control_queue() {
     let instance = deployed_key("g1", "p1", 0, 0);
     let owner =
         Arc::clone(&runtime.state.lock().expect("state").logical_pipelines[&key].work_coordinators);
-    runtime.fail_coordinated_deployment(&key, 0, &owner, "discovery failed".into());
+    runtime.fail_coordinated_deployment(&key, &owner, "discovery failed".into());
     {
         let mut state = runtime.state.lock().expect("state");
         state.global_shutdown_requested = true;
         state.global_shutdown_deadline = Some(Instant::now());
     }
-    let mut rx = register_coordinated_control(&runtime, &key, 0, true);
+    let mut rx = register_coordinated_control(&runtime, &key, 0, 0, true);
     // Free the slot after the deadline. Only an explicit request can now use it.
     assert!(matches!(
         rx.try_recv(),
@@ -598,12 +599,7 @@ fn candidate_failure_at_commit_rolls_back_only_candidate() {
             .expect_err("exit recorded before callback"),
         "reader exited"
     );
-    runtime.fail_coordinated_deployment(
-        &plan.pipeline_key,
-        plan.target_deployment.baseline_generation,
-        owner,
-        "discovery failed".into(),
-    );
+    runtime.fail_coordinated_deployment(&plan.pipeline_key, owner, "discovery failed".into());
     let reason = runtime
         .commit_pipeline_deployment(&plan)
         .expect_err("failed candidate");
