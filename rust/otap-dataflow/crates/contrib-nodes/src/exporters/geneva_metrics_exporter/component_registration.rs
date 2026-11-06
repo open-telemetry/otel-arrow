@@ -28,6 +28,7 @@ pub const GENEVA_METRICS_EXPORTER_URN: &str = "urn:otel:exporter:geneva_metrics"
 pub static GENEVA_METRICS_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     name: GENEVA_METRICS_EXPORTER_URN,
     create: create_exporter,
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config,
