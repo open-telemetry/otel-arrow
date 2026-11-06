@@ -33,4 +33,5 @@ pub(crate) const PUBLISH_PACKAGES: &[&str] = &[
     "otel-arrow-dfe-state",
     "otel-arrow-dfe-telemetry",
     "otel-arrow-dfe-telemetry-macros",
+    "otel-arrow-dfe-work-coordinator-state",
 ];

@@ -760,6 +760,7 @@ mod tests {
                         "otel-arrow-dfe-state",
                         "otel-arrow-dfe-telemetry",
                         "otel-arrow-dfe-telemetry-macros",
+                        "otel-arrow-dfe-work-coordinator-state",
                     ],
                     "otel-arrow-dfe-engine-macros" => {
                         &["otel-arrow-dfe-component-inventory-syntax"]
