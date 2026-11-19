@@ -861,6 +861,10 @@ Collection succeeds after query validation and encoding, including empty
 results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
 separate from collection outcomes.
 
+The `retained.bytes` gauge in scope `receiver.database` uses unit `By` and
+measures encoded payload bytes retained for delivery, replay, and checkpoint
+completion. It is not a process-memory ceiling.
+
 ### Events
 
 | Event | Severity | Description |
@@ -877,7 +881,8 @@ separate from collection outcomes.
 | `database_receiver.checkpoint_failed` | `warn` | Checkpoint write failed; includes attempt count. |
 | `database_receiver.checkpoint_cleanup_failed` | `warn` | Stale revisions could not be removed. |
 | `database_receiver.event_time_fallback` | `warn` | Source event time required an observation-time fallback. |
-| `database_receiver.drain_deadline_reached` | `warn` | Drain deadline reached during unresolved delivery. |
+| `database_receiver.pending_page_deferred` | `info` | Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart. |
+| `database_receiver.drain_wait_expired` | `warn` | Downstream send wait ended to reserve worker cleanup time. |
 | `database_receiver.cancellation_failed` | `warn` | An active operation could not be interrupted. |
 | `database_receiver.worker_abandoned` | `warn` | Worker cleanup could not be joined; ownership retained until process exit. |
 | `database_receiver.telemetry_failed` | `warn` | Periodic metric reporting failed. |
