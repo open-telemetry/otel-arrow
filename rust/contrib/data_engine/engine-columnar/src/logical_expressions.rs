@@ -1,0 +1,998 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::hash_map::Entry;
+
+use ahash::AHashMap;
+use arrow::array::*;
+use otel_arrow_contrib_data_engine_expressions::*;
+
+use crate::{
+    dictionary_transform::BooleanArrayOrValue, execution_context::ExecutionContext,
+    resolved_value::*, scalars::execute_scalar_expression, *,
+};
+
+pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
+    execution_context: &ExecutionContext<'a, 'pipeline, TRecords>,
+    logical_expression: &'pipeline LogicalExpression,
+) -> ResolvedLogicalValue {
+    let value = match logical_expression {
+        LogicalExpression::Scalar(s) => {
+            let inner_value = execute_scalar_expression(execution_context, s);
+
+            inner_value.map_into(
+                |single| {
+                    match single.to_value() {
+                        Value::Boolean(b) => ResolvedLogicalValue::Single(b.get_value()),
+                        v => {
+                            if let Some(b) = v.convert_to_bool() {
+                                ResolvedLogicalValue::Single(b)
+                            } else {
+                                execution_context.add_diagnostic_if_enabled(
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                    s,
+                                    ||
+                                        format!(
+                                            "Value of '{}' type returned by scalar expression could not be converted to bool",
+                                            v.get_value_type()
+                                        ),
+                                    );
+                                ResolvedLogicalValue::Single(false)
+                            }
+                        }
+                    }
+                },
+                |dictionary| {
+                    let (keys, values) = match dictionary.into_parts() {
+                        (
+                            DictionaryKeyArray::BooleanArray { data_type, values },
+                            DictionaryValueArray::Boolean,
+                        ) => return ResolvedLogicalValue::Array { data_type, values },
+                        parts => parts,
+                    };
+
+                    let data_type = keys.data_type();
+
+                    let transform_result = unsafe { Dictionary::new_unvalidated(keys, values) }.transform_into_boolean(
+                        &execution_context.get_diagnostic_receiver().bind(s),
+                        |v| {
+                            match v.to_value() {
+                                Value::Null => None,
+                                Value::Boolean(b) => Some(b.get_value()),
+                                v => {
+                                    if let Some(b) = v.convert_to_bool() {
+                                        Some(b)
+                                    } else {
+                                        execution_context.add_diagnostic_if_enabled(
+                                            ColumnarEngineDiagnosticLevel::Warn,
+                                            s,
+                                            ||
+                                                format!(
+                                                    "Value of '{}' type returned by scalar expression could not be converted to bool",
+                                                    v.get_value_type()
+                                                ),
+                                            );
+                                        None
+                                    }
+                                }
+                            }
+                        },
+                    );
+
+                    convert_to_resolved(data_type, transform_result)
+                },
+                |_| {
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        s,
+                        ||
+                            "Table type returned by scalar expression could not be converted to bool".into(),
+                        );
+                    ResolvedLogicalValue::Single(false)
+                }
+            )
+        }
+        LogicalExpression::EqualTo(e) => compare(
+            &execution_context.get_diagnostic_receiver().bind(e),
+            execute_scalar_expression(execution_context, e.get_left()),
+            execute_scalar_expression(execution_context, e.get_right()),
+            |l, r| match Value::are_values_equal(
+                e.get_query_location(),
+                l,
+                r,
+                e.get_case_insensitive(),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        e,
+                        || err.into_parts().1,
+                    );
+                    false
+                }
+            },
+        ),
+        LogicalExpression::GreaterThan(g) => compare(
+            &execution_context.get_diagnostic_receiver().bind(g),
+            execute_scalar_expression(execution_context, g.get_left()),
+            execute_scalar_expression(execution_context, g.get_right()),
+            |l, r| match (l, r) {
+                (Value::Null, _) => false,
+                (_, Value::Null) => false,
+                (l, r) => match Value::compare_values(g.get_query_location(), l, r) {
+                    Ok(v) => v > 0,
+                    Err(err) => {
+                        execution_context.add_diagnostic_if_enabled(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            g,
+                            || err.into_parts().1,
+                        );
+                        false
+                    }
+                },
+            },
+        ),
+        LogicalExpression::GreaterThanOrEqualTo(g) => compare(
+            &execution_context.get_diagnostic_receiver().bind(g),
+            execute_scalar_expression(execution_context, g.get_left()),
+            execute_scalar_expression(execution_context, g.get_right()),
+            |l, r| match (l, r) {
+                (Value::Null, _) | (_, Value::Null) => false,
+                (l, r) => match Value::compare_values(g.get_query_location(), l, r) {
+                    Ok(v) => v >= 0,
+                    Err(err) => {
+                        execution_context.add_diagnostic_if_enabled(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            g,
+                            || err.into_parts().1,
+                        );
+                        false
+                    }
+                },
+            },
+        ),
+        LogicalExpression::Not(n) => {
+            match execute_logical_expression(execution_context, n.get_inner_expression()) {
+                ResolvedLogicalValue::Single(s) => ResolvedLogicalValue::Single(!s),
+                ResolvedLogicalValue::Array { data_type, values } => ResolvedLogicalValue::Array {
+                    data_type,
+                    values: arrow::compute::not(&values).unwrap(),
+                },
+            }
+        }
+        LogicalExpression::And(a) => execute_logical_expression(execution_context, a.get_left())
+            .map_into(
+                |left_single| {
+                    if !left_single {
+                        ResolvedLogicalValue::Single(false)
+                    } else {
+                        execute_logical_expression(execution_context, a.get_right())
+                    }
+                },
+                |data_type, left_array| {
+                    if left_array.false_count() == left_array.len() {
+                        ResolvedLogicalValue::Single(false)
+                    } else {
+                        execute_logical_expression(execution_context, a.get_right())
+                            .map_into_with_state(
+                                left_array,
+                                |left_array, right_single| {
+                                    if !right_single {
+                                        ResolvedLogicalValue::Single(false)
+                                    } else {
+                                        ResolvedLogicalValue::Array {
+                                            data_type,
+                                            values: left_array,
+                                        }
+                                    }
+                                },
+                                |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                                    data_type,
+                                    values: arrow::compute::and_kleene(&left_array, &right_array)
+                                        .expect("and operation failed"),
+                                },
+                            )
+                    }
+                },
+            ),
+        LogicalExpression::Or(o) => execute_logical_expression(execution_context, o.get_left())
+            .map_into(
+                |left_single| {
+                    if left_single {
+                        ResolvedLogicalValue::Single(true)
+                    } else {
+                        execute_logical_expression(execution_context, o.get_right())
+                    }
+                },
+                |data_type, left_array| {
+                    if left_array.true_count() == left_array.len() {
+                        ResolvedLogicalValue::Single(true)
+                    } else {
+                        execute_logical_expression(execution_context, o.get_right())
+                            .map_into_with_state(
+                                left_array,
+                                |left_array, right_single| {
+                                    if right_single {
+                                        ResolvedLogicalValue::Single(true)
+                                    } else {
+                                        ResolvedLogicalValue::Array {
+                                            data_type,
+                                            values: left_array,
+                                        }
+                                    }
+                                },
+                                |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                                    data_type,
+                                    values: arrow::compute::or_kleene(&left_array, &right_array)
+                                        .expect("or operation failed"),
+                                },
+                            )
+                    }
+                },
+            ),
+        LogicalExpression::Contains(c) => compare(
+            &execution_context.get_diagnostic_receiver().bind(c),
+            execute_scalar_expression(execution_context, c.get_haystack()),
+            execute_scalar_expression(execution_context, c.get_needle()),
+            |l, r| match Value::contains(c.get_query_location(), l, r, c.get_case_insensitive()) {
+                Ok(v) => v,
+                Err(err) => {
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        c,
+                        || err.into_parts().1,
+                    );
+                    false
+                }
+            },
+        ),
+        LogicalExpression::Matches(m) => compare(
+            &execution_context.get_diagnostic_receiver().bind(m),
+            execute_scalar_expression(execution_context, m.get_haystack()),
+            execute_scalar_expression(execution_context, m.get_pattern()),
+            |l, r| match Value::matches(m.get_query_location(), l, r) {
+                Ok(v) => v,
+                Err(err) => {
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        m,
+                        || err.into_parts().1,
+                    );
+                    false
+                }
+            },
+        ),
+    };
+
+    execution_context.add_diagnostic_if_enabled(
+        ColumnarEngineDiagnosticLevel::Verbose,
+        logical_expression,
+        || format!("Evaluated as: {value}"),
+    );
+
+    value
+}
+
+fn compare<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    left: ResolvedScalarValue<'a, '_>,
+    right: ResolvedScalarValue<'a, '_>,
+    compare: FCompare,
+) -> ResolvedLogicalValue
+where
+    FCompare: Fn(&Value, &Value) -> bool,
+{
+    let (left_single, left_dictionary) = match left {
+        ResolvedScalarValue::Single(s) => (Some(s), None),
+        ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
+        _ => unreachable!(),
+    };
+
+    let (right_single, right_dictionary) = match right {
+        ResolvedScalarValue::Single(s) => (Some(s), None),
+        ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
+        _ => unreachable!(),
+    };
+
+    let (data_type, compare_result) = if let Some(left) = left_single {
+        if let Some(right) = right_single {
+            return ResolvedLogicalValue::Single(compare(&left.to_value(), &right.to_value()));
+        }
+
+        let data_type = right_dictionary
+            .as_ref()
+            .expect("right is dictionary")
+            .keys()
+            .data_type();
+
+        let compare_result = compare_single_to_dictionary(
+            diagnostic_receiver,
+            &left,
+            right_dictionary.expect("right is dictionary"),
+            compare,
+        );
+
+        (data_type, compare_result)
+    } else if let Some(right) = right_single {
+        let data_type = left_dictionary
+            .as_ref()
+            .expect("left is dictionary")
+            .keys()
+            .data_type();
+
+        let compare_result = compare_dictionary_to_single(
+            diagnostic_receiver,
+            left_dictionary.expect("left is dictionary"),
+            &right,
+            compare,
+        );
+
+        (data_type, compare_result)
+    } else {
+        let data_type = left_dictionary
+            .as_ref()
+            .expect("left is dictionary")
+            .keys()
+            .data_type();
+
+        let compare_result = compare_dictionary_to_dictionary(
+            diagnostic_receiver,
+            left_dictionary.expect("left is dictionary"),
+            right_dictionary.expect("right is dictionary"),
+            compare,
+        );
+
+        (data_type, BooleanArrayOrValue::Array(compare_result))
+    };
+
+    convert_to_resolved(data_type, compare_result)
+}
+
+fn compare_dictionary_to_single<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    dictionary: Dictionary<'a>,
+    value: &ValueOrRef,
+    compare: FCompare,
+) -> BooleanArrayOrValue
+where
+    FCompare: Fn(&Value, &Value) -> bool,
+{
+    let right = value.to_value();
+
+    dictionary.transform_into_boolean(diagnostic_receiver, |v| {
+        Some(compare(&v.to_value(), &right))
+    })
+}
+
+fn compare_single_to_dictionary<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    value: &ValueOrRef,
+    dictionary: Dictionary<'a>,
+    compare: FCompare,
+) -> BooleanArrayOrValue
+where
+    FCompare: Fn(&Value, &Value) -> bool,
+{
+    let left = value.to_value();
+
+    dictionary.transform_into_boolean(diagnostic_receiver, |v| Some(compare(&left, &v.to_value())))
+}
+
+fn compare_dictionary_to_dictionary<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    FCompare,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    left: Dictionary<'a>,
+    right: Dictionary<'a>,
+    compare: FCompare,
+) -> BooleanArray
+where
+    FCompare: Fn(&Value, &Value) -> bool,
+{
+    let key_len = left.len();
+
+    // Note: Left and Right should be the same length but it isn't a panic type
+    // of issue if they aren't.
+    debug_assert!(key_len == right.len());
+
+    let left_keys = left.keys();
+    let left_values = left.values();
+
+    let right_keys = right.keys();
+    let right_values = right.values();
+
+    let mut value_lookup =
+        AHashMap::with_capacity(std::cmp::max(left_values.len(), right_values.len()));
+
+    let mut builder = BooleanBuilder::with_capacity(key_len);
+
+    let mut integer_conversion_failures = 0;
+    let mut datetime_conversion_failures = 0;
+
+    for key_index in 0..key_len {
+        let value_indicies = (
+            left_keys.get_value_index_for_key_index(key_index),
+            right_keys.get_value_index_for_key_index(key_index),
+        );
+
+        let value = match value_lookup.entry(value_indicies) {
+            Entry::Occupied(occupied) => *occupied.get(),
+            Entry::Vacant(vacant) => {
+                let (left_value_index, right_value_index) = vacant.key();
+
+                let left_value = left_value_index
+                    .and_then(|i| match left_values.get_value_at(i) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            if matches!(
+                                e,
+                                DictionaryValueError::IntegerConversionFailure {
+                                    original_value: _
+                                }
+                            ) {
+                                integer_conversion_failures += 1;
+                            } else if matches!(
+                                e,
+                                DictionaryValueError::TimestampConversionFailure {
+                                    original_value: _,
+                                    time_unit: _
+                                }
+                            ) {
+                                datetime_conversion_failures += 1;
+                            }
+                            None
+                        }
+                    })
+                    .unwrap_or(ValueOrRef::Null);
+                let right_value = right_value_index
+                    .and_then(|i| match right_values.get_value_at(i) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            if matches!(
+                                e,
+                                DictionaryValueError::IntegerConversionFailure {
+                                    original_value: _
+                                }
+                            ) {
+                                integer_conversion_failures += 1;
+                            } else if matches!(
+                                e,
+                                DictionaryValueError::TimestampConversionFailure {
+                                    original_value: _,
+                                    time_unit: _
+                                }
+                            ) {
+                                datetime_conversion_failures += 1;
+                            }
+                            None
+                        }
+                    })
+                    .unwrap_or(ValueOrRef::Null);
+
+                let value = compare(&left_value.to_value(), &right_value.to_value());
+
+                vacant.insert(value);
+                value
+            }
+        };
+
+        builder.append_value(value);
+    }
+
+    if integer_conversion_failures > 0 {
+        diagnostic_receiver.add_diagnostic_if_enabled(
+            ColumnarEngineDiagnosticLevel::Warn,
+            || format!("Encountered {integer_conversion_failures} UInt64 value(s) which could not be converted into 'Integer'"));
+    }
+    if datetime_conversion_failures > 0 {
+        diagnostic_receiver.add_diagnostic_if_enabled(
+            ColumnarEngineDiagnosticLevel::Warn,
+            || format!("Encountered {datetime_conversion_failures} Timestamp value(s) which could not be converted into 'DateTime'"));
+    }
+
+    builder.finish()
+}
+
+fn convert_to_resolved(
+    data_type: DictionaryKeyType,
+    boolean_array_or_value: BooleanArrayOrValue,
+) -> ResolvedLogicalValue {
+    match boolean_array_or_value {
+        BooleanArrayOrValue::Value(v) => ResolvedLogicalValue::Single(v),
+        BooleanArrayOrValue::Array(a) => {
+            let true_count = a.true_count();
+            let len = a.len();
+            if true_count == len {
+                ResolvedLogicalValue::Single(true)
+            } else if true_count == 0 && a.null_count() == 0 {
+                ResolvedLogicalValue::Single(false)
+            } else {
+                ResolvedLogicalValue::Array {
+                    data_type,
+                    values: a,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use crate::test_helpers::{TestRecords, run_scalar_expression_test};
+
+    use super::*;
+
+    fn boolean_keys() -> BooleanArray {
+        BooleanArray::from(vec![None, Some(false), Some(true), None, Some(false), None]).slice(1, 5)
+    }
+
+    fn source_expression(name: &str) -> ScalarExpression {
+        ScalarExpression::Source(SourceScalarExpression::new(
+            QueryLocation::new_fake(),
+            ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    name,
+                )),
+            )]),
+        ))
+    }
+
+    fn logical_source_expression(name: &str) -> LogicalExpression {
+        LogicalExpression::Scalar(source_expression(name))
+    }
+
+    fn ordering_literal(value: Option<i64>) -> ScalarExpression {
+        ScalarExpression::Static(match value {
+            Some(value) => StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                QueryLocation::new_fake(),
+                value,
+            )),
+            None => {
+                StaticScalarExpression::Null(NullScalarExpression::new(QueryLocation::new_fake()))
+            }
+        })
+    }
+
+    fn assert_logical_rows(result: ResolvedScalarValue<'_, '_>, expected: &[Option<bool>]) {
+        let dictionary = result
+            .try_into_dictionary(DictionaryKeyType::Int8, expected.len())
+            .expect("expected scalar or dictionary result");
+        assert_eq!(dictionary.len(), expected.len());
+        let nulls = dictionary.nulls();
+        for (row, expected) in expected.iter().copied().enumerate() {
+            assert_eq!(
+                dictionary.get_value(row),
+                Ok(expected.map_or(ValueOrRef::Null, ValueOrRef::Boolean)),
+                "row {row}",
+            );
+            assert_eq!(
+                nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)),
+                expected.is_none(),
+                "row {row} validity",
+            );
+        }
+    }
+
+    /// Scenario: Scalar and dictionary operands cover both-null, one-null, and greater/equal/less integer comparisons.
+    /// Guarantees: Greater-than-or-equal returns false for any null operand without warnings and preserves non-null ordering across every operand representation.
+    #[test]
+    fn logical_greater_than_or_equal_matches_null_policy_across_representations() {
+        for (left_value, right_value, expected) in [
+            (None, None, false),
+            (None, Some(1), false),
+            (Some(1), None, false),
+            (Some(2), Some(1), true),
+            (Some(1), Some(1), true),
+            (Some(0), Some(1), false),
+        ] {
+            for (left_dictionary, right_dictionary) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let left = if left_dictionary {
+                    source_expression("left")
+                } else {
+                    ordering_literal(left_value)
+                };
+                let right = if right_dictionary {
+                    source_expression("right")
+                } else {
+                    ordering_literal(right_value)
+                };
+                let expression = LogicalExpression::GreaterThanOrEqualTo(
+                    GreaterThanOrEqualToLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        left,
+                        right,
+                    ),
+                );
+                let records = TestRecords::new().with_values(HashMap::from([
+                    (
+                        "left".into(),
+                        Dictionary::new_unique_values(
+                            DictionaryKeyType::Int8,
+                            DictionaryValueArray::from(&Int64Array::from(vec![left_value; 3])),
+                        ),
+                    ),
+                    (
+                        "right".into(),
+                        Dictionary::new_unique_values(
+                            DictionaryKeyType::Int8,
+                            DictionaryValueArray::from(&Int64Array::from(vec![right_value; 3])),
+                        ),
+                    ),
+                ]));
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(records),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &[Some(expected); 3]);
+                assert!(
+                    diagnostics.borrow().is_empty(),
+                    "{:?}",
+                    diagnostics.borrow()
+                );
+            }
+        }
+    }
+
+    /// Scenario: Row-dependent dictionary comparisons mix null keys, stored null values, and integer ordering boundaries.
+    /// Guarantees: Null comparisons produce valid false rows, non-null comparisons retain row order and results, and ordinary nulls emit no warnings.
+    #[test]
+    fn logical_greater_than_or_equal_preserves_mixed_dictionary_rows() {
+        let left = Dictionary::new(
+            Int8Array::from(vec![None, Some(0), Some(1), Some(1), Some(2), Some(0)]).into(),
+            DictionaryValueArray::from(&Int64Array::from(vec![Some(1), Some(2), None])),
+        )
+        .expect("valid left dictionary");
+        let right = Dictionary::new(
+            UInt8Array::from(vec![Some(0), None, Some(1), Some(2), Some(1), Some(2)]).into(),
+            DictionaryValueArray::from(&Int64Array::from(vec![None, Some(1), Some(2)])),
+        )
+        .expect("valid right dictionary");
+        let records = TestRecords::new().with_values(HashMap::from([
+            ("left".into(), left),
+            ("right".into(), right),
+        ]));
+        let expression =
+            LogicalExpression::GreaterThanOrEqualTo(GreaterThanOrEqualToLogicalExpression::new(
+                QueryLocation::new_fake(),
+                source_expression("left"),
+                source_expression("right"),
+            ));
+        let diagnostics = RefCell::new(vec![]);
+        let pipeline = PipelineExpression::default();
+        let context = ExecutionContext::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+            &pipeline,
+            Some(records),
+        );
+        let result = execute_logical_expression(&context, &expression);
+        assert_logical_rows(
+            result.into(),
+            &[
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+            ],
+        );
+        assert!(
+            diagnostics.borrow().is_empty(),
+            "{:?}",
+            diagnostics.borrow()
+        );
+    }
+
+    /// Scenario: Sliced Boolean columns contain all nine combinations of false, true, and null operands.
+    /// Guarantees: AND and OR follow Kleene truth tables, including dominating false/true values and null results for indeterminate rows.
+    #[test]
+    fn logical_and_or_arrays_follow_kleene_truth_tables() {
+        let left = BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            None,
+            None,
+        ])
+        .slice(1, 9);
+        let right = BooleanArray::from(vec![
+            None,
+            Some(false),
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            None,
+        ])
+        .slice(2, 9);
+
+        for (is_and, expected) in [
+            (
+                true,
+                [
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                false,
+                [
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    None,
+                    Some(true),
+                    None,
+                ],
+            ),
+        ] {
+            let left_expression = logical_source_expression("left");
+            let right_expression = logical_source_expression("right");
+            let expression = if is_and {
+                LogicalExpression::And(AndLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    left_expression,
+                    right_expression,
+                ))
+            } else {
+                LogicalExpression::Or(OrLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    left_expression,
+                    right_expression,
+                ))
+            };
+            let records = TestRecords::new().with_values(HashMap::from([
+                (
+                    "left".into(),
+                    Dictionary::new_boolean(DictionaryKeyType::Int8, left.clone()),
+                ),
+                (
+                    "right".into(),
+                    Dictionary::new_boolean(DictionaryKeyType::Int8, right.clone()),
+                ),
+            ]));
+            run_scalar_expression_test(
+                records,
+                ScalarExpression::Logical(expression.into()),
+                |result| assert_logical_rows(result, &expected),
+            );
+        }
+    }
+
+    /// Scenario: False or true scalar operands appear on either side of a nullable Boolean column.
+    /// Guarantees: Scalar broadcasting agrees with Kleene array logic: dominating operands produce valid constants and other operands preserve nulls.
+    #[test]
+    fn logical_and_or_broadcast_scalar_truth_values() {
+        let values = BooleanArray::from(vec![None, Some(false), Some(true)]);
+        for is_and in [true, false] {
+            for scalar in [false, true] {
+                for scalar_on_left in [true, false] {
+                    let scalar_expression = LogicalExpression::Scalar(ScalarExpression::Static(
+                        StaticScalarExpression::Boolean(BooleanScalarExpression::new(
+                            QueryLocation::new_fake(),
+                            scalar,
+                        )),
+                    ));
+                    let column_expression = logical_source_expression("flag");
+                    let (left, right) = if scalar_on_left {
+                        (scalar_expression, column_expression)
+                    } else {
+                        (column_expression, scalar_expression)
+                    };
+                    let expression = if is_and {
+                        LogicalExpression::And(AndLogicalExpression::new(
+                            QueryLocation::new_fake(),
+                            left,
+                            right,
+                        ))
+                    } else {
+                        LogicalExpression::Or(OrLogicalExpression::new(
+                            QueryLocation::new_fake(),
+                            left,
+                            right,
+                        ))
+                    };
+                    let expected = match (is_and, scalar) {
+                        (true, false) => [Some(false); 3],
+                        (false, true) => [Some(true); 3],
+                        _ => [None, Some(false), Some(true)],
+                    };
+                    let records = TestRecords::new().with_values(HashMap::from([(
+                        "flag".into(),
+                        Dictionary::new_boolean(DictionaryKeyType::Int8, values.clone()),
+                    )]));
+                    run_scalar_expression_test(
+                        records,
+                        ScalarExpression::Logical(expression.into()),
+                        |result| assert_logical_rows(result, &expected),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: A logical scalar expression reads sliced Boolean keys with an implicit Boolean value table.
+    /// Guarantees: The canonical fast path preserves row values, key type, and both bitmap buffers without copying.
+    #[test]
+    fn scalar_logical_boolean_fast_path_reuses_key_buffers() {
+        let original = boolean_keys();
+        let records = TestRecords::new().with_values(HashMap::from([(
+            "flag".into(),
+            Dictionary::new_boolean(DictionaryKeyType::Int8, original.clone()),
+        )]));
+        run_scalar_expression_test(
+            records,
+            ScalarExpression::Logical(logical_source_expression("flag").into()),
+            |result| {
+                let ResolvedScalarValue::Dictionary(dictionary) = result else {
+                    panic!("expected Boolean dictionary");
+                };
+                let DictionaryKeyArray::BooleanArray { data_type, values } = dictionary.keys()
+                else {
+                    panic!("expected Boolean keys");
+                };
+                assert_eq!(*data_type, DictionaryKeyType::Int8);
+                assert_eq!(
+                    values.iter().collect::<Vec<_>>(),
+                    original.iter().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    values.values().values().as_ptr(),
+                    original.values().values().as_ptr()
+                );
+                assert_eq!(values.values().offset(), original.values().offset());
+                let actual_nulls = values.nulls().expect("nullable rows");
+                let original_nulls = original.nulls().expect("nullable rows");
+                assert_eq!(
+                    actual_nulls.inner().values().as_ptr(),
+                    original_nulls.inner().values().as_ptr(),
+                );
+                assert_eq!(actual_nulls.offset(), original_nulls.offset());
+            },
+        );
+    }
+
+    /// Scenario: Boolean keys address reversed Boolean, integer, string, or explicit canonical value tables.
+    /// Guarantees: Logical conversion resolves the stored values across Vec, Set, and Arrow storage instead of interpreting key bits as truth values.
+    #[test]
+    fn scalar_logical_boolean_keys_transform_explicit_values() {
+        let reversed = vec![ValueOrRef::Boolean(true), ValueOrRef::Boolean(false)];
+        for (values, first, second) in [
+            (reversed.clone().into(), true, false),
+            (
+                reversed.into_iter().collect::<ValueOrRefSet<'_>>().into(),
+                true,
+                false,
+            ),
+            (
+                DictionaryValueArray::from(&Int32Array::from(vec![1, 0])),
+                true,
+                false,
+            ),
+            (
+                DictionaryValueArray::from(&StringArray::from(vec!["true", "false"])),
+                true,
+                false,
+            ),
+            (
+                vec![ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)].into(),
+                false,
+                true,
+            ),
+        ] {
+            let dictionary = Dictionary::new(
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: boolean_keys(),
+                },
+                values,
+            )
+            .expect("valid Boolean keys");
+            let records =
+                TestRecords::new().with_values(HashMap::from([("flag".into(), dictionary)]));
+            run_scalar_expression_test(
+                records,
+                ScalarExpression::Logical(logical_source_expression("flag").into()),
+                |result| {
+                    let ResolvedScalarValue::Dictionary(dictionary) = result else {
+                        panic!("expected Boolean dictionary");
+                    };
+                    assert_eq!(dictionary.keys().data_type(), DictionaryKeyType::Int8);
+                    let expected = [Some(first), Some(second), None, Some(first), None];
+                    assert_eq!(dictionary.len(), expected.len());
+                    let nulls = dictionary.nulls().expect("nullable rows");
+                    for (row, expected) in expected.into_iter().enumerate() {
+                        assert_eq!(
+                            dictionary.get_value(row),
+                            Ok(expected.map_or(ValueOrRef::Null, ValueOrRef::Boolean)),
+                        );
+                        assert_eq!(nulls.is_null(row), expected.is_none());
+                    }
+                },
+            );
+        }
+    }
+
+    /// Scenario: Boolean keys repeatedly reference an overflowing UInt64 value alongside a convertible integer and null keys.
+    /// Guarantees: Conversion failures produce null rows and one warning attributed to the scalar operand, counting the stored failure once.
+    #[test]
+    fn scalar_logical_boolean_keys_preserve_conversion_diagnostics() {
+        let dictionary = Dictionary::new(
+            DictionaryKeyArray::BooleanArray {
+                data_type: DictionaryKeyType::Int8,
+                values: boolean_keys(),
+            },
+            DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX, 1])),
+        )
+        .expect("valid Boolean keys");
+        let records = TestRecords::new().with_values(HashMap::from([("flag".into(), dictionary)]));
+        let expression = logical_source_expression("flag");
+        let diagnostics = RefCell::new(vec![]);
+        let pipeline = PipelineExpression::default();
+        let context = ExecutionContext::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+            &pipeline,
+            Some(records),
+        );
+        let result = execute_logical_expression(&context, &expression);
+        let ResolvedLogicalValue::Array { data_type, values } = result else {
+            panic!("expected nullable Boolean array");
+        };
+        assert_eq!(data_type, DictionaryKeyType::Int8);
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            [None, Some(true), None, None, None]
+        );
+        let diagnostics = diagnostics.borrow();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].get_diagnostic_level(),
+            ColumnarEngineDiagnosticLevel::Warn
+        );
+        assert_eq!(
+            diagnostics[0].get_message(),
+            "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+        );
+        let LogicalExpression::Scalar(scalar) = &expression else {
+            panic!("expected scalar logical expression");
+        };
+        assert!(std::ptr::addr_eq(
+            diagnostics[0].get_expression(),
+            scalar as &dyn Expression,
+        ));
+    }
+}

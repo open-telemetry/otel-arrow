@@ -3,8 +3,12 @@
 
 #![allow(unused)]
 
-use std::fmt::{Display, Write};
+use std::{
+    fmt::{Display, Write},
+    sync::Arc,
+};
 
+use arrow::{array::*, datatypes::*};
 use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::*;
@@ -118,6 +122,82 @@ impl Display for ResolvedScalarValue<'_, '_> {
                 f.write_char(']')
             }
             ResolvedScalarValue::Dictionary(d) => d.diagnostic_fmt(f),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ResolvedLogicalValue {
+    Single(bool),
+    Array {
+        data_type: DictionaryKeyType,
+        values: BooleanArray,
+    },
+}
+
+impl ResolvedLogicalValue {
+    pub fn map_into<FSingle, FArray, FRet>(self, when_single: FSingle, when_array: FArray) -> FRet
+    where
+        FSingle: FnOnce(bool) -> FRet,
+        FArray: FnOnce(DictionaryKeyType, BooleanArray) -> FRet,
+    {
+        match self {
+            ResolvedLogicalValue::Single(single) => when_single(single),
+            ResolvedLogicalValue::Array { data_type, values } => when_array(data_type, values),
+        }
+    }
+
+    pub fn map_into_with_state<TState, FSingle, FArray, FRet>(
+        self,
+        state: TState,
+        when_single: FSingle,
+        when_array: FArray,
+    ) -> FRet
+    where
+        FSingle: FnOnce(TState, bool) -> FRet,
+        FArray: FnOnce(TState, DictionaryKeyType, BooleanArray) -> FRet,
+    {
+        match self {
+            ResolvedLogicalValue::Single(single) => when_single(state, single),
+            ResolvedLogicalValue::Array { data_type, values } => {
+                when_array(state, data_type, values)
+            }
+        }
+    }
+}
+
+impl Display for ResolvedLogicalValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolvedLogicalValue::Single(s) => write!(f, "[Boolean({s})]"),
+            ResolvedLogicalValue::Array {
+                data_type: _,
+                values,
+            } => {
+                f.write_char('[')?;
+                for (key_index, value) in values.iter().enumerate() {
+                    if key_index > 0 {
+                        f.write_char(',')?;
+                    }
+                    if let Some(value) = value {
+                        write!(f, "{value}")?;
+                    } else {
+                        write!(f, "Null")?;
+                    }
+                }
+                f.write_char(']')
+            }
+        }
+    }
+}
+
+impl From<ResolvedLogicalValue> for ResolvedScalarValue<'_, '_> {
+    fn from(value: ResolvedLogicalValue) -> Self {
+        match value {
+            ResolvedLogicalValue::Single(s) => ResolvedScalarValue::Single(ValueOrRef::Boolean(s)),
+            ResolvedLogicalValue::Array { data_type, values } => {
+                ResolvedScalarValue::Dictionary(Dictionary::new_boolean(data_type, values))
+            }
         }
     }
 }
