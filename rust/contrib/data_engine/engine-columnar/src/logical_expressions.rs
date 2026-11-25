@@ -409,8 +409,15 @@ where
 
     let mut builder = BooleanBuilder::with_capacity(key_len);
 
-    let mut integer_conversion_failures = 0;
-    let mut datetime_conversion_failures = 0;
+    // Keep conversion lazy and avoid counts that depend on distinct comparison pairs.
+    let mut conversion_failed = false;
+    let mut get_value = |values: &DictionaryValueArray<'a>, index: Option<usize>| {
+        index.map_or(ValueOrRef::Null, |index| {
+            recover_value_conversion(values.get_value_at(index), |_| {
+                conversion_failed = true;
+            })
+        })
+    };
 
     for key_index in 0..key_len {
         let value_indicies = (
@@ -423,54 +430,8 @@ where
             Entry::Vacant(vacant) => {
                 let (left_value_index, right_value_index) = vacant.key();
 
-                let left_value = left_value_index
-                    .and_then(|i| match left_values.get_value_at(i) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            if matches!(
-                                e,
-                                DictionaryValueError::IntegerConversionFailure {
-                                    original_value: _
-                                }
-                            ) {
-                                integer_conversion_failures += 1;
-                            } else if matches!(
-                                e,
-                                DictionaryValueError::TimestampConversionFailure {
-                                    original_value: _,
-                                    time_unit: _
-                                }
-                            ) {
-                                datetime_conversion_failures += 1;
-                            }
-                            None
-                        }
-                    })
-                    .unwrap_or(ValueOrRef::Null);
-                let right_value = right_value_index
-                    .and_then(|i| match right_values.get_value_at(i) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            if matches!(
-                                e,
-                                DictionaryValueError::IntegerConversionFailure {
-                                    original_value: _
-                                }
-                            ) {
-                                integer_conversion_failures += 1;
-                            } else if matches!(
-                                e,
-                                DictionaryValueError::TimestampConversionFailure {
-                                    original_value: _,
-                                    time_unit: _
-                                }
-                            ) {
-                                datetime_conversion_failures += 1;
-                            }
-                            None
-                        }
-                    })
-                    .unwrap_or(ValueOrRef::Null);
+                let left_value = get_value(left_values, *left_value_index);
+                let right_value = get_value(right_values, *right_value_index);
 
                 let value = compare(&left_value.to_value(), &right_value.to_value());
 
@@ -482,15 +443,10 @@ where
         builder.append_value(value);
     }
 
-    if integer_conversion_failures > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Warn,
-            || format!("Encountered {integer_conversion_failures} UInt64 value(s) which could not be converted into 'Integer'"));
-    }
-    if datetime_conversion_failures > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Warn,
-            || format!("Encountered {datetime_conversion_failures} Timestamp value(s) which could not be converted into 'DateTime'"));
+    if conversion_failed {
+        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+            "Encountered value conversion failures while comparing dictionaries".into()
+        });
     }
 
     builder.finish()
@@ -575,6 +531,162 @@ mod tests {
                 nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)),
                 expected.is_none(),
                 "row {row} validity",
+            );
+        }
+    }
+
+    /// Scenario: Overflowing UInt64 and timestamp entries on either operand participate in several distinct and repeated comparison pairs.
+    /// Guarantees: Failed conversions retain null comparison semantics and emit one count-free warning per comparison, even when both failure categories occur.
+    #[test]
+    fn dictionary_comparison_conversion_failures_emit_one_warning() {
+        for (left_values, right_values, expected, reversed_expected) in [
+            (
+                DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX, 2])),
+                DictionaryValueArray::from(&UInt64Array::from(vec![0, 1, 2])),
+                [false, false, false, true, true, false, false, false],
+                [false, false, false, false, true, false, false, false],
+            ),
+            (
+                DictionaryValueArray::from(&TimestampSecondArray::from(vec![i64::MAX, 2])),
+                DictionaryValueArray::from(&TimestampSecondArray::from(vec![0, 1, 2])),
+                [false, false, false, true, true, false, false, false],
+                [false, false, false, false, true, false, false, false],
+            ),
+            (
+                DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX, 2])),
+                DictionaryValueArray::from(&TimestampSecondArray::from(vec![
+                    i64::MAX,
+                    i64::MIN,
+                    i64::MAX - 1,
+                ])),
+                [false; 8],
+                [false; 8],
+            ),
+        ] {
+            for reversed in [false, true] {
+                let left = Dictionary::new(
+                    Int8Array::from(vec![
+                        Some(0),
+                        Some(0),
+                        Some(0),
+                        Some(1),
+                        Some(1),
+                        None,
+                        Some(1),
+                        Some(0),
+                    ])
+                    .into(),
+                    left_values.clone(),
+                )
+                .expect("valid left dictionary");
+                let right = Dictionary::new(
+                    UInt8Array::from(vec![
+                        Some(0),
+                        Some(1),
+                        Some(2),
+                        Some(1),
+                        Some(2),
+                        Some(2),
+                        None,
+                        Some(0),
+                    ])
+                    .into(),
+                    right_values.clone(),
+                )
+                .expect("valid right dictionary");
+                let (left, right, expected) = if reversed {
+                    (right, left, reversed_expected)
+                } else {
+                    (left, right, expected)
+                };
+                let records = TestRecords::new().with_values(HashMap::from([
+                    ("left".into(), left),
+                    ("right".into(), right),
+                ]));
+                let expression = LogicalExpression::GreaterThanOrEqualTo(
+                    GreaterThanOrEqualToLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        source_expression("left"),
+                        source_expression("right"),
+                    ),
+                );
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(records),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &expected.map(Some));
+                let diagnostics = diagnostics.borrow();
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(
+                    diagnostics[0].get_diagnostic_level(),
+                    ColumnarEngineDiagnosticLevel::Warn,
+                );
+                assert_eq!(
+                    diagnostics[0].get_message(),
+                    "Encountered value conversion failures while comparing dictionaries",
+                );
+                let LogicalExpression::GreaterThanOrEqualTo(comparison) = &expression else {
+                    panic!("expected greater-than-or-equal comparison");
+                };
+                assert!(std::ptr::addr_eq(
+                    diagnostics[0].get_expression(),
+                    comparison as &dyn Expression,
+                ));
+            }
+        }
+    }
+
+    /// Scenario: Dictionary comparisons reference valid values and null keys while overflowing UInt64 or timestamp entries remain unused.
+    /// Guarantees: Comparison stays lazy, preserves valid and null row results, and emits no warnings for unreferenced conversion failures.
+    #[test]
+    fn dictionary_comparison_ignores_unused_conversion_failures() {
+        for values in [
+            DictionaryValueArray::from(&UInt64Array::from(vec![2, u64::MAX])),
+            DictionaryValueArray::from(&TimestampSecondArray::from(vec![2, i64::MAX])),
+        ] {
+            let left = Dictionary::new(
+                Int8Array::from(vec![None, Some(0), Some(0), Some(0)]).into(),
+                values.clone(),
+            )
+            .expect("valid left dictionary");
+            let right = Dictionary::new(
+                UInt8Array::from(vec![Some(0), None, Some(0), Some(0)]).into(),
+                values,
+            )
+            .expect("valid right dictionary");
+            let records = TestRecords::new().with_values(HashMap::from([
+                ("left".into(), left),
+                ("right".into(), right),
+            ]));
+            let expression = LogicalExpression::GreaterThanOrEqualTo(
+                GreaterThanOrEqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    source_expression("left"),
+                    source_expression("right"),
+                ),
+            );
+            let diagnostics = RefCell::new(vec![]);
+            let pipeline = PipelineExpression::default();
+            let context = ExecutionContext::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                Some(records),
+            );
+            let result = execute_logical_expression(&context, &expression);
+            assert_logical_rows(
+                result.into(),
+                &[Some(false), Some(false), Some(true), Some(true)],
+            );
+            assert!(
+                diagnostics.borrow().is_empty(),
+                "{:?}",
+                diagnostics.borrow()
             );
         }
     }

@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{marker::PhantomData, rc::Rc};
+use std::{borrow::Borrow, marker::PhantomData, rc::Rc};
 
 use ahash::{AHashMap, RandomState};
 use arrow::{array::*, buffer::*, datatypes::*};
@@ -92,18 +92,7 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
     {
-        match self {
-            DictionaryValueArray::Array(a) => {
-                transform_array_into_set(diagnostic_receiver, transform, a)
-            }
-            DictionaryValueArray::Vec(a) => iter_into_set(a.iter().map(transform)),
-            DictionaryValueArray::Set(a) => iter_into_set(a.iter().map(transform)),
-            DictionaryValueArray::Boolean => iter_into_set(
-                [ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)]
-                    .iter()
-                    .map(transform),
-            ),
-        }
+        self.transform_values(diagnostic_receiver, SetValueCollector(transform))
     }
 
     /// Transforms each stored value without deduplicating results or dropping nulls.
@@ -116,17 +105,26 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
     {
+        self.transform_values(diagnostic_receiver, BooleanValueCollector(transform))
+    }
+
+    fn transform_values<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, TCollector>(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        mut collector: TCollector,
+    ) -> TCollector::Output
+    where
+        TCollector: DictionaryValueCollector<'a>,
+    {
         match self {
             DictionaryValueArray::Array(a) => {
-                transform_array_into_boolean(diagnostic_receiver, transform, a)
+                transform_array_values(diagnostic_receiver, collector, a)
             }
-            DictionaryValueArray::Vec(a) => iter_into_boolean_array(a.iter().map(transform)),
-            DictionaryValueArray::Set(a) => iter_into_boolean_array(a.iter().map(transform)),
-            DictionaryValueArray::Boolean => iter_into_boolean_array(
-                [ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)]
-                    .iter()
-                    .map(transform),
-            ),
+            DictionaryValueArray::Vec(a) => collector.collect(a.iter()),
+            DictionaryValueArray::Set(a) => collector.collect(a.iter()),
+            DictionaryValueArray::Boolean => {
+                collector.collect([ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)].iter())
+            }
         }
     }
 }
@@ -256,14 +254,7 @@ impl DictionaryArrowValueArray {
                     Ok(ValueOrRef::Integer(array.value_unchecked(index) as i64))
                 }
                 DictionaryArrowValueArray::UInt64(array) => {
-                    let value = array.value_unchecked(index);
-
-                    match TryInto::<i64>::try_into(value) {
-                        Ok(v) => Ok(ValueOrRef::Integer(v)),
-                        Err(_) => Err(DictionaryValueError::IntegerConversionFailure {
-                            original_value: value,
-                        }),
-                    }
+                    convert_uint64_value(array.value_unchecked(index))
                 }
                 DictionaryArrowValueArray::Float16(array) => {
                     Ok(ValueOrRef::Double(array.value_unchecked(index).into()))
@@ -340,11 +331,33 @@ impl DictionaryArrowValueArray {
     }
 }
 
-fn finalize_date_time_conversion(
+/// Treats a failed stored-value conversion as null after notifying the caller.
+#[inline]
+pub(crate) fn recover_value_conversion<'a>(
+    value: Result<ValueOrRef<'a>, DictionaryValueError>,
+    on_error: impl FnOnce(DictionaryValueError),
+) -> ValueOrRef<'a> {
+    match value {
+        Ok(value) => value,
+        Err(error) => {
+            on_error(error);
+            ValueOrRef::Null
+        }
+    }
+}
+
+#[inline]
+fn convert_uint64_value<'a>(original_value: u64) -> Result<ValueOrRef<'a>, DictionaryValueError> {
+    i64::try_from(original_value)
+        .map(ValueOrRef::Integer)
+        .map_err(|_| DictionaryValueError::IntegerConversionFailure { original_value })
+}
+
+fn finalize_date_time_conversion<'a>(
     original_value: i64,
     time_unit: TimeUnit,
     value: Option<DateTime<Utc>>,
-) -> Result<ValueOrRef<'static>, DictionaryValueError> {
+) -> Result<ValueOrRef<'a>, DictionaryValueError> {
     value.map(|value| ValueOrRef::DateTime(value.into())).ok_or(
         DictionaryValueError::TimestampConversionFailure {
             original_value,
@@ -446,305 +459,131 @@ fn build_null_buffer(nulls: impl ExactSizeIterator<Item = bool>) -> Option<NullB
     builder.map(|builder| NullBuffer::new(builder.build()))
 }
 
-fn transform_array_into_set<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FTransform>(
-    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-    mut transform: FTransform,
-    value: DictionaryArrowValueArray,
-) -> SetWithLookup<ValueOrRef<'a>>
+// Generic collectors preserve typed streaming without boxing or cloning Vec/Set inputs.
+trait DictionaryValueCollector<'a> {
+    type Output;
+
+    fn collect<I, TValue>(&mut self, values: I) -> Self::Output
+    where
+        I: Iterator<Item = TValue> + ExactSizeIterator,
+        TValue: Borrow<ValueOrRef<'a>>;
+}
+
+struct SetValueCollector<FTransform>(FTransform);
+
+impl<'a, FTransform> DictionaryValueCollector<'a> for SetValueCollector<FTransform>
 where
     FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
 {
-    let mut integer_conversion_failures = 0;
-    let mut datetime_conversion_failures = 0;
+    type Output = SetWithLookup<ValueOrRef<'a>>;
 
-    let results = match value {
-        DictionaryArrowValueArray::Int8(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::Int16(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::Int32(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::Int64(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, ValueOrRef::Integer))
-                .map(|v| transform(&v)),
-        ),
-
-        DictionaryArrowValueArray::UInt8(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::UInt16(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::UInt32(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::UInt64(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |v| {
-                        TryInto::<i64>::try_into(v)
-                            .map(ValueOrRef::Integer)
-                            .map_err(|_| DictionaryValueError::IntegerConversionFailure {
-                                original_value: v,
-                            })
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        integer_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
-        ),
-
-        DictionaryArrowValueArray::Float16(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(f64::from(v))))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::Float32(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(v as f64)))
-                .map(|v| transform(&v)),
-        ),
-        DictionaryArrowValueArray::Float64(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| v.map_or(ValueOrRef::Null, ValueOrRef::Double))
-                .map(|v| transform(&v)),
-        ),
-
-        DictionaryArrowValueArray::Utf8(array) => {
-            iter_into_set(StringArrayIter::new(&array).map(|v| transform(&v)))
-        }
-        DictionaryArrowValueArray::LargeUtf8(array) => {
-            iter_into_set(StringArrayIter::new(&array).map(|v| transform(&v)))
-        }
-
-        DictionaryArrowValueArray::TimestampSecond(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |secs| {
-                        finalize_date_time_conversion(
-                            secs,
-                            TimeUnit::Second,
-                            Utc.timestamp_opt(secs, 0).single(),
-                        )
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
-        ),
-        DictionaryArrowValueArray::TimestampMillisecond(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |millis| {
-                        finalize_date_time_conversion(
-                            millis,
-                            TimeUnit::Millisecond,
-                            Utc.timestamp_millis_opt(millis).single(),
-                        )
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
-        ),
-        DictionaryArrowValueArray::TimestampMicrosecond(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |micros| {
-                        finalize_date_time_conversion(
-                            micros,
-                            TimeUnit::Microsecond,
-                            Utc.timestamp_micros(micros).single(),
-                        )
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
-        ),
-        DictionaryArrowValueArray::TimestampNanosecond(array) => iter_into_set(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |nanos| {
-                        finalize_date_time_conversion(
-                            nanos,
-                            TimeUnit::Nanosecond,
-                            Some(Utc.timestamp_nanos(nanos)),
-                        )
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
-        ),
-
-        DictionaryArrowValueArray::FixedSizeBinary(array) => {
-            iter_into_set(FixedSizeBinaryArrayIter::new(&array).map(|v| transform(&v)))
-        }
-    };
-
-    if integer_conversion_failures > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Warn,
-            || format!("Encountered {integer_conversion_failures} UInt64 value(s) which could not be converted into 'Integer'"));
+    fn collect<I, TValue>(&mut self, values: I) -> Self::Output
+    where
+        I: Iterator<Item = TValue> + ExactSizeIterator,
+        TValue: Borrow<ValueOrRef<'a>>,
+    {
+        iter_into_set(values.map(|value| (self.0)(value.borrow())))
     }
-    if datetime_conversion_failures > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Warn,
-            || format!("Encountered {datetime_conversion_failures} Timestamp value(s) which could not be converted into 'DateTime'"));
-    }
-
-    results
 }
 
-fn transform_array_into_boolean<
-    'a,
-    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
-    FTransform,
->(
-    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-    mut transform: FTransform,
-    value: DictionaryArrowValueArray,
-) -> BooleanArray
+struct BooleanValueCollector<FTransform>(FTransform);
+
+impl<'a, FTransform> DictionaryValueCollector<'a> for BooleanValueCollector<FTransform>
 where
     FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
 {
+    type Output = BooleanArray;
+
+    fn collect<I, TValue>(&mut self, values: I) -> Self::Output
+    where
+        I: Iterator<Item = TValue> + ExactSizeIterator,
+        TValue: Borrow<ValueOrRef<'a>>,
+    {
+        iter_into_boolean_array(values.map(|value| (self.0)(value.borrow())))
+    }
+}
+
+fn transform_array_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, TCollector>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    mut collector: TCollector,
+    value: DictionaryArrowValueArray,
+) -> TCollector::Output
+where
+    TCollector: DictionaryValueCollector<'a>,
+{
     let mut integer_conversion_failures = 0;
     let mut datetime_conversion_failures = 0;
+    let mut recover_integer =
+        |value| recover_value_conversion(value, |_| integer_conversion_failures += 1);
+    let mut recover_datetime =
+        |value| recover_value_conversion(value, |_| datetime_conversion_failures += 1);
 
     let results = match value {
-        DictionaryArrowValueArray::Int8(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::Int8(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
         ),
-        DictionaryArrowValueArray::Int16(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::Int16(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
         ),
-        DictionaryArrowValueArray::Int32(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::Int32(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
         ),
-        DictionaryArrowValueArray::Int64(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::Int64(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, ValueOrRef::Integer))),
-        ),
-
-        DictionaryArrowValueArray::UInt8(array) => iter_into_boolean_array(
-            array
-                .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
-        ),
-        DictionaryArrowValueArray::UInt16(array) => iter_into_boolean_array(
-            array
-                .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
-        ),
-        DictionaryArrowValueArray::UInt32(array) => iter_into_boolean_array(
-            array
-                .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64)))),
-        ),
-        DictionaryArrowValueArray::UInt64(array) => iter_into_boolean_array(
-            array
-                .into_iter()
-                .map(|v| {
-                    v.map_or(Ok(ValueOrRef::Null), |v| {
-                        TryInto::<i64>::try_into(v)
-                            .map(ValueOrRef::Integer)
-                            .map_err(|_| DictionaryValueError::IntegerConversionFailure {
-                                original_value: v,
-                            })
-                    })
-                })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        integer_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
+                .map(|v| v.map_or(ValueOrRef::Null, ValueOrRef::Integer)),
         ),
 
-        DictionaryArrowValueArray::Float16(array) => {
-            iter_into_boolean_array(array.into_iter().map(|v| {
-                transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(f64::from(v))))
-            }))
-        }
-        DictionaryArrowValueArray::Float32(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::UInt8(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(v as f64)))),
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
         ),
-        DictionaryArrowValueArray::Float64(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::UInt16(array) => collector.collect(
             array
                 .into_iter()
-                .map(|v| transform(&v.map_or(ValueOrRef::Null, ValueOrRef::Double))),
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
+        ),
+        DictionaryArrowValueArray::UInt32(array) => collector.collect(
+            array
+                .into_iter()
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Integer(v as i64))),
+        ),
+        DictionaryArrowValueArray::UInt64(array) => collector.collect(
+            array
+                .into_iter()
+                .map(|v| v.map_or(Ok(ValueOrRef::Null), convert_uint64_value))
+                .map(&mut recover_integer),
         ),
 
-        DictionaryArrowValueArray::Utf8(array) => {
-            iter_into_boolean_array(StringArrayIter::new(&array).map(|v| transform(&v)))
-        }
+        DictionaryArrowValueArray::Float16(array) => collector.collect(
+            array
+                .into_iter()
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(f64::from(v)))),
+        ),
+        DictionaryArrowValueArray::Float32(array) => collector.collect(
+            array
+                .into_iter()
+                .map(|v| v.map_or(ValueOrRef::Null, |v| ValueOrRef::Double(v as f64))),
+        ),
+        DictionaryArrowValueArray::Float64(array) => collector.collect(
+            array
+                .into_iter()
+                .map(|v| v.map_or(ValueOrRef::Null, ValueOrRef::Double)),
+        ),
+
+        DictionaryArrowValueArray::Utf8(array) => collector.collect(StringArrayIter::new(&array)),
         DictionaryArrowValueArray::LargeUtf8(array) => {
-            iter_into_boolean_array(StringArrayIter::new(&array).map(|v| transform(&v)))
+            collector.collect(StringArrayIter::new(&array))
         }
 
-        DictionaryArrowValueArray::TimestampSecond(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::TimestampSecond(array) => collector.collect(
             array
                 .into_iter()
                 .map(|v| {
@@ -756,15 +595,9 @@ where
                         )
                     })
                 })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
+                .map(&mut recover_datetime),
         ),
-        DictionaryArrowValueArray::TimestampMillisecond(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::TimestampMillisecond(array) => collector.collect(
             array
                 .into_iter()
                 .map(|v| {
@@ -776,15 +609,9 @@ where
                         )
                     })
                 })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
+                .map(&mut recover_datetime),
         ),
-        DictionaryArrowValueArray::TimestampMicrosecond(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::TimestampMicrosecond(array) => collector.collect(
             array
                 .into_iter()
                 .map(|v| {
@@ -796,15 +623,9 @@ where
                         )
                     })
                 })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
+                .map(&mut recover_datetime),
         ),
-        DictionaryArrowValueArray::TimestampNanosecond(array) => iter_into_boolean_array(
+        DictionaryArrowValueArray::TimestampNanosecond(array) => collector.collect(
             array
                 .into_iter()
                 .map(|v| {
@@ -816,17 +637,11 @@ where
                         )
                     })
                 })
-                .map(|v| match v {
-                    Ok(v) => transform(&v),
-                    Err(_) => {
-                        datetime_conversion_failures += 1;
-                        transform(&ValueOrRef::Null)
-                    }
-                }),
+                .map(&mut recover_datetime),
         ),
 
         DictionaryArrowValueArray::FixedSizeBinary(array) => {
-            iter_into_boolean_array(FixedSizeBinaryArrayIter::new(&array).map(|v| transform(&v)))
+            collector.collect(FixedSizeBinaryArrayIter::new(&array))
         }
     };
 
