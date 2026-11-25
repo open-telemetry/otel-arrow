@@ -176,6 +176,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 .summary-note { font-size: .85rem; font-weight: 400; }
+.signals { table-layout: fixed; overflow-wrap: anywhere; }
+.signals th:first-child { width: 22%; }
+.signals th:nth-child(2) { width: 41%; }
+.issues .signals td:last-child { color: #842f26; }
 
 .wrap {
   overflow-x: auto;
@@ -312,6 +316,8 @@ summary {
   }
   .panel > summary { grid-template-columns: .55rem 1fr; }
   .summary-note { grid-column: 2; }
+  .signals td, .signals th { padding: .45rem .25rem; }
+  .signals { font-size: .85rem; }
   .check-heading { display: inline; }
   .check-heading .badge { margin-inline-start: .4rem; white-space: normal; }
 }
