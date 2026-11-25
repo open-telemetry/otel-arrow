@@ -771,9 +771,26 @@ fn test_runtime_with_supplied_log_filter_and_topology(
         Controller::<()>::declare_topics(config).expect("declared topics should be valid");
     let (memory_pressure_tx, _memory_pressure_rx) =
         tokio::sync::watch::channel(MemoryPressureChanged::initial());
+    let resolved = config.resolve();
     let context = pipeline_factory
-        .compile_initial_context(&config.resolve())
+        .compile_initial_context(&resolved)
         .expect("test context bindings should compile");
+    let cpu_pools = if resolved
+        .pipelines
+        .iter()
+        .any(|p| p.policies.resources.core_allocation.pool.is_some())
+    {
+        Controller::<()>::preflight_pipeline_placement(
+            &resolved.into_parts().1,
+            &available_core_ids(),
+            &topology,
+            config.policies.cpu_pools(),
+        )
+        .expect("test pools must fit")
+        .pools
+    } else {
+        CpuPoolPlacements::default()
+    };
 
     (
         Arc::new(ControllerRuntime::new(
@@ -788,6 +805,7 @@ fn test_runtime_with_supplied_log_filter_and_topology(
             context.bindings,
             available_core_ids(),
             topology,
+            cpu_pools,
             TracingSetup::new(ProviderSetup::Noop, LogLevel::default(), engine_context)
                 .with_log_filter(log_filter.clone()),
             log_filter_handle.clone(),
@@ -1049,6 +1067,832 @@ fn simple_pipeline_yaml() -> &'static str {
           - from: receiver
             to: exporter
 "#
+}
+
+fn cpu_pool_config(definitions: &str, allocation: &str) -> OtelDataflowSpec {
+    let pipeline = simple_pipeline_yaml();
+    OtelDataflowSpec::from_yaml(&format!(
+        "\
+version: otel_dataflow/v1
+policies:
+  resources:
+    cpu_pools: {definitions}
+    core_allocation: {allocation}
+groups:
+  g1:
+    pipelines:
+      p1: {pipeline}
+  g2:
+    pipelines:
+      p2: {pipeline}
+"
+    ))
+    .unwrap()
+}
+
+fn cpu_pool_placements(config: &OtelDataflowSpec, ids: &[usize]) -> Result<Vec<Vec<usize>>, Error> {
+    let visible: Vec<_> = ids.iter().map(|&id| CoreId { id }).collect();
+    let (_, pipelines, _) = config.resolve().into_parts();
+    Ok(Controller::<()>::preflight_pipeline_placement(
+        &pipelines,
+        &visible,
+        &NumaTopology::unknown(),
+        config.policies.cpu_pools(),
+    )?
+    .pipelines
+    .into_iter()
+    .map(|pipeline| pipeline.cores.iter().map(|core| core.core_id.id).collect())
+    .collect())
+}
+
+fn cpu_pool_override(allocation: &str) -> PipelineConfig {
+    PipelineConfig::from_yaml("g1".into(), "p1".into(), &format!(
+        "        policies:\n          resources:\n            core_allocation: {allocation}\n{}",
+        simple_pipeline_yaml()
+    )).unwrap()
+}
+
+/// Scenario: two pipelines in different groups inherit a fixed CPU pool across a host change.
+/// Guarantees: each runs on both selected visible CPUs, sharing one reservation on either host.
+#[test]
+fn cpu_pool_follows_process_visible_ids_after_restart() {
+    let config = cpu_pool_config(
+        "{telemetry: {size: 2}}",
+        "{type: core_set, pool: telemetry}",
+    );
+    for (visible, expected) in [([8, 2, 5], [2, 5]), ([4, 7, 1], [1, 4])] {
+        assert_eq!(
+            cpu_pool_placements(&config, &visible).unwrap(),
+            [expected, expected]
+        );
+    }
+}
+
+/// Scenario: one pipeline selects a pool directly and another inherits it on a host with sparse CPU IDs.
+/// Guarantees: named and auto pools place both members exactly like explicit core sets, without rewriting their declared configs.
+#[test]
+fn cpu_pool_members_match_explicit_core_sets() {
+    let topology = NumaTopology::from_node_cpulists(&[(1, "1,3,5,7".into())]);
+    for (pool, explicit) in [
+        (
+            "named",
+            "{type: core_set, set: [{start: 1, end: 1}, {start: 5, end: 5}]}",
+        ),
+        (
+            "auto",
+            "{type: core_set, set: [{start: 1, end: 1}, {start: 5, end: 5}, {start: 7, end: 7}]}",
+        ),
+    ] {
+        let config = |allocation: &str| {
+            let mut config = cpu_pool_config("{named: {size: 2}}", allocation);
+            let group = config.groups.get_mut("g1").unwrap();
+            _ = group
+                .pipelines
+                .insert("p1".into(), cpu_pool_override(allocation));
+            _ = group.pipelines.insert(
+                "pin".into(),
+                cpu_pool_override("{type: core_set, set: [{start: 3, end: 3}]}"),
+            );
+            config
+        };
+        let preflight = |config: &OtelDataflowSpec| {
+            Controller::<()>::preflight_pipeline_placement(
+                &config.resolve().into_parts().1,
+                &available_core_ids(),
+                &topology,
+                config.policies.cpu_pools(),
+            )
+            .unwrap()
+            .pipelines
+        };
+        let pooled = config(&format!("{{type: core_set, pool: {pool}}}"));
+        let expected = preflight(&config(explicit));
+        assert_eq!(preflight(&pooled), expected, "{pool} startup");
+
+        let runtime = test_runtime_with_topology(&pooled, topology.clone());
+        for pipeline in pooled.resolve().into_parts().1 {
+            let placement = runtime.pipeline_placement_for_resolved(&pipeline).unwrap();
+            let group = pipeline.pipeline_group_id.clone();
+            let id = pipeline.pipeline_id.clone();
+            assert!(
+                expected.contains(&placement),
+                "{pool} live placement: {placement:?}"
+            );
+            register_committed_pipeline(&runtime, pipeline, placement, 0);
+            let details = runtime
+                .pipeline_details_snapshot(&PipelineKey::new(group.clone(), id.clone()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(details.pipeline, pooled.groups[&group].pipelines[&id]);
+        }
+        assert_eq!(runtime.engine_config_snapshot(), pooled);
+    }
+}
+
+/// Scenario: two active fixed pools compete after an explicit set has reserved a CPU.
+/// Guarantees: selection uses pool-name order, ignores unused pools, and rejects a shortfall.
+#[test]
+fn cpu_pool_order_disjointness_and_capacity() {
+    for definitions in [
+        "{z: {size: 2}, a: {size: 2}, unused: {size: 8}}",
+        "{unused: {size: 8}, a: {size: 2}, z: {size: 2}}",
+    ] {
+        let mut config = cpu_pool_config(definitions, "{type: core_set, pool: z}");
+        let mut other = config.groups["g2"].clone();
+        other.policies = Some(
+            serde_yaml::from_str("resources: {core_allocation: {type: core_set, pool: a}}")
+                .unwrap(),
+        );
+        _ = other.pipelines.insert(
+            "pinned".into(),
+            cpu_pool_override("{type: core_set, set: [{start: 0, end: 0}]}"),
+        );
+        _ = config.groups.insert("g2".into(), other);
+        assert_eq!(
+            cpu_pool_placements(&config, &[0, 1, 2, 3, 4]).unwrap(),
+            [vec![3, 4], vec![1, 2], vec![0]]
+        );
+        let err = cpu_pool_placements(&config, &[0, 1, 2, 3]).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidCoreAllocation { alloc, available, .. } if alloc.pool.as_deref() == Some("z") && available == [3])
+        );
+    }
+}
+
+/// Scenario: the host reports no CPUs, or none of its reported CPUs are visible to the process.
+/// Guarantees: neither kind of active pool starts empty or falls back to a CPU outside the visible set.
+#[test]
+fn cpu_pool_rejects_empty_cpu_visibility() {
+    for pool in ["named", "auto"] {
+        let config = cpu_pool_config(
+            "{named: {size: 1}}",
+            &format!("{{type: core_set, pool: {pool}}}"),
+        );
+        let (_, pipelines, _) = config.resolve().into_parts();
+        for (host, topology) in [
+            (vec![], NumaTopology::unknown()),
+            (
+                vec![CoreId { id: 3 }],
+                NumaTopology::from_node_cpulists(&[(0, "7".into())]),
+            ),
+        ] {
+            let err = Controller::<()>::preflight_pipeline_placement(
+                &pipelines,
+                &host,
+                &topology,
+                config.policies.cpu_pools(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidCoreAllocation { alloc, available, .. }
+                if alloc == &CoreAllocation::core_pool(pool) && available.is_empty()),
+                "{err}"
+            );
+        }
+    }
+}
+
+/// Scenario: two explicit pipelines pin the same CPU before two members request a named or auto pool.
+/// Guarantees: overlapping pins reserve only once; members share the last free CPU, but cannot borrow a pinned CPU if none remain.
+#[test]
+fn cpu_pool_shares_the_last_unreserved_cpu_or_fails() {
+    for pool in ["named", "auto"] {
+        let mut config = cpu_pool_config(
+            "{named: {size: 1}}",
+            &format!("{{type: core_set, pool: {pool}}}"),
+        );
+        for group in config.groups.values_mut() {
+            _ = group.pipelines.insert(
+                "pin".into(),
+                cpu_pool_override("{type: core_set, set: [{start: 3, end: 3}]}"),
+            );
+        }
+        assert_eq!(
+            cpu_pool_placements(&config, &[3, 7]).unwrap(),
+            [vec![7], vec![3], vec![7], vec![3]],
+            "{pool}"
+        );
+        let err = cpu_pool_placements(&config, &[3]).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidCoreAllocation { alloc, available, .. }
+            if alloc == &CoreAllocation::core_pool(pool) && available.is_empty()),
+            "{err}"
+        );
+    }
+}
+
+/// Scenario: a fixed pool reserves the first CPU before a second pool or an exclusive count request.
+/// Guarantees: each request can take the last CPU, but startup identifies the unsatisfied allocation when the first pool takes everything.
+#[test]
+fn cpu_pool_exact_fit_and_exhaustion_for_later_allocations() {
+    for (selector, reason) in [
+        ("{type: core_set, pool: second}", "CPU pool `second`"),
+        ("{type: core_set, pool: auto}", "0 are available"),
+        ("{type: core_count, count: 1}", "unreserved core set"),
+        ("{type: core_count, count: 0}", "no unreserved cores"),
+    ] {
+        let mut config = cpu_pool_config(
+            "{first: {size: 1}, second: {size: 1}}",
+            "{type: core_set, pool: first}",
+        );
+        _ = config
+            .groups
+            .get_mut("g2")
+            .unwrap()
+            .pipelines
+            .insert("p2".into(), cpu_pool_override(selector));
+        assert_eq!(
+            cpu_pool_placements(&config, &[3, 7]).unwrap(),
+            [vec![3], vec![7]],
+            "{selector}"
+        );
+        let expected: CoreAllocation = serde_yaml::from_str(selector).unwrap();
+        let err = cpu_pool_placements(&config, &[3]).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidCoreAllocation { alloc, message, .. }
+            if alloc == &expected && message.contains(reason)),
+            "{err}"
+        );
+    }
+}
+
+/// Scenario: placement receives resolved pool members without their root declaration catalog.
+/// Guarantees: preflight identifies the missing pool and remaining CPUs instead of choosing a fallback placement.
+#[test]
+fn cpu_pool_preflight_rejects_missing_definition() {
+    let config = cpu_pool_config("{named: {size: 1}}", "{type: core_set, pool: named}");
+    let (_, pipelines, _) = config.resolve().into_parts();
+    let err = Controller::<()>::preflight_pipeline_placement(
+        &pipelines,
+        &[CoreId { id: 5 }],
+        &NumaTopology::unknown(),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidCoreAllocation { alloc, message, available }
+        if alloc.pool.as_deref() == Some("named") && message.contains("Unknown CPU pool") && available == [5])
+    );
+}
+
+/// Scenario: every pipeline overrides a group pool with a positive count request.
+/// Guarantees: the unused group default reserves no cores, even when its size exceeds capacity.
+#[test]
+fn cpu_pool_shadowed_by_nearer_allocation_is_inactive() {
+    let mut config = cpu_pool_config("{unused: {size: 8}}", "{type: all_cores}");
+    let _ = config.groups.remove("g2");
+    let group = config.groups.get_mut("g1").unwrap();
+    group.policies = Some(
+        serde_yaml::from_str("resources: {core_allocation: {type: core_set, pool: unused}}")
+            .unwrap(),
+    );
+    _ = group.pipelines.insert(
+        "p1".into(),
+        cpu_pool_override("{type: core_count, count: 4}"),
+    );
+    assert_eq!(
+        cpu_pool_placements(&config, &[0, 2, 5, 9]).unwrap(),
+        [vec![0, 2, 5, 9]]
+    );
+}
+
+/// Scenario: two groups share the built-in remainder, with or without a later count request.
+/// Guarantees: auto follows visibility and fixed reservations, never returning an empty or contested set.
+#[test]
+fn cpu_pool_auto_reserves_the_remainder_once() {
+    let mut config = cpu_pool_config("{}", "{type: core_set, pool: auto}");
+    assert_eq!(
+        cpu_pool_placements(&config, &[2, 5]).unwrap(),
+        [vec![2, 5], vec![2, 5]]
+    );
+    _ = config.groups.get_mut("g2").unwrap().pipelines.insert(
+        "traces".into(),
+        cpu_pool_override("{type: core_count, count: 2}"),
+    );
+    for n in [4, 8] {
+        let visible: Vec<_> = (0..n).collect();
+        let remainder = visible[2..].to_vec();
+        assert_eq!(
+            cpu_pool_placements(&config, &visible).unwrap(),
+            [remainder.clone(), remainder, vec![0, 1]]
+        );
+    }
+    assert!(
+        cpu_pool_placements(&config, &[1, 3])
+            .unwrap_err()
+            .to_string()
+            .contains("0 are available")
+    );
+    _ = config.groups.get_mut("g2").unwrap().pipelines.insert(
+        "traces".into(),
+        cpu_pool_override("{type: core_count, count: 0}"),
+    );
+    assert!(
+        cpu_pool_placements(&config, &[1, 3])
+            .unwrap_err()
+            .to_string()
+            .contains("conflicts with CPU pool `auto`")
+    );
+}
+
+/// Scenario: live edits target a pool whose members are configured but have no running workers.
+/// Guarantees: stable member rollouts are allowed, but outsiders cannot take pool CPUs or join it.
+#[test]
+fn cpu_pool_live_placement_honors_startup_reservations() {
+    let config = cpu_pool_config(
+        "{shared: {size: 2}, spare: {size: 2}}",
+        "{type: core_set, pool: shared}",
+    );
+    let runtime = test_runtime(&config);
+    let plan = |id, pipeline| {
+        runtime.prepare_rollout_plan(
+            "g1",
+            id,
+            &ReconfigureRequest {
+                pipeline,
+                step_timeout_secs: 1,
+                drain_timeout_secs: 1,
+            },
+        )
+    };
+    let member = &config.groups["g1"].pipelines["p1"];
+    assert_eq!(
+        plan("p1", member.clone()).unwrap().target_assigned_cores,
+        [0, 1]
+    );
+    assert!(matches!(
+        plan("other", member.clone()),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    assert!(matches!(
+        plan("p1", cpu_pool_override("{type: all_cores}")),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    assert!(matches!(
+        plan("p1", cpu_pool_override("{type: core_set, pool: spare}")),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    assert!(
+        matches!(plan("other", cpu_pool_override("{type: core_set, set: [{start: 1, end: 1}]}")), Err(ControlPlaneError::InvalidRequest { message }) if message.contains("CPU pool `shared`"))
+    );
+    assert_eq!(
+        plan("other", cpu_pool_override("{type: core_count, count: 1}"))
+            .unwrap()
+            .target_assigned_cores,
+        [2]
+    );
+}
+
+/// Scenario: a pool owns the only visible CPU and a live reconciliation adds a shared and an exclusive pipeline.
+/// Guarantees: all_cores may share that CPU; a positive or remainder count rejects the whole update even with no pool workers running.
+#[test]
+fn cpu_pool_exhaustion_rejects_live_reconcile_atomically() {
+    for pool in ["named", "auto"] {
+        let config = cpu_pool_config(
+            "{named: {size: 1}}",
+            &format!("{{type: core_set, pool: {pool}}}"),
+        );
+        let runtime = test_runtime_with_topology(
+            &config,
+            NumaTopology::from_node_cpulists(&[(0, "5".into())]),
+        );
+        let shared = cpu_pool_override("{type: all_cores}");
+        let plan = runtime
+            .prepare_rollout_plan(
+                "g1",
+                "shared",
+                &ReconfigureRequest {
+                    pipeline: shared.clone(),
+                    step_timeout_secs: 1,
+                    drain_timeout_secs: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.target_assigned_cores, [5]);
+
+        for (count, reason) in [
+            (1, "unreserved core set"),
+            (
+                0,
+                if pool == "auto" {
+                    "conflicts with CPU pool `auto`"
+                } else {
+                    "no unreserved cores"
+                },
+            ),
+        ] {
+            let mut desired = config.clone();
+            let pipelines = &mut desired.groups.get_mut("g1").unwrap().pipelines;
+            _ = pipelines.insert("shared".into(), shared.clone());
+            _ = pipelines.insert(
+                "exclusive".into(),
+                cpu_pool_override(&format!("{{type: core_count, count: {count}}}")),
+            );
+            let err = runtime
+                .reconcile_engine_config(reconcile_request(desired, true))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ControlPlaneError::InvalidRequest { message } if message.contains(reason)),
+                "{pool}, count {count}: {err:?}"
+            );
+            assert_eq!(runtime.engine_config_snapshot(), config);
+        }
+    }
+}
+
+fn pool_config_with_size(name: &str, size: usize) -> OtelDataflowSpec {
+    cpu_pool_config(
+        &format!("{{{name}: {{size: {size}}}}}"),
+        &format!("{{type: core_set, pool: {name}}}"),
+    )
+}
+
+fn running_two_cpu_pool() -> (Arc<ControllerRuntime<()>>, ObservedStateRunner) {
+    let config = pool_config_with_size("shared", 2);
+    let runtime = test_runtime_with_factory_and_topology(
+        &config,
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+        NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
+    );
+    let runner = ObservedStateRunner::start(&runtime);
+    let started = runtime
+        .reconcile_engine_config(reconcile_request(config, true))
+        .unwrap();
+    assert_eq!(
+        started.state,
+        EngineConfigReconcileState::Succeeded,
+        "{started:?}"
+    );
+    (runtime, runner)
+}
+
+fn assert_pool_workers(runtime: &ControllerRuntime<()>, expected: &[usize]) {
+    for (group, id) in [("g1", "p1"), ("g2", "p2")] {
+        let workers =
+            runtime.active_runtime_core_state(&PipelineKey::new(group.into(), id.into()), 0);
+        assert_eq!(workers.current_generation_cores, expected, "{group}:{id}");
+        assert!(!workers.has_foreign_active_generations);
+    }
+}
+
+/// Scenario: two running members grow from two CPUs to three with only one CPU free, with or without a rename.
+/// Guarantees: even an omitted, inheriting member gains the same last CPU; retained workers keep their generation, and repeating the request is a noop.
+#[test]
+fn cpu_pool_live_growth_reuses_two_cpus_and_adds_only_the_third() {
+    for name in ["shared", "larger"] {
+        let (runtime, _runner) = running_two_cpu_pool();
+        assert_pool_workers(&runtime, &[1, 3]);
+        let target = pool_config_with_size(name, 3);
+        let mut partial = target.clone();
+        let _ = partial.groups.remove("g2");
+        let result = runtime
+            .reconcile_engine_config(reconcile_request(partial, false))
+            .unwrap();
+        assert_eq!(
+            result.state,
+            EngineConfigReconcileState::Succeeded,
+            "{result:?}"
+        );
+        assert_eq!(result.changes.len(), 2);
+        for change in result.changes {
+            assert_eq!(change.action, ConfigChangeAction::Resize);
+            let cores = change.rollout.unwrap().cores;
+            assert_eq!(cores.len(), 1);
+            assert_eq!(cores[0].core_id, 5);
+        }
+        assert_pool_workers(&runtime, &[1, 3, 5]);
+        assert_eq!(runtime.engine_config_snapshot(), target);
+        let repeat = runtime
+            .reconcile_engine_config(reconcile_request(target, true))
+            .unwrap();
+        assert!(
+            repeat
+                .changes
+                .iter()
+                .all(|c| c.action == ConfigChangeAction::Noop)
+        );
+        runtime.request_shutdown_all(5).unwrap();
+        assert!(runtime.wait_for_global_shutdown_completion());
+    }
+}
+
+/// Scenario: growth competes with an explicit reservation, then a replacement member fails before readiness.
+/// Guarantees: insufficient capacity never disturbs existing workers; a sibling that already grew rolls back, and a corrected request can reuse the freed CPU.
+#[test]
+fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
+    let (runtime, _runner) = running_two_cpu_pool();
+    let old = runtime.engine_config_snapshot();
+    let mut target = pool_config_with_size("larger", 3);
+    let mut conflict = target.clone();
+    _ = conflict.groups.get_mut("g1").unwrap().pipelines.insert(
+        "pin".into(),
+        cpu_pool_override("{type: core_set, set: [{start: 5, end: 5}]}"),
+    );
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(conflict, true))
+        .unwrap_err();
+    assert!(
+        matches!(err, ControlPlaneError::InvalidRequest { message } if message.contains("additional unreserved"))
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    assert_pool_workers(&runtime, &[1, 3]);
+
+    let mut failing = target.clone();
+    let broken =
+        simple_pipeline_yaml().replace("urn:test:receiver:example", "urn:test:receiver:failing");
+    _ = failing.groups.get_mut("g2").unwrap().pipelines.insert(
+        "p2".into(),
+        PipelineConfig::from_yaml("g2".into(), "p2".into(), &broken).unwrap(),
+    );
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(failing, true))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Failed,
+        "{result:?}"
+    );
+    assert!(
+        result
+            .changes
+            .iter()
+            .any(|c| c.action == ConfigChangeAction::Resize
+                && c.detail.as_deref().is_some_and(|d| d.contains("restored")))
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    assert_pool_workers(&runtime, &[1, 3]);
+    let updated = simple_pipeline_yaml().replacen("config: null", "config: {revision: 2}", 1);
+    _ = target.groups.get_mut("g2").unwrap().pipelines.insert(
+        "p2".into(),
+        PipelineConfig::from_yaml("g2".into(), "p2".into(), &updated).unwrap(),
+    );
+    let retry = runtime
+        .reconcile_engine_config(reconcile_request(target, true))
+        .unwrap();
+    assert_eq!(
+        retry.state,
+        EngineConfigReconcileState::Succeeded,
+        "{retry:?}"
+    );
+    let replacement = retry
+        .changes
+        .into_iter()
+        .find(|c| c.action == ConfigChangeAction::Replace)
+        .unwrap()
+        .rollout
+        .unwrap();
+    assert_eq!(replacement.pipeline_id.as_ref(), "p2");
+    assert!(replacement.target_generation > 0);
+    let active = runtime.active_runtime_core_state(
+        &PipelineKey::new("g2".into(), "p2".into()),
+        replacement.target_generation,
+    );
+    assert_eq!(active.current_generation_cores, [1, 3, 5]);
+    assert!(!active.has_foreign_active_generations);
+    runtime.request_shutdown_all(5).unwrap();
+    assert!(runtime.wait_for_global_shutdown_completion());
+}
+
+/// Scenario: a pool member still has a worker on the extra CPU after its committed allocation returned to two CPUs.
+/// Guarantees: an outsider cannot pin or count that CPU until the worker exits, even though it is no longer in the declared pool.
+#[test]
+fn cpu_pool_failed_cleanup_keeps_live_cpu_reserved_until_exit() {
+    let config = pool_config_with_size("shared", 2);
+    let runtime = test_runtime_with_topology(
+        &config,
+        NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
+    );
+    register_pipeline(&runtime, &config, "g1", "p1");
+    let _worker =
+        register_runtime_instance(&runtime, "g1", "p1", 5, 1, RuntimeInstanceLifecycle::Active);
+    let outsider = |allocation| {
+        runtime.prepare_rollout_plan(
+            "g1",
+            "other",
+            &ReconfigureRequest {
+                pipeline: cpu_pool_override(allocation),
+                step_timeout_secs: 1,
+                drain_timeout_secs: 1,
+            },
+        )
+    };
+    let pin = "{type: core_set, set: [{start: 5, end: 5}]}";
+    let count = "{type: core_count, count: 1}";
+    for allocation in [pin, count] {
+        assert!(matches!(
+            outsider(allocation),
+            Err(ControlPlaneError::InvalidRequest { .. })
+        ));
+    }
+    runtime.note_instance_exit(deployed_key("g1", "p1", 5, 1), RuntimeInstanceExit::Success);
+    for allocation in [pin, count] {
+        assert_eq!(outsider(allocation).unwrap().target_assigned_cores, [5]);
+    }
+}
+
+/// Scenario: a mixed group or full-engine update would remove pool members or shrink a pool.
+/// Guarantees: both delete APIs and reconciliation reject before any unrelated deletion or commit.
+#[test]
+fn cpu_pool_live_membership_mutations_are_atomic() {
+    let mut config = cpu_pool_config("{shared: {size: 2}}", "{type: core_set, pool: shared}");
+    _ = config
+        .groups
+        .get_mut("g1")
+        .unwrap()
+        .pipelines
+        .insert("first".into(), cpu_pool_override("{type: all_cores}"));
+    let runtime = test_runtime(&config);
+    assert!(matches!(
+        runtime.request_delete_pipeline("g1", "p1", 1),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    assert!(matches!(
+        runtime.request_delete_group("g1", 1),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    let mut desired = config.clone();
+    _ = desired.groups.remove("g1");
+    assert!(matches!(
+        runtime.reconcile_engine_config(reconcile_request(desired, true)),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    let desired = cpu_pool_config("{shared: {size: 1}}", "{type: core_set, pool: shared}");
+    assert!(matches!(
+        runtime.reconcile_engine_config(reconcile_request(desired, true)),
+        Err(ControlPlaneError::UnsupportedMutation { .. })
+    ));
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: explicit, fixed, count, shared remainder, and all-core allocations coexist on a restricted NUMA topology.
+/// Guarantees: fixed pools use NUMA packing, auto excludes every reservation, and all_cores ignores reservations but not visibility.
+#[test]
+fn cpu_pool_mixed_placement_respects_topology_and_allocation_precedence() {
+    let mut config = cpu_pool_config("{fixed: {size: 2}}", "{type: core_set, pool: auto}");
+    let group = config.groups.get_mut("g1").unwrap();
+    for (id, allocation) in [
+        ("all", "{type: all_cores}"),
+        ("count", "{type: core_count, count: 1}"),
+        ("fixed", "{type: core_set, pool: fixed}"),
+        ("pin", "{type: core_set, set: [{start: 2, end: 2}]}"),
+    ] {
+        _ = group
+            .pipelines
+            .insert(id.into(), cpu_pool_override(allocation));
+    }
+    let topology = NumaTopology::from_node_cpulists(&[(0, "2,4,6".into()), (1, "1,3,5,7".into())]);
+    let (_, pipelines, _) = config.resolve().into_parts();
+    let placement = Controller::<()>::preflight_pipeline_placement(
+        &pipelines,
+        &available_core_ids(),
+        &topology,
+        config.policies.cpu_pools(),
+    )
+    .unwrap();
+    let cores: BTreeMap<_, Vec<_>> = placement
+        .pipelines
+        .into_iter()
+        .map(|p| {
+            (
+                p.pipeline_id,
+                p.cores.into_iter().map(|c| c.core_id.id).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(cores["pin"], [2]);
+    assert_eq!(cores["fixed"], [4, 6]);
+    assert_eq!(cores["count"], [1]);
+    assert_eq!(cores["p1"], [3, 5, 7]);
+    assert_eq!(cores["p2"], cores["p1"]);
+    assert_eq!(cores["all"], [1, 2, 3, 4, 5, 6, 7]);
+}
+
+/// Scenario: a count-based pipeline is deleted after sharing the machine with an auto pool.
+/// Guarantees: auto keeps its startup CPUs; freed CPUs can serve exact requests but do not make count: 0 legal.
+#[test]
+fn cpu_pool_auto_does_not_expand_when_an_unrelated_reservation_is_released() {
+    let mut config = cpu_pool_config("{}", "{type: core_set, pool: auto}");
+    _ = config.groups.get_mut("g1").unwrap().pipelines.insert(
+        "reserved".into(),
+        cpu_pool_override("{type: core_count, count: 2}"),
+    );
+    let runtime = test_runtime(&config);
+    let deleted = runtime
+        .request_delete_pipeline("g1", "reserved", 5)
+        .unwrap();
+    assert_eq!(deleted.state, "succeeded");
+    let plan = |id, pipeline| {
+        runtime.prepare_rollout_plan(
+            "g1",
+            id,
+            &ReconfigureRequest {
+                pipeline,
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+    };
+    assert_eq!(
+        plan("p1", config.groups["g1"].pipelines["p1"].clone())
+            .unwrap()
+            .target_assigned_cores,
+        [2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        plan("other", cpu_pool_override("{type: core_count, count: 2}"))
+            .unwrap()
+            .target_assigned_cores,
+        [0, 1]
+    );
+    assert!(
+        matches!(plan("other",cpu_pool_override("{type: core_count, count: 0}")), Err(ControlPlaneError::InvalidRequest { message }) if message.contains("conflicts with CPU pool `auto`"))
+    );
+}
+
+/// Scenario: a partial reconciliation updates an explicitly pinned pipeline alongside serving pool members.
+/// Guarantees: two explicit sets may overlap outside the pool; retargeting either into the pool rejects the entire update.
+#[test]
+fn cpu_pool_partial_reconcile_preserves_running_placements() {
+    let mut config = cpu_pool_config("{shared: {size: 2}}", "{type: core_set, pool: shared}");
+    let explicit = cpu_pool_override("{type: core_set, set: [{start: 4, end: 4}]}");
+    let group = config.groups.get_mut("g1").unwrap();
+    for id in ["a", "b"] {
+        _ = group.pipelines.insert(id.into(), explicit.clone());
+    }
+    let runtime = test_runtime(&config);
+    let mut receivers = Vec::new();
+    let running = [
+        ("g1", "a", &[4][..]),
+        ("g1", "b", &[4]),
+        ("g1", "p1", &[0, 1]),
+        ("g2", "p2", &[0, 1]),
+    ];
+    for (group, id, cores) in running {
+        register_pipeline(&runtime, &config, group, id);
+        for &core in cores {
+            receivers.push(register_runtime_instance(
+                &runtime,
+                group,
+                id,
+                core,
+                0,
+                RuntimeInstanceLifecycle::Active,
+            ));
+        }
+    }
+    let mut partial = config.clone();
+    _ = partial.groups.remove("g2");
+    let group = partial.groups.get_mut("g1").unwrap();
+    let _ = group.pipelines.remove("p1");
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(partial.clone(), false))
+        .unwrap();
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(status.changes.len(), 2);
+    assert!(
+        status
+            .changes
+            .iter()
+            .all(|c| c.action == ConfigChangeAction::Noop)
+    );
+    let pipelines = &mut partial.groups.get_mut("g1").unwrap().pipelines;
+    _ = pipelines.insert(
+        "a".into(),
+        cpu_pool_override("{type: core_set, set: [{start: 3, end: 3}]}"),
+    );
+    _ = pipelines.insert(
+        "b".into(),
+        cpu_pool_override("{type: core_set, set: [{start: 1, end: 1}]}"),
+    );
+    assert!(
+        matches!(runtime.reconcile_engine_config(reconcile_request(partial, false)), Err(ControlPlaneError::InvalidRequest {message}) if message.contains("CPU pool `shared`"))
+    );
+    assert_eq!(runtime.engine_config_snapshot(), config);
+    for (group, id, cores) in running {
+        let state =
+            runtime.active_runtime_core_state(&PipelineKey::new(group.into(), id.into()), 0);
+        assert_eq!(state.current_generation_cores, cores);
+        assert!(!state.has_foreign_active_generations);
+    }
+}
+
+/// Scenario: every pipeline overrides a root auto selector, one with a fixed pool and one with count: 0.
+/// Guarantees: inactive auto does not compete for the remainder; the ordinary count request excludes the active pool.
+#[test]
+fn cpu_pool_inactive_auto_allows_an_exclusive_remainder() {
+    let mut config = cpu_pool_config("{fixed: {size: 2}}", "{type: core_set, pool: auto}");
+    _ = config.groups.get_mut("g1").unwrap().pipelines.insert(
+        "p1".into(),
+        cpu_pool_override("{type: core_count, count: 0}"),
+    );
+    _ = config.groups.get_mut("g2").unwrap().pipelines.insert(
+        "p2".into(),
+        cpu_pool_override("{type: core_set, pool: fixed}"),
+    );
+    assert_eq!(
+        cpu_pool_placements(&config, &[1, 2, 4, 7]).unwrap(),
+        [vec![4, 7], vec![1, 2]]
+    );
 }
 
 fn rollback_test_pipeline_yaml(core_count: usize, replacement_shape: bool) -> String {
@@ -1686,6 +2530,7 @@ groups:
         &resolved,
         &available_core_ids(),
         &NumaTopology::unknown(),
+        None,
     )
     .expect("startup placement should resolve");
 
@@ -1789,6 +2634,7 @@ groups:
         &resolved,
         &available_core_ids(),
         &NumaTopology::unknown(),
+        None,
     )
     .expect("startup placement should resolve");
 
@@ -1962,6 +2808,7 @@ groups:
         &resolved,
         &available_core_ids(),
         &NumaTopology::unknown(),
+        None,
     )
     .expect("startup placement should resolve");
 
@@ -2105,6 +2952,7 @@ groups:
         &resolved,
         &available_core_ids(),
         &NumaTopology::unknown(),
+        None,
     )
     .expect("startup placement should resolve");
 
@@ -2242,6 +3090,7 @@ groups:
         &resolved,
         &available_core_ids(),
         &NumaTopology::unknown(),
+        None,
     )
     .expect("startup placement should resolve");
 

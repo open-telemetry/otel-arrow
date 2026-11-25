@@ -390,11 +390,17 @@ The allocation strategies have different sharing behavior:
   configuration if the requested positive count cannot be satisfied. A count
   of `0`, or an omitted count accepted from programmatic configuration, means
   all currently unreserved visible cores and fails if none remain.
-- `core_set` uses exactly the configured ranges. Core IDs must be visible to
-  the process, ranges must be valid and non-overlapping within the allocation,
+- `core_set` with `set` uses exactly the configured ranges. Core IDs must be
+  visible to the process, ranges must be valid and non-overlapping within it,
   and the set cannot be empty. Explicit `core_set` allocations may overlap one
   another, but their cores are unavailable to controller-selected
   `core_count` allocations.
+- `core_set` with `pool` lets pipelines share the same controller-selected
+  CPUs across hosts with different CPU IDs. Declare fixed pool sizes under
+  root `policies.resources.cpu_pools`, or select the built-in `auto` pool to
+  share the unreserved remainder. Live reconciliation can grow or rename
+  a fixed pool without changing its members. See the
+  [configuration model](configuration-model.md).
 
 On Linux, the controller discovers the CPUs available through process affinity
 and cgroup restrictions and their NUMA topology. For `core_count`, it

@@ -543,6 +543,8 @@ pub(super) struct TopicRuntimeProfile {
 pub(super) struct ControllerRuntimeState {
     /// Latest accepted full engine config, including committed live changes.
     pub(super) live_config: OtelDataflowSpec,
+    /// Shared reservations, committed together with the pool declarations.
+    pub(super) cpu_pools: Arc<CpuPoolPlacements>,
     /// Monotonic revision for committed logical config changes.
     pub(super) config_revision: u64,
     /// Latest node-binding snapshot compiled for the committed live configuration.
@@ -665,6 +667,8 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) action: RolloutAction,
     /// Runtime config revision used to build this plan.
     pub(super) base_config_revision: u64,
+    /// Publish changed pool selectors with their catalog, not one member at a time.
+    pub(super) defer_pool_declaration: bool,
     /// Current committed deployment, absent for create rollouts.
     pub(super) current_deployment: Option<LogicalPipelineDeployment>,
     /// Prospective deployment installed only after the rollout succeeds.

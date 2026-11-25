@@ -124,11 +124,13 @@ traffic flip across the whole pipeline.
 | Topic declaration description | Committed as metadata; broker behavior is unchanged | Accepted |
 | Topic additions, removals, backend, selected mode, policies, or inferred runtime profile | Topic broker registry is created at startup | `unsupported_mutation`; restart required |
 | System observability pipeline | Created at startup | `unsupported_mutation`; restart required |
-| Top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot be committed atomically across several pipeline rollouts | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
+| Active fixed CPU pool and its selectors | Rename or grow one pool per reconciliation with the same members | Needs only the additional free CPUs; other pool changes require a restart |
+| Other top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot generally be changed live | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
 
 Policies on empty groups are metadata-only and may be reconciled. Admission
-rejects a group policy change when either the current or requested group
-contains pipelines.
+normally rejects a group policy change when either the current or requested
+group contains pipelines. An inherited pool selector may follow a supported
+pool rename.
 
 `unsupported_mutation` means the submitted configuration cannot be applied by
 this live operation. The message and table identify whether the caller should
@@ -483,6 +485,16 @@ Behavior:
 - `core_count` placements avoid both committed `core_set` cores and other
   committed or in-flight `core_count` cores. Explicit `core_set` pipelines may
   still overlap other explicit `core_set` pipelines as operator intent.
+- A full-config reconciliation can rename or grow one active fixed CPU pool
+  with the same members. Growth keeps its existing CPUs and requires only
+  the additional CPUs to be free. An insufficient reservation rejects the
+  request before any rollout. All affected members participate, including
+  inherited members omitted with `deleteMissing=false`.
+- If the update fails after a member has grown, the controller uses the
+  existing rollout and drain timeouts to restore that member's previous
+  placement before returning. A rollback failure is reported. The new pool
+  declaration is published only on success. Shrinking, changing membership,
+  and resizing `auto` still require a restart.
 - Reconciliation rejects placement changes that would require another live
   pipeline to vacate cores first. Stage those transitions manually, for example
   by resizing or deleting the conflicting pipeline before reconciling the full

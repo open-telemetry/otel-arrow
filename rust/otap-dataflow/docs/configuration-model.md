@@ -741,9 +741,39 @@ core_allocation:
 - `core_count`: requires `count` in YAML. Selects the requested number of
   unreserved process-visible cores and reserves them against other `core_count`
   allocations. Explicit `core_set` cores are also excluded.
-- `core_set`: requires a non-empty `set`. Uses the exact inclusive ranges.
-  Explicit sets may overlap one another and reserve their cores against
-  `core_count` allocations.
+- `core_set`: specify exactly one of `set` (non-empty inclusive ranges) or
+  `pool` (a named pool or `auto`). Every member pipeline runs one worker on
+  **each** CPU in its set. Explicit sets may overlap other explicit sets.
+
+To share two CPUs without hard-coding host CPU IDs, declare a pool at root
+scope and reference it from any pipeline, group, or root allocation:
+
+```yaml
+policies:
+  resources:
+    cpu_pools:
+      telemetry: { size: 2 }
+    core_allocation: { type: core_set, pool: telemetry }
+```
+
+The nearest allocation wins. Only pools selected by regular pipelines reserve
+CPUs. Startup honors explicit ranges first, then selects each active fixed-size
+pool once in pool-name order using the `core_count` placement strategy. Distinct
+pools are disjoint; if the exact size cannot fit, startup fails.
+
+Use `{ type: core_set, pool: auto }` to share all CPUs left after explicit
+sets, fixed pools, and positive `core_count` requests. All `auto` members use
+the same remainder, including across groups. An active `auto` pool must have
+at least one CPU and cannot coexist with `{ type: core_count, count: 0 }`.
+Do not declare a pool named `auto`.
+
+Live reconciliation can grow one active fixed-size pool at a time, optionally
+renaming it in the same update. Its members keep their existing CPUs: growing
+from two CPUs to three needs only **one** free CPU, regardless of the number
+of members. Shrinking, changing membership, or redistributing `auto` requires
+a restart. Stopping a member does not free its CPUs. On restart, pools select
+from the CPUs visible then. `all_cores` and the system observability worker
+can still overlap reserved CPUs.
 
 `core_count` uses strict exhaustion behavior. A positive count fails if there
 are too few unreserved visible cores, and a count greater than the number of

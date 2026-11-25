@@ -189,6 +189,7 @@ impl<
         context_bindings: Arc<CompiledContextBindings>,
         available_core_ids: Vec<CoreId>,
         topology: NumaTopology,
+        cpu_pools: CpuPoolPlacements,
         engine_tracing_setup: TracingSetup,
         log_filter_handle: RuntimeLogFilterHandle,
         telemetry_reporting_interval: Duration,
@@ -213,6 +214,7 @@ impl<
             memory_pressure_tx,
             state: Mutex::new(ControllerRuntimeState {
                 live_config,
+                cpu_pools: Arc::new(cpu_pools),
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
