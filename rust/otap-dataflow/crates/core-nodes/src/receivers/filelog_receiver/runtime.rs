@@ -19,7 +19,7 @@ use otel_arrow_dfe_engine::{
     receiver::ReceiverWrapper,
     state_dir::StateDirectory,
     terminal_state::TerminalState,
-    wiring_contract::WiringContract,
+    wiring_contract::{TopicRequirements, WiringContract},
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
@@ -89,7 +89,10 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         )
     },
     context_declarations: None,
-    wiring_contract: WiringContract::at_most_per_output(1),
+    wiring_contract: WiringContract {
+        topic_requirements: TopicRequirements::SUBSCRIBER_ACK,
+        ..WiringContract::at_most_per_output(1)
+    },
     validate_config: |value| compile(value, "group", "pipeline", "filelog").map(drop),
 };
 
