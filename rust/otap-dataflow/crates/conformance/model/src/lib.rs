@@ -94,6 +94,8 @@ pub enum Scenario {
     ReconfigurationConsistency,
     /// Require successful observer delivery while a replacement is held open.
     ObserverContinuity,
+    /// Observe admitted IDs across graceful shutdown.
+    FiniteIdDrain,
     /// Exercise pipeline node fixtures.
     LiveRollout,
     /// Exercise pipeline extension fixtures.
