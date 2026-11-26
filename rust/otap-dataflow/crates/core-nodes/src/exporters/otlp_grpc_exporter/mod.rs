@@ -20,35 +20,36 @@ use futures::future::FutureExt;
 use http::{HeaderName, HeaderValue};
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::context::transport_headers::ValueKind;
 use otel_arrow_dfe_config::node::NodeUserConfig;
-use otel_arrow_dfe_config::transport_headers::ValueKind;
+use otel_arrow_dfe_config::tls::TlsReloadPolicy;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
 use otel_arrow_dfe_engine::ExporterFactory;
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
+use otel_arrow_dfe_engine::entity_context::inherit_node_context;
 use otel_arrow_dfe_engine::error::{Error, ExporterErrorKind, format_error_sources};
 use otel_arrow_dfe_engine::exporter::ExporterWrapper;
 use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::{ContextError, PropagatedValue};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::client_tls_reload::{ClientTlsGeneration, ClientTlsProvider};
-use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt};
-use otel_arrow_dfe_otap::otap_grpc::client_settings::{GrpcClientSettings, GrpcEndpointError};
-use otel_arrow_dfe_otap::otap_grpc::otlp::client::{
+use otel_arrow_dfe_otap::grpc::otlp::client::{
     LogsServiceClient, MetricsServiceClient, TraceServiceClient,
 };
-use otel_arrow_dfe_otap::otlp_exporter::{InFlightExports, default_max_in_flight};
-use otel_arrow_dfe_otap::pdata::{Context, OtapPdata};
-use otel_arrow_dfe_pdata::otlp::logs::LogsProtoBytesEncoder;
-use otel_arrow_dfe_pdata::otlp::metrics::MetricsProtoBytesEncoder;
-use otel_arrow_dfe_pdata::otlp::traces::TracesProtoBytesEncoder;
-use otel_arrow_dfe_pdata::otlp::{ProtoBuffer, ProtoBytesEncoder};
-use otel_arrow_dfe_pdata::{
-    OtapArrowRecords, OtapPayload, OtapPayloadHelpers, OtlpProtoBytes, PayloadData,
-};
+use otel_arrow_dfe_otap::grpc::settings::{GrpcClientSettings, GrpcEndpointError};
+use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt};
+use otel_arrow_dfe_otap::otlp::exporter::{InFlightExports, default_max_in_flight};
+use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
+#[cfg(test)]
+use otel_arrow_dfe_pdata::OtlpProtoBytes;
+#[cfg(test)]
+use otel_arrow_dfe_pdata_codec::OtapPayload;
+use otel_arrow_dfe_pdata_codec::{EncodePolicy, PdataEncoding};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -56,13 +57,14 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tonic::codec::CompressionEncoding;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::Channel;
 
-use super::tls_reload::LocalTlsReloadTask;
 use otel_arrow_dfe_otap::http_client_auth::*;
 
 mod metrics;
@@ -75,8 +77,7 @@ pub const OTLP_EXPORTER_URN: &str = "urn:otel:exporter:otlp_grpc";
 /// Raises the shared auth warnings under this exporter's event namespace.
 const GRPC_AUTH_EVENTS: HttpClientAuthProviderEvents = HttpClientAuthProviderEvents {
     validate_header_name: |name| {
-        otel_arrow_dfe_otap::otap_grpc::client_settings::validate_grpc_metadata_key(name.as_str())
-            .map(|_| ())
+        otel_arrow_dfe_otap::grpc::settings::validate_grpc_metadata_key(name.as_str()).map(|_| ())
     },
     on_invalid: |source, error| {
         otel_warn!("otlp.exporter.grpc.auth.invalid", source = %source, error = %error);
@@ -91,24 +92,78 @@ const GRPC_AUTH_EVENTS: HttpClientAuthProviderEvents = HttpClientAuthProviderEve
     },
 };
 
-const TLS_INSTALL_RETRY_MIN: Duration = Duration::from_secs(5);
-const TLS_INSTALL_RETRY_MAX: Duration = Duration::from_secs(60);
-
 /// Configuration for the OTLP Exporter
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ConfigInput")]
 pub struct Config {
     /// Shared gRPC client settings reused across OTLP exports.
-    #[serde(flatten)]
     pub grpc: GrpcClientSettings,
+    /// Explicit polling interval, or none for startup/reconfiguration-only TLS.
+    pub tls_reload_interval: Option<std::time::Duration>,
     /// Maximum number of concurrent in-flight export RPCs.
-    #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
     /// Number of separate gRPC channels (TCP connections) to open to the
     /// endpoint. Multiple connections improve load distribution when the
     /// receiver uses `SO_REUSEPORT` across cores. Defaults to 1.
-    #[serde(default = "default_num_connections")]
     pub num_connections: usize,
+}
+
+#[derive(Deserialize)]
+struct ConfigInput {
+    // Extract the exporter-only TLS policy before parsing shared transport
+    // settings. Inspecting the input also distinguishes explicit legacy values
+    // (including null) from their deserialization defaults.
+    #[serde(flatten)]
+    grpc: serde_json::Map<String, serde_json::Value>,
+    #[serde(default = "default_max_in_flight")]
+    max_in_flight: usize,
+    #[serde(default = "default_num_connections")]
+    num_connections: usize,
+}
+
+impl TryFrom<ConfigInput> for Config {
+    type Error = String;
+
+    fn try_from(mut input: ConfigInput) -> Result<Self, Self::Error> {
+        let mut policy = TlsReloadPolicy::Disabled {};
+        if let Some(tls) = input
+            .grpc
+            .get_mut("tls")
+            .and_then(serde_json::Value::as_object_mut)
+            && let Some(reload) = tls.remove("reload")
+        {
+            for legacy in ["reload_interval", "watch_client_ca"] {
+                if tls.contains_key(legacy) {
+                    return Err(format!(
+                        "tls.reload cannot be combined with explicitly supplied tls.{legacy}"
+                    ));
+                }
+            }
+            policy = serde_json::from_value(reload)
+                .map_err(|error| format!("invalid tls.reload: {error}"))?;
+        }
+        let tls_reload_interval = policy.poll_interval()?;
+        let grpc: GrpcClientSettings =
+            serde_json::from_value(serde_json::Value::Object(input.grpc))
+                .map_err(|error| error.to_string())?;
+        if tls_reload_interval.is_some()
+            && grpc
+                .grpc_endpoint
+                .trim()
+                .parse::<http::Uri>()
+                .map_err(|error| error.to_string())?
+                .scheme_str()
+                != Some("https")
+        {
+            return Err("tls.reload.mode: poll requires an https:// grpc_endpoint".into());
+        }
+        Ok(Self {
+            grpc,
+            tls_reload_interval,
+            max_in_flight: input.max_in_flight,
+            num_connections: input.num_connections,
+        })
+    }
 }
 
 pub(crate) const fn default_num_connections() -> usize {
@@ -197,6 +252,60 @@ impl OTLPExporter {
     }
 }
 
+struct LocalTlsReloadTask {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LocalTlsReloadTask {
+    fn start(provider: Rc<ClientTlsProvider>) -> Self {
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::task::spawn_local(inherit_node_context(async move {
+            provider.run(task_cancel.cancelled()).await;
+        }));
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.handle.take()
+            && let Err(error) = handle.await
+            && !error.is_cancelled()
+        {
+            otel_warn!(
+                "otlp.exporter.grpc.tls_reload_task_failed",
+                error = %error,
+                message = "TLS reload task failed during shutdown"
+            );
+        }
+    }
+}
+
+impl Drop for LocalTlsReloadTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Maps a client TLS initialization failure to an exporter error. The engine
+/// renders `error` and `source_detail` back to back, so the cause goes in
+/// `error` and `source_detail` carries only the `; source: ...` chain.
+fn tls_init_error(exporter: NodeId, error: &(dyn std::error::Error + 'static)) -> Error {
+    Error::ExporterError {
+        exporter,
+        kind: ExporterErrorKind::Configuration,
+        error: format!("unable to initialize client TLS: {error}"),
+        source_detail: format_error_sources(error),
+    }
+}
+
 async fn build_grpc_client_pool(
     settings: &GrpcClientSettings,
     num_connections: usize,
@@ -229,6 +338,11 @@ async fn build_grpc_client_pool(
     Ok(pool)
 }
 
+// TODO(#4165): rebuilding the pool is synchronous work on the pipeline thread
+// (tonic parses the CA bundle and client key while building each endpoint), once
+// per installed generation. It scales with the CA bundle size and may take
+// longer on slower hardware. The engine-owned reload service should take over
+// validation; consumers still build their own channels from its snapshots.
 async fn install_tls_generation(
     settings: &GrpcClientSettings,
     num_connections: usize,
@@ -250,17 +364,13 @@ async fn install_tls_generation(
 }
 
 struct TlsPoolInstallation {
-    pending: Option<Arc<ClientTlsGeneration>>,
-    retry_at: tokio::time::Instant,
-    retry_delay: Duration,
+    last_attempted_generation: Option<u64>,
 }
 
 impl TlsPoolInstallation {
     fn new() -> Self {
         Self {
-            pending: None,
-            retry_at: tokio::time::Instant::now(),
-            retry_delay: TLS_INSTALL_RETRY_MIN,
+            last_attempted_generation: None,
         }
     }
 
@@ -274,12 +384,15 @@ impl TlsPoolInstallation {
         pool: &mut GrpcClientPool,
     ) {
         if self
-            .pending
-            .as_ref()
-            .is_none_or(|pending| pending.number() != generation.number())
+            .last_attempted_generation
+            .is_some_and(|last| generation.number() <= last)
         {
-            self.retry_delay = TLS_INSTALL_RETRY_MIN;
+            return;
         }
+        // Lazy construction does not contact the backend. Settings, cached system
+        // roots, and this snapshot cannot change, so retry only newer generations.
+        // File reread/revalidation remains the provider's separate responsibility.
+        self.last_attempted_generation = Some(generation.number());
         match install_tls_generation(
             settings,
             num_connections,
@@ -291,8 +404,6 @@ impl TlsPoolInstallation {
         .await
         {
             Ok(()) => {
-                self.pending = None;
-                self.retry_delay = TLS_INSTALL_RETRY_MIN;
                 otel_info!(
                     "otlp.exporter.grpc.tls_generation_installed",
                     generation = generation.number()
@@ -303,14 +414,8 @@ impl TlsPoolInstallation {
                     "otlp.exporter.grpc.tls_generation_install_failed",
                     generation = generation.number(),
                     error = %error,
-                    message = "keeping current gRPC channel pool and scheduling retry"
+                    message = "keeping current gRPC channel pool; waiting for a newer TLS generation"
                 );
-                self.pending = Some(generation);
-                self.retry_at = tokio::time::Instant::now() + self.retry_delay;
-                self.retry_delay = self
-                    .retry_delay
-                    .saturating_mul(2)
-                    .min(TLS_INSTALL_RETRY_MAX);
             }
         }
     }
@@ -350,14 +455,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
         let tls_provider = ClientTlsProvider::new(
             self.config.grpc.tls.as_ref(),
             &self.config.grpc.grpc_endpoint,
+            self.config.tls_reload_interval,
         )
         .await
-        .map_err(|error| Error::ExporterError {
-            exporter: exporter_id.clone(),
-            kind: ExporterErrorKind::Configuration,
-            error: "unable to initialize client TLS reload provider".into(),
-            source_detail: error.to_string(),
-        })?
+        .map_err(|error| tls_init_error(exporter_id.clone(), &error))?
         .map(Rc::new);
         let initial_tls_generation = tls_provider.as_ref().map(|provider| provider.current());
         let mut grpc_clients = build_grpc_client_pool(
@@ -377,18 +478,18 @@ impl Exporter<OtapPdata> for OTLPExporter {
                 source_detail,
             }
         })?;
+        drop(initial_tls_generation);
 
-        let reload_enabled = tls_provider.as_ref().is_some_and(|provider| {
-            provider.is_file_backed() && provider.reload_interval().is_some()
-        });
-        let mut tls_updates =
-            reload_enabled.then(|| tls_provider.as_ref().expect("reload provider").subscribe());
-        let mut tls_reload_task = reload_enabled.then(|| {
-            LocalTlsReloadTask::start(Rc::clone(tls_provider.as_ref().expect("reload provider")))
-        });
+        // Only a file-backed provider with a reload interval needs to outlive
+        // startup; otherwise the snapshot is dropped here.
+        let reload_provider = tls_provider
+            .filter(|provider| provider.is_file_backed() && provider.reload_interval().is_some());
+        let reload_enabled = reload_provider.is_some();
+        let mut tls_updates = reload_provider
+            .as_ref()
+            .map(|provider| (Rc::clone(provider), provider.subscribe()));
+        let mut tls_reload_task = reload_provider.map(LocalTlsReloadTask::start);
         let mut tls_installation = TlsPoolInstallation::new();
-        let tls_install_retry = tokio::time::sleep_until(tls_installation.retry_at);
-        tokio::pin!(tls_install_retry);
 
         otel_info!(
             "otlp.exporter.grpc.channels",
@@ -402,14 +503,8 @@ impl Exporter<OtapPdata> for OTLPExporter {
         // the zero-allocation fast path in `build_grpc_metadata`.
         let static_metadata = self.config.grpc.build_static_metadata();
 
-        // reuse the encoder and the buffer across pdatas
-        let mut logs_proto_encoder = LogsProtoBytesEncoder::new();
-        let mut metrics_proto_encoder = MetricsProtoBytesEncoder::new();
-        let mut traces_proto_encoder = TracesProtoBytesEncoder::new();
-
-        let mut logs_proto_buffer = ProtoBuffer::with_capacity(8 * 1024);
-        let mut metrics_proto_buffer = ProtoBuffer::with_capacity(8 * 1024);
-        let mut traces_proto_buffer = ProtoBuffer::with_capacity(8 * 1024);
+        let encoding_plan =
+            effect_handler.resolve_encoding_plan(&PdataEncoding::OTLP, EncodePolicy::default())?;
 
         let mut inflight_exports = InFlightExports::new();
         let mut pending_msg: Option<OtapPdata> = None;
@@ -479,23 +574,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
                 armed_margin_deadline = auth_margin_deadline;
             }
 
-            // A batch parked for in-flight capacity is un-parked only once auth is
-            // ready again. Taking it while `accepting_pdata` is false would NACK it
-            // below -- exactly the outcome the gate exists to avoid -- so instead it
-            // stays parked and the loop keeps servicing auth refreshes and
-            // completions until a usable auth arrives. Shutdown is the escape
-            // hatch: it force-drains, and its arm NACKs whatever is still parked.
-            let parked_msg = if accepting_pdata {
-                pending_msg.take()
-            } else {
-                None
-            };
-
-            // Prefer auth events, then completions, then the next message.
-            let msg = if let Some(pdata) = parked_msg {
-                Message::PData(pdata)
-            } else {
-                tokio::select! {
+            // Apply ready TLS/auth updates and completions before dispatching a
+            // parked batch. The capacity guard above also protects shutdown
+            // draining, when recv_when(false) can still yield buffered pdata.
+            let msg = tokio::select! {
                     biased;
 
                     // Wake when the cached auth reaches its usability margin so the
@@ -509,29 +591,25 @@ impl Exporter<OtapPdata> for OTLPExporter {
 
                     tls_update = async {
                         match tls_updates.as_mut() {
-                            Some(updates) => updates.changed().await,
+                            Some((_, updates)) => updates.changed().await,
                             None => std::future::pending().await,
                         }
                     }, if tls_updates.is_some() => {
                         match tls_update {
                             Ok(()) => {
-                                let generation = tls_provider
-                                    .as_ref()
-                                    .expect("TLS updates require a provider")
-                                    .current();
-                                if generation.number() > grpc_clients.generation {
-                                    tls_installation
-                                        .install(
-                                            &self.config.grpc,
-                                            num_connections,
-                                            max_in_flight,
-                                            compression,
-                                            generation,
-                                            &mut grpc_clients,
-                                        )
-                                        .await;
-                                    if tls_installation.pending.is_some() {
-                                        tls_install_retry.as_mut().reset(tls_installation.retry_at);
+                                if let Some((provider, _)) = tls_updates.as_ref() {
+                                    let generation = provider.current();
+                                    if generation.number() > grpc_clients.generation {
+                                        tls_installation
+                                            .install(
+                                                &self.config.grpc,
+                                                num_connections,
+                                                max_in_flight,
+                                                compression,
+                                                generation,
+                                                &mut grpc_clients,
+                                            )
+                                            .await;
                                     }
                                 }
                             }
@@ -542,27 +620,6 @@ impl Exporter<OtapPdata> for OTLPExporter {
                                     message = "TLS generation stream closed; keeping current gRPC channel pool"
                                 );
                             }
-                        }
-                        continue;
-                    }
-
-                    () = &mut tls_install_retry, if tls_installation.pending.is_some() => {
-                        let generation = tls_installation.pending
-                            .as_ref()
-                            .expect("retry requires a pending generation")
-                            .clone();
-                        tls_installation
-                            .install(
-                                &self.config.grpc,
-                                num_connections,
-                                max_in_flight,
-                                compression,
-                                generation,
-                                &mut grpc_clients,
-                            )
-                            .await;
-                        if tls_installation.pending.is_some() {
-                            tls_install_retry.as_mut().reset(tls_installation.retry_at);
                         }
                         continue;
                     }
@@ -601,6 +658,13 @@ impl Exporter<OtapPdata> for OTLPExporter {
                         continue;
                     }
 
+                    // A batch stays parked while auth is unusable. Shutdown
+                    // force-drains and Nacks it if auth never becomes ready.
+                    pdata = async { pending_msg.take().expect("parked batch") },
+                        if accepting_pdata && pending_msg.is_some() => {
+                        Message::PData(pdata)
+                    }
+
                     // Inbound message. Control always flows; pdata is admitted only
                     // when `accepting_pdata` (and force-drained during shutdown).
                     msg = msg_chan.recv_when(accepting_pdata) => {
@@ -608,20 +672,13 @@ impl Exporter<OtapPdata> for OTLPExporter {
                         otel_debug!("otlp.exporter.grpc.receive");
                         msg
                     }
-                }
             };
 
             match msg {
                 Message::Control(NodeControlMsg::Shutdown { deadline, .. }) => {
                     otel_info!("otlp.exporter.grpc.shutdown");
-                    if let Some(task) = tls_reload_task.as_mut()
-                        && let Err(error) = task.stop().await
-                    {
-                        otel_warn!(
-                            "otlp.exporter.grpc.tls_reload_task_failed",
-                            error = %error,
-                            message = "TLS reload task failed during shutdown"
-                        );
+                    if let Some(task) = tls_reload_task.as_mut() {
+                        task.stop().await;
                     }
                     // A batch can only still be parked here because the auth gate
                     // was shut when it last came up for dispatch: un-parking is
@@ -698,7 +755,7 @@ impl Exporter<OtapPdata> for OTLPExporter {
                     let signal_type = pdata.signal_type();
                     let mut attempt = self.metrics.boundary.attempt(signal_type);
                     attempt.set_item_count_with(|| pdata.num_items() as u64);
-                    let (context, payload) = pdata.into_parts();
+                    let (context, mut payload) = pdata.into_parts();
 
                     // The cached bearer header, together with the generation of the
                     // auth it was built from. The generation is echoed back on
@@ -717,115 +774,93 @@ impl Exporter<OtapPdata> for OTLPExporter {
                     // Computed once before signal dispatch; the static
                     // template is cloned only when present so the no-metadata
                     // case stays allocation-free.
-                    let metadata = RequestMetadata {
-                        metadata: build_grpc_metadata(
-                            &effect_handler,
-                            &context,
-                            static_metadata.as_ref(),
-                            auth_header,
-                        ),
-                        auth_generation,
+                    let metadata = match build_grpc_metadata(
+                        &effect_handler,
+                        &context,
+                        static_metadata.as_ref(),
+                        auth_header,
+                    ) {
+                        Ok(metadata) => RequestMetadata {
+                            metadata,
+                            auth_generation,
+                        },
+                        Err(error) => {
+                            let completed = attempt
+                                .run(async |attempt| {
+                                    Err::<(), _>(
+                                        attempt.refused(OtlpGrpcExporterErrorType::Context),
+                                    )
+                                })
+                                .await;
+                            let error_type = self
+                                .metrics
+                                .boundary
+                                .record(completed)
+                                .expect_err("context propagation attempt must fail");
+                            self.metrics.record_failure(signal_type, error_type);
+                            // The context does not match this exporter's compiled
+                            // propagation, so retrying cannot succeed.
+                            if let Err(e) = effect_handler
+                                .notify_nack(NackMsg::new_permanent(
+                                    format!("context propagation failed: {error}"),
+                                    OtapPdata::new(context, payload),
+                                ))
+                                .await
+                            {
+                                otel_warn!(
+                                    "otlp.exporter.grpc.export_error",
+                                    message = "error routing context rejection Nack",
+                                    error = %e
+                                );
+                            }
+                            continue;
+                        }
                     };
 
-                    // Dispatch based on signal type and the concrete payload representation.
-                    match (signal_type, payload.into_data()) {
-                        (SignalType::Logs, PayloadData::OtapArrowRecords(otap_batch)) => {
-                            dispatch_otap_export(
-                                otap_batch,
-                                context,
-                                metadata,
-                                SignalType::Logs,
-                                attempt,
-                                &exporter_id,
-                                &mut logs_proto_buffer,
-                                &mut logs_proto_encoder,
-                                |encoded| {
-                                    let client = grpc_clients.take_logs();
-                                    make_export_future(encoded, client)
-                                },
-                                &mut inflight_exports,
-                                &mut self.metrics,
-                                &effect_handler,
-                            )
-                            .await;
+                    let bytes = match effect_handler
+                        .encode_owned(&mut payload, &encoding_plan)
+                        .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            let completed = attempt
+                                .run(async |attempt| {
+                                    Err::<(), _>(
+                                        attempt.failed(OtlpGrpcExporterErrorType::Encoding),
+                                    )
+                                })
+                                .await;
+                            let error_type = self
+                                .metrics
+                                .boundary
+                                .record(completed)
+                                .expect_err("encoding attempt must fail");
+                            self.metrics.record_failure(signal_type, error_type);
+                            // Encoding failures are permanent; preserve the original payload
+                            // for delivery ownership and any requested failure notification.
+                            _ = effect_handler
+                                .notify_nack(NackMsg::new_permanent(
+                                    error.to_string(),
+                                    OtapPdata::new(context, payload),
+                                ))
+                                .await;
+                            continue;
                         }
-                        (SignalType::Metrics, PayloadData::OtapArrowRecords(otap_batch)) => {
-                            dispatch_otap_export(
-                                otap_batch,
-                                context,
-                                metadata,
-                                SignalType::Metrics,
-                                attempt,
-                                &exporter_id,
-                                &mut metrics_proto_buffer,
-                                &mut metrics_proto_encoder,
-                                |encoded| {
-                                    let client = grpc_clients.take_metrics();
-                                    make_export_future(encoded, client)
-                                },
-                                &mut inflight_exports,
-                                &mut self.metrics,
-                                &effect_handler,
-                            )
-                            .await;
-                        }
-                        (SignalType::Traces, PayloadData::OtapArrowRecords(otap_batch)) => {
-                            dispatch_otap_export(
-                                otap_batch,
-                                context,
-                                metadata,
-                                SignalType::Traces,
-                                attempt,
-                                &exporter_id,
-                                &mut traces_proto_buffer,
-                                &mut traces_proto_encoder,
-                                |encoded| {
-                                    let client = grpc_clients.take_traces();
-                                    make_export_future(encoded, client)
-                                },
-                                &mut inflight_exports,
-                                &mut self.metrics,
-                                &effect_handler,
-                            )
-                            .await;
-                        }
-                        (_, PayloadData::OtlpBytes(service_req)) => {
-                            let prepared = match service_req {
-                                OtlpProtoBytes::ExportLogsRequest(bytes) => prepare_otlp_export(
-                                    bytes,
-                                    context,
-                                    metadata,
-                                    SignalType::Logs,
-                                    attempt,
-                                    |b| OtlpProtoBytes::ExportLogsRequest(b).into(),
-                                ),
-                                OtlpProtoBytes::ExportMetricsRequest(bytes) => prepare_otlp_export(
-                                    bytes,
-                                    context,
-                                    metadata,
-                                    SignalType::Metrics,
-                                    attempt,
-                                    |b| OtlpProtoBytes::ExportMetricsRequest(b).into(),
-                                ),
-                                OtlpProtoBytes::ExportTracesRequest(bytes) => prepare_otlp_export(
-                                    bytes,
-                                    context,
-                                    metadata,
-                                    SignalType::Traces,
-                                    attempt,
-                                    |b| OtlpProtoBytes::ExportTracesRequest(b).into(),
-                                ),
-                            };
-
-                            let client = match signal_type {
-                                SignalType::Logs => grpc_clients.take_logs(),
-                                SignalType::Metrics => grpc_clients.take_metrics(),
-                                SignalType::Traces => grpc_clients.take_traces(),
-                            };
-                            let future = make_export_future(prepared, client);
-                            inflight_exports.push(future);
-                        }
-                    }
+                    };
+                    let delivery = OtapPdata::new(context, payload).into_delivery();
+                    let prepared = EncodedExport {
+                        bytes,
+                        delivery,
+                        signal_type,
+                        attempt,
+                        metadata,
+                    };
+                    let client = match signal_type {
+                        SignalType::Logs => grpc_clients.take_logs(),
+                        SignalType::Metrics => grpc_clients.take_metrics(),
+                        SignalType::Traces => grpc_clients.take_traces(),
+                    };
+                    inflight_exports.push(make_export_future(prepared, client));
                 }
                 _ => {
                     // ignore unhandled messages
@@ -846,15 +881,14 @@ impl Exporter<OtapPdata> for OTLPExporter {
 /// unsuccessful request.
 async fn route_export_result<T>(
     result: &Result<T, GrpcAttemptError>,
-    context: Context,
-    saved_payload: OtapPayload,
+    delivery: PdataDelivery,
     effect_handler: &EffectHandler<OtapPdata>,
     auth_failure: bool,
 ) -> Result<(), Error> {
     match result {
         Ok(_) => {
             effect_handler
-                .notify_ack(AckMsg::new(OtapPdata::new(context, saved_payload)))
+                .notify_ack(AckMsg::new(delivery.into_pdata()))
                 .await?;
         }
         Err((_, status)) => {
@@ -870,7 +904,7 @@ async fn route_export_result<T>(
                 reason.push_str(&format!(" (retry after {})", format_retry_delay(&delay)));
             }
 
-            let mut nack = NackMsg::new(&reason, OtapPdata::new(context, saved_payload));
+            let mut nack = NackMsg::new(&reason, delivery.into_pdata());
             nack.permanent = !retryable;
             effect_handler.notify_nack(nack).await?;
         }
@@ -986,8 +1020,7 @@ fn format_retry_delay(delay: &prost_types::Duration) -> String {
 
 struct EncodedExport {
     bytes: Bytes,
-    context: Context,
-    saved_payload: OtapPayload,
+    delivery: PdataDelivery,
     signal_type: SignalType,
     attempt: ExporterAttempt,
     /// Per-request metadata plus the auth generation it carries.
@@ -1003,162 +1036,6 @@ struct RequestMetadata {
     /// Generation of the auth stamped into `metadata`. `None` when no
     /// provider is bound.
     auth_generation: Option<u64>,
-}
-
-/// Encoding failed before the request was sent; we still need to surface a Nack with payload.
-struct EncodingFailure {
-    error: Error,
-    context: Context,
-    saved_payload: OtapPayload,
-}
-
-fn prepare_otap_export<Enc: ProtoBytesEncoder>(
-    mut otap_batch: OtapArrowRecords,
-    context: Context,
-    metadata: RequestMetadata,
-    proto_buffer: &mut ProtoBuffer,
-    encoder: &mut Enc,
-    exporter: &NodeId,
-    signal_type: SignalType,
-    attempt: ExporterAttempt,
-) -> Result<EncodedExport, (Box<EncodingFailure>, ExporterAttempt)> {
-    proto_buffer.clear();
-    if let Err(e) = encoder.encode(&mut otap_batch, proto_buffer) {
-        let error = Error::ExporterError {
-            exporter: exporter.clone(),
-            kind: ExporterErrorKind::Other,
-            error: format!("encoding error: {}", e),
-            source_detail: "".to_string(),
-        };
-
-        if !context.may_return_payload() {
-            let _drop = otap_batch.take_payload();
-        }
-        let saved_payload: OtapPayload = otap_batch.into();
-
-        return Err((
-            Box::new(EncodingFailure {
-                error,
-                context,
-                saved_payload,
-            }),
-            attempt,
-        ));
-    }
-
-    // Maintain the buffer's capacity across repeated calls.
-    let (bytes, next_capacity) = proto_buffer.take_into_bytes();
-    proto_buffer.ensure_capacity(next_capacity);
-
-    if !context.may_return_payload() {
-        // drop before the export, payload not requested
-        let _drop = otap_batch.take_payload();
-    }
-    let saved_payload: OtapPayload = otap_batch.into();
-
-    Ok(EncodedExport {
-        bytes,
-        context,
-        saved_payload,
-        signal_type,
-        attempt,
-        metadata,
-    })
-}
-
-fn prepare_otlp_export(
-    bytes: Bytes,
-    context: Context,
-    metadata: RequestMetadata,
-    signal_type: SignalType,
-    attempt: ExporterAttempt,
-    save_payload_fn: impl FnOnce(Bytes) -> OtapPayload,
-) -> EncodedExport {
-    let saved_payload = if context.may_return_payload() {
-        save_payload_fn(bytes.clone())
-    } else {
-        save_payload_fn(Bytes::new())
-    };
-
-    EncodedExport {
-        bytes,
-        context,
-        saved_payload,
-        signal_type,
-        attempt,
-        metadata,
-    }
-}
-
-/// Encode an OTAP Arrow batch and enqueue the export task; on encoding failure, emit a Nack.
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_otap_export<Enc, Fut, MakeFuture>(
-    otap_batch: OtapArrowRecords,
-    context: Context,
-    metadata: RequestMetadata,
-    signal_type: SignalType,
-    attempt: ExporterAttempt,
-    exporter_id: &NodeId,
-    proto_buffer: &mut ProtoBuffer,
-    encoder: &mut Enc,
-    make_future: MakeFuture,
-    inflight: &mut InFlightExports<Fut, CompletedExport>,
-    metrics: &mut OtlpGrpcExporterMetrics,
-    effect_handler: &EffectHandler<OtapPdata>,
-) where
-    Enc: ProtoBytesEncoder,
-    Fut: Future<Output = CompletedExport>,
-    MakeFuture: FnOnce(EncodedExport) -> Fut,
-{
-    match prepare_otap_export(
-        otap_batch,
-        context,
-        metadata,
-        proto_buffer,
-        encoder,
-        exporter_id,
-        signal_type,
-        attempt,
-    ) {
-        Ok(encoded) => {
-            inflight.push(make_future(encoded));
-        }
-        Err((error, attempt)) => {
-            let completed = attempt
-                .run(async |attempt| {
-                    Err::<(), _>(attempt.failed(OtlpGrpcExporterErrorType::Encoding))
-                })
-                .await;
-            let error_type = metrics
-                .boundary
-                .record(completed)
-                .expect_err("encoding attempt must fail");
-            metrics.record_failure(signal_type, error_type);
-            _ = notify_prepare_error(error, effect_handler).await;
-        }
-    }
-}
-
-async fn notify_prepare_error(
-    error: Box<EncodingFailure>,
-    effect_handler: &EffectHandler<OtapPdata>,
-) -> Result<(), Error> {
-    let EncodingFailure {
-        error,
-        context,
-        saved_payload,
-    } = *error;
-
-    // Encoding failures are permanent: the data is malformed and retrying the
-    // same payload will not succeed.
-    effect_handler
-        .notify_nack(NackMsg::new_permanent(
-            error.to_string(),
-            OtapPdata::new(context, saved_payload),
-        ))
-        .await?;
-
-    Ok(())
 }
 
 /// Whether a completed export failed because the server rejected the auth it carried.
@@ -1227,8 +1104,7 @@ async fn finalize_completed_export(
 ) -> (PooledSignalClient, Option<u64>) {
     let CompletedExport {
         attempt,
-        context,
-        saved_payload,
+        delivery,
         signal_type,
         auth_generation,
     } = completed;
@@ -1252,14 +1128,8 @@ async fn finalize_completed_export(
         metrics.record_failure(signal_type, error_type);
     }
 
-    if let Err(e) = route_export_result(
-        &export_result,
-        context,
-        saved_payload,
-        effect_handler,
-        auth_failure,
-    )
-    .await
+    if let Err(e) =
+        route_export_result(&export_result, delivery, effect_handler, auth_failure).await
     {
         otel_warn!(
             "otlp.exporter.grpc.export_error",
@@ -1300,80 +1170,15 @@ fn build_grpc_metadata(
     context: &Context,
     static_metadata: Option<&MetadataMap>,
     auth_header: Option<(HeaderName, HeaderValue)>,
-) -> Option<MetadataMap> {
-    let propagation = effect_handler
-        .propagation_policy()
-        .zip(context.transport_headers());
+) -> Result<Option<MetadataMap>, ContextError> {
+    // The static template is cloned only when present; an empty map does not
+    // allocate, so the common case allocates nothing.
+    let mut metadata = static_metadata.cloned().unwrap_or_default();
 
-    // Zero-alloc fast path: nothing static configured, nothing to propagate, no auth.
-    if static_metadata.is_none() && propagation.is_none() && auth_header.is_none() {
-        return None;
-    }
-
-    let mut metadata = match static_metadata {
-        Some(static_metadata) => static_metadata.clone(),
-        None => MetadataMap::new(),
-    };
-
-    if let Some((policy, transport_headers)) = propagation {
-        for header in policy.propagate(transport_headers) {
-            match header.value_kind {
-                ValueKind::Text => {
-                    // ASCII metadata: parse the header name and value.
-                    let Ok(key) = header
-                        .header_name
-                        .parse::<MetadataKey<tonic::metadata::Ascii>>()
-                    else {
-                        otel_debug!(
-                            "otlp.exporter.grpc.header_skip",
-                            reason = "invalid ascii metadata key",
-                            header_name = %header.header_name
-                        );
-                        continue;
-                    };
-                    let Ok(value) = MetadataValue::try_from(header.value) else {
-                        otel_debug!(
-                            "otlp.exporter.grpc.header_skip",
-                            reason = "invalid ascii metadata value",
-                            header_name = %header.header_name
-                        );
-                        continue;
-                    };
-                    // Static config wins: a statically configured header (e.g. an
-                    // `authorization` backend credential) must not be duplicated or
-                    // overridden by a propagated header with the same key. Static
-                    // metadata is ASCII-only, so only text headers can collide.
-                    if static_metadata.is_some_and(|s| s.contains_key(key.as_str())) {
-                        otel_debug!(
-                            "otlp.exporter.grpc.header_skip",
-                            reason = "static header takes precedence over propagated header",
-                            header_name = %header.header_name
-                        );
-                        continue;
-                    }
-                    let _ = metadata.append(key, value);
-                }
-                ValueKind::Binary => {
-                    // Binary metadata: gRPC binary metadata keys must end with `-bin`.
-                    // Metadata map will error if attempting to insert key without `-bin`.
-                    let key_name = if header.header_name.ends_with("-bin") {
-                        header.header_name.to_string()
-                    } else {
-                        format!("{}-bin", header.header_name)
-                    };
-                    let Ok(key) = key_name.parse::<MetadataKey<tonic::metadata::Binary>>() else {
-                        otel_debug!(
-                            "otlp.exporter.grpc.header_skip",
-                            reason = "invalid binary metadata key",
-                            header_name = %header.header_name
-                        );
-                        continue;
-                    };
-                    let value = MetadataValue::from_bytes(header.value);
-                    let _ = metadata.append_bin(key, value);
-                }
-            }
-        }
+    if let Some(sink) = effect_handler.sink() {
+        sink.propagate(context.metadata(), |value| {
+            append_propagated_grpc_header(&mut metadata, static_metadata, value);
+        })?;
     }
 
     // The refreshed auth replaces any `authorization` from static config
@@ -1386,10 +1191,62 @@ fn build_grpc_metadata(
         metadata = MetadataMap::from_headers(headers);
     }
 
-    if metadata.is_empty() {
-        None
-    } else {
-        Some(metadata)
+    Ok((!metadata.is_empty()).then_some(metadata))
+}
+
+fn append_propagated_grpc_header(
+    metadata: &mut MetadataMap,
+    static_metadata: Option<&MetadataMap>,
+    header: PropagatedValue<'_>,
+) {
+    match header.kind {
+        ValueKind::Text => {
+            let Ok(key) = header
+                .wire_name
+                .parse::<MetadataKey<tonic::metadata::Ascii>>()
+            else {
+                otel_debug!(
+                    "otlp.exporter.grpc.header_skip",
+                    reason = "invalid ascii metadata key",
+                    header_name = %header.wire_name
+                );
+                return;
+            };
+            let Ok(value) = MetadataValue::try_from(header.bytes) else {
+                otel_debug!(
+                    "otlp.exporter.grpc.header_skip",
+                    reason = "invalid ascii metadata value",
+                    header_name = %header.wire_name
+                );
+                return;
+            };
+            if static_metadata.is_some_and(|configured| configured.contains_key(key.as_str())) {
+                otel_debug!(
+                    "otlp.exporter.grpc.header_skip",
+                    reason = "static header takes precedence over propagated header",
+                    header_name = %header.wire_name
+                );
+                return;
+            }
+            let _ = metadata.append(key, value);
+        }
+        ValueKind::Binary => {
+            let key_name = if header.wire_name.ends_with("-bin") {
+                header.wire_name.to_string()
+            } else {
+                format!("{}-bin", header.wire_name)
+            };
+            let Ok(key) = key_name.parse::<MetadataKey<tonic::metadata::Binary>>() else {
+                otel_debug!(
+                    "otlp.exporter.grpc.header_skip",
+                    reason = "invalid binary metadata key",
+                    header_name = %header.wire_name
+                );
+                return;
+            };
+            let value = MetadataValue::from_bytes(header.bytes);
+            let _ = metadata.append_bin(key, value);
+        }
     }
 }
 
@@ -1404,8 +1261,7 @@ fn make_export_future(
 ) -> impl Future<Output = CompletedExport> {
     let EncodedExport {
         bytes,
-        context,
-        saved_payload,
+        delivery,
         signal_type,
         attempt,
         metadata: RequestMetadata {
@@ -1476,8 +1332,7 @@ fn make_export_future(
             .await;
         CompletedExport {
             attempt: completed,
-            context,
-            saved_payload,
+            delivery,
             signal_type,
             auth_generation,
         }
@@ -1628,8 +1483,7 @@ struct PooledSignalClient {
 /// Captures everything we need once a single export RPC has completed.
 struct CompletedExport {
     attempt: CompletedExporterAttempt<PooledSignalClient, (GrpcAttemptError, PooledSignalClient)>,
-    context: Context,
-    saved_payload: OtapPayload,
+    delivery: PdataDelivery,
     signal_type: SignalType,
     /// Generation of the auth this request carried, echoed back so an
     /// `UNAUTHENTICATED` response invalidates exactly that auth and a stale
@@ -1643,28 +1497,42 @@ mod tests {
 
     mod tls_reload;
 
+    /// Scenario: client TLS initialization fails with the `io::Error` that
+    /// `ClientTlsProvider::new` returns, and the engine renders the exporter error.
+    /// Guarantees: the cause is separated from the engine's `source_detail`
+    /// suffix and the message carries no reload-specific wording that would
+    /// mislead inline-PEM or reload-disabled configurations.
+    #[test]
+    fn tls_init_error_includes_the_cause_in_the_main_message() {
+        let cause = std::io::Error::new(std::io::ErrorKind::NotFound, "failed to read CA file");
+        let rendered = tls_init_error(test_node("tls-init"), &cause).to_string();
+        assert!(
+            rendered.ends_with(": unable to initialize client TLS: failed to read CA file"),
+            "unexpected rendering: {rendered}"
+        );
+        assert!(!rendered.contains("reload"));
+    }
+
     use http::header;
     use otel_arrow_dfe_config::ContextEntryName;
-    use otel_arrow_dfe_config::context_policy::{
-        ContextEntryDeclaration, ContextPolicy, ContextScope,
-    };
+    use otel_arrow_dfe_config::context::policy::ContextPolicy;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::tls::{TlsClientConfig, TlsConfig};
     use otel_arrow_dfe_otap::http_client_auth::test_support::MockHttpClientAuthProvider;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
 
-    use otel_arrow_dfe_config::transport_headers::{
+    use otel_arrow_dfe_config::context::transport_headers::{
         TransportHeader, TransportHeaders, ValueKind,
     };
-    use otel_arrow_dfe_config::transport_headers_policy::PropagationSelectorType;
-    use otel_arrow_dfe_config::transport_headers_policy::{
+    use otel_arrow_dfe_config::context::transport_policy::PropagationSelectorType;
+    use otel_arrow_dfe_config::context::transport_policy::{
         HeaderPropagationPolicy as HeaderPropagationConfig, PropagationAction, PropagationDefault, PropagationMatch,
         PropagationOverride, PropagationSelector,
     };
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::context::ControllerContext;
-    use otel_arrow_dfe_engine::context_declaration::CompiledHeaderPropagationPolicy as HeaderPropagationPolicy;
+    use otel_arrow_dfe_engine::pdata_context::CompiledHeaderPropagationPolicy as HeaderPropagationPolicy;
     use otel_arrow_dfe_engine::control::PipelineCompletionMsg;
     use otel_arrow_dfe_engine::control::{
         Controllable, PipelineCompletionMsgSender, RuntimeCtrlMsgSender,
@@ -1680,7 +1548,7 @@ mod tests {
         exporter::{TestContext, TestRuntime},
         test_node, test_pipeline_ctx_with_interests,
     };
-    use otel_arrow_dfe_otap::otlp_grpc::OTLPData;
+    use otel_arrow_dfe_otap::grpc::otlp::typed::OTLPData;
     use otel_arrow_dfe_otap::otlp_mock::{LogsServiceMock, MetricsServiceMock, TraceServiceMock};
     use otel_arrow_dfe_otap::pdata::OtapPdata;
     use otel_arrow_dfe_otap::testing::{TestCallData, next_ack, next_nack};
@@ -1705,6 +1573,24 @@ mod tests {
     use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
     use tempfile::TempDir;
     use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+    use tracing_subscriber::prelude::*;
+
+    struct ReloadEvents {
+        name: &'static str,
+        events: tokio::sync::mpsc::Sender<()>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReloadEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == self.name {
+                self.events.try_send(()).expect("bounded reload observer");
+            }
+        }
+    }
 
     fn context_name(raw: &str) -> ContextEntryName {
         ContextEntryName::try_from(raw).expect("valid test context entry name")
@@ -1756,15 +1642,19 @@ mod tests {
         assert_eq!(current_pool.logs.len(), 1);
     }
 
-    fn write_client_tls_material(dir: &Path, ca: &GeneratedCa, client_name: &str) {
+    fn write_client_identity(dir: &Path, ca: &GeneratedCa, client_name: &str) {
         let client = ca.issue_leaf(
             client_name,
             Some(client_name),
             Some(ExtendedKeyUsage::ClientAuth),
         );
-        std::fs::write(dir.join("ca.crt"), &ca.cert_pem).expect("write CA");
         std::fs::write(dir.join("client.crt"), &client.cert_pem).expect("write client cert");
         std::fs::write(dir.join("client.key"), &client.key_pem).expect("write client key");
+    }
+
+    fn write_client_tls_material(dir: &Path, ca: &GeneratedCa, client_name: &str) {
+        std::fs::write(dir.join("ca.crt"), &ca.cert_pem).expect("write CA");
+        write_client_identity(dir, ca, client_name);
     }
 
     fn mtls_server_config(ca: &GeneratedCa, server_name: &str) -> ServerTlsConfig {
@@ -1823,6 +1713,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         run_grpc_exporter_mtls_rotation(
+            true,
             |root, generation| {
                 symlink(generation, root.join("..data")).expect("link initial generation");
                 for name in ["ca.crt", "client.crt", "client.key"] {
@@ -1839,7 +1730,12 @@ mod tests {
         );
     }
 
+    /// When `rotate_ca` is false, both generations ship one CA bundle trusting
+    /// both issuers and only the client identity rotates. Separate file writes
+    /// are not atomic, so a rotated CA could otherwise be installed with the
+    /// previous identity and be rejected by the restarted backend.
     fn run_grpc_exporter_mtls_rotation(
+        rotate_ca: bool,
         prepare: impl FnOnce(&Path, &Path),
         rotate: impl FnOnce(&Path, &Path) + 'static,
     ) {
@@ -1851,8 +1747,17 @@ mod tests {
         let generation2 = dir.path().join("..generation-2");
         std::fs::create_dir(&generation1).expect("create generation 1");
         std::fs::create_dir(&generation2).expect("create generation 2");
-        write_client_tls_material(&generation1, &ca1, "client-1");
-        write_client_tls_material(&generation2, &ca2, "client-2");
+        if rotate_ca {
+            write_client_tls_material(&generation1, &ca1, "client-1");
+            write_client_tls_material(&generation2, &ca2, "client-2");
+        } else {
+            let bundle = format!("{}{}", ca1.cert_pem, ca2.cert_pem);
+            for generation in [&generation1, &generation2] {
+                std::fs::write(generation.join("ca.crt"), &bundle).expect("write CA bundle");
+            }
+            write_client_identity(&generation1, &ca1, "client-1");
+            write_client_identity(&generation2, &ca2, "client-2");
+        }
         prepare(dir.path(), &generation1);
 
         let server_runtime = Runtime::new().expect("server runtime");
@@ -1898,13 +1803,13 @@ mod tests {
         let exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: Some(Duration::from_millis(20)),
                     grpc: GrpcClientSettings {
                         grpc_endpoint: format!("https://localhost:{}", addr.port()),
                         tls: Some(TlsClientConfig {
                             config: TlsConfig {
                                 cert_file: Some(dir.path().join("client.crt")),
                                 key_file: Some(dir.path().join("client.key")),
-                                reload_interval: Some(Duration::from_millis(20)),
                                 ..TlsConfig::default()
                             },
                             ca_file: Some(dir.path().join("ca.crt")),
@@ -1926,6 +1831,12 @@ mod tests {
         );
 
         let root = dir.path().to_path_buf();
+        let (installed_tx, mut installed_rx) = tokio::sync::mpsc::channel(4);
+        let subscriber = tracing_subscriber::registry().with(ReloadEvents {
+            name: "otlp.exporter.grpc.tls_generation_installed",
+            events: installed_tx,
+        });
+        let _subscriber = tracing::subscriber::set_default(subscriber);
         test_runtime
             .set_exporter(exporter)
             .run_test(move |ctx| async move {
@@ -1940,7 +1851,10 @@ mod tests {
                 rotate_tx.send(()).expect("request server rotation");
                 rotated_ready_rx.await.expect("rotated server ready");
                 rotate(&root, &generation2);
-                ctx.sleep(Duration::from_millis(200)).await;
+                timeout(Duration::from_secs(5), installed_rx.recv())
+                    .await
+                    .expect("TLS generation installation timeout")
+                    .expect("TLS generation installed");
 
                 ctx.send_pdata(subscribed_empty_logs())
                     .await
@@ -2173,6 +2087,7 @@ mod tests {
         let exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         ..Default::default()
@@ -2297,6 +2212,7 @@ mod tests {
         let exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         headers,
@@ -2426,6 +2342,7 @@ mod tests {
         let exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         headers,
@@ -2585,6 +2502,7 @@ mod tests {
         let exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         ..Default::default()
@@ -2651,15 +2569,16 @@ mod tests {
                                 nack.reason
                             );
                             let (_context, payload) = (*nack.refused).into_parts();
-                            match payload.into_data() {
-                                PayloadData::OtlpBytes(OtlpProtoBytes::ExportLogsRequest(
-                                    bytes,
-                                )) => assert_eq!(
-                                    bytes, expected_bytes,
-                                    "the refused batch must be returned intact so it can be retried"
-                                ),
-                                other => panic!("unexpected refused payload: {other:?}"),
-                            }
+                            let view = payload
+                                .encoded_view()
+                                .expect("expected encoded refused payload");
+                            assert_eq!(view.encoding(), &PdataEncoding::OTLP);
+                            assert_eq!(view.signal_type(), SignalType::Logs);
+                            assert_eq!(
+                                view.bytes(),
+                                expected_bytes.as_ref(),
+                                "the refused batch must be returned intact so it can be retried"
+                            );
                         }
                         PipelineCompletionMsg::DeliverAck { .. } => {
                             panic!("unexpected Ack: no request should have been sent")
@@ -2673,6 +2592,140 @@ mod tests {
         assert!(
             receiver.try_recv().is_err(),
             "no export may reach the server while no usable token is cached"
+        );
+    }
+
+    /// Scenario: the exporter's sink selects composite members and receives a
+    /// request whose composite was materialized from a different declaration of
+    /// the same name.
+    /// Guarantees: the request is permanently nacked with a context propagation
+    /// reason and its payload intact, and nothing reaches the server, so a
+    /// mismatched context is rejected instead of being sent without its headers.
+    #[test]
+    fn a_mismatched_context_is_permanently_nacked() {
+        let test_runtime = TestRuntime::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+        let (shutdown_sender, shutdown_signal) = tokio::sync::oneshot::channel();
+        let tokio_rt = Runtime::new().unwrap();
+
+        // The listener stays bound from here on, so no other test can claim its port.
+        let tcp_listener = tokio_rt
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind test gRPC listener");
+        let grpc_endpoint = format!(
+            "http://{}",
+            tcp_listener.local_addr().expect("listener address")
+        );
+        let server_task = tokio_rt.spawn(async move {
+            Server::builder()
+                .add_service(LogsServiceServer::new(LogsServiceMock::new(sender)))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(tcp_listener), async {
+                    let _ = shutdown_signal.await;
+                })
+                .await
+                .expect("Test gRPC server has failed");
+        });
+
+        let node_config = Arc::new(NodeUserConfig::new_exporter_config(OTLP_EXPORTER_URN));
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+
+        let exporter = ExporterWrapper::local(
+            OTLPExporter {
+                config: Config {
+                    tls_reload_interval: None,
+                    grpc: GrpcClientSettings {
+                        grpc_endpoint,
+                        ..Default::default()
+                    },
+                    max_in_flight: 32,
+                    num_connections: default_num_connections(),
+                },
+                metrics: OtlpGrpcExporterMetrics::register(&pipeline_ctx, None),
+                auth_provider: None,
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+        let exporter = otel_arrow_dfe_engine::testing::exporter::with_propagation_policy(
+            exporter,
+            Some(generated_member_policy()),
+        );
+
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![Default::default()],
+        };
+        let mut req_bytes = vec![];
+        req.encode(&mut req_bytes).unwrap();
+        let sent_bytes = Bytes::from(req_bytes);
+        let expected_bytes = sent_bytes.clone();
+
+        test_runtime
+            .set_exporter(exporter)
+            .run_test(move |ctx| {
+                Box::pin(async move {
+                    let mut context = context_without_headers();
+                    context.materialize_context(
+                        generated_member_policy_with_route("stale-route").materialization_plan(),
+                    );
+                    let logs_pdata = OtapPdata::new(
+                        context,
+                        OtlpProtoBytes::ExportLogsRequest(sent_bytes).into(),
+                    )
+                    .test_subscribe_to(
+                        Interests::ACKS | Interests::NACKS,
+                        TestCallData::default().into(),
+                        123,
+                    );
+                    ctx.send_pdata(logs_pdata)
+                        .await
+                        .expect("Failed to send log message");
+                    // Shutdown drains the buffered request before it completes.
+                    ctx.send_shutdown(Instant::now() + Duration::from_secs(5), "test complete")
+                        .await
+                        .expect("Failed to send Shutdown");
+                })
+            })
+            .run_validation(move |mut ctx, result| {
+                Box::pin(async move {
+                    result.unwrap();
+                    let mut pipeline_completion_rx =
+                        ctx.take_pipeline_completion_receiver().unwrap();
+                    let msg = pipeline_completion_rx
+                        .recv()
+                        .await
+                        .expect("completion channel closed");
+                    match msg {
+                        PipelineCompletionMsg::DeliverNack { nack } => {
+                            assert!(nack.permanent, "a context mismatch cannot be retried");
+                            assert!(
+                                nack.reason.contains("context propagation failed"),
+                                "unexpected NACK reason: {}",
+                                nack.reason
+                            );
+                            let (_context, payload) = (*nack.refused).into_parts();
+                            let view = payload
+                                .encoded_view()
+                                .expect("expected encoded refused payload");
+                            assert_eq!(view.signal_type(), SignalType::Logs);
+                            assert_eq!(view.bytes(), expected_bytes.as_ref());
+                        }
+                        PipelineCompletionMsg::DeliverAck { .. } => {
+                            panic!("unexpected Ack: a mismatched context must not be exported")
+                        }
+                    }
+                })
+            });
+
+        _ = shutdown_sender.send("Shutdown");
+        tokio_rt.block_on(server_task).expect("server task failed");
+
+        assert!(
+            receiver.try_recv().is_err(),
+            "a request with a mismatched context must not reach the server"
         );
     }
 
@@ -2700,6 +2753,7 @@ mod tests {
         let mut exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         connect_timeout: Duration::from_millis(500),
@@ -3294,6 +3348,7 @@ mod tests {
         let mut exporter = ExporterWrapper::local(
             OTLPExporter {
                 config: Config {
+                    tls_reload_interval: None,
                     grpc: GrpcClientSettings {
                         grpc_endpoint: grpc_endpoint.clone(),
                         connect_timeout: Duration::from_millis(500),
@@ -3574,8 +3629,10 @@ mod tests {
         ));
         let completed = CompletedExport {
             attempt,
-            context: Context::default(),
-            saved_payload: OtlpProtoBytes::ExportLogsRequest(Bytes::new()).into(),
+            delivery: OtapPdata::new_default(
+                OtlpProtoBytes::ExportLogsRequest(Bytes::new()).into(),
+            )
+            .into_delivery(),
             signal_type: SignalType::Logs,
             auth_generation: Some(auth_generation),
         };
@@ -3676,6 +3733,17 @@ mod tests {
 
     // ---- build_grpc_metadata unit tests ----------------------------------------
 
+    /// Helper: Builds request metadata for a context that matches the exporter's propagation.
+    fn grpc_metadata(
+        effect_handler: &EffectHandler<OtapPdata>,
+        context: &Context,
+        static_metadata: Option<&MetadataMap>,
+        auth_header: Option<(HeaderName, HeaderValue)>,
+    ) -> Option<MetadataMap> {
+        build_grpc_metadata(effect_handler, context, static_metadata, auth_header)
+            .expect("context matches the propagation binding")
+    }
+
     /// Helper: Creates an [`EffectHandler`] with an optional propagation policy set.
     fn make_effect_handler_with_policy(
         policy: Option<HeaderPropagationPolicy>,
@@ -3699,6 +3767,16 @@ mod tests {
         context
     }
 
+    /// Helper: Creates a [`Context`] and materializes the propagation policy's composites.
+    fn materialized_context_with_headers(
+        headers: TransportHeaders,
+        policy: &HeaderPropagationPolicy,
+    ) -> Context {
+        let mut context = context_with_headers(headers);
+        context.materialize_context(policy.materialization_plan());
+        context
+    }
+
     /// Helper: Creates a [`Context`] without any transport headers.
     fn context_without_headers() -> Context {
         let pdata = OtapPdata::new_default(OtlpProtoBytes::ExportLogsRequest(Bytes::new()).into());
@@ -3718,7 +3796,8 @@ mod tests {
             },
             vec![],
         );
-        HeaderPropagationPolicy::compile(policy, &[]).expect("propagation policy compiles")
+        HeaderPropagationPolicy::compile_standalone(policy, &ContextPolicy::default())
+            .expect("propagation policy compiles")
     }
 
     fn conditional_workspace_policy() -> HeaderPropagationPolicy {
@@ -3739,7 +3818,6 @@ mod tests {
             }
         }))
         .expect("valid conditional context policy");
-        let (name, definition) = context.entries.into_iter().next().expect("declaration");
         let policy: HeaderPropagationConfig = serde_json::from_value(serde_json::json!({
             "default": {
                 "selector": {
@@ -3750,15 +3828,44 @@ mod tests {
             }
         }))
         .expect("valid conditional propagation policy");
-        HeaderPropagationPolicy::compile(
-            policy,
-            &[ContextEntryDeclaration {
-                scope: ContextScope::Engine,
-                name,
-                definition,
-            }],
-        )
-        .expect("conditional propagation policy compiles")
+        HeaderPropagationPolicy::compile_standalone(policy, &context)
+            .expect("conditional propagation policy compiles")
+    }
+
+    fn generated_member_policy() -> HeaderPropagationPolicy {
+        generated_member_policy_with_route("otlp-grpc")
+    }
+
+    fn generated_member_policy_with_route(route: &str) -> HeaderPropagationPolicy {
+        let context: ContextPolicy = serde_json::from_value(serde_json::json!({
+            "entries": {
+                "outbound": [
+                    {
+                        "type": "constant",
+                        "name": "route",
+                        "value": route
+                    },
+                    {
+                        "type": "randomness",
+                        "name": "correlation",
+                        "value": "uuid7"
+                    }
+                ]
+            }
+        }))
+        .expect("valid generated context policy");
+        let policy: HeaderPropagationConfig = serde_json::from_value(serde_json::json!({
+            "default": {
+                "selector": {
+                    "type": "named",
+                    "named": ["outbound:route", "outbound:correlation"]
+                },
+                "name": "stored_name"
+            }
+        }))
+        .expect("valid generated propagation policy");
+        HeaderPropagationPolicy::compile_standalone(policy, &context)
+            .expect("generated propagation policy compiles")
     }
 
     #[test]
@@ -3768,7 +3875,7 @@ mod tests {
         headers.push(text_header("x-tenant-id", "x-tenant-id", b"acme"));
         let context = context_with_headers(headers);
 
-        let result = build_grpc_metadata(&handler, &context, None, None);
+        let result = grpc_metadata(&handler, &context, None, None);
         assert!(result.is_none(), "should return None when no policy is set");
     }
 
@@ -3777,7 +3884,7 @@ mod tests {
         let handler = make_effect_handler_with_policy(Some(propagate_all_policy()));
         let context = context_without_headers();
 
-        let result = build_grpc_metadata(&handler, &context, None, None);
+        let result = grpc_metadata(&handler, &context, None, None);
         assert!(
             result.is_none(),
             "should return None when context has no transport headers"
@@ -3793,7 +3900,7 @@ mod tests {
         headers.push(text_header("x-request-id", "X-Request-Id", b"req-xyz-789"));
         let context = context_with_headers(headers);
 
-        let metadata = build_grpc_metadata(&handler, &context, None, None)
+        let metadata = grpc_metadata(&handler, &context, None, None)
             .expect("should produce metadata for text headers");
 
         let tenant = metadata
@@ -3811,20 +3918,21 @@ mod tests {
     /// Guarantees: failed conditions omit the header, while a match emits the original name and value.
     #[test]
     fn build_grpc_metadata_applies_conditional_composite_propagation() {
-        let handler = make_effect_handler_with_policy(Some(conditional_workspace_policy()));
+        let policy = conditional_workspace_policy();
+        let handler = make_effect_handler_with_policy(Some(policy.clone()));
         let mut failing_headers = TransportHeaders::new();
         failing_headers.push(text_header("workspace", "x-workspace-original", b"acme"));
         failing_headers.push(text_header("environment", "environment", b"staging"));
-        let failing_context = context_with_headers(failing_headers);
+        let failing_context = materialized_context_with_headers(failing_headers, &policy);
 
-        assert!(build_grpc_metadata(&handler, &failing_context, None, None).is_none());
+        assert!(grpc_metadata(&handler, &failing_context, None, None).is_none());
 
         let mut matching_headers = TransportHeaders::new();
         matching_headers.push(text_header("workspace", "x-workspace-original", b"acme"));
         matching_headers.push(text_header("environment", "environment", b"production"));
-        let matching_context = context_with_headers(matching_headers);
+        let matching_context = materialized_context_with_headers(matching_headers, &policy);
 
-        let matching = build_grpc_metadata(&handler, &matching_context, None, None)
+        let matching = grpc_metadata(&handler, &matching_context, None, None)
             .expect("matching composite produces metadata");
         assert_eq!(
             matching
@@ -3836,6 +3944,52 @@ mod tests {
         );
         assert!(matching.get("workspace").is_none());
         assert!(matching.get("workspace_id").is_none());
+    }
+
+    /// Scenario: a context whose composite entry was materialized from a different declaration
+    /// of the same name reaches an exporter whose propagation selects that entry's members.
+    /// Guarantees: metadata building fails with a context mismatch instead of silently
+    /// omitting the composite headers, so the exporter can reject the request.
+    #[test]
+    fn build_grpc_metadata_rejects_mismatched_context() {
+        let handler = make_effect_handler_with_policy(Some(generated_member_policy()));
+        let mut context = context_without_headers();
+        context.materialize_context(
+            generated_member_policy_with_route("stale-route").materialization_plan(),
+        );
+
+        assert!(matches!(
+            build_grpc_metadata(&handler, &context, None, None),
+            Err(ContextError::ContextMismatch)
+        ));
+    }
+
+    /// Scenario: outbound propagation selects constant and UUID-v7 members without captured headers.
+    /// Guarantees: both materialized values are emitted using their configured member names.
+    #[test]
+    fn build_grpc_metadata_propagates_generated_members_without_captured_headers() {
+        let policy = generated_member_policy();
+        let handler = make_effect_handler_with_policy(Some(policy.clone()));
+        let mut context = context_without_headers();
+        context.materialize_context(policy.materialization_plan());
+
+        let metadata = grpc_metadata(&handler, &context, None, None)
+            .expect("generated members produce metadata");
+        assert_eq!(
+            metadata
+                .get("route")
+                .expect("constant header")
+                .to_str()
+                .expect("constant is text"),
+            "otlp-grpc"
+        );
+        let correlation = metadata
+            .get("correlation")
+            .expect("random header")
+            .to_str()
+            .expect("UUID is text");
+        assert_eq!(correlation.len(), 36);
+        assert_eq!(correlation.as_bytes()[14], b'7');
     }
 
     /// Scenario: propagation selects all captured headers with an authorization drop override.
@@ -3859,8 +4013,8 @@ mod tests {
                 on_error: None,
             }],
         );
-        let policy =
-            HeaderPropagationPolicy::compile(policy, &[]).expect("propagation policy compiles");
+        let policy = HeaderPropagationPolicy::compile_standalone(policy, &ContextPolicy::default())
+            .expect("propagation policy compiles");
         let handler = make_effect_handler_with_policy(Some(policy));
 
         let mut headers = TransportHeaders::new();
@@ -3872,7 +4026,7 @@ mod tests {
         ));
         let context = context_with_headers(headers);
 
-        let metadata = build_grpc_metadata(&handler, &context, None, None)
+        let metadata = grpc_metadata(&handler, &context, None, None)
             .expect("should produce metadata (authorization dropped, x-tenant-id remains)");
 
         assert!(
@@ -3898,7 +4052,7 @@ mod tests {
         ));
         let context = context_with_headers(headers);
 
-        let metadata = build_grpc_metadata(&handler, &context, None, None)
+        let metadata = grpc_metadata(&handler, &context, None, None)
             .expect("should produce metadata for binary headers");
 
         let bin_val = metadata
@@ -3925,7 +4079,7 @@ mod tests {
         ));
         let context = context_with_headers(headers);
 
-        let metadata = build_grpc_metadata(&handler, &context, None, None)
+        let metadata = grpc_metadata(&handler, &context, None, None)
             .expect("should produce metadata for binary header without -bin suffix");
 
         let bin_val = metadata
@@ -3956,7 +4110,7 @@ mod tests {
         ));
         let context = context_with_headers(headers);
 
-        let metadata = build_grpc_metadata(&handler, &context, None, None)
+        let metadata = grpc_metadata(&handler, &context, None, None)
             .expect("should produce metadata with duplicate headers");
 
         let values: Vec<&str> = metadata
@@ -3986,15 +4140,15 @@ mod tests {
             },
             vec![],
         );
-        let policy =
-            HeaderPropagationPolicy::compile(policy, &[]).expect("propagation policy compiles");
+        let policy = HeaderPropagationPolicy::compile_standalone(policy, &ContextPolicy::default())
+            .expect("propagation policy compiles");
         let handler = make_effect_handler_with_policy(Some(policy));
 
         let mut headers = TransportHeaders::new();
         headers.push(text_header("x-tenant-id", "X-Tenant-Id", b"acme"));
         let context = context_with_headers(headers);
 
-        let result = build_grpc_metadata(&handler, &context, None, None);
+        let result = grpc_metadata(&handler, &context, None, None);
         assert!(
             result.is_none(),
             "should return None when policy drops all headers"
@@ -4017,7 +4171,7 @@ mod tests {
         .build_static_metadata()
         .expect("static metadata should be present");
 
-        let metadata = build_grpc_metadata(&handler, &context, Some(&static_metadata), None)
+        let metadata = grpc_metadata(&handler, &context, Some(&static_metadata), None)
             .expect("should produce metadata from static headers alone");
         assert_eq!(
             metadata.get("authorization").unwrap().to_str().unwrap(),
@@ -4043,7 +4197,7 @@ mod tests {
         .build_static_metadata()
         .expect("static metadata should be present");
 
-        let metadata = build_grpc_metadata(&handler, &context, Some(&static_metadata), None)
+        let metadata = grpc_metadata(&handler, &context, Some(&static_metadata), None)
             .expect("should merge static and propagated headers");
         assert_eq!(
             metadata.get("authorization").unwrap().to_str().unwrap(),
@@ -4081,7 +4235,7 @@ mod tests {
         .build_static_metadata()
         .expect("static metadata should be present");
 
-        let metadata = build_grpc_metadata(&handler, &context, Some(&static_metadata), None)
+        let metadata = grpc_metadata(&handler, &context, Some(&static_metadata), None)
             .expect("should produce metadata");
 
         let values: Vec<&str> = metadata
@@ -4106,7 +4260,7 @@ mod tests {
         let handler = make_effect_handler_with_policy(None);
         let context = context_without_headers();
 
-        let metadata = build_grpc_metadata(
+        let metadata = grpc_metadata(
             &handler,
             &context,
             None,
@@ -4150,7 +4304,7 @@ mod tests {
         .build_static_metadata()
         .expect("static metadata should be present");
 
-        let metadata = build_grpc_metadata(
+        let metadata = grpc_metadata(
             &handler,
             &context,
             Some(&static_metadata),
@@ -4187,7 +4341,7 @@ mod tests {
         let mut token = HeaderValue::from_static("Bearer refreshed");
         token.set_sensitive(true);
 
-        let metadata = build_grpc_metadata(
+        let metadata = grpc_metadata(
             &handler,
             &context,
             None,

@@ -92,8 +92,14 @@ impl ControlPlane for MockControlPlane {
         &self,
         request: EngineConfigReconcileRequest,
     ) -> Result<EngineConfigReconcileStatus, ControlPlaneError> {
-        *self.current_config.lock().unwrap() = request.config;
-        self.reconcile_result.lock().unwrap().clone()
+        let result = self.reconcile_result.lock().unwrap().clone();
+        if matches!(
+            result,
+            Ok(ref status) if status.state == EngineConfigReconcileState::Succeeded
+        ) {
+            *self.current_config.lock().unwrap() = request.config;
+        }
+        result
     }
 
     fn shutdown_all(&self, _timeout_secs: u64) -> Result<(), ControlPlaneError> {
@@ -171,6 +177,7 @@ pub fn test_config() -> OtelDataflowSpec {
     OtelDataflowSpec {
         version: "otel_dataflow/v1".into(),
         policies: Policies::default(),
+        codecs: None,
         topics: HashMap::new(),
         engine: EngineConfig::default(),
         groups: HashMap::from_iter([(Cow::Borrowed("test_pipeline"), PipelineGroupConfig::new())]),

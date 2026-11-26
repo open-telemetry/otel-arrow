@@ -20,17 +20,18 @@ otel-arrow-dfe-channel.workspace = true
 otel-arrow-dfe-engine.workspace = true
 otel-arrow-dfe-otap.workspace = true
 otel-arrow-dfe-pdata.workspace = true
+otel-arrow-dfe-pdata-codec.workspace = true
 otel-arrow-dfe-telemetry.workspace = true
 otel-arrow-dfe-telemetry-macros.workspace = true
 
 async-trait.workspace = true
 blake3.workspace = true
 chrono.workspace = true
-fs2.workspace = true
 humantime-serde.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlparser = { workspace = true, features = ["visitor"] }
 thiserror.workspace = true
 tokio.workspace = true
 

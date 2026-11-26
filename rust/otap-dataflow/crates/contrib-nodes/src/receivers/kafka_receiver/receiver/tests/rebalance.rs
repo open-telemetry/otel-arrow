@@ -7,7 +7,7 @@ use super::*;
 
 // ---- Consumer-group rebalancing ----
 
-/// Scenario (consumer-group rebalancing): a revoked partition is queued and then
+/// Scenario: (consumer-group rebalancing) a revoked partition is queued and then
 /// reconciled at the top of the receive loop.
 /// Guarantees: reconcile purges the revoked partition from the tracker, so its stale
 /// offsets cannot be committed after ownership is lost.
@@ -35,7 +35,7 @@ fn reconcile_purges_revoked_partitions_from_tracker() {
     assert_eq!(receiver.offset_tracker.pending_count("traces", 1), 1);
 }
 
-/// Scenario (consumer-group rebalancing): a partition is revoked and immediately
+/// Scenario: (consumer-group rebalancing) a partition is revoked and immediately
 /// reassigned to this consumer under a newer generation before the stale revocation is
 /// processed.
 /// Guarantees: the reassigned partition's newer state is preserved and only the stale
@@ -70,7 +70,7 @@ fn stale_revocation_preserves_reassigned_partition_state() {
     );
 }
 
-/// Scenario (consumer-group rebalancing): records tracked under an old generation
+/// Scenario: (consumer-group rebalancing) records tracked under an old generation
 /// remain when the partition is reassigned under a newer generation.
 /// Guarantees: acks for the old-generation records are not committed after
 /// reassignment, so a stale generation cannot advance the newly-owned partition's
@@ -136,7 +136,7 @@ fn stale_generation_records_not_committed_after_reassignment() {
     );
 }
 
-/// Scenario (consumer-group rebalancing): a partition owned under generation 1
+/// Scenario: (consumer-group rebalancing) a partition owned under generation 1
 /// (with an established committable offset) is revoked and reassigned to this
 /// receiver under generation 2, and a new generation-2 record is tracked.
 /// A stale Ack/Nack for the old generation-1 record then arrives, carrying
@@ -227,7 +227,7 @@ fn stale_generation_ack_does_not_advance_committable_offset() {
     );
 }
 
-/// Scenario (consumer-group rebalancing): a partition is retained across a rebalance
+/// Scenario: (consumer-group rebalancing) a partition is retained across a rebalance
 /// that only adds or removes other partitions.
 /// Guarantees: the retained partition keeps its generation, so an unrelated rebalance
 /// does not invalidate acks for partitions this consumer never lost.
@@ -265,7 +265,7 @@ fn retained_partition_generation_is_stable_across_unrelated_rebalance() {
     assert!(receiver.rebalance_state.current_generation("traces", 1) > generation_p0);
 }
 
-/// Scenario (consumer-group rebalancing): a rebalance assigns partitions and the receive loop reconciles.
+/// Scenario: (consumer-group rebalancing) a rebalance assigns partitions and the receive loop reconciles.
 /// Guarantees: `reconcile_rebalance_state` folds the rebalance deltas into
 /// the metric set - counting the rebalance event and cumulative acquisitions,
 /// and observing `receiver.kafka.consumer.group.partitions` as the current
@@ -298,7 +298,7 @@ fn reconcile_folds_consumer_group_metrics() {
     assert_eq!(receiver.metrics.consumer.partition_assignments.get(), 2);
 }
 
-/// Scenario (operational visibility): a manual-commit receiver tracks several
+/// Scenario: (operational visibility) a manual-commit receiver tracks several
 /// in-flight offsets, then acknowledges some, then has its partition revoked
 /// and purged, reconciling after each step.
 /// Guarantees: the `records_in_flight` up/down counter reflects the current
@@ -355,12 +355,12 @@ fn records_in_flight_gauge_reflects_outstanding_offsets() {
     );
 }
 
-/// Scenario (consumer-group rebalancing): a single manual-commit consumer owns all partitions of a
+/// Scenario: (consumer-group rebalancing) a single manual-commit consumer owns all partitions of a
 /// multi-partition topic, consumes and acks every produced record, and is
 /// then shut down (which commits tracked offsets).
 /// Guarantees: each partition ends with a committed offset that accounts for
 /// all records produced to it (offset >= records-per-partition).
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_single_consumer_assigns_and_commits() {
     const TOPIC: &str = "rebalance-assign-traces";
     let group = "rebalance-assign-group";
@@ -426,13 +426,13 @@ async fn rebalance_single_consumer_assigns_and_commits() {
         .await;
 }
 
-/// Scenario (consumer-group rebalancing): a manual-commit receiver owns both partitions, consumes and
+/// Scenario: (consumer-group rebalancing) a manual-commit receiver owns both partitions, consumes and
 /// acks every record, then a second consumer joins the group and forces one
 /// partition to be revoked from the receiver (commit-before-revoke).
 /// Guarantees: after the forced rebalance, both partitions retain a committed
 /// offset that accounts for all produced records, so no progress was lost and
 /// the new owner will not re-consume from an earlier offset.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_revoke_commits_before_reassign() {
     const TOPIC: &str = "rebalance-revoke-traces";
     let group = "rebalance-revoke-group";
@@ -503,7 +503,7 @@ async fn rebalance_revoke_commits_before_reassign() {
         .await;
 }
 
-/// Scenario (consumer-group rebalancing): a cooperative-sticky manual-commit receiver owns both
+/// Scenario: (consumer-group rebalancing) a cooperative-sticky manual-commit receiver owns both
 /// partitions, then a second cooperative-sticky consumer joins the group,
 /// causing an incremental rebalance that moves one partition away while the
 /// receiver retains the other; a new record is produced to the retained
@@ -511,7 +511,7 @@ async fn rebalance_revoke_commits_before_reassign() {
 /// Guarantees: the retained partition keeps committing (its post-rebalance
 /// record reaches committed offset >= 2), proving retained-partition ACKs
 /// are not dropped as revoked under the cooperative protocol.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_cooperative_sticky_retains_owned_partitions() {
     const TOPIC: &str = "rebalance-coop-traces";
     let group = "rebalance-coop-group";
@@ -629,7 +629,7 @@ async fn rebalance_cooperative_sticky_retains_owned_partitions() {
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): a manual-commit receiver owns all partitions, then a second
+/// Scenario: (consumer-group rebalancing) a manual-commit receiver owns all partitions, then a second
 /// consumer joins (forcing a revoke) and leaves (reassigning everything back
 /// to the receiver); a fresh record is produced to every partition after the
 /// reassignment and drained/acked. Best-effort end-to-end exercise of the
@@ -638,7 +638,7 @@ async fn rebalance_cooperative_sticky_retains_owned_partitions() {
 /// Guarantees: at least one reassigned partition commits its
 /// post-reassignment record (offset >= 2), proving the fresh state was not
 /// purged and its ack was not dropped after reassignment.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_revoke_then_reassign_preserves_new_records() {
     const TOPIC: &str = "rebalance-reassign-traces";
     let group = "rebalance-reassign-group";
@@ -726,7 +726,7 @@ async fn rebalance_revoke_then_reassign_preserves_new_records() {
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): two `KafkaReceiver` replicas share one `group_id` against a
+/// Scenario: (consumer-group rebalancing) two `KafkaReceiver` replicas share one `group_id` against a
 /// multi-partition topic; replica B joins (scale-up) then leaves
 /// (scale-down), driving two rebalances. This is the in-process analogue of
 /// running 2+ replicas with the same group and scaling the replica count up
@@ -769,7 +769,7 @@ async fn rebalance_revoke_then_reassign_preserves_new_records() {
 /// record retention plus a bounded committed offset per partition (not by an
 /// exact delivered-record count, which duplicates can inflate during a
 /// rebalance).
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_two_receivers_scale_up_down_distribute_without_loss_or_double_commit() {
     const TOPIC: &str = "rebalance-scale-traces";
     let group = "rebalance-scale-group";
@@ -1138,29 +1138,29 @@ async fn run_two_member_strategy_rebalance(topic: &'static str, strategy: Rebala
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): two same-group receivers configured
+/// Scenario: (consumer-group rebalancing) two same-group receivers configured
 /// with the `range` assignment strategy join against a 2-partition topic.
 /// Guarantees: the group distributes both partitions across the two members
 /// and commits every produced record with no loss and no commit errors, so
 /// the `range` eager strategy assigns and commits correctly end-to-end.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_strategy_range_assigns_and_commits() {
     run_two_member_strategy_rebalance("rebalance-range-traces", RebalanceStrategy::Range).await;
 }
 
-/// Scenario (consumer-group rebalancing): two same-group receivers configured
+/// Scenario: (consumer-group rebalancing) two same-group receivers configured
 /// with the `roundrobin` assignment strategy join against a 2-partition
 /// topic.
 /// Guarantees: the group distributes both partitions across the two members
 /// and commits every produced record with no loss and no commit errors, so
 /// the `roundrobin` eager strategy assigns and commits correctly end-to-end.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn rebalance_strategy_roundrobin_assigns_and_commits() {
     run_two_member_strategy_rebalance("rebalance-roundrobin-traces", RebalanceStrategy::RoundRobin)
         .await;
 }
 
-/// Scenario (consumer-group rebalancing): a manual-commit receiver holds an
+/// Scenario: (consumer-group rebalancing) a manual-commit receiver holds an
 /// un-acked in-flight record on a partition that is then stolen by a second
 /// group member (a `RebalanceTrigger`), after which the test acks the now
 /// stale record.
@@ -1169,7 +1169,7 @@ async fn rebalance_strategy_roundrobin_assigns_and_commits() {
 /// `receiver.kafka.consumer.group.feedback.after_revocation` and is not
 /// committed -- so an ack that arrives after a partition is revoked can
 /// never advance a partition this consumer no longer owns.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn stale_ack_after_revoke_counts_feedback_after_revocation() {
     const TOPIC: &str = "rebalance-stale-ack-traces";
     let group = "rebalance-stale-ack-group";
@@ -1241,7 +1241,7 @@ async fn stale_ack_after_revoke_counts_feedback_after_revocation() {
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): identical to
+/// Scenario: (consumer-group rebalancing) identical to
 /// `stale_ack_after_revoke_counts_feedback_after_revocation` but the stale
 /// feedback is a terminal permanent **Nack** instead of an Ack -- a
 /// manual-commit receiver holds an un-acked in-flight record on a partition
@@ -1252,7 +1252,7 @@ async fn stale_ack_after_revoke_counts_feedback_after_revocation() {
 /// -- it increments `receiver.kafka.consumer.group.feedback.after_revocation`
 /// and is not committed -- so a Nack that arrives after a partition is
 /// revoked can never advance a partition this consumer no longer owns.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn stale_nack_after_revoke_counts_feedback_after_revocation() {
     const TOPIC: &str = "rebalance-stale-nack-traces";
     let group = "rebalance-stale-nack-group";
@@ -1324,7 +1324,7 @@ async fn stale_nack_after_revoke_counts_feedback_after_revocation() {
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): an idempotent manual-commit
+/// Scenario: (consumer-group rebalancing) an idempotent manual-commit
 /// receiver consumes records but holds them un-acked, then a rebalance (a
 /// joining and leaving `RebalanceTrigger`) revokes and reassigns the
 /// partitions -- a NEW ownership generation -- and librdkafka redelivers the
@@ -1337,7 +1337,7 @@ async fn stale_nack_after_revoke_counts_feedback_after_revocation() {
 /// ownership generation (covered by the unit test
 /// `is_known_offset_for_generation_*`); it must never suppress a record that
 /// a new owner is responsible for reprocessing.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn idempotent_redelivery_under_new_generation_is_reprocessed_not_skipped() {
     const TOPIC: &str = "rebalance-idempotent-traces";
     let group = "rebalance-idempotent-group";
@@ -1417,7 +1417,7 @@ async fn idempotent_redelivery_under_new_generation_is_reprocessed_not_skipped()
     .await;
 }
 
-/// Scenario (consumer-group rebalancing): a manual-commit receiver (idempotency
+/// Scenario: (consumer-group rebalancing) a manual-commit receiver (idempotency
 /// disabled) consumes every record but holds them un-acked, so their offsets
 /// are never committed; a `RebalanceTrigger` then joins (revoking partitions,
 /// leaving the in-flight records un-committed) and leaves (reassigning them
@@ -1435,7 +1435,7 @@ async fn idempotent_redelivery_under_new_generation_is_reprocessed_not_skipped()
 /// The stale ack from the pre-revoke ownership is dropped by the generation
 /// guard (asserted separately by
 /// `stale_ack_after_revoke_counts_feedback_after_revocation`).
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn inflight_records_on_revoke_are_redelivered_with_bounded_duplication() {
     const TOPIC: &str = "rebalance-bounded-dup-traces";
     const RECORDS_PER_PARTITION: i32 = 3;
@@ -1579,6 +1579,198 @@ async fn inflight_records_on_revoke_are_redelivered_with_bounded_duplication() {
                         .expect("kafka-test: committed-offset probe failed"),
                 );
             }
+        },
+    )
+    .await;
+}
+
+/// Scenario: (consumer-group rebalancing) replica A owns both partitions of a
+/// manual-commit group and consumes and acks every record (advancing its
+/// committable watermark so a commit-before-revoke is issued during the
+/// rebalance), but the broker is configured to reject every `OffsetCommit`
+/// request, so no commit -- steady-state or commit-before-revoke -- ever
+/// persists. Replica B then joins the same group (scale-up), forcing A to
+/// revoke a partition to B, whose async commit-before-revoke is rejected too.
+/// Guarantees: because no commit reached the broker, the revoked partition's
+/// committed offset never advanced, and B (the new owner) redelivers every
+/// un-committed record for that partition -- so the asynchronous
+/// commit-before-revoke never sacrifices at-least-once delivery, and once the
+/// failure clears and the redelivered records are acked, each partition's
+/// committed offset converges to exactly the produced total (nothing is
+/// committed past un-persisted data). Replica A's
+/// `group.rebalance.commit_enqueue_failures` stays zero, proving a broker
+/// rejection of the async commit-before-revoke is not miscounted as a local
+/// enqueue failure.
+#[tokio::test(flavor = "local")]
+async fn revoke_with_failed_commit_redelivers_uncommitted_records_to_new_owner_at_least_once() {
+    const TOPIC: &str = "rebalance-failed-commit-traces";
+    let group = "rebalance-failed-commit-group";
+    // Two waves per partition: wave 1 drained+acked by A alone (its commit is
+    // rejected), wave 2 produced after B joins so B's newly-assigned partition
+    // has fresh records that make its assignment observable.
+    let per_partition_total = 2 * REBALANCE_RECORDS_PER_PARTITION;
+    let wave = (REBALANCE_RECORDS_PER_PARTITION * REBALANCE_TEST_PARTITIONS) as usize;
+    with_cluster(
+        KafkaTestCluster::builder().topic_with(TOPIC, REBALANCE_TEST_PARTITIONS, 1),
+        |cluster| async move {
+            let producer = cluster.producer().build();
+            let req = create_traces_with_spans();
+            let mut bytes = vec![];
+            req.encode(&mut bytes).expect("encode");
+            let brokers = cluster.bootstrap_servers().to_string();
+
+            // Reject every offset commit for the whole scenario: a long error
+            // sequence blankets each commit attempt (steady-state, safety-net,
+            // and commit-before-revoke) so no commit can persist until cleared.
+            cluster.faults().fail_offset_commits(&vec![
+                    RDKafkaRespErr::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT;
+                    512
+                ]);
+
+            // Step 1: produce wave 1 and let replica A (alone) drain and ack it
+            // all, advancing A's committable watermark on both partitions.
+            producer
+                .produce_per_partition(
+                    TOPIC,
+                    REBALANCE_TEST_PARTITIONS,
+                    REBALANCE_RECORDS_PER_PARTITION,
+                    &bytes,
+                )
+                .await;
+            let cfg_a = manual_traces_config(cluster.bootstrap_servers(), group, TOPIC, 500, None);
+            let mut receiver_a = KafkaReceiverHarness::start(&cluster, cfg_a);
+            for _ in 0..wave {
+                let pdata = receiver_a.recv_pdata().await;
+                receiver_a.ack(pdata);
+            }
+
+            // Step 2: the rejected commits must leave the broker with no
+            // committed progress for either partition (acked offsets were never
+            // durably committed). Wait past A's safety-net interval so its
+            // (rejected) commit attempts have fired. This broker committed-offset
+            // check is the authoritative, end-to-end verification that the
+            // commit failed: the `offset_commits{outcome="failure"}` metric is
+            // not observable here because rust-rdkafka 0.38 never fires
+            // `commit_callback` for an async commit
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for partition in 0..REBALANCE_TEST_PARTITIONS {
+                let committed = committed_offset(&brokers, group, TOPIC, partition)
+                    .expect("kafka-test: committed-offset probe failed");
+                assert!(
+                    committed.is_none_or(|o| o < REBALANCE_RECORDS_PER_PARTITION as i64),
+                    "no partition should have a committed offset while all commits are \
+                         rejected (partition {partition} committed {committed:?})",
+                );
+            }
+
+            // Step 3: scale up B into the same group (forcing A to revoke a
+            // partition), then produce wave 2 so B's assigned partition has
+            // fresh records to deliver.
+            let cfg_b = manual_traces_config(cluster.bootstrap_servers(), group, TOPIC, 500, None);
+            let mut receiver_b = KafkaReceiverHarness::start(&cluster, cfg_b);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            producer
+                .produce_per_partition(
+                    TOPIC,
+                    REBALANCE_TEST_PARTITIONS,
+                    REBALANCE_RECORDS_PER_PARTITION,
+                    &bytes,
+                )
+                .await;
+
+            // Step 4: drain B first and exclusively (A left idle so the eager
+            // assignor does not let A re-win B's partition). Record each
+            // (partition, offset) B delivers. B must redeliver at least one
+            // wave-1 offset (offset < REBALANCE_RECORDS_PER_PARTITION) that A had
+            // acked but whose commit was rejected -- the direct proof that a lost
+            // commit-before-revoke never drops data: the new owner re-reads from
+            // the un-advanced committed offset. Bounded by a deadline so a
+            // failure to redeliver fails loudly instead of hanging.
+            let mut b_redelivered_wave1 = false;
+            let mut b_delivered = 0usize;
+            let expected_b = REBALANCE_RECORDS_PER_PARTITION as usize;
+            let b_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < b_deadline
+                && !(b_redelivered_wave1 && b_delivered >= expected_b)
+            {
+                if let Some(pdata) = receiver_b.try_recv_pdata(Duration::from_millis(250)).await {
+                    let route = pdata
+                        .source_route()
+                        .expect("delivered pdata carries source calldata");
+                    let (_topic_id, _partition, offset, _generation) =
+                        decode_calldata(&route.calldata);
+                    if offset < REBALANCE_RECORDS_PER_PARTITION as i64 {
+                        b_redelivered_wave1 = true;
+                    }
+                    receiver_b.ack(pdata);
+                    b_delivered += 1;
+                }
+            }
+            assert!(
+                b_redelivered_wave1,
+                "the new owner (replica B) must redeliver at least one wave-1 offset that \
+                     replica A acked but never committed (commit rejected); a lost \
+                     commit-before-revoke must never drop data (at-least-once)",
+            );
+
+            // Step 5: clear the commit failure so progress can persist, then
+            // drain the whole group until every partition's committed offset
+            // converges to exactly the produced total. This proves nothing was
+            // committed past un-persisted data and that progress is ultimately
+            // preserved (no loss, no rollback, no over-commit).
+            cluster.faults().clear_offset_commit_failures();
+            let all_committed = |b: &str| {
+                (0..REBALANCE_TEST_PARTITIONS).all(|p| {
+                    committed_offset(b, group, TOPIC, p)
+                        .expect("kafka-test: committed-offset probe failed")
+                        == Some(per_partition_total as i64)
+                })
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < deadline && !all_committed(&brokers) {
+                if let Some(pdata) = receiver_b.try_recv_pdata(Duration::from_millis(150)).await {
+                    receiver_b.ack(pdata);
+                }
+                if let Some(pdata) = receiver_a.try_recv_pdata(Duration::from_millis(150)).await {
+                    receiver_a.ack(pdata);
+                }
+            }
+            assert!(
+                all_committed(&brokers),
+                "after clearing the commit failure the group must commit every partition to \
+                     the produced total {per_partition_total}; committed offsets did not converge",
+            );
+
+            // No loss on the broker side: every produced record is durably
+            // retained (message_count is high - low).
+            let inspector = cluster.inspect();
+            for partition in 0..REBALANCE_TEST_PARTITIONS {
+                assert_eq!(
+                    inspector.message_count(TOPIC, partition),
+                    per_partition_total as i64,
+                    "partition {partition} should durably retain all produced records",
+                );
+            }
+
+            // Teardown (fault already cleared, so closes are clean). Tear down B
+            // first, then capture A's terminal metrics to check the accounting
+            // for the rejected async commit-before-revoke A issued when it revoked
+            // a partition to B.
+            receiver_b.shutdown(Duration::from_secs(5));
+            receiver_b.await_stopped().await;
+            let terminal_a = shutdown_and_terminal(receiver_a, Duration::from_secs(5)).await;
+
+            // A's commit-before-revoke enqueued successfully and was only rejected
+            // by the broker, so it must NOT be miscounted as a local enqueue
+            // failure
+            let mut fa = FoldedMetrics::new();
+            fa.fold_all(terminal_a.metrics());
+            assert_eq!(
+                fa.value("group.rebalance.commit_enqueue_failures"),
+                0,
+                "a broker-rejected commit-before-revoke must not be counted as a \
+                     local enqueue failure",
+            );
         },
     )
     .await;

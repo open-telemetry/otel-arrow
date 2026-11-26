@@ -57,6 +57,7 @@ use otel_arrow_dfe_engine::{
     local::processor::{EffectHandler, Processor},
     message::Message,
     node::NodeId,
+    pdata_context::ContextDeclarationProvider,
     processor::{FlowMetricHook, ProcessorRuntimeRequirements, ProcessorWrapper},
 };
 use otel_arrow_dfe_otap::{
@@ -65,13 +66,14 @@ use otel_arrow_dfe_otap::{
         context::split_contexts::{Contexts, OutboundError},
         slots::Key,
     },
-    pdata::{Context, OtapPdata},
+    pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension},
 };
+#[cfg(test)]
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
 use otel_arrow_dfe_pdata::{
-    OtapArrowRecords, OtapPayload, OtapPayloadHelpers, PayloadData,
-    otap::transform::sanitize::sanitize_otap_batch,
+    OtapArrowRecords, OtapPayloadHelpers, otap::transform::sanitize::sanitize_otap_batch,
 };
+use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_query_engine::{
     parser::default_parser_options,
     pipeline::{
@@ -123,11 +125,22 @@ impl TransformOperationError {
 
 impl TransformProcessor {
     /// Create new instance from serialized configuration
-    fn from_config(pipeline_ctx: &PipelineContext, config: &Value) -> Result<Self, ConfigError> {
+    fn from_config(
+        pipeline_ctx: &PipelineContext,
+        node_id: &NodeId,
+        config: &Value,
+    ) -> Result<Self, ConfigError> {
         let config: Config =
             serde_json::from_value(config.clone()).map_err(|e| ConfigError::InvalidUserConfig {
                 error: format!("Failed to parse TransformProcessor config: {e}"),
             })?;
+
+        // extract the context bindings from the pipeline context
+        let context_bindings = pipeline_ctx.compiled_context_bindings();
+        let node_bindings = context_bindings
+            .node_bindings(&pipeline_ctx.pipeline_key(), &node_id.name)
+            .cloned()
+            .unwrap_or_default();
 
         // TODO we should pass some context to the parser so we can determine if there are valid
         // identifiers when checking the config:
@@ -154,6 +167,7 @@ impl TransformProcessor {
                 let options = PipelineOptions {
                     signal_context,
                     filter_attribute_keys_case_sensitive,
+                    node_bindings,
                 };
                 let pipeline = Pipeline::new_with_options(pipeline_expr, options);
                 (vec![Transform { pipeline }], TransformLanguage::Kql)
@@ -167,6 +181,7 @@ impl TransformProcessor {
                 let options = PipelineOptions {
                     signal_context,
                     filter_attribute_keys_case_sensitive,
+                    node_bindings,
                 };
                 let pipeline = Pipeline::new_with_options(pipeline_expr, options);
                 (vec![Transform { pipeline }], TransformLanguage::Opl)
@@ -183,6 +198,7 @@ impl TransformProcessor {
                         let pipeline_options = PipelineOptions {
                             filter_attribute_keys_case_sensitive,
                             signal_context: SignalContext::Single(SignalKind::Logs),
+                            node_bindings: Arc::clone(&node_bindings),
                         };
                         transforms.push(Transform {
                             pipeline: Pipeline::new_with_options(pipeline_expr, pipeline_options),
@@ -214,8 +230,7 @@ impl TransformProcessor {
     /// while managing subscriptions and context
     async fn handle_exec_result(
         &mut self,
-        inbound_payload: Option<OtapPayload>,
-        inbound_context: Context,
+        delivery: PdataDelivery,
         signal: SignalType,
         pipeline_result: Result<OtapArrowRecords, TransformOperationError>,
         counters: ExecutionCounters,
@@ -253,7 +268,10 @@ impl TransformProcessor {
         effect_handler.record_flow_dropped_items(signal, counters.filtered as u64);
 
         if self.sanitize_results {
-            sanitize_otap_batch(&mut default_otap_batch);
+            sanitize_otap_batch(&mut default_otap_batch).map_err(|error| {
+                router_impl.routed.clear();
+                TransformOperationError::new(TransformErrorType::Sanitization, error.into())
+            })?;
         }
 
         // Empty named outputs must not consume downstream capacity or participate
@@ -266,7 +284,7 @@ impl TransformProcessor {
         // With no named outputs, preserve the direct-context fast path. A fully
         // empty transform result instead completes the original request locally.
         if router_impl.routed.is_empty() {
-            let mut pdata = OtapPdata::new(inbound_context, default_otap_batch.into());
+            let mut pdata = delivery.with_payload(default_otap_batch.into());
             if default_has_data {
                 effect_handler
                     .send_message_with_source_node(pdata)
@@ -288,11 +306,10 @@ impl TransformProcessor {
             return Ok(());
         }
 
-        // Validate every route before emitting anything or allocating completion
-        // state. Otherwise a missing route discovered after the default output is
-        // sent can leave a partially dispatched request awaiting completion.
+        // Validate every route and sanitize its output before emitting anything or allocating
+        // completion state, so a failure cannot leave a partially dispatched request.
         let mut routed_outputs = Vec::with_capacity(router_impl.routed.len());
-        for (route_name, otap_batch) in router_impl.routed.drain(..) {
+        for (route_name, mut otap_batch) in router_impl.routed.drain(..) {
             let port_name = effect_handler
                 .connected_ports()
                 .iter()
@@ -312,6 +329,11 @@ impl TransformProcessor {
                     )
                 })?
                 .clone();
+            if self.sanitize_results {
+                sanitize_otap_batch(&mut otap_batch).map_err(|error| {
+                    TransformOperationError::new(TransformErrorType::Sanitization, error.into())
+                })?;
+            }
             routed_outputs.push((port_name, otap_batch));
         }
 
@@ -320,13 +342,13 @@ impl TransformProcessor {
 
         // Must be built before the context is moved into the slot map below. Holds no
         // frames, so cloning it per outbound batch is cheap.
-        let outbound_context = inbound_context.clone_detached();
+        let outbound_context = delivery.context().clone_detached();
 
         // keep error reason if there was an error, so we can send it to upstream in Nack once
         // all routed outbound batches have been Ack/Nack'd
         let inbound_ctx_key = self
             .contexts
-            .insert_inbound(inbound_context, inbound_payload, None)
+            .insert_inbound(delivery, None)
             .ok_or_else(|| {
                 TransformOperationError::new(
                     TransformErrorType::InboundCapacity,
@@ -382,11 +404,7 @@ impl TransformProcessor {
 
         // handle any batches that need to be forwarded to a specific output port thanks to invocation
         // of a "route_to" operator call
-        for (port_name, mut otap_batch) in routed_outputs {
-            if self.sanitize_results {
-                sanitize_otap_batch(&mut otap_batch);
-            }
-
+        for (port_name, otap_batch) in routed_outputs {
             // setup the pdata with the new outbound context
             let payload = OtapPayload::from(otap_batch);
             let mut pdata = OtapPdata::new(outbound_context.clone(), payload);
@@ -445,15 +463,13 @@ impl TransformProcessor {
     async fn handle_ack_nack_inbound(
         &mut self,
         outbound_key: Key,
-        signal_type: SignalType,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), EngineError> {
         // clear the outbound context.
         if let Some(inbound) = self.contexts.clear_outbound(outbound_key) {
             // if here, we have cleared the final outbound context for some inbound batch,
             // which means we can now Ack or Nack the inbound context
-            let payload = inbound.payload.unwrap_or(OtapPayload::empty(signal_type));
-            let pdata = OtapPdata::new(inbound.context, payload);
+            let pdata = inbound.delivery.into_pdata();
             if let Some(error) = inbound.error {
                 let nack_msg = if inbound.outbound_all_transient_errors {
                     // this constructor creates a non-permanent Nack
@@ -479,7 +495,7 @@ fn create_transform_processor(
     processor_config: &ProcessorConfig,
     _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
 ) -> Result<ProcessorWrapper<OtapPdata>, ConfigError> {
-    let processor = TransformProcessor::from_config(&pipeline_ctx, &user_config.config)?;
+    let processor = TransformProcessor::from_config(&pipeline_ctx, &node_id, &user_config.config)?;
     Ok(ProcessorWrapper::local(
         processor,
         node_id,
@@ -495,7 +511,7 @@ fn create_transform_processor(
 pub static TRANSFORM_PROCESSOR_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFactory {
     name: TRANSFORM_PROCESSOR_URN,
     create: create_transform_processor,
-    context_declarations: None,
+    context_declarations: Some(ContextDeclarationProvider::from_typed_config::<Config>()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<Config>,
 };
@@ -529,12 +545,8 @@ impl Processor<OtapPdata> for TransformProcessor {
                     let outbound_key: Key = ack_message.unwind.route.calldata.try_into()?;
                     self.contexts
                         .set_outbound_all_transient_errors(outbound_key, false);
-                    self.handle_ack_nack_inbound(
-                        outbound_key,
-                        ack_message.accepted.signal_type(),
-                        effect_handler,
-                    )
-                    .await?;
+                    self.handle_ack_nack_inbound(outbound_key, effect_handler)
+                        .await?;
                 }
                 NodeControlMsg::Nack(nack_message) => {
                     let outbound_key: Key = nack_message.unwind.route.calldata.try_into()?;
@@ -549,152 +561,84 @@ impl Processor<OtapPdata> for TransformProcessor {
                         self.contexts
                             .set_outbound_all_transient_errors(outbound_key, false);
                     }
-                    self.handle_ack_nack_inbound(
-                        outbound_key,
-                        nack_message.refused.signal_type(),
-                        effect_handler,
-                    )
-                    .await?;
+                    self.handle_ack_nack_inbound(outbound_key, effect_handler)
+                        .await?;
                 }
                 _ => {
                     // other types of control messages are ignored for now
                 }
             },
             Message::PData(pdata) => {
-                let (context, payload) = pdata.into_parts();
-                let inbound_payload = context.may_return_payload().then_some(payload.clone());
-                let pdata_signal_type = payload.signal_type();
-                let mut payload = Some(payload);
-                let mut transformed = false;
-                let mut transform_error = None;
-
-                // Reset the engine's record-removal counters so that, after the
-                // transform loop, they reflect only the drops caused by this
-                // batch.
+                let signal = pdata.signal_type();
                 self.execution_state.reset_counters();
-
-                // Execute all transforms. We skip transforms where the batch's signal type is not
-                // selected by the signal scope, and lazily convert the pdata payload to OTAP
-                // if/when we find a transform to apply. If any transform error occurs, break early
-                // and set transform_error to `Some`.
-                //
-                // State at the end of this loop:
-                // - Either payload or `transform_error` will be `Some`
-                // - If we applied any transform then:
-                //   - `transformed` will be set to `true`
-                //   - if payload is `Some` then contained payload variant will be OtelArrowRecords
-                for transform in &mut self.transforms {
-                    if !transform.pipeline.accepts_signal_type(pdata_signal_type) {
-                        // skip applying this transform as it does not select the signal type
-                        continue;
+                let Some(first) = self
+                    .transforms
+                    .iter()
+                    .position(|t| t.pipeline.accepts_signal_type(signal))
+                else {
+                    // Do not snapshot or decode messages that no transform selects.
+                    effect_handler.send_message_with_source_node(pdata).await?;
+                    return Ok(());
+                };
+                let (delivery, records) = match effect_handler.prepare_otap_work(pdata).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.metrics
+                            .record_failure(signal, TransformErrorType::PayloadConversion);
+                        let (error, pdata) = error.into_parts();
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                            .await?;
+                        return Ok(());
                     }
-                    transformed = true;
+                };
 
-                    // convert payload to OTAP & remove delta encoded IDs.
-                    // safety: we know payload will have been initialized to Some either, before
-                    // entering the loop, or during the previous iteration.
-                    let conversion_result: Result<OtapArrowRecords, _> = payload
-                        .take()
-                        .expect("payload initialized")
-                        .try_into_with_default();
-                    let mut otap_batch = match conversion_result {
-                        Ok(otap_batch) => otap_batch,
-                        Err(error) => {
-                            transform_error = Some(TransformOperationError::new(
-                                TransformErrorType::PayloadConversion,
-                                error.into(),
-                            ));
-                            break;
+                let metadata = delivery.context().metadata();
+                self.execution_state.set_metadata(metadata.clone());
+
+                let result = async {
+                    let mut records = records;
+                    for transform in &mut self.transforms[first..] {
+                        if !transform.pipeline.accepts_signal_type(signal) {
+                            continue;
                         }
-                    };
-                    if let Err(error) = otap_batch.decode_transport_optimized_ids() {
-                        transform_error = Some(TransformOperationError::new(
-                            TransformErrorType::IdDecode,
-                            error.into(),
-                        ));
-                        break;
+                        // Normalization remains explicit at each algorithm boundary.
+                        records.decode_transport_optimized_ids().map_err(|error| {
+                            TransformOperationError::new(TransformErrorType::IdDecode, error.into())
+                        })?;
+
+                        records = transform
+                            .pipeline
+                            .execute_with_state(records, &mut self.execution_state)
+                            .await
+                            .map_err(|error| {
+                                TransformOperationError::new(
+                                    TransformErrorType::QueryExecution,
+                                    EngineError::ProcessorError {
+                                        processor: effect_handler.processor_id(),
+                                        kind: ProcessorErrorKind::Other,
+                                        error: format!(
+                                            "Error executing query engine pipeline {error}"
+                                        ),
+                                        source_detail: error.to_string(),
+                                    },
+                                )
+                            })?;
                     }
-
-                    let result = transform
-                        .pipeline
-                        .execute_with_state(otap_batch, &mut self.execution_state)
-                        .await
-                        .map_err(|e| {
-                            TransformOperationError::new(
-                                TransformErrorType::QueryExecution,
-                                EngineError::ProcessorError {
-                                    processor: effect_handler.processor_id(),
-                                    kind: ProcessorErrorKind::Other,
-                                    error: format!("Error executing query engine pipeline {e}"),
-                                    source_detail: e.to_string(),
-                                },
-                            )
-                        });
-
-                    match result {
-                        Ok(next_result) => {
-                            // initialize payload for the next loop iteration
-                            payload = Some(OtapPayload::from(next_result));
-                        }
-                        Err(e) => {
-                            transform_error = Some(e);
-                            break;
-                        }
-                    }
+                    Ok(records)
                 }
-
-                if transformed {
-                    let result = match transform_error {
-                        Some(e) => Err(e),
-                        None => {
-                            // safety: since error is `None`, we know payload must be `Some` based
-                            // on the logic in the loop above, so it is safe to expect here
-                            match payload
-                                .take()
-                                .expect("payload option initialized")
-                                .into_data()
-                            {
-                                PayloadData::OtapArrowRecords(otap_batch) => Ok(otap_batch),
-                                _ => {
-                                    // safety: if any transform applied then we'll have converted
-                                    // the payload the OTAP, so we know here that it must be this
-                                    // variant of OtapPayload
-                                    unreachable!("expected OTAP payload variant")
-                                }
-                            }
-                        }
-                    };
-                    // Hand the engine's per-batch counters to the result handler,
-                    // which records the corresponding flow metrics.
-                    let counters = self.execution_state.counters();
-                    match self
-                        .handle_exec_result(
-                            inbound_payload,
-                            context,
-                            pdata_signal_type,
-                            result,
-                            counters,
-                            effect_handler,
-                        )
-                        .await
-                    {
-                        Ok(()) => self.metrics.record_success(pdata_signal_type),
-                        Err(operation_error) => {
-                            self.metrics
-                                .record_failure(pdata_signal_type, operation_error.error_type);
-                            return Err(operation_error.error);
-                        }
+                .await;
+                let counters = self.execution_state.counters();
+                match self
+                    .handle_exec_result(delivery, signal, result, counters, effect_handler)
+                    .await
+                {
+                    Ok(()) => self.metrics.record_success(signal),
+                    Err(operation_error) => {
+                        self.metrics
+                            .record_failure(signal, operation_error.error_type);
+                        return Err(operation_error.error);
                     }
-                } else {
-                    // safety: payload is initialized to Some, and only modified if any transforms
-                    // are applied. In this location, we know no transforms were applied so we can
-                    // safely expect take here to return Some
-                    let payload = payload.take().expect("payload option initialized");
-
-                    // all transforms were skipped for this pdata, just forward the original payload
-                    effect_handler
-                        .send_message_with_source_node(OtapPdata::new(context, payload))
-                        .await?;
                 }
             }
         };
@@ -726,9 +670,10 @@ mod test {
         local::message::LocalSender,
         message::Sender,
         node::NodeWithPDataSender,
+        pdata_context::Metadata,
         testing::{
             processor::{TEST_OUT_PORT_NAME, TestContext, TestRuntime},
-            test_node, test_nodes,
+            single_node_test_context, test_node, test_nodes,
         },
     };
     use otel_arrow_dfe_pdata::{
@@ -740,19 +685,25 @@ mod test {
                 common::v1::{AnyValue, InstrumentationScope, KeyValue},
                 logs::v1::{LogRecord, LogsData, ResourceLogs, ScopeLogs},
                 metrics::v1::{
-                    Gauge, Histogram, Metric, MetricsData, ResourceMetrics, ScopeMetrics, Sum,
+                    Gauge, Histogram, Metric, MetricsData, NumberDataPoint, ResourceMetrics,
+                    ScopeMetrics, Sum,
                 },
                 resource::v1::Resource,
                 trace::v1::{ResourceSpans, ScopeSpans, Span, Status, TracesData},
             },
         },
         schema::consts,
-        testing::round_trip::{otap_to_otlp, otlp_to_otap, to_logs_data, to_otap_logs},
+        testing::round_trip::{
+            otap_to_otlp, otlp_to_otap, to_logs_data, to_metrics_data, to_otap_logs,
+        },
     };
 
     use otel_arrow_dfe_config::ContextEntryName;
-    use otel_arrow_dfe_config::transport_headers::{TransportHeader, TransportHeaders, ValueKind};
+    use otel_arrow_dfe_config::context::transport_headers::{
+        TransportHeader, TransportHeaders, ValueKind,
+    };
     use otel_arrow_dfe_otap::{
+        OTAP_PIPELINE_FACTORY,
         pdata::{Context, OtapPdata},
         testing::{TestCallData, next_ack, next_nack},
     };
@@ -903,7 +854,16 @@ mod test {
             1,
             0,
         );
-        let node_id = test_node("transform-processor");
+        let node_id = test_node("transform_processor");
+        let pipeline_context = single_node_test_context(
+            pipeline_context,
+            &OTAP_PIPELINE_FACTORY,
+            "transform_processor",
+            &node_config,
+        )
+        .map_err(|e| ConfigError::InvalidUserConfig {
+            error: e.to_string(),
+        })?;
         create_transform_processor(
             pipeline_context,
             node_id,
@@ -937,6 +897,10 @@ mod test {
         );
         let processor = TransformProcessor::from_config(
             &pipeline_context,
+            &NodeId {
+                index: 0,
+                name: std::borrow::Cow::Borrowed("test"),
+            },
             &json!({ "kql_query": "logs | where severity_text == \"ERROR\"" }),
         )
         .expect("created processor");
@@ -1473,18 +1437,19 @@ mod test {
     /// Send one traces batch and one metrics batch with signals that have the same "name" values
     /// Used to test that the query selects the right signal type
     async fn send_one_traces_one_metrics_same_names(ctx: &mut TestContext<OtapPdata>) {
-        let spans = vec![
-            Span::build().name("foo").finish(),
-            Span::build().name("bar").finish(),
-        ];
-
         let trace_otap_batch = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData::new(vec![
             ResourceSpans::new(
                 Resource::default(),
-                vec![ScopeSpans::new(
-                    InstrumentationScope::default(),
-                    spans.clone(),
-                )],
+                vec![
+                    ScopeSpans::new(
+                        InstrumentationScope::build().name("foo").finish(),
+                        vec![Span::build().name("foo").finish()],
+                    ),
+                    ScopeSpans::new(
+                        InstrumentationScope::build().name("bar").finish(),
+                        vec![Span::build().name("bar").finish()],
+                    ),
+                ],
             ),
         ])));
 
@@ -1494,18 +1459,19 @@ mod test {
         .await
         .expect("no process error");
 
-        let metrics = vec![
-            Metric::build().name("foo").finish(),
-            Metric::build().name("bar").finish(),
-        ];
-
         let metrics_otap_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(MetricsData::new(vec![
             ResourceMetrics::new(
                 Resource::default(),
-                vec![ScopeMetrics::new(
-                    InstrumentationScope::default(),
-                    metrics.clone(),
-                )],
+                vec![
+                    ScopeMetrics::new(
+                        InstrumentationScope::build().name("foo").finish(),
+                        vec![Metric::build().name("foo").finish()],
+                    ),
+                    ScopeMetrics::new(
+                        InstrumentationScope::build().name("bar").finish(),
+                        vec![Metric::build().name("bar").finish()],
+                    ),
+                ],
             ),
         ])));
 
@@ -1516,8 +1482,9 @@ mod test {
         .expect("no process error")
     }
 
-    /// Scenario: A traces-scoped query receives one traces message and one metrics message.
-    /// Guarantees: Only the matching traces message produces a transform operation metric.
+    /// Scenario: A traces query receives native signals and opaque encoded metrics.
+    /// Guarantees: Skipped metrics retain their encoded bytes without decoding, and only
+    /// the matching traces message produces a transform operation metric.
     #[test]
     fn test_signal_scope() {
         // test ensure it will only operate on traces, but ignores other signals
@@ -1529,6 +1496,29 @@ mod test {
         runtime
             .set_processor(processor)
             .run_test(|mut ctx| async move {
+                use bytes::Bytes;
+                use otel_arrow_dfe_pdata_codec::{CodecService, PdataEncoding};
+
+                let services = CodecService::new().unwrap();
+                let codec = services.registry().resolve(&PdataEncoding::OTLP).unwrap();
+                // Invalid protobuf makes accidental decoding observable as a failure.
+                let bytes = Bytes::from_static(b"\x0a\xff\xff");
+                ctx.process(Message::PData(OtapPdata::new_default(
+                    codec
+                        .admit(SignalType::Metrics, bytes.clone())
+                        .unwrap()
+                        .into(),
+                )))
+                .await
+                .expect("skipped input must not decode");
+                let skipped = ctx.drain_pdata().await;
+                assert_eq!(skipped.len(), 1);
+                let view = skipped[0].payload_ref().encoded_view().unwrap();
+                assert_eq!(view.encoding(), &PdataEncoding::OTLP);
+                assert_eq!(view.signal_type(), SignalType::Metrics);
+                assert_eq!(view.bytes().as_ptr(), bytes.as_ptr());
+                assert_eq!(view.bytes(), bytes.as_ref());
+
                 send_one_traces_one_metrics_same_names(&mut ctx).await;
                 let mut processed_pdata = ctx
                     .drain_pdata()
@@ -1596,7 +1586,7 @@ mod test {
     fn test_signal_scope_all() {
         // test ensure it will only operate on all signals
         let runtime = TestRuntime::<OtapPdata>::new();
-        let query = "signals | where name == \"foo\"";
+        let query = "signals | where instrumentation_scope.name == \"foo\"";
         let processor = try_create_with_kql_query(query, &runtime).expect("created processor");
         runtime
             .set_processor(processor)
@@ -1669,6 +1659,8 @@ mod test {
         test_port_rx
     }
 
+    /// Scenario: A transform routes an entire log batch to a named output.
+    /// Guarantees: The default output is empty and all input records reach the named output unchanged.
     #[test]
     fn test_simple_route_to() {
         // test ensure it will only operate on all signals
@@ -1705,12 +1697,8 @@ mod test {
                 }
                 assert_eq!(routed.len(), 1);
                 let (_context, payload) = routed.pop().unwrap().into_parts();
-                match payload.into_data() {
-                    PayloadData::OtapArrowRecords(result) => {
-                        assert_eq!(result, input)
-                    }
-                    _ => panic!("unexpected payload type"),
-                }
+                let result = payload.otap_ref().expect("expected native OTAP output");
+                assert_eq!(result, &input);
                 // TODO when we support Ack/Nack here assert on routed context
             })
             .validate(|_ctx| async move {})
@@ -2097,6 +2085,8 @@ mod test {
             .validate(|_ctx| async move {})
     }
 
+    /// Scenario: A transform routes logs by severity to named and default outputs.
+    /// Guarantees: Each log reaches the expected output and unused dictionary values are removed.
     #[test]
     fn test_conditional_route_to() {
         // test ensure it will only operate on all signals
@@ -2112,8 +2102,8 @@ mod test {
         let error_port_rx = set_pdata_sender("error_port", &mut processor);
         let info_port_rx = set_pdata_sender("info_port", &mut processor);
 
-        fn assert_logs_records_equal(otap_batch: OtapArrowRecords, log_record: LogRecord) {
-            let result = otap_to_otlp(&otap_batch);
+        fn assert_logs_records_equal(otap_batch: &OtapArrowRecords, log_record: LogRecord) {
+            let result = otap_to_otlp(otap_batch);
             match result {
                 OtlpProtoMessage::Logs(logs) => {
                     assert_eq!(
@@ -2150,14 +2140,13 @@ mod test {
                     .expect("no process error");
 
                 // check anything not routed get outputted to the default port
-                let out = ctx
-                    .drain_pdata()
-                    .await
-                    .into_iter()
-                    .map(OtapPdata::payload)
-                    .map(OtapArrowRecords::try_from_with_default)
-                    .map(Result::unwrap);
-                let default_result = out.into_iter().next().expect("one result");
+                let out = ctx.drain_pdata().await;
+                let default_result = out
+                    .first()
+                    .expect("one result")
+                    .payload_ref()
+                    .otap_ref()
+                    .expect("expected native OTAP output");
                 assert_logs_records_equal(default_result, other_log_record);
 
                 // check error log record got routed to correct out port
@@ -2167,26 +2156,21 @@ mod test {
                 }
                 assert_eq!(routed.len(), 1);
                 let (_context, payload) = routed.pop().unwrap().into_parts();
-                match payload.into_data() {
-                    PayloadData::OtapArrowRecords(result) => {
-                        // ensure the routed record was "sanitized"
-                        let logs_batch = result.get(ArrowPayloadType::Logs).unwrap();
-                        let severity_text_col = logs_batch
-                            .column_by_name(consts::SEVERITY_TEXT)
-                            .unwrap()
-                            .as_any()
-                            .downcast_ref::<DictionaryArray<UInt8Type>>()
-                            .unwrap();
-                        let eq_filtered_val =
-                            eq(severity_text_col.values(), &StringArray::new_scalar("INFO"))
-                                .unwrap();
-                        assert_eq!(eq_filtered_val.true_count(), 0);
+                let result = payload.otap_ref().expect("expected native OTAP output");
+                // ensure the routed record was "sanitized"
+                let logs_batch = result.get(ArrowPayloadType::Logs).unwrap();
+                let severity_text_col = logs_batch
+                    .column_by_name(consts::SEVERITY_TEXT)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<UInt8Type>>()
+                    .unwrap();
+                let eq_filtered_val =
+                    eq(severity_text_col.values(), &StringArray::new_scalar("INFO")).unwrap();
+                assert_eq!(eq_filtered_val.true_count(), 0);
 
-                        // ensure the routed record equals what was expected
-                        assert_logs_records_equal(result, error_log_record);
-                    }
-                    _ => panic!("unexpected payload type"),
-                }
+                // ensure the routed record equals what was expected
+                assert_logs_records_equal(result, error_log_record);
 
                 // check info log record got routed to correct out port
                 let mut routed = Vec::new();
@@ -2195,12 +2179,175 @@ mod test {
                 }
                 assert_eq!(routed.len(), 1);
                 let (_context, payload) = routed.pop().unwrap().into_parts();
-                match payload.into_data() {
-                    PayloadData::OtapArrowRecords(result) => {
-                        assert_logs_records_equal(result, info_log_record);
-                    }
-                    _ => panic!("unexpected payload type"),
-                }
+                let result = payload.otap_ref().expect("expected native OTAP output");
+                assert_logs_records_equal(result, info_log_record);
+            })
+            .validate(|_ctx| async move {})
+    }
+
+    /// Scenario: an OPL program conditionally routes batches based on whether some transport
+    /// header is present in the batch metadata
+    /// Guarantees: pipeline is planned executed with the correct metadata and context entry
+    /// types such that the batches are correctly routed by determination of header presence
+    #[test]
+    fn test_route_conditionally_based_on_transport_header_presence() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let query = r#"signals | if (has_transport_header("foo")) {
+            route_to "has_header"
+        } else {
+            route_to "no_header"
+        }
+        "#;
+
+        let mut processor = try_create_with_opl_query(query, &runtime).expect("created processor");
+        let has_header_rx = set_pdata_sender("has_header", &mut processor);
+        let no_header_rx = set_pdata_sender("no_header", &mut processor);
+
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                // create one batch that has the transport header
+                let batch1 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("batch1").finish(),
+                ])));
+
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("foo").unwrap(),
+                    "bar".to_string(),
+                ));
+
+                let mut metadata = Metadata::default();
+                metadata.set_transport_headers(transport_headers);
+                let context = Context::default().with_metadata(metadata);
+                let pdata1 = OtapPdata::new(context, batch1.into());
+
+                // create another batch that doesn't have the transport header
+                let batch2 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("batch2").finish(),
+                ])));
+                let pdata2 = OtapPdata::new_default(batch2.into());
+
+                ctx.process(Message::PData(pdata1.clone())).await.unwrap();
+                ctx.process(Message::PData(pdata2.clone())).await.unwrap();
+
+                let out = ctx.drain_pdata().await;
+                assert!(out.is_empty()); // everything routed
+
+                let has_header_batch = has_header_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata1.payload_ref().otap_ref().unwrap(),
+                    has_header_batch.payload_ref().otap_ref().unwrap()
+                );
+
+                let no_header_batch = no_header_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata2.payload_ref().otap_ref().unwrap(),
+                    no_header_batch.payload_ref().otap_ref().unwrap()
+                );
+            })
+            .validate(|_ctx| async move {});
+    }
+
+    /// Scenario: a KQL query filters batches based on whether a transport header is present
+    /// in the batch metadata
+    /// Guarantees: batches with the header pass through; batches without it are dropped
+    #[test]
+    fn test_filter_batches_by_transport_header_presence_kql() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let processor =
+            try_create_with_kql_query(r#"logs | where has_transport_header("foo")"#, &runtime)
+                .expect("created processor");
+
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                // batch with the transport header -- should pass through
+                let batch1 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("has_header").finish(),
+                ])));
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("foo").unwrap(),
+                    "bar".to_string(),
+                ));
+                let mut metadata = Metadata::default();
+                metadata.set_transport_headers(transport_headers);
+                let context = Context::default().with_metadata(metadata);
+                let pdata1 = OtapPdata::new(context, batch1.into());
+
+                // batch without the transport header -- should be filtered out
+                let batch2 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("no_header").finish(),
+                ])));
+                let pdata2 = OtapPdata::new_default(batch2.into());
+
+                ctx.process(Message::PData(pdata1.clone())).await.unwrap();
+                ctx.process(Message::PData(pdata2)).await.unwrap();
+
+                let out = ctx.drain_pdata().await;
+                assert_eq!(out.len(), 1, "only the batch with the header should pass");
+                assert_eq!(
+                    pdata1.payload_ref().otap_ref().unwrap(),
+                    out[0].payload_ref().otap_ref().unwrap()
+                );
+            })
+            .validate(|_ctx| async move {});
+    }
+
+    /// Scenario: an OPL query filters data points based on whether a transport header is present
+    /// in the batch metadata
+    /// Guarantees: batches with the header pass through their data points whereas batches without
+    /// it have all their data points removed.
+    #[test]
+    fn test_filter_metric_data_points_by_header_presence() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let processor = try_create_with_opl_query(
+            r#"metrics | apply data_points {
+                where has_transport_header("foo")
+            }"#,
+            &runtime,
+        )
+        .unwrap();
+
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                let metric = Metric::build()
+                    .data_gauge(Gauge {
+                        data_points: vec![
+                            NumberDataPoint::build().value_int(5).finish(),
+                            NumberDataPoint::build().value_int(1).finish(),
+                            NumberDataPoint::build().value_int(4).finish(),
+                        ],
+                    })
+                    .finish();
+                let batch = otlp_to_otap(&OtlpProtoMessage::Metrics(to_metrics_data(vec![metric])));
+
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("foo").unwrap(),
+                    "bar".to_string(),
+                ));
+                let mut metadata = Metadata::default();
+                metadata.set_transport_headers(transport_headers);
+                let context = Context::default().with_metadata(metadata);
+                let pdata1 = OtapPdata::new(context, batch.clone().into());
+
+                // create another batch that doesn't have the transport header
+                let pdata2 = OtapPdata::new_default(batch.into());
+
+                ctx.process(Message::PData(pdata1.clone())).await.unwrap();
+                ctx.process(Message::PData(pdata2.clone())).await.unwrap();
+
+                let out = ctx.drain_pdata().await;
+                assert_eq!(out.len(), 2);
+
+                // assert all dat data points retained from batch that had the header
+                assert_eq!(out[0].payload_ref().otap_ref().unwrap().num_items(), 3);
+
+                // assert no data points retained from batch that doesn't have the header
+                assert_eq!(out[1].payload_ref().otap_ref().unwrap().num_items(), 0);
             })
             .validate(|_ctx| async move {})
     }
@@ -2600,8 +2747,10 @@ mod test {
                     ("info_port", &info_ctx),
                 ] {
                     assert_eq!(
-                        context.transport_headers(),
-                        Some(&headers),
+                        context
+                            .transport_headers()
+                            .expect("transport headers retained"),
+                        &headers,
                         "{port} lost the inbound transport headers"
                     );
                     assert_eq!(
@@ -3226,6 +3375,8 @@ mod test {
             .validate(|_ctx| async move {})
     }
 
+    /// Scenario: A transform routes a batch with sanitization disabled.
+    /// Guarantees: Routed output retains unreferenced dictionary values when sanitization is disabled.
     #[test]
     fn test_skip_sanitize() {
         let runtime = TestRuntime::<OtapPdata>::new();
@@ -3302,23 +3453,18 @@ mod test {
                 }
                 assert_eq!(routed.len(), 1);
                 let (_context, payload) = routed.pop().unwrap().into_parts();
-                match payload.into_data() {
-                    PayloadData::OtapArrowRecords(result) => {
-                        // check sanitization was skipped on routed record
-                        let logs_batch = result.get(ArrowPayloadType::Logs).unwrap();
-                        let severity_text_col = logs_batch
-                            .column_by_name(consts::SEVERITY_TEXT)
-                            .unwrap()
-                            .as_any()
-                            .downcast_ref::<DictionaryArray<UInt8Type>>()
-                            .unwrap();
-                        let eq_filtered_val =
-                            eq(severity_text_col.values(), &StringArray::new_scalar("INFO"))
-                                .unwrap();
-                        assert_eq!(eq_filtered_val.true_count(), 1);
-                    }
-                    _ => panic!("unexpected payload type"),
-                }
+                let result = payload.otap_ref().expect("expected native OTAP output");
+                // check sanitization was skipped on routed record
+                let logs_batch = result.get(ArrowPayloadType::Logs).unwrap();
+                let severity_text_col = logs_batch
+                    .column_by_name(consts::SEVERITY_TEXT)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<UInt8Type>>()
+                    .unwrap();
+                let eq_filtered_val =
+                    eq(severity_text_col.values(), &StringArray::new_scalar("INFO")).unwrap();
+                assert_eq!(eq_filtered_val.true_count(), 1);
             })
             .validate(|_ctx| async move {})
     }

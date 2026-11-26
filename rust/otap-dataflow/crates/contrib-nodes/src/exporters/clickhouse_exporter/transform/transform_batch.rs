@@ -1016,7 +1016,8 @@ mod realistic_otap_tests {
     };
     use otel_arrow_dfe_pdata::schema::consts;
     use otel_arrow_dfe_pdata::testing::fixtures;
-    use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayload, OtlpProtoBytes};
+    use otel_arrow_dfe_pdata::{OtapArrowRecords, OtlpProtoBytes};
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
     use prost::Message;
 
     use super::BatchTransformer;
@@ -1632,12 +1633,14 @@ mod realistic_otap_tests {
                 "async_insert": false,
             }))
             .expect("valid config patch");
-            Config::from_patch(patch)
+            Config::from_patch(patch).expect("valid ClickHouse config")
         }
 
         /// Drop `database` if present so each run starts from a clean, deterministic schema.
         async fn reset_database(config: &Config) {
             build_client(config, "default")
+                .await
+                .expect("build bootstrap client")
                 .query(&format!("DROP DATABASE IF EXISTS {}", config.database))
                 .execute()
                 .await
@@ -1711,6 +1714,8 @@ mod realistic_otap_tests {
                 .expect("insert logs batch over FORMAT ArrowStream");
 
             let rows = build_client(&config, &config.database)
+                .await
+                .expect("build query client")
                 .query(
                     "SELECT \
                        toInt64(toUnixTimestamp64Nano(Timestamp)) AS timestamp_nanos, \
@@ -1855,6 +1860,8 @@ mod realistic_otap_tests {
                 .expect("insert spans batch over FORMAT ArrowStream");
 
             let rows = build_client(&config, &config.database)
+                .await
+                .expect("build query client")
                 .query(
                     "SELECT \
                        toInt64(toUnixTimestamp64Nano(Timestamp)) AS timestamp_nanos, \
@@ -1981,7 +1988,9 @@ mod realistic_otap_tests {
             // Bind-by-name: a column that doesn't exist in the table must error on `end()` rather
             // than silently defaulting the intended column (guards against typos causing data loss).
             let bogus = rename_field(logs_batch, ch_consts::CH_SERVICE_NAME, "NotARealColumn");
-            let client = build_client(&config, &config.database);
+            let client = build_client(&config, &config.database)
+                .await
+                .expect("build query client");
             let mut insert = client
                 .insert_arrow("otel_logs")
                 .expect("build arrow insert");

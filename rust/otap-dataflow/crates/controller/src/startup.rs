@@ -23,12 +23,17 @@
 //! ```
 
 use crate::{CONTROLLER_EXTENSION_FACTORIES, ControllerExtensionRegistry};
-use otel_arrow_dfe_config::engine::{HttpAdminSettings, OtelDataflowSpec};
+use otel_arrow_dfe_config::codecs::{CodecsConfig, ResolvedCodecsConfig};
+use otel_arrow_dfe_config::engine::{
+    HttpAdminSettings, OtelDataflowSpec, ResolvedOtelDataflowSpec,
+};
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::PipelineConfig;
+use otel_arrow_dfe_config::pipeline_group::PipelineGroupConfig;
 use otel_arrow_dfe_config::policy::{CoreAllocation, ResolvedPolicies, ResourcesPolicy};
 use otel_arrow_dfe_config::{PipelineGroupId, PipelineId};
 use otel_arrow_dfe_engine::PipelineFactory;
+use otel_arrow_dfe_pdata_codec::{CodecError, CodecServiceBuilder};
 use otel_arrow_dfe_telemetry::output_service::{
     OutputService, OutputServiceConfig, ShutdownOutcome,
 };
@@ -245,12 +250,60 @@ fn validate_rate_limiter_bindings(
 ///
 /// This is the top-level validation entry point that iterates over all
 /// pipeline groups, all pipelines within each group, and the observability
-/// pipeline.
+/// pipeline. It also validates visible codec declarations, including unused
+/// named definitions, without creating mutable codec instances.
 pub fn validate_engine_components<PData: 'static + Clone + Debug>(
     engine_cfg: &OtelDataflowSpec,
     factory: &PipelineFactory<PData>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for resolved in engine_cfg.resolve().pipelines {
+    resolve_and_validate_engine_components(engine_cfg, factory).map(|_| ())
+}
+
+/// Validates codec declarations and resolves registered defaults without instances.
+pub(crate) fn canonical_codec_configuration(
+    configuration: &ResolvedCodecsConfig,
+) -> Result<ResolvedCodecsConfig, CodecError> {
+    CodecServiceBuilder::from_global_registry()?
+        .with_configuration(configuration.clone())
+        .canonical_configuration()
+}
+
+/// Validates declarations visible to an empty group before it gains pipelines.
+/// Preparation callbacks run without holding controller state or creating instances.
+pub(crate) fn validate_empty_group_codecs(
+    group_id: &PipelineGroupId,
+    group: &PipelineGroupConfig,
+    inherited: Option<&CodecsConfig>,
+) -> Result<(), CodecError> {
+    let configuration =
+        CodecsConfig::resolve([group.codecs.as_ref(), inherited].into_iter().flatten());
+    canonical_codec_configuration(&configuration)
+        .map(|_| ())
+        .map_err(|error| {
+            CodecError::configuration(format!(
+                "Invalid codecs for empty group={group_id}: {error}"
+            ))
+        })
+}
+
+/// Returns a validated snapshot with canonical codec settings for rollout comparisons.
+///
+/// Validate even unused definitions and no-op updates. Codec preparation is
+/// immutable; runtime-local decoder, encoder, and batcher instances remain lazy.
+pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + Debug>(
+    engine_cfg: &OtelDataflowSpec,
+    factory: &PipelineFactory<PData>,
+) -> Result<ResolvedOtelDataflowSpec, Box<dyn std::error::Error>> {
+    otel_arrow_dfe_engine::validate_local_runtime_settings(&engine_cfg.engine.runtime.tokio)?;
+    // Empty groups have no resolved pipeline, but unused definitions and bindings
+    // still need startup validation, including inherited root declarations.
+    for (group_id, group) in &engine_cfg.groups {
+        if group.pipelines.is_empty() {
+            validate_empty_group_codecs(group_id, group, engine_cfg.codecs.as_ref())?;
+        }
+    }
+    let mut configuration = engine_cfg.resolve();
+    for resolved in &mut configuration.pipelines {
         validate_pipeline_components(
             &resolved.pipeline_group_id,
             &resolved.pipeline_id,
@@ -263,9 +316,16 @@ pub fn validate_engine_components<PData: 'static + Clone + Debug>(
             &resolved.pipeline,
             &resolved.policies,
         )?;
+        resolved.codecs = canonical_codec_configuration(&resolved.codecs).map_err(|error| {
+            std::io::Error::other(format!(
+                "Invalid codecs for pipeline group={} pipeline={}: {error}",
+                resolved.pipeline_group_id.as_ref(),
+                resolved.pipeline_id.as_ref(),
+            ))
+        })?;
     }
 
-    Ok(())
+    Ok(configuration)
 }
 
 /// Validates configured controller extensions against the supplied registry.
@@ -330,10 +390,19 @@ pub fn system_info<PData: 'static + Clone + Debug>(
         "release"
     };
 
-    let mut sys = System::new_all();
-    sys.refresh_memory();
-    let total_memory_gb = sys.total_memory() as f64 / 1_073_741_824.0;
-    let available_memory_gb = sys.available_memory() as f64 / 1_073_741_824.0;
+    // The startup banner only needs memory data. Avoid scanning every process
+    // and CPU when generating CLI help or starting the engine.
+    let memory_info = match System::new() {
+        Ok(mut sys) => {
+            sys.refresh_memory();
+            format!(
+                "{:.2} GB / {:.2} GB",
+                sys.available_memory() as f64 / 1_073_741_824.0,
+                sys.total_memory() as f64 / 1_073_741_824.0
+            )
+        }
+        Err(error) => format!("unavailable ({error})"),
+    };
 
     let debug_warning = if cfg!(debug_assertions) {
         "\n\n\u{26A0}\u{FE0F}  WARNING: This binary was compiled in debug mode.
@@ -364,7 +433,7 @@ pub fn system_info<PData: 'static + Clone + Debug>(
     format!(
         "System Information:
   Available CPU cores: {}
-  Available memory: {:.2} GB / {:.2} GB
+  Available memory: {}
   Build mode: {}
   Memory allocator: {}
 
@@ -376,8 +445,7 @@ Available Component URNs:
 
 Example configuration files can be found in the configs/ directory.{}",
         available_cores,
-        available_memory_gb,
-        total_memory_gb,
+        memory_info,
         build_mode,
         memory_allocator,
         receivers_sorted.join(", "),
@@ -685,6 +753,24 @@ extensions:
             "unexpected error: {msg}"
         );
         assert!(msg.contains("not-registered"), "unexpected error: {msg}");
+    }
+
+    /// Scenario: validation-only and startup preflight see a request for task poll timing.
+    /// Guarantees: this binary accepts the request only if it can actually enable Tokio histograms.
+    #[test]
+    fn preflight_checks_local_runtime_histogram_capability() {
+        let mut cfg = OtelDataflowSpec::from_yaml("version: otel_dataflow/v1\ngroups: {}").unwrap();
+        cfg.engine.runtime.tokio.task_poll_time_histogram = true;
+        let result = validate_engine_components(&cfg, &test_factory());
+        if cfg!(tokio_unstable) {
+            result.unwrap();
+        } else {
+            assert!(
+                result.unwrap_err().to_string().contains(
+                    "engine.runtime.tokio.task_poll_time_histogram requires tokio_unstable"
+                )
+            );
+        }
     }
 
     /// Scenario: a custom receiver is registered while a rate limiter is configured.

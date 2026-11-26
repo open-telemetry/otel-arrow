@@ -316,13 +316,16 @@ mod tests {
     use otel_arrow_dfe_engine::local::message::{LocalReceiver, LocalSender};
     use otel_arrow_dfe_engine::local::receiver::Receiver as _;
     use otel_arrow_dfe_engine::message::{Receiver as EngineReceiver, Sender as EngineSender};
-    use otel_arrow_dfe_engine::testing::{create_not_send_channel, setup_test_runtime, test_node};
+    use otel_arrow_dfe_engine::testing::{
+        create_not_send_channel, setup_test_runtime, test_node, test_pipeline_runtime_services,
+    };
     use otel_arrow_dfe_otap::pdata::Context;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceRequest;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ResourceLogs;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{metric, number_data_point};
-    use otel_arrow_dfe_pdata::{OtlpProtoBytes, PayloadData, Sizer};
+    use otel_arrow_dfe_pdata::{OtlpProtoBytes, Sizer};
+    use otel_arrow_dfe_pdata_codec::PdataEncoding;
     use otel_arrow_dfe_telemetry::event::{LogEvent, ObservedEvent};
     use otel_arrow_dfe_telemetry::instrument::Counter;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
@@ -391,7 +394,7 @@ mod tests {
             None,
             runtime_ctrl_tx,
             metrics_reporter,
-            otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+            test_pipeline_runtime_services(),
         );
         let (ctrl_tx, ctrl_rx) = create_not_send_channel::<NodeControlMsg<OtapPdata>>(2);
         let ctrl_channel =
@@ -403,20 +406,25 @@ mod tests {
     }
 
     fn decode_logs(pdata: OtapPdata) -> ExportLogsServiceRequest {
-        let PayloadData::OtlpBytes(OtlpProtoBytes::ExportLogsRequest(bytes)) =
-            pdata.payload().into_data()
-        else {
-            panic!("internal telemetry receiver emitted a non-logs payload")
-        };
+        assert_eq!(pdata.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
+        assert_eq!(pdata.signal_type(), otel_arrow_dfe_config::SignalType::Logs);
+        let bytes = pdata
+            .payload()
+            .into_encoded_bytes()
+            .expect("internal telemetry receiver emitted a non-logs payload");
         ExportLogsServiceRequest::decode(bytes).expect("valid OTLP logs request")
     }
 
     fn decode_metric_value(pdata: OtapPdata) -> i64 {
-        let PayloadData::OtlpBytes(OtlpProtoBytes::ExportMetricsRequest(bytes)) =
-            pdata.payload().into_data()
-        else {
-            panic!("internal telemetry receiver emitted a non-metrics payload")
-        };
+        assert_eq!(pdata.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
+        assert_eq!(
+            pdata.signal_type(),
+            otel_arrow_dfe_config::SignalType::Metrics
+        );
+        let bytes = pdata
+            .payload()
+            .into_encoded_bytes()
+            .expect("internal telemetry receiver emitted a non-metrics payload");
         let request =
             ExportMetricsServiceRequest::decode(bytes).expect("valid OTLP metrics request");
         let [resource_metrics] = request.resource_metrics.as_slice() else {
@@ -627,8 +635,8 @@ mod tests {
     /// Guarantees: the latency deadline emits one request containing both records.
     #[test]
     fn timer_flushes_partial_log_batch() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let (logs_sender, logs_receiver) = flume::bounded(4);
             let receiver = test_logs_receiver(
                 LogsConfig {
@@ -668,15 +676,15 @@ mod tests {
                 .expect("shutdown should enqueue");
             let receiver_result = receiver_task.await.expect("receiver task should join");
             assert!(receiver_result.is_ok(), "receiver should shut down cleanly");
-        }));
+        });
     }
 
     /// Scenario: the internal log channel closes with one sub-threshold log buffered.
     /// Guarantees: channel closure flushes the partial batch without waiting for its timer.
     #[test]
     fn channel_closure_flushes_partial_log_batch() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let (logs_sender, logs_receiver) = flume::bounded(1);
             let receiver = test_logs_receiver(
                 LogsConfig {
@@ -717,15 +725,15 @@ mod tests {
                     .is_ok(),
                 "receiver should shut down cleanly"
             );
-        }));
+        });
     }
 
     /// Scenario: shutdown begins as a blocked split export becomes deliverable.
     /// Guarantees: the in-flight and waiting batches are each delivered exactly once in order.
     #[test]
     fn max_size_splits_partial_log_batch() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let event = test_log_event();
             let second_event = LogEvent {
                 time: SystemTime::UNIX_EPOCH,
@@ -799,15 +807,15 @@ mod tests {
                 output_rx.recv().await.is_err(),
                 "shutdown must not retry the completed in-flight batch"
             );
-        }));
+        });
     }
 
     /// Scenario: a threshold log export is blocked when shutdown begins.
     /// Guarantees: shutdown waits only until its deadline and never retries ambiguous ownership.
     #[test]
     fn shutdown_interrupts_blocked_log_batch_export() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let (logs_sender, logs_receiver) = flume::bounded(1);
             let receiver = test_logs_receiver(
                 LogsConfig {
@@ -855,7 +863,7 @@ mod tests {
                 "unexpected error: {error}"
             );
             drop(output_rx);
-        }));
+        });
     }
 
     /// Scenario: metric emission has and does not have a receiver-local interval override.
@@ -900,8 +908,8 @@ mod tests {
     /// Guarantees: the drained metric values are restored for a later delivery attempt.
     #[test]
     fn failed_downstream_send_restores_drained_metric_batch() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
                 registry.register_metric_set(EmptyAttributes());
@@ -924,7 +932,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             let _error = MetricExporter::process_batch(&effect_handler, &registry, Some(&encoder))
@@ -937,15 +945,15 @@ mod tests {
                 retry.metric_sets[0].values,
                 vec![otel_arrow_dfe_telemetry::metrics::MetricValue::U64(9)]
             );
-        }));
+        });
     }
 
     /// Scenario: the receiver consumes registry metrics while metric emission is disabled.
     /// Guarantees: the export accumulator is committed without downstream output or admin loss.
     #[test]
     fn disabled_metrics_are_drained_without_emission() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
                 registry.register_metric_set(EmptyAttributes());
@@ -967,7 +975,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             MetricExporter::process_batch(&effect_handler, &registry, None)
@@ -987,15 +995,15 @@ mod tests {
                 vec![otel_arrow_dfe_telemetry::metrics::MetricValue::U64(9)],
                 "discarding an ITS export must not consume the admin accumulator"
             );
-        }));
+        });
     }
 
     /// Scenario: a periodic metric export is blocked when shutdown begins.
     /// Guarantees: shutdown cancels the blocked attempt and bounds the terminal retry.
     #[test]
     fn shutdown_interrupts_periodic_metric_export_blocked_by_downstream_backpressure() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
                 registry.register_metric_set(EmptyAttributes());
@@ -1041,7 +1049,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             let (ctrl_tx, ctrl_rx) = create_not_send_channel::<NodeControlMsg<OtapPdata>>(1);
@@ -1074,15 +1082,15 @@ mod tests {
 
             drop(output_rx);
             drop(logs_sender);
-        }));
+        });
     }
 
     /// Scenario: a queued terminal log cannot enter a full downstream channel during shutdown.
     /// Guarantees: terminal log draining stops at the shutdown deadline instead of blocking.
     #[test]
     fn shutdown_bounds_terminal_log_drain_blocked_by_downstream_backpressure() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let (logs_sender, logs_receiver) = flume::bounded(1);
             let record = otel_arrow_dfe_telemetry::__log_record_impl!(
@@ -1123,7 +1131,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             let deadline = StdInstant::now() + Duration::from_millis(50);
@@ -1140,15 +1148,15 @@ mod tests {
                     .contains("remaining terminal telemetry was not flushed"),
                 "unexpected timeout error: {error}"
             );
-        }));
+        });
     }
 
     /// Scenario: terminal log draining starts after the deadline with an empty log queue.
     /// Guarantees: an empty queue does not produce a false internal-log timeout error.
     #[test]
     fn expired_deadline_with_empty_log_queue_does_not_report_log_timeout() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let (_logs_sender, logs_receiver) = flume::bounded(1);
             let internal = InternalTelemetrySettings {
@@ -1171,7 +1179,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             let result = logs
@@ -1183,15 +1191,15 @@ mod tests {
                     "empty log queue must not report a log timeout: {error}"
                 );
             }
-        }));
+        });
     }
 
     /// Scenario: real metric sets cross collection intervals and receiver ingress drain.
     /// Guarantees: terminal metrics flow once and the receiver reports that ingress is drained.
     #[test]
     fn metric_set_flows_through_collector_across_intervals_and_drain_ingress() {
-        let (runtime, local_tasks) = setup_test_runtime();
-        runtime.block_on(local_tasks.run_until(async move {
+        let runtime = setup_test_runtime();
+        runtime.block_on(async move {
             let engine_reporting_interval = Duration::from_secs(60);
             let receiver_interval = Duration::from_millis(25);
             let registry = TelemetryRegistryHandle::new();
@@ -1245,7 +1253,7 @@ mod tests {
                 None,
                 runtime_ctrl_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                test_pipeline_runtime_services(),
             );
 
             let (ctrl_tx, ctrl_rx) = create_not_send_channel::<NodeControlMsg<OtapPdata>>(4);
@@ -1344,6 +1352,6 @@ mod tests {
                 .expect("collector task should join")
                 .expect("collector should stop cleanly");
             drop(telemetry);
-        }));
+        });
     }
 }

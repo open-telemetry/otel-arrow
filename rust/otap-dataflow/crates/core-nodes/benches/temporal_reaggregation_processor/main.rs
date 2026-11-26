@@ -13,6 +13,7 @@ use criterion::{
 use otel_arrow_dfe_channel::mpsc;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::Interests;
+use otel_arrow_dfe_engine::bench_support::build_local_runtime;
 use otel_arrow_dfe_engine::context::ControllerContext;
 use otel_arrow_dfe_engine::control::{
     NodeControlMsg, RuntimeCtrlMsgReceiver, runtime_ctrl_msg_channel,
@@ -24,6 +25,7 @@ use otel_arrow_dfe_engine::node::NodeWithPDataSender;
 use otel_arrow_dfe_engine::processor::{ProcessorWrapper, ProcessorWrapperRuntime};
 use otel_arrow_dfe_engine::testing::node::test_node;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
+use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
 use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::summary_data_point::ValueAtQuantile;
@@ -33,7 +35,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
 };
 use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
 use otel_arrow_dfe_pdata::testing::round_trip::{otlp_message_to_bytes, otlp_to_otap};
-use otel_arrow_dfe_pdata::{OtapPayload, proto::OtlpProtoMessage};
+use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
 use serde_json::json;
 
@@ -65,11 +67,8 @@ criterion_group!(benches, bench_temporal_reaggregation);
 criterion_main!(benches);
 
 fn bench_temporal_reaggregation(c: &mut Criterion) {
-    // Single-threaded tokio runtime used for all benchmark iterations.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build Tokio runtime");
+    // Tokio local runtime used for all benchmark iterations.
+    let rt = build_local_runtime("temporal-reaggregation-bench");
 
     // Generate data once, outside the benchmark loop.
     let (otlp_messages, otap_messages) = generate_bench_data();
@@ -88,7 +87,7 @@ fn bench_temporal_reaggregation(c: &mut Criterion) {
 /// Run a single named benchmark scenario within the group.
 fn bench_scenario(
     group: &mut BenchmarkGroup<'_, WallTime>,
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::LocalRuntime,
     label: &str,
     messages: &[OtapPdata],
 ) {
@@ -135,6 +134,15 @@ fn create_processor() -> ProcessorState {
         NodeUserConfig::new_processor_config(TEMPORAL_REAGGREGATION_PROCESSOR_URN);
     node_config.config = json!({});
 
+    // The processor requires its compiled merge binding.
+    let pipeline_ctx = otel_arrow_dfe_engine::testing::single_node_test_context(
+        pipeline_ctx,
+        &otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY,
+        "temporal_reaggregation_bench",
+        &node_config,
+    )
+    .expect("context bindings compile");
+
     let config =
         otel_arrow_dfe_engine::config::ProcessorConfig::new("temporal_reaggregation_bench");
 
@@ -163,10 +171,7 @@ fn create_processor() -> ProcessorState {
     let _ = wrapper.set_pdata_receiver(test_node("temporal_reaggregation_bench"), dummy_receiver);
 
     // Prepare the runtime to get the processor + effect handler.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build setup runtime");
+    let rt = build_local_runtime("temporal-reaggregation-setup");
 
     let runtime = rt
         .block_on(wrapper.prepare_runtime(

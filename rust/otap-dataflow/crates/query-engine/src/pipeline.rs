@@ -18,6 +18,7 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::col;
 use otel_arrow_contrib_data_engine_expressions::PipelineExpression;
 use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_engine::pdata_context::NodeBindings;
 use otel_arrow_dfe_pdata::error::Error as PdataError;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -37,7 +38,7 @@ mod assign;
 mod attributes;
 mod concat;
 mod conditional;
-mod expr;
+pub(crate) mod expr;
 mod filter;
 mod fork;
 mod functions;
@@ -165,7 +166,7 @@ pub trait PipelineStage {
     }
 
     /// Implementation of this trait method can be used to clear any state that was added in
-    /// [`init_state_for_conditional_branch`]
+    /// [`Self::init_state_for_conditional_branch`]
     fn clear_state_for_conditional_branch(
         &mut self,
         _exec_state: &mut ExecutionState,
@@ -333,6 +334,9 @@ pub struct PipelineOptions {
 
     /// Which signal types the pipeline may encounter
     pub signal_context: SignalContext,
+
+    /// Context bindings for DFE pipeline node that will invoke this pipeline
+    pub node_bindings: Arc<NodeBindings>,
 }
 
 impl Default for PipelineOptions {
@@ -340,6 +344,7 @@ impl Default for PipelineOptions {
         Self {
             filter_attribute_keys_case_sensitive: true,
             signal_context: SignalContext::All,
+            node_bindings: Arc::new(NodeBindings::default()),
         }
     }
 }
@@ -452,11 +457,13 @@ impl Pipeline {
         // lazily plan the pipeline if have not already done so
         if self.planned_pipeline.is_none() {
             let session_ctx = Self::create_session_context();
-            let planner =
-                PipelinePlanner::new(RecordType::Signal(self.options.signal_context.clone()))
-                    .with_filter_attribute_keys_case_sensitive(
-                        self.options.filter_attribute_keys_case_sensitive,
-                    );
+            let planner = PipelinePlanner::new(
+                RecordType::Signal(self.options.signal_context.clone()),
+                &self.options.node_bindings,
+            )
+            .with_filter_attribute_keys_case_sensitive(
+                self.options.filter_attribute_keys_case_sensitive,
+            );
             let mut stages =
                 planner.plan_stages(&self.pipeline_definition, &session_ctx, &otap_batch)?;
 
@@ -544,6 +551,7 @@ mod test {
     use datafusion::logical_expr::{col, lit};
     use otel_arrow_contrib_data_engine_kql_parser::KqlParser;
     use otel_arrow_contrib_data_engine_parser_abstractions::Parser;
+    use otel_arrow_dfe_pdata::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{LogRecord, LogsData};
@@ -554,7 +562,7 @@ mod test {
     use otel_arrow_dfe_pdata::testing::round_trip::{
         otap_to_otlp, otlp_to_otap, to_otap_logs, to_otap_metrics,
     };
-    use otel_arrow_dfe_pdata::{OtapPayload, OtlpProtoBytes, TryIntoWithOptions};
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
     use otel_arrow_dfe_query_engine_languages::opl::parser::OplParser;
     use prost::Message;
 
@@ -562,24 +570,31 @@ mod test {
 
     use super::*;
 
+    mod metadata;
+
+    fn into_otlp(payload: OtapPayload) -> OtlpProtoBytes {
+        otel_arrow_dfe_pdata::TryIntoWithOptions::try_into_with_default(payload)
+            .expect("OTLP conversion")
+    }
+
     /// helper function for converting [`OtapArrowRecords`] to [`LogsData`]
     pub fn otap_to_logs_data(otap_batch: OtapArrowRecords) -> LogsData {
         let otap_payload: OtapPayload = otap_batch.into();
-        let otlp_bytes: OtlpProtoBytes = otap_payload.try_into_with_default().unwrap();
+        let otlp_bytes = into_otlp(otap_payload);
         LogsData::decode(otlp_bytes.as_bytes()).unwrap()
     }
 
     /// helper function for converting [`OtapArrowRecords`] to [`TracesData`]
     pub fn otap_to_traces_data(otap_batch: OtapArrowRecords) -> TracesData {
         let otap_payload: OtapPayload = otap_batch.into();
-        let otlp_bytes: OtlpProtoBytes = otap_payload.try_into_with_default().unwrap();
+        let otlp_bytes = into_otlp(otap_payload);
         TracesData::decode(otlp_bytes.as_bytes()).unwrap()
     }
 
     /// helper function for converting [`OtapArrowRecords`] to [`MetricsData`]
     pub fn otap_to_metrics_data(otap_batch: OtapArrowRecords) -> MetricsData {
         let otap_payload: OtapPayload = otap_batch.into();
-        let otlp_bytes: OtlpProtoBytes = otap_payload.try_into_with_default().unwrap();
+        let otlp_bytes = into_otlp(otap_payload);
         MetricsData::decode(otlp_bytes.as_bytes()).unwrap()
     }
 

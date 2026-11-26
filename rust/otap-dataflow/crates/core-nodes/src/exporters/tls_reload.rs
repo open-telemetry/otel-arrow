@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use otel_arrow_dfe_engine::entity_context::inherit_node_context;
 use otel_arrow_dfe_otap::client_tls_reload::ClientTlsProvider;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -16,9 +17,9 @@ impl LocalTlsReloadTask {
     pub(super) fn start(provider: Rc<ClientTlsProvider>) -> Self {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let handle = tokio::task::spawn_local(async move {
+        let handle = tokio::task::spawn_local(inherit_node_context(async move {
             provider.run(task_cancel.cancelled()).await;
-        });
+        }));
         Self {
             cancel,
             handle: Some(handle),

@@ -1,27 +1,47 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use arrow::{array::*, buffer::NullBuffer, datatypes::*};
+use std::marker::PhantomData;
+
+use arrow::{
+    array::*,
+    buffer::{MutableBuffer, NullBuffer},
+    datatypes::*,
+};
+
+use crate::DictionaryValueError;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DictionaryKeyArray {
     KeyArray(DictionaryArrowKeyArray),
     BooleanArray {
-        data_type: DataType,
+        data_type: DictionaryKeyType,
         values: BooleanArray,
     },
-    UniqueValues {
-        data_type: DataType,
-        length: usize,
-    },
+    UniqueValues(UniqueValuesKeyArray),
     SingleValue {
-        data_type: DataType,
+        data_type: DictionaryKeyType,
         length: usize,
         value_index: Option<usize>,
     },
 }
 
+/// Implicit keys with private fields so their indexes always fit the declared type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UniqueValuesKeyArray {
+    data_type: DictionaryKeyType,
+    length: usize,
+}
+
 impl DictionaryKeyArray {
+    /// Creates implicit row indexes, widening the requested key type only when needed.
+    pub fn new_unique_values(data_type: DictionaryKeyType, length: usize) -> Self {
+        Self::UniqueValues(UniqueValuesKeyArray {
+            data_type: widen_result_key_type(data_type, length.saturating_sub(1)),
+            length,
+        })
+    }
+
     pub fn len(&self) -> usize {
         match self {
             DictionaryKeyArray::KeyArray(a) => a.len(),
@@ -29,10 +49,7 @@ impl DictionaryKeyArray {
                 data_type: _,
                 values,
             } => values.len(),
-            DictionaryKeyArray::UniqueValues {
-                data_type: _,
-                length,
-            } => *length,
+            DictionaryKeyArray::UniqueValues(keys) => keys.length,
             DictionaryKeyArray::SingleValue {
                 data_type: _,
                 length,
@@ -48,10 +65,7 @@ impl DictionaryKeyArray {
                 data_type: _,
                 values,
             } => values.is_empty(),
-            DictionaryKeyArray::UniqueValues {
-                data_type: _,
-                length,
-            } => *length == 0,
+            DictionaryKeyArray::UniqueValues(keys) => keys.length == 0,
             DictionaryKeyArray::SingleValue {
                 data_type: _,
                 length,
@@ -67,10 +81,7 @@ impl DictionaryKeyArray {
                 data_type: _,
                 values,
             } => values.null_count() == values.len(),
-            DictionaryKeyArray::UniqueValues {
-                data_type: _,
-                length: _,
-            } => false,
+            DictionaryKeyArray::UniqueValues(_) => false,
             DictionaryKeyArray::SingleValue {
                 data_type: _,
                 length: _,
@@ -86,10 +97,7 @@ impl DictionaryKeyArray {
                 data_type: _,
                 values,
             } => values.nulls().cloned(),
-            DictionaryKeyArray::UniqueValues {
-                data_type: _,
-                length: _,
-            } => None,
+            DictionaryKeyArray::UniqueValues(_) => None,
             DictionaryKeyArray::SingleValue {
                 data_type: _,
                 length,
@@ -104,17 +112,14 @@ impl DictionaryKeyArray {
         }
     }
 
-    pub fn data_type(&self) -> DataType {
+    pub fn data_type(&self) -> DictionaryKeyType {
         match self {
             DictionaryKeyArray::KeyArray(a) => a.data_type(),
             DictionaryKeyArray::BooleanArray {
                 data_type,
                 values: _,
             } => data_type.clone(),
-            DictionaryKeyArray::UniqueValues {
-                data_type,
-                length: _,
-            } => data_type.clone(),
+            DictionaryKeyArray::UniqueValues(keys) => keys.data_type.clone(),
             DictionaryKeyArray::SingleValue {
                 data_type,
                 length: _,
@@ -130,11 +135,8 @@ impl DictionaryKeyArray {
                 data_type: _,
                 values,
             } => get_bool_array_value_index_for_key_index(values, index),
-            DictionaryKeyArray::UniqueValues {
-                data_type: _,
-                length,
-            } => {
-                if index >= *length {
+            DictionaryKeyArray::UniqueValues(keys) => {
+                if index >= keys.length {
                     None
                 } else {
                     Some(index)
@@ -202,16 +204,16 @@ impl DictionaryArrowKeyArray {
         self.as_array().nulls().cloned()
     }
 
-    pub fn data_type(&self) -> DataType {
+    pub fn data_type(&self) -> DictionaryKeyType {
         match self {
-            DictionaryArrowKeyArray::Int8(_) => DataType::Int8,
-            DictionaryArrowKeyArray::Int16(_) => DataType::Int16,
-            DictionaryArrowKeyArray::Int32(_) => DataType::Int32,
-            DictionaryArrowKeyArray::Int64(_) => DataType::Int64,
-            DictionaryArrowKeyArray::UInt8(_) => DataType::UInt8,
-            DictionaryArrowKeyArray::UInt16(_) => DataType::UInt16,
-            DictionaryArrowKeyArray::UInt32(_) => DataType::UInt32,
-            DictionaryArrowKeyArray::UInt64(_) => DataType::UInt64,
+            DictionaryArrowKeyArray::Int8(_) => DictionaryKeyType::Int8,
+            DictionaryArrowKeyArray::Int16(_) => DictionaryKeyType::Int16,
+            DictionaryArrowKeyArray::Int32(_) => DictionaryKeyType::Int32,
+            DictionaryArrowKeyArray::Int64(_) => DictionaryKeyType::Int64,
+            DictionaryArrowKeyArray::UInt8(_) => DictionaryKeyType::UInt8,
+            DictionaryArrowKeyArray::UInt16(_) => DictionaryKeyType::UInt16,
+            DictionaryArrowKeyArray::UInt32(_) => DictionaryKeyType::UInt32,
+            DictionaryArrowKeyArray::UInt64(_) => DictionaryKeyType::UInt64,
         }
     }
 
@@ -274,6 +276,62 @@ impl_from_key_array!(UInt16Type, UInt16);
 impl_from_key_array!(UInt32Type, UInt32);
 impl_from_key_array!(UInt64Type, UInt64);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictionaryKeyType {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+}
+
+pub(crate) fn widen_result_key_type(
+    mut key_type: DictionaryKeyType,
+    max_value_index: usize,
+) -> DictionaryKeyType {
+    loop {
+        key_type = match key_type {
+            DictionaryKeyType::Int8 if i8::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::Int16
+            }
+            DictionaryKeyType::Int16 if i16::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::Int32
+            }
+            DictionaryKeyType::Int32 if i32::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::Int64
+            }
+            DictionaryKeyType::Int64 if i64::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::UInt64
+            }
+            DictionaryKeyType::UInt8 if u8::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::UInt16
+            }
+            DictionaryKeyType::UInt16 if u16::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::UInt32
+            }
+            DictionaryKeyType::UInt32 if u32::try_from(max_value_index).is_err() => {
+                DictionaryKeyType::UInt64
+            }
+            _ => return key_type,
+        };
+    }
+}
+
+pub enum DictionaryArrowKeyArrayIter<'a> {
+    Int8(PrimitiveIter<'a, Int8Type>),
+    Int16(PrimitiveIter<'a, Int16Type>),
+    Int32(PrimitiveIter<'a, Int32Type>),
+    Int64(PrimitiveIter<'a, Int64Type>),
+
+    UInt8(PrimitiveIter<'a, UInt8Type>),
+    UInt16(PrimitiveIter<'a, UInt16Type>),
+    UInt32(PrimitiveIter<'a, UInt32Type>),
+    UInt64(PrimitiveIter<'a, UInt64Type>),
+}
+
 impl<'a> Iterator for DictionaryArrowKeyArrayIter<'a> {
     type Item = Option<usize>;
 
@@ -291,18 +349,6 @@ impl<'a> Iterator for DictionaryArrowKeyArrayIter<'a> {
     }
 }
 
-pub enum DictionaryArrowKeyArrayIter<'a> {
-    Int8(PrimitiveIter<'a, Int8Type>),
-    Int16(PrimitiveIter<'a, Int16Type>),
-    Int32(PrimitiveIter<'a, Int32Type>),
-    Int64(PrimitiveIter<'a, Int64Type>),
-
-    UInt8(PrimitiveIter<'a, UInt8Type>),
-    UInt16(PrimitiveIter<'a, UInt16Type>),
-    UInt32(PrimitiveIter<'a, UInt32Type>),
-    UInt64(PrimitiveIter<'a, UInt64Type>),
-}
-
 fn get_bool_array_value_index_for_key_index(
     array: &BooleanArray,
     key_index: usize,
@@ -312,9 +358,196 @@ fn get_bool_array_value_index_for_key_index(
         .map(|b| b as usize)
 }
 
+pub(crate) struct DictionaryKeyArrayBuilder<K: ArrowDictionaryKeyType> {
+    key_length: usize,
+    key_bit_length: usize,
+    key_buffer: MutableBuffer,
+    null_buffer: Option<MutableBuffer>,
+    marker: PhantomData<K>,
+}
+
+impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
+    pub fn new(key_length: usize) -> DictionaryKeyArrayBuilder<K> {
+        let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
+
+        Self {
+            key_length,
+            key_bit_length,
+            key_buffer: MutableBuffer::from_len_zeroed(size_of::<K::Native>() * key_length),
+            null_buffer: None,
+            marker: Default::default(),
+        }
+    }
+
+    pub fn get_writer(&mut self) -> DictionaryKeyArrayWriter<'_, K> {
+        DictionaryKeyArrayWriter {
+            key_bit_length: self.key_bit_length,
+            key_builder: self.key_buffer.typed_data_mut::<K::Native>().as_mut_ptr(),
+            null_buffer: &mut self.null_buffer,
+        }
+    }
+
+    pub fn has_nulls(&self) -> bool {
+        self.null_buffer.is_some()
+    }
+
+    pub fn finish(self) -> PrimitiveArray<K> {
+        PrimitiveArray::<K>::new(
+            self.key_buffer.into(),
+            self.null_buffer
+                .and_then(|v| NullBufferBuilder::new_from_buffer(v, self.key_length).build()),
+        )
+    }
+}
+
+pub(crate) struct DictionaryKeyArrayWriter<'a, K: ArrowDictionaryKeyType> {
+    key_bit_length: usize,
+    key_builder: *mut K::Native,
+    null_buffer: &'a mut Option<MutableBuffer>,
+}
+
+impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayWriter<'_, K> {
+    pub fn get_typed_value_index(value_index: usize) -> Result<K::Native, DictionaryValueError> {
+        <K as ArrowPrimitiveType>::Native::from_usize(value_index).ok_or(
+            DictionaryValueError::KeyOverflow {
+                value_index,
+                key_data_type: K::DATA_TYPE,
+            },
+        )
+    }
+
+    /// Returns an error if the value index cannot be represented by the key type.
+    ///
+    /// # Safety
+    ///
+    /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    pub unsafe fn set_value_index_unchecked(
+        &mut self,
+        key_index: usize,
+        value_index: usize,
+    ) -> Result<(), DictionaryValueError> {
+        let value_index = Self::get_typed_value_index(value_index)?;
+
+        unsafe { self.set_value_index_typed_unchecked(key_index, value_index) };
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    pub unsafe fn set_value_index_typed_unchecked(
+        &mut self,
+        key_index: usize,
+        value_index: K::Native,
+    ) {
+        unsafe { *self.key_builder.add(key_index) = value_index }
+    }
+
+    /// # Safety
+    ///
+    /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    pub unsafe fn set_null_unchecked(&mut self, key_index: usize) {
+        unsafe {
+            ensure_null_buffer_and_push_null(self.null_buffer, key_index, self.key_bit_length)
+        }
+    }
+}
+
+pub(crate) unsafe fn ensure_null_buffer_and_push_null(
+    null_buffer: &mut Option<MutableBuffer>,
+    index: usize,
+    key_bit_length: usize,
+) {
+    if let Some(buffer) = null_buffer {
+        let ptr = buffer.typed_data_mut::<u8>().as_mut_ptr();
+
+        let i = index / 8;
+        let b = 1 << (index % 8);
+
+        unsafe { *ptr.add(i) &= !b };
+    } else {
+        let mut buffer = MutableBuffer::new(key_bit_length).with_bitset(key_bit_length, true);
+
+        let ptr = buffer.typed_data_mut::<u8>().as_mut_ptr();
+
+        let i = index / 8;
+        let b = 1 << (index % 8);
+
+        unsafe { *ptr.add(i) &= !b };
+
+        *null_buffer = Some(buffer);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: Implicit keys are constructed below, at, and above each signed and unsigned key capacity.
+    /// Guarantees: Construction preserves sufficient types, widens at the first unrepresentable index, and handles empty or huge lengths without buffers.
+    #[test]
+    fn unique_value_keys_widen_at_capacity() {
+        for (data_type, capacity, wider_type) in [
+            (DictionaryKeyType::Int8, 1u64 << 7, DictionaryKeyType::Int16),
+            (DictionaryKeyType::UInt8, 1 << 8, DictionaryKeyType::UInt16),
+            (DictionaryKeyType::Int16, 1 << 15, DictionaryKeyType::Int32),
+            (
+                DictionaryKeyType::UInt16,
+                1 << 16,
+                DictionaryKeyType::UInt32,
+            ),
+            (DictionaryKeyType::Int32, 1 << 31, DictionaryKeyType::Int64),
+            (
+                DictionaryKeyType::UInt32,
+                1 << 32,
+                DictionaryKeyType::UInt64,
+            ),
+            (DictionaryKeyType::Int64, 1 << 63, DictionaryKeyType::UInt64),
+        ] {
+            if let Ok(capacity) = usize::try_from(capacity) {
+                for length in [capacity - 1, capacity, capacity + 1] {
+                    let keys = DictionaryKeyArray::new_unique_values(data_type.clone(), length);
+                    let expected_type = if length > capacity {
+                        wider_type.clone()
+                    } else {
+                        data_type.clone()
+                    };
+                    assert_eq!(keys.data_type(), expected_type);
+                    assert_eq!(keys.len(), length);
+                    assert_eq!(
+                        keys.get_value_index_for_key_index(length - 1),
+                        Some(length - 1)
+                    );
+                    assert_eq!(keys.get_value_index_for_key_index(length), None);
+                }
+            }
+        }
+
+        for data_type in [
+            DictionaryKeyType::Int8,
+            DictionaryKeyType::Int16,
+            DictionaryKeyType::Int32,
+            DictionaryKeyType::Int64,
+            DictionaryKeyType::UInt8,
+            DictionaryKeyType::UInt16,
+            DictionaryKeyType::UInt32,
+            DictionaryKeyType::UInt64,
+        ] {
+            for length in [0, 1] {
+                let keys = DictionaryKeyArray::new_unique_values(data_type.clone(), length);
+                assert_eq!(keys.data_type(), data_type);
+                assert_eq!(keys.len(), length);
+                assert_eq!(keys.get_value_index_for_key_index(length), None);
+            }
+        }
+
+        let keys = DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt64, usize::MAX);
+        assert_eq!(keys.data_type(), DictionaryKeyType::UInt64);
+        assert_eq!(
+            keys.get_value_index_for_key_index(usize::MAX - 1),
+            Some(usize::MAX - 1),
+        );
+    }
 
     /// Scenario: Primitive and Boolean key arrays contain valid keys, null keys, and boundary indexes.
     /// Guarantees: Key lookup maps valid values, preserves nulls, and safely rejects the first out-of-range index.
@@ -326,7 +559,7 @@ mod tests {
         assert_eq!(primitive.get_value_index_for_key_index(3), None);
 
         let boolean = DictionaryKeyArray::BooleanArray {
-            data_type: DataType::Int8,
+            data_type: DictionaryKeyType::Int8,
             values: BooleanArray::from(vec![Some(false), Some(true), None]),
         };
         assert_eq!(boolean.get_value_index_for_key_index(0), Some(0));
@@ -339,20 +572,17 @@ mod tests {
     /// Guarantees: Metadata, validity, and boundary lookup are correct for every synthetic layout.
     #[test]
     fn synthetic_key_arrays_report_metadata_and_validity() {
-        let unique = DictionaryKeyArray::UniqueValues {
-            data_type: DataType::UInt16,
-            length: 2,
-        };
+        let unique = DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt16, 2);
         assert_eq!(unique.len(), 2);
         assert!(!unique.is_empty());
         assert!(!unique.is_null());
         assert!(unique.nulls().is_none());
-        assert_eq!(unique.data_type(), DataType::UInt16);
+        assert_eq!(unique.data_type(), DictionaryKeyType::UInt16);
         assert_eq!(unique.get_value_index_for_key_index(1), Some(1));
         assert_eq!(unique.get_value_index_for_key_index(2), None);
 
         let null = DictionaryKeyArray::SingleValue {
-            data_type: DataType::Int32,
+            data_type: DictionaryKeyType::Int32,
             length: 2,
             value_index: None,
         };

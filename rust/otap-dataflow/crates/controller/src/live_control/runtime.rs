@@ -129,6 +129,7 @@ impl<
 
         let channel_capacity_policy = deployment.resolved.policies.channel_capacity.clone();
         let telemetry_policy = deployment.resolved.policies.telemetry.clone();
+        let codecs_config = deployment.resolved.codecs.clone();
         let rate_limiter_policies = deployment.resolved.policies.rate_limiters.clone();
         let rate_limiter_scope = deployment.resolved.policies.rate_limiter_scope.clone();
         let pipeline_config = deployment.resolved.pipeline.clone();
@@ -148,6 +149,8 @@ impl<
         );
         let run_key = pipeline_key.clone();
         let runtime_key = pipeline_key.clone();
+        let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_startup_ready = Arc::clone(&startup_ready);
         let runtime_thread_name = thread_name.clone();
         // The thread upgrades this only after it exits, when it reports the terminal result.
         let runtime = Arc::downgrade(self);
@@ -155,6 +158,15 @@ impl<
         let engine_event_reporter = self.engine_event_reporter.clone();
         let metrics_reporter = self.metrics_reporter.clone();
         let telemetry_reporting_interval = self.telemetry_reporting_interval;
+        let local_runtime_settings = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live_config
+            .engine
+            .runtime
+            .tokio
+            .clone();
         let _handle = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
@@ -165,6 +177,7 @@ impl<
                         pipeline_config,
                         channel_capacity_policy,
                         telemetry_policy,
+                        codecs_config,
                         rate_limiter_policies,
                         rate_limiter_scope,
                         telemetry_reporting_interval,
@@ -178,7 +191,9 @@ impl<
                         pipeline_completion_msg_rx,
                         memory_pressure_rx,
                         tracing_setup,
+                        local_runtime_settings,
                         internal_telemetry,
+                        thread_startup_ready,
                     )
                 })) {
                     Ok(Ok(_)) => RuntimeInstanceExit::Success,
@@ -208,6 +223,7 @@ impl<
             pipeline_key,
             control_sender,
             context_bindings,
+            startup_ready,
             _marker: std::marker::PhantomData,
         })
     }
@@ -257,6 +273,7 @@ impl<
                 RuntimeInstanceRecord {
                     control_sender,
                     context_bindings: launched.context_bindings,
+                    startup_ready: launched.startup_ready,
                     lifecycle: RuntimeInstanceLifecycle::Active,
                 },
             );
@@ -309,8 +326,7 @@ impl<
                 launched.pipeline_key.pipeline_group_id.clone(),
                 launched.pipeline_key.pipeline_id.clone(),
             );
-            self.observed_state_store
-                .compact_pipeline_instances(&logical_pipeline_key);
+            self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         if let Some(RuntimeInstanceExit::Error(error)) = pending_exit {
             self.schedule_runtime_recovery(launched.pipeline_key, context_bindings, error);
@@ -369,8 +385,7 @@ impl<
                 pipeline_key.pipeline_group_id.clone(),
                 pipeline_key.pipeline_id.clone(),
             );
-            self.observed_state_store
-                .compact_pipeline_instances(&logical_pipeline_key);
+            self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         self.state_changed.notify_all();
         if exit_was_applied && let RuntimeInstanceExit::Error(error) = exit {
@@ -1368,27 +1383,43 @@ impl<
             deployed_key.pipeline_id.clone(),
         );
         loop {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .runtime_instances
+                .get(deployed_key)
+                .is_some_and(|instance| {
+                    instance
+                        .startup_ready
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+            {
+                return Ok(());
+            }
+
+            // Global shutdown already sent stop to this instance; waiting for it
+            // to drain would only delay the caller's cleanup.
+            if self.global_shutdown_requested() {
+                return Err(format!(
+                    "engine shutdown requested before pipeline reported ready on core {} \
+                     (generation {})",
+                    deployed_key.core_id, deployed_key.deployment_generation
+                ));
+            }
+
+            let mut observed_terminal_phase = false;
             if let Some(status) = self.observed_state_handle.pipeline_status(&pipeline_key)
                 && let Some(instance) =
                     status.instance_status(deployed_key.core_id, deployed_key.deployment_generation)
             {
-                let accepted = instance.accepted_condition().status == ConditionStatus::True;
-                let ready = instance.ready_condition().status == ConditionStatus::True;
-                if accepted && ready {
-                    return Ok(());
-                }
-                match instance.phase() {
+                observed_terminal_phase = matches!(
+                    instance.phase(),
                     PipelinePhase::Failed(_)
-                    | PipelinePhase::Rejected(_)
-                    | PipelinePhase::Deleted
-                    | PipelinePhase::Stopped => {
-                        return Err(format!(
-                            "pipeline failed to become ready on core {} (generation {})",
-                            deployed_key.core_id, deployed_key.deployment_generation
-                        ));
-                    }
-                    _ => {}
-                }
+                        | PipelinePhase::Rejected(_)
+                        | PipelinePhase::Deleted
+                        | PipelinePhase::Stopped
+                );
             }
 
             if let Some(exit) = self.instance_exit(deployed_key) {
@@ -1401,6 +1432,13 @@ impl<
                 };
             }
 
+            if observed_terminal_phase {
+                return Err(format!(
+                    "pipeline failed to become ready on core {} (generation {})",
+                    deployed_key.core_id, deployed_key.deployment_generation
+                ));
+            }
+
             if Instant::now() >= deadline {
                 return Err(format!(
                     "timed out waiting for admitted+ready on core {} (generation {})",
@@ -1409,6 +1447,14 @@ impl<
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Returns whether engine-wide shutdown has started.
+    pub(super) fn global_shutdown_requested(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .global_shutdown_requested
     }
 
     /// Returns the terminal exit result for one deployed instance, if any.
@@ -1470,15 +1516,12 @@ impl<
                 RuntimeInstanceLifecycle::Active => {}
             }
 
-            instance.control_sender.clone().ok_or_else(|| {
-                format!(
-                    "shutdown already requested for pipeline {}:{} core={} generation={}",
-                    deployed_key.pipeline_group_id.as_ref(),
-                    deployed_key.pipeline_id.as_ref(),
-                    deployed_key.core_id,
-                    deployed_key.deployment_generation
-                )
-            })?
+            let Some(sender) = instance.control_sender.clone() else {
+                // Shutdown is already pending. Callers still wait for exit
+                // under their completion deadline; do not send a second stop.
+                return Ok(());
+            };
+            sender
         };
 
         if let Err(err) = sender.try_send_shutdown(drain_deadline, reason.to_owned()) {

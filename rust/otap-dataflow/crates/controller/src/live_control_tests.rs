@@ -8,10 +8,6 @@ use otel_arrow_dfe_config::engine::ResolvedPipelineRole;
 use otel_arrow_dfe_config::observed_state::ObservedStateSettings;
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
 use otel_arrow_dfe_engine::config::{ExporterConfig, ProcessorConfig, ReceiverConfig};
-use otel_arrow_dfe_engine::context_declaration::{
-    ConfigNodeContextDeclaration, ContextDeclaration, ContextDeclarationProvider, ContextDomain,
-    NodeContextDeclarations,
-};
 use otel_arrow_dfe_engine::control::{
     NodeControlMsg, RuntimeControlMsg, RuntimeCtrlMsgReceiver, runtime_ctrl_msg_channel,
 };
@@ -20,9 +16,17 @@ use otel_arrow_dfe_engine::exporter::ExporterWrapper;
 use otel_arrow_dfe_engine::listener_group::ListenerProtocol;
 use otel_arrow_dfe_engine::local::{exporter, receiver};
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
+use otel_arrow_dfe_engine::pdata_context::{
+    ConfigNodeContextDeclaration, ContextConsumerSelector, ContextDeclaration,
+    ContextDeclarationProvider, ContextDomain, ContextEntrySelector, ContextEntrySelectorForm,
+    ContextEntryTake, ContextEntryTarget, ContextNameMatching, NodeContextDeclarations,
+};
 use otel_arrow_dfe_engine::processor::ProcessorWrapper;
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
+use otel_arrow_dfe_engine::topic::{
+    PipelineTopicBinding, RecvItem, SubscriberOptions, SubscriptionMode,
+};
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_engine::wiring_contract::WiringContract;
 use otel_arrow_dfe_engine::{ExporterFactory, ProcessorFactory, ReceiverFactory};
@@ -33,7 +37,7 @@ use otel_arrow_dfe_telemetry::log_filter::{RuntimeLogFilter, RuntimeLogFilterHan
 use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
 use otel_arrow_dfe_telemetry::tracing_init::ProviderSetup;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Registry;
@@ -100,19 +104,58 @@ fn wait_for_context_bindings_test_capture() -> std::sync::Weak<CompiledContextBi
 
 #[derive(Deserialize)]
 struct ContextBindingsTestConfig {
-    produces: ContextEntryName,
+    /// Produced entry; without one the receiver declares arrival.
+    #[serde(default)]
+    produces: Option<ContextEntryName>,
     #[serde(default)]
     probe_controller_lock: bool,
 }
 
 impl ConfigNodeContextDeclaration for ContextBindingsTestConfig {
-    fn context_declarations(&self) -> NodeContextDeclarations {
-        vec![ContextDeclaration::Produces {
-            domain: ContextDomain::TransportHeader,
-            entry: self.produces.clone(),
-        }]
-        .into_iter()
-        .collect()
+    fn context_declarations(
+        &self,
+    ) -> Result<NodeContextDeclarations, otel_arrow_dfe_config::error::Error> {
+        Ok(std::iter::once(match &self.produces {
+            Some(entry) => ContextDeclaration::Produces {
+                entries: Box::new([entry.clone()]),
+            },
+            None => ContextDeclaration::Arrival,
+        })
+        .collect())
+    }
+}
+
+/// Test exporter configuration that reads one transport-header entry.
+#[derive(Deserialize)]
+struct ContextReadTestConfig {
+    /// Entry to read.
+    consumes: ContextEntryName,
+    /// `false` takes `Exists`, `true` takes `All`.
+    all: bool,
+}
+
+impl ConfigNodeContextDeclaration for ContextReadTestConfig {
+    fn context_declarations(
+        &self,
+    ) -> Result<NodeContextDeclarations, otel_arrow_dfe_config::error::Error> {
+        Ok(std::iter::once(ContextDeclaration::Consumes {
+            selector: ContextConsumerSelector::Entries {
+                entries: Box::new([ContextEntrySelector {
+                    target: ContextEntryTarget::Primitive {
+                        domain: ContextDomain::TransportHeader,
+                        name: self.consumes.clone(),
+                        matching: ContextNameMatching::Exact,
+                    },
+                    form: ContextEntrySelectorForm::Value,
+                    take: if self.all {
+                        ContextEntryTake::All
+                    } else {
+                        ContextEntryTake::Exists
+                    },
+                }]),
+            },
+        })
+        .collect())
     }
 }
 
@@ -141,7 +184,7 @@ fn context_bindings_test_declarations(
             let _ = CONTEXT_BINDINGS_TEST_DECLARATION_CALLS.fetch_add(1, Ordering::Relaxed);
         }
     }
-    Ok(config.context_declarations())
+    config.context_declarations()
 }
 
 fn context_bindings_test_receiver_create(
@@ -224,6 +267,84 @@ impl receiver::Receiver<()> for RecoveryTestReceiver {
     }
 }
 
+struct StartupFailingReceiver;
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for StartupFailingReceiver {
+    async fn start(
+        self: Box<Self>,
+        _ctrl_chan: receiver::ControlChannel<()>,
+        effect_handler: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        Err(EngineError::ReceiverError {
+            receiver: effect_handler.receiver_id(),
+            kind: otel_arrow_dfe_engine::error::ReceiverErrorKind::Connect,
+            error: "simulated receiver bind failure".to_owned(),
+            source_detail: String::new(),
+        })
+    }
+}
+
+struct ReadyThenFailingReceiver;
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for ReadyThenFailingReceiver {
+    async fn start(
+        self: Box<Self>,
+        _ctrl_chan: receiver::ControlChannel<()>,
+        effect_handler: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        effect_handler.signal_ready();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(EngineError::ReceiverError {
+            receiver: effect_handler.receiver_id(),
+            kind: otel_arrow_dfe_engine::error::ReceiverErrorKind::Other,
+            error: "simulated failure after readiness".to_owned(),
+            source_detail: String::new(),
+        })
+    }
+}
+
+static DELAYED_READY_RECEIVER_STARTED: AtomicBool = AtomicBool::new(false);
+static DELAYED_READY_RECEIVER_RELEASED: AtomicBool = AtomicBool::new(false);
+static DELAYED_READY_RECEIVER_SIGNALLED: AtomicBool = AtomicBool::new(false);
+static DELAYED_READY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct DelayedReadyReceiver;
+
+async fn hold_test_receiver_before_readiness() {
+    DELAYED_READY_RECEIVER_STARTED.store(true, Ordering::SeqCst);
+    while !DELAYED_READY_RECEIVER_RELEASED.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for DelayedReadyReceiver {
+    async fn start(
+        self: Box<Self>,
+        mut ctrl_chan: receiver::ControlChannel<()>,
+        effect_handler: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        hold_test_receiver_before_readiness().await;
+        effect_handler.signal_ready();
+        DELAYED_READY_RECEIVER_SIGNALLED.store(true, Ordering::SeqCst);
+
+        loop {
+            match ctrl_chan.recv().await? {
+                NodeControlMsg::DrainIngress { deadline, .. } => {
+                    effect_handler.notify_receiver_drained().await?;
+                    return Ok(TerminalState::new::<[MetricSetSnapshot; 0]>(deadline, []));
+                }
+                NodeControlMsg::Shutdown { deadline, .. } => {
+                    return Ok(TerminalState::new::<[MetricSetSnapshot; 0]>(deadline, []));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 struct RecoveryTestExporter;
 
 #[async_trait(?Send)]
@@ -256,6 +377,45 @@ fn recovery_test_receiver_create(
         node_config,
         receiver_config,
     ))
+}
+
+fn startup_failing_receiver_create(
+    _pipeline_ctx: PipelineContext,
+    node: otel_arrow_dfe_engine::node::NodeId,
+    node_config: Arc<NodeUserConfig>,
+    receiver_config: &ReceiverConfig,
+    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+    Ok(
+        ReceiverWrapper::local(StartupFailingReceiver, node, node_config, receiver_config)
+            .with_startup_readiness(),
+    )
+}
+
+fn ready_then_failing_receiver_create(
+    _pipeline_ctx: PipelineContext,
+    node: otel_arrow_dfe_engine::node::NodeId,
+    node_config: Arc<NodeUserConfig>,
+    receiver_config: &ReceiverConfig,
+    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+    Ok(
+        ReceiverWrapper::local(ReadyThenFailingReceiver, node, node_config, receiver_config)
+            .with_startup_readiness(),
+    )
+}
+
+fn delayed_ready_receiver_create(
+    _pipeline_ctx: PipelineContext,
+    node: otel_arrow_dfe_engine::node::NodeId,
+    node_config: Arc<NodeUserConfig>,
+    receiver_config: &ReceiverConfig,
+    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+    Ok(
+        ReceiverWrapper::local(DelayedReadyReceiver, node, node_config, receiver_config)
+            .with_startup_readiness(),
+    )
 }
 
 fn recovery_test_exporter_create(
@@ -380,6 +540,17 @@ static CONTEXT_BINDINGS_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
         validate_config: test_validate_config,
     },
     ExporterFactory {
+        name: "urn:test:exporter:context-reads",
+        create: recovery_test_exporter_create,
+        context_declarations: Some(ContextDeclarationProvider::from_typed_config::<
+            ContextReadTestConfig,
+        >()),
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<
+            ContextReadTestConfig,
+        >,
+    },
+    ExporterFactory {
         name: "urn:otel:exporter:console",
         create: test_exporter_create,
         context_declarations: None,
@@ -445,6 +616,78 @@ static RECOVERY_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
 
 static RECOVERY_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
     RECOVERY_TEST_RECEIVER_FACTORIES,
+    TEST_PROCESSOR_FACTORIES,
+    RECOVERY_TEST_EXPORTER_FACTORIES,
+    &[],
+);
+
+static STARTUP_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:example",
+        create: startup_failing_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:internal_telemetry",
+        create: recovery_test_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+];
+
+static STARTUP_FAILING_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    STARTUP_FAILING_RECEIVER_FACTORIES,
+    TEST_PROCESSOR_FACTORIES,
+    RECOVERY_TEST_EXPORTER_FACTORIES,
+    &[],
+);
+
+static READY_THEN_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:example",
+        create: ready_then_failing_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:internal_telemetry",
+        create: recovery_test_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+];
+
+static READY_THEN_FAILING_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    READY_THEN_FAILING_RECEIVER_FACTORIES,
+    TEST_PROCESSOR_FACTORIES,
+    RECOVERY_TEST_EXPORTER_FACTORIES,
+    &[],
+);
+
+static DELAYED_READY_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:example",
+        create: delayed_ready_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:internal_telemetry",
+        create: recovery_test_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+];
+
+static DELAYED_READY_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    DELAYED_READY_RECEIVER_FACTORIES,
     TEST_PROCESSOR_FACTORIES,
     RECOVERY_TEST_EXPORTER_FACTORIES,
     &[],
@@ -570,8 +813,9 @@ impl ObservedStateRunner {
         let join = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()
-                .expect("observed-state test runtime should build");
+                .name("observed-state-test")
+                .build_local(tokio::runtime::LocalOptions::default())
+                .expect("observed-state test local runtime should build");
             runtime
                 .block_on(store.run(cancel_clone))
                 .expect("observed-state consumer should exit cleanly");
@@ -736,9 +980,47 @@ fn engine_config_with_context_entries(
     OtelDataflowSpec::from_yaml(&yaml).expect("context engine config should parse")
 }
 
+fn engine_config_with_group_policy_and_pipeline() -> OtelDataflowSpec {
+    OtelDataflowSpec::from_yaml(
+        r#"
+version: otel_dataflow/v1
+groups:
+    g1:
+        policies:
+            channel_capacity:
+                control:
+                    node: 257
+        pipelines:
+            p1:
+                nodes:
+                    receiver:
+                        type: "urn:test:receiver:example"
+                        config: null
+                    exporter:
+                        type: "urn:test:exporter:example"
+                        config: null
+                connections:
+                    - { from: receiver, to: exporter }
+"#,
+    )
+    .expect("engine config with group policy should parse")
+}
+
 fn empty_engine_config() -> OtelDataflowSpec {
     OtelDataflowSpec::from_yaml("version: otel_dataflow/v1\n")
         .expect("empty engine config should parse")
+}
+
+fn empty_pipeline_group_config() -> OtelDataflowSpec {
+    OtelDataflowSpec::from_yaml(
+        r#"
+version: otel_dataflow/v1
+groups:
+  g1:
+    pipelines: {}
+"#,
+    )
+    .expect("empty pipeline group config should parse")
 }
 
 fn reconcile_request(
@@ -767,6 +1049,65 @@ fn simple_pipeline_yaml() -> &'static str {
           - from: receiver
             to: exporter
 "#
+}
+
+fn rollback_test_pipeline_yaml(core_count: usize, replacement_shape: bool) -> String {
+    let (receiver, exporter) = if replacement_shape {
+        ("input", "output")
+    } else {
+        ("receiver", "exporter")
+    };
+    format!(
+        r#"
+        policies:
+          resources:
+            core_allocation:
+              type: core_count
+              count: {core_count}
+        nodes:
+          {receiver}:
+            type: "urn:test:receiver:example"
+            config: null
+          {exporter}:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: {receiver}
+            to: {exporter}
+"#
+    )
+}
+
+fn rollback_test_pipeline_config(core_count: usize, replacement_shape: bool) -> PipelineConfig {
+    engine_config_with_pipeline(&rollback_test_pipeline_yaml(core_count, replacement_shape))
+        .groups
+        .get(&PipelineGroupId::from("g1"))
+        .and_then(|group| group.pipelines.get(&PipelineId::from("p1")))
+        .cloned()
+        .expect("rollback test pipeline should exist")
+}
+
+fn prepare_rollback_test_plan(
+    runtime: &Arc<ControllerRuntime<()>>,
+    pipeline: PipelineConfig,
+    step_timeout_secs: u64,
+    drain_timeout_secs: u64,
+) -> CandidateRolloutPlan {
+    let plan = runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline,
+                step_timeout_secs,
+                drain_timeout_secs,
+            },
+        )
+        .expect("rollback test rollout should be accepted");
+    runtime
+        .insert_rollout(&plan.pipeline_key, plan.rollout.clone())
+        .expect("rollback test rollout should register");
+    plan
 }
 
 fn register_existing_pipeline(runtime: &ControllerRuntime<()>, config: &OtelDataflowSpec) {
@@ -847,6 +1188,7 @@ fn register_runtime_instance(
         RuntimeInstanceRecord {
             control_sender: Some(control_sender),
             context_bindings,
+            startup_ready: Arc::new(AtomicBool::new(false)),
             lifecycle,
         },
     );
@@ -873,6 +1215,7 @@ fn register_runtime_instance_with_sender(
         RuntimeInstanceRecord {
             control_sender: Some(control_sender),
             context_bindings,
+            startup_ready: Arc::new(AtomicBool::new(false)),
             lifecycle,
         },
     );
@@ -1023,6 +1366,7 @@ fn launched_runtime_instance(
         },
         control_sender,
         context_bindings,
+        startup_ready: Arc::new(AtomicBool::new(false)),
         _marker: std::marker::PhantomData,
     }
 }
@@ -1076,6 +1420,93 @@ fn complete_instance_exit_on_shutdown(
         ));
         runtime.note_instance_exit(deployed_key, RuntimeInstanceExit::Success);
     })
+}
+
+fn complete_instance_error_on_shutdown(
+    runtime: Arc<ControllerRuntime<()>>,
+    mut receiver: RuntimeCtrlMsgReceiver<()>,
+    deployed_key: DeployedPipelineKey,
+    expected_reason: &'static str,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        assert!(matches!(
+            wait_for_shutdown_message(&mut receiver),
+            RuntimeControlMsg::Shutdown { reason, .. } if reason == expected_reason
+        ));
+        runtime.note_instance_exit(
+            deployed_key,
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                "simulated shutdown error".to_owned(),
+            )),
+        );
+    })
+}
+
+#[derive(Clone, Copy)]
+enum UndesiredInstanceScenario {
+    AlreadyExitedWithError,
+    ExitsWithErrorAfterShutdown,
+    RemainsActive,
+}
+
+struct UndesiredInstanceHarness {
+    _receiver: Option<RuntimeCtrlMsgReceiver<()>>,
+    exit_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl UndesiredInstanceHarness {
+    fn join(self) {
+        if let Some(exit_thread) = self.exit_thread {
+            exit_thread
+                .join()
+                .expect("undesired instance exit helper should not panic");
+        }
+    }
+}
+
+fn install_undesired_instance(
+    runtime: &Arc<ControllerRuntime<()>>,
+    key: &DeployedPipelineKey,
+    scenario: UndesiredInstanceScenario,
+    shutdown_reason: &'static str,
+) -> UndesiredInstanceHarness {
+    let lifecycle = match scenario {
+        UndesiredInstanceScenario::AlreadyExitedWithError => {
+            RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+                RuntimeInstanceError::runtime("simulated preexisting error exit".to_owned()),
+            ))
+        }
+        UndesiredInstanceScenario::ExitsWithErrorAfterShutdown
+        | UndesiredInstanceScenario::RemainsActive => RuntimeInstanceLifecycle::Active,
+    };
+    let receiver = register_runtime_instance(
+        runtime,
+        key.pipeline_group_id.as_ref(),
+        key.pipeline_id.as_ref(),
+        key.core_id,
+        key.deployment_generation,
+        lifecycle,
+    );
+
+    match scenario {
+        UndesiredInstanceScenario::AlreadyExitedWithError => UndesiredInstanceHarness {
+            _receiver: None,
+            exit_thread: None,
+        },
+        UndesiredInstanceScenario::ExitsWithErrorAfterShutdown => UndesiredInstanceHarness {
+            _receiver: None,
+            exit_thread: Some(complete_instance_error_on_shutdown(
+                Arc::clone(runtime),
+                receiver,
+                key.clone(),
+                shutdown_reason,
+            )),
+        },
+        UndesiredInstanceScenario::RemainsActive => UndesiredInstanceHarness {
+            _receiver: Some(receiver),
+            exit_thread: None,
+        },
+    }
 }
 
 fn terminal_rollout_record(
@@ -2340,6 +2771,54 @@ connections:
     );
 }
 
+/// Scenario: A moves its OTLP listener from 4317 to 4318 while B claims 4317 in the same reconcile.
+/// Guarantees: preflight rejects the transfer before starting B or changing A's serving generation or listener.
+#[test]
+fn reconcile_rejects_listener_handoff_before_starting_either_rollout() {
+    let otlp = |port: u16| {
+        reconcile_create_pipeline_yaml("urn:otel:receiver:otlp").replacen(
+            "config: null",
+            &format!("config: {{protocols: {{grpc: {{listening_addr: '127.0.0.1:{port}'}}}}}}"),
+            1,
+        )
+    };
+    let config = reconcile_create_config(&[("a", otlp(4317))]);
+    let runtime = test_runtime(&config);
+    register_pipeline(&runtime, &config, "g1", "a");
+    let mut incumbent =
+        register_runtime_instance(&runtime, "g1", "a", 0, 0, RuntimeInstanceLifecycle::Active);
+    let desired = reconcile_create_config(&[("a", otlp(4318)), ("b", otlp(4317))]);
+    let error = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .unwrap_err();
+    assert!(
+        matches!(error, ControlPlaneError::InvalidRequest { ref message } if message.contains("tcp listener 127.0.0.1:4317 from g1:a to g1:b") && message.contains("move the original listener first")),
+        "{error:?}"
+    );
+    let state = runtime.state.lock().unwrap();
+    assert!(state.rollouts.is_empty());
+    assert_eq!(state.logical_pipelines.len(), 1);
+    let a = &state.logical_pipelines[&PipelineKey::new("g1".into(), "a".into())];
+    assert_eq!(a.baseline_generation, 0);
+    assert!(
+        a.listener_group_snapshot
+            .plan_for(
+                "receiver",
+                "127.0.0.1:4317".parse().unwrap(),
+                ListenerProtocol::Tcp
+            )
+            .is_some()
+    );
+    assert!(matches!(
+        state.runtime_instances[&deployed_key("g1", "a", 0, 0)].lifecycle,
+        RuntimeInstanceLifecycle::Active
+    ));
+    assert!(
+        incumbent.try_recv().is_err(),
+        "A should receive no stop request"
+    );
+}
+
 /// Scenario: a socket receiver grows its `core_count` while retaining workers
 /// whose immutable listener snapshots contain the old membership.
 /// Guarantees: planning uses replacement so every worker receives the same new
@@ -2671,6 +3150,87 @@ connections:
     assert!(plan.rollout.cores.is_empty());
     assert!(plan.resize_start_cores.is_empty());
     assert!(plan.resize_stop_cores.is_empty());
+}
+
+/// Scenario: an active pipeline's node configuration is unchanged while a pipeline-level
+/// composite context definition changes, either in a member the exporter propagates or in
+/// an unused definition.
+/// Guarantees: a change to a selected composite replaces the running generation so it
+/// receives new context bindings, while a change to an unused definition remains a no-op.
+#[test]
+fn prepare_rollout_plan_replaces_active_pipeline_when_selected_composite_changes() {
+    let pipeline_yaml = |environment: &str, unused: &str| {
+        format!(
+            r#"
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+  context:
+    entries:
+      tenant:
+        - type: transport_header
+          name: workspace
+          store_as: workspace_id
+        - type: transport_header_match
+          name: environment
+          value: {environment}
+      unused:
+        - type: transport_header
+          name: {unused}
+nodes:
+  receiver:
+    type: "urn:test:receiver:context-bindings"
+    config: {{}}
+  exporter:
+    type: "urn:test:exporter:example"
+    header_propagation:
+      default:
+        selector:
+          type: named
+          named: ["tenant:workspace_id"]
+        name: stored_name
+    config: null
+connections:
+  - from: receiver
+    to: exporter
+"#
+        )
+    };
+    let config = engine_config_with_pipeline(
+        &pipeline_yaml("production", "region").replace('\n', "\n        "),
+    );
+    let runtime = test_runtime_with_factory(&config, &CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let _receiver =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+
+    for (environment, unused, expected) in [
+        ("production", "zone", RolloutAction::NoOp),
+        ("staging", "region", RolloutAction::Replace),
+    ] {
+        let plan = runtime
+            .prepare_rollout_plan(
+                "g1",
+                "p1",
+                &ReconfigureRequest {
+                    pipeline: PipelineConfig::from_yaml(
+                        "g1".into(),
+                        "p1".into(),
+                        &pipeline_yaml(environment, unused),
+                    )
+                    .expect("replacement should parse"),
+                    step_timeout_secs: 60,
+                    drain_timeout_secs: 60,
+                },
+            )
+            .expect("composite definition changes should be planned");
+        assert_eq!(
+            plan.action, expected,
+            "environment={environment} unused={unused}"
+        );
+    }
 }
 
 /// Scenario: a stable core count resolves to a different non-monotonic NUMA placement.
@@ -3091,8 +3651,9 @@ connections:
         .expect_err("topic runtime changes should be rejected");
 
     match err {
-        ControlPlaneError::InvalidRequest { message } => {
-            assert!(message.contains("topic broker mutation"));
+        ControlPlaneError::UnsupportedMutation { message } => {
+            assert!(message.contains("topic broker configuration"));
+            assert!(message.contains("restart required"));
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -3540,12 +4101,1266 @@ connections:
     );
 }
 
-/// Scenario: a resize rollback must clean up cores that were already started
-/// before a later step fails.
-/// Guarantees: rollback sends shutdown to those started cores instead of
-/// leaving them running after the rollout fails.
+/// Scenario: a receiver returns a non-panic runtime error before signaling startup readiness.
+/// Guarantees: reconciliation fails deterministically with the receiver's original error and does
+/// not commit the candidate pipeline.
 #[test]
-fn rollback_resize_rollout_cleans_up_started_cores() {
+fn receiver_failure_before_readiness_preserves_error() {
+    let desired = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime =
+        test_runtime_with_factory(&empty_engine_config(), &STARTUP_FAILING_PIPELINE_FACTORY);
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect("reconciliation should report receiver failure");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Failed);
+    assert!(
+        status
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("simulated receiver bind failure")),
+        "unexpected startup reconciliation failure: {:?}",
+        status.failure_reason
+    );
+    assert!(
+        !runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .logical_pipelines
+            .contains_key(&PipelineKey::new("g1".into(), "p1".into())),
+        "failed candidate must not be committed"
+    );
+    assert_eq!(
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_instances,
+        0,
+        "failed candidate must be rolled back"
+    );
+}
+
+/// Scenario: a receiver remains in fallible initialization before explicitly signaling ready.
+/// Guarantees: reconciliation does not commit or complete until the receiver crosses its
+/// startup-readiness boundary.
+#[test]
+fn reconciliation_waits_for_receiver_readiness_signal() {
+    let _delayed_lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_delayed_ready_receiver();
+
+    let desired = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime =
+        test_runtime_with_factory(&empty_engine_config(), &DELAYED_READY_PIPELINE_FACTORY);
+    let _observed_state_runner = ObservedStateRunner::start(&runtime);
+    let reconcile_runtime = Arc::clone(&runtime);
+    let reconcile = thread::spawn(move || {
+        reconcile_runtime
+            .reconcile_engine_config(reconcile_request(desired, true))
+            .expect("reconciliation should complete")
+    });
+
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !DELAYED_READY_RECEIVER_STARTED.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < start_deadline,
+            "receiver did not enter startup"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !reconcile.is_finished(),
+        "reconciliation must still be waiting for receiver readiness"
+    );
+    assert!(
+        !runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .logical_pipelines
+            .contains_key(&PipelineKey::new("g1".into(), "p1".into())),
+        "pipeline must not be committed before receiver readiness"
+    );
+
+    DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+    let reconcile_status = reconcile
+        .join()
+        .expect("reconciliation thread should not panic");
+    assert!(
+        DELAYED_READY_RECEIVER_SIGNALLED.load(Ordering::SeqCst),
+        "receiver did not call signal_ready"
+    );
+    assert_eq!(
+        reconcile_status.state,
+        EngineConfigReconcileState::Succeeded,
+        "unexpected reconciliation result: {:?}",
+        reconcile_status.failure_reason
+    );
+
+    runtime
+        .request_shutdown_all(1)
+        .expect("ready pipeline should accept shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+}
+
+/// Scenario: a rollout waits for a candidate that never reports ready while the
+/// engine starts a global shutdown.
+/// Guarantees: the wait returns a shutdown error immediately instead of holding
+/// the rollout until its readiness deadline.
+#[test]
+fn wait_for_pipeline_ready_returns_on_global_shutdown() {
+    let runtime = test_runtime(&empty_engine_config());
+    let deployed_key = deployed_key("g1", "p1", 0, 0);
+    let _notifications =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .global_shutdown_requested = true;
+
+    let err = runtime
+        .wait_for_pipeline_ready(&deployed_key, Instant::now() + Duration::from_secs(3600))
+        .expect_err("shutdown should end the readiness wait");
+    assert!(err.contains("engine shutdown requested"), "{err}");
+}
+
+/// Scenario: a runtime exits immediately after crossing the startup-readiness boundary.
+/// Guarantees: the recorded readiness boundary wins over the later exit so rollout can commit and
+/// hand the failure to runtime recovery.
+#[test]
+fn startup_readiness_marker_wins_over_later_runtime_exit() {
+    let runtime = test_runtime(&empty_engine_config());
+    let deployed_key = deployed_key("g1", "p1", 0, 0);
+    let _notifications = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        0,
+        0,
+        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+            RuntimeInstanceError::runtime("failure after ready".to_owned()),
+        )),
+    );
+    runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .runtime_instances
+        .get(&deployed_key)
+        .expect("runtime instance should be registered")
+        .startup_ready
+        .store(true, Ordering::Release);
+
+    runtime
+        .wait_for_pipeline_ready(&deployed_key, Instant::now())
+        .expect("readiness marker should win over a later runtime exit");
+}
+
+fn run_create_undesired_instance_scenario(
+    scenario: UndesiredInstanceScenario,
+) -> Result<(), RolloutExecutionError> {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Create);
+    let key = deployed_key(
+        "g1",
+        "p1",
+        plan.target_assigned_cores[0],
+        plan.target_deployment.baseline_generation,
+    );
+    let harness = install_undesired_instance(&runtime, &key, scenario, "candidate cleanup");
+    let result = runtime.rollback_create_rollout(&plan, &[key], "original failure".to_owned());
+    harness.join();
+    result
+}
+
+fn run_resize_undesired_instance_scenario(
+    scenario: UndesiredInstanceScenario,
+) -> Result<(), RolloutExecutionError> {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _existing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Resize);
+    let core_id = plan.resize_start_cores[0];
+    let key = deployed_key(
+        "g1",
+        "p1",
+        core_id,
+        plan.target_deployment.baseline_generation,
+    );
+    let harness = install_undesired_instance(&runtime, &key, scenario, "rollback cleanup");
+    let result =
+        runtime.rollback_resize_rollout(&plan, &[core_id], &[], "original failure".to_owned());
+    harness.join();
+    result
+}
+
+fn run_replace_undesired_instance_scenario(
+    scenario: UndesiredInstanceScenario,
+) -> Result<(), RolloutExecutionError> {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _existing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, true), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Replace);
+    let core_id = plan.added_assigned_cores[0];
+    let key = deployed_key(
+        "g1",
+        "p1",
+        core_id,
+        plan.target_deployment.baseline_generation,
+    );
+    let harness = install_undesired_instance(&runtime, &key, scenario, "rollback cleanup");
+    let result = runtime.rollback_replace_rollout(
+        &plan,
+        &[],
+        &[core_id],
+        &[],
+        "original failure".to_owned(),
+    );
+    harness.join();
+    result
+}
+
+/// Scenario: create rollback finds an undesired instance already terminated with an error.
+/// Guarantees: confirmed termination satisfies cleanup and preserves the original rollout failure.
+#[test]
+fn create_rollback_accepts_already_terminal_undesired_instance() {
+    assert!(matches!(
+        run_create_undesired_instance_scenario(
+            UndesiredInstanceScenario::AlreadyExitedWithError
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired create candidate exits with an error after rollback requests shutdown.
+/// Guarantees: the confirmed terminal state satisfies cleanup despite the exit error.
+#[test]
+fn create_rollback_accepts_undesired_instance_error_exit_after_shutdown() {
+    assert!(matches!(
+        run_create_undesired_instance_scenario(
+            UndesiredInstanceScenario::ExitsWithErrorAfterShutdown
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired create candidate remains active through its shutdown completion window.
+/// Guarantees: create rollback reports rollback failure because termination was not confirmed.
+#[test]
+fn create_rollback_fails_when_undesired_instance_remains_active() {
+    assert!(matches!(
+        run_create_undesired_instance_scenario(UndesiredInstanceScenario::RemainsActive),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: create rollback cannot confirm the first candidate has stopped while a later
+/// candidate is already terminal.
+/// Guarantees: rollback keeps going after the failed cleanup, marks that core
+/// `rollback_failed` with the cleanup error, still rolls back the later core, and reports
+/// `RollbackFailed` carrying both the original failure and the cleanup error. Status is
+/// truthful per core: only the failed core is blamed, and the candidate that did not stop
+/// remains tracked as an active instance.
+#[test]
+fn create_rollback_continues_after_cleanup_failure() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Create);
+    let first_key = deployed_key(
+        "g1",
+        "p1",
+        plan.target_assigned_cores[0],
+        plan.target_deployment.baseline_generation,
+    );
+    let second_key = deployed_key(
+        "g1",
+        "p1",
+        plan.target_assigned_cores[1],
+        plan.target_deployment.baseline_generation,
+    );
+    let first_harness = install_undesired_instance(
+        &runtime,
+        &first_key,
+        UndesiredInstanceScenario::RemainsActive,
+        "candidate cleanup",
+    );
+    let second_harness = install_undesired_instance(
+        &runtime,
+        &second_key,
+        UndesiredInstanceScenario::AlreadyExitedWithError,
+        "candidate cleanup",
+    );
+
+    let result = runtime.rollback_create_rollout(
+        &plan,
+        &[first_key.clone(), second_key.clone()],
+        "original failure".to_owned(),
+    );
+    assert!(matches!(
+        &result,
+        Err(RolloutExecutionError::RollbackFailed(reason))
+            if reason.starts_with("original failure; candidate cleanup failed")
+    ));
+
+    let status = runtime
+        .rollout_status_snapshot(&plan.rollout.rollout_id)
+        .expect("rollback status should remain queryable");
+    let first_core = status
+        .cores
+        .iter()
+        .find(|core| core.core_id == first_key.core_id)
+        .expect("first core status should exist");
+    let second_core = status
+        .cores
+        .iter()
+        .find(|core| core.core_id == second_key.core_id)
+        .expect("second core status should exist");
+    assert_eq!(first_core.state, "rollback_failed");
+    assert!(first_core.detail.is_some());
+    assert_eq!(second_core.state, "rolled_back");
+    assert!(second_core.detail.is_none());
+
+    // Only the core that failed cleanup is blamed in the rollback failure.
+    let Err(RolloutExecutionError::RollbackFailed(reason)) = &result else {
+        unreachable!("checked above");
+    };
+    assert!(reason.contains(&format!("core={}", first_key.core_id)));
+    assert!(!reason.contains(&format!("core={}", second_key.core_id)));
+
+    // The candidate that would not stop is still tracked as running; it is not
+    // forgotten just because rollback moved on to the next core.
+    {
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(matches!(
+            state
+                .runtime_instances
+                .get(&first_key)
+                .map(|instance| &instance.lifecycle),
+            Some(RuntimeInstanceLifecycle::Active)
+        ));
+        assert!(matches!(
+            state
+                .runtime_instances
+                .get(&second_key)
+                .map(|instance| &instance.lifecycle),
+            Some(RuntimeInstanceLifecycle::Exited(_))
+        ));
+        assert_eq!(state.active_instances, 1);
+    }
+
+    first_harness.join();
+    second_harness.join();
+}
+
+/// Scenario: one candidate already accepted shutdown and another exits after a failed stop dispatch during batch cleanup.
+/// Guarantees: rollback honors the pending stop and confirmed exits instead of reporting a stale dispatch error.
+#[test]
+fn create_rollback_waits_for_previously_requested_shutdown() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(3, false), 1, 1);
+    let first = deployed_key("g1", "p1", 0, plan.target_deployment.baseline_generation);
+    let second = deployed_key("g1", "p1", 1, plan.target_deployment.baseline_generation);
+    let third = deployed_key("g1", "p1", 2, plan.target_deployment.baseline_generation);
+    let mut stopped = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        0,
+        first.deployment_generation,
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime
+        .request_instance_shutdown(&first, 5, "global shutdown")
+        .unwrap();
+    assert!(matches!(
+        wait_for_shutdown_message(&mut stopped),
+        RuntimeControlMsg::Shutdown { .. }
+    ));
+    let (failing, _) = recording_admin_sender(Some("stop dispatch failed"));
+    register_runtime_instance_with_sender(
+        &runtime,
+        second.clone(),
+        failing,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let mut fresh = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        2,
+        third.deployment_generation,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let result = thread::scope(|scope| {
+        let _exit = scope.spawn(|| {
+            // Dispatch to the last candidate proves the earlier stop error
+            // was recorded while both earlier candidates were still active.
+            assert!(matches!(
+                wait_for_shutdown_message(&mut fresh),
+                RuntimeControlMsg::Shutdown { .. }
+            ));
+            runtime.note_instance_exit(second.clone(), RuntimeInstanceExit::Success);
+            runtime.note_instance_exit(first.clone(), RuntimeInstanceExit::Success);
+            runtime.note_instance_exit(third.clone(), RuntimeInstanceExit::Success);
+        });
+        runtime.rollback_create_rollout(
+            &plan,
+            &[first.clone(), second.clone(), third.clone()],
+            "original failure".into(),
+        )
+    });
+    assert!(
+        matches!(result, Err(RolloutExecutionError::Failed(reason)) if reason == "original failure")
+    );
+}
+
+/// Scenario: create rollback must clean up two candidates that both ignore shutdown.
+/// Guarantees: both candidates are asked to stop with the same drain deadline before
+/// rollback waits on either, so stuck candidates share one timeout instead of each adding
+/// its own, and both cores are still reported `rollback_failed`.
+#[test]
+fn create_rollback_stops_all_candidates_under_one_deadline() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Create);
+    let keys = plan
+        .target_assigned_cores
+        .iter()
+        .map(|core_id| {
+            deployed_key(
+                "g1",
+                "p1",
+                *core_id,
+                plan.target_deployment.baseline_generation,
+            )
+        })
+        .collect::<Vec<_>>();
+    let harnesses = keys
+        .iter()
+        .map(|key| {
+            install_undesired_instance(
+                &runtime,
+                key,
+                UndesiredInstanceScenario::RemainsActive,
+                "candidate cleanup",
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert!(matches!(
+        runtime.rollback_create_rollout(&plan, &keys, "original failure".to_owned()),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+
+    let deadlines = harnesses
+        .into_iter()
+        .map(|harness| {
+            let mut receiver = harness
+                ._receiver
+                .expect("stuck candidate should keep its control receiver");
+            match wait_for_shutdown_message(&mut receiver) {
+                RuntimeControlMsg::Shutdown { deadline, reason } => {
+                    assert_eq!(reason, "candidate cleanup");
+                    deadline
+                }
+                other => panic!("unexpected control message: {other:?}"),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deadlines[0], deadlines[1]);
+
+    let status = runtime
+        .rollout_status_snapshot(&plan.rollout.rollout_id)
+        .expect("rollback status should remain queryable");
+    for key in &keys {
+        let core = status
+            .cores
+            .iter()
+            .find(|core| core.core_id == key.core_id)
+            .expect("core status should exist");
+        assert_eq!(core.state, "rollback_failed");
+    }
+}
+/// Guarantees: confirmed termination satisfies cleanup and preserves the original rollout failure.
+#[test]
+fn resize_rollback_accepts_already_terminal_undesired_instance() {
+    assert!(matches!(
+        run_resize_undesired_instance_scenario(
+            UndesiredInstanceScenario::AlreadyExitedWithError
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired resize candidate exits with an error after rollback requests shutdown.
+/// Guarantees: the confirmed terminal state satisfies cleanup despite the exit error.
+#[test]
+fn resize_rollback_accepts_undesired_instance_error_exit_after_shutdown() {
+    assert!(matches!(
+        run_resize_undesired_instance_scenario(
+            UndesiredInstanceScenario::ExitsWithErrorAfterShutdown
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired resize candidate remains active through its shutdown completion window.
+/// Guarantees: resize rollback reports rollback failure because termination was not confirmed.
+#[test]
+fn resize_rollback_fails_when_undesired_instance_remains_active() {
+    assert!(matches!(
+        run_resize_undesired_instance_scenario(UndesiredInstanceScenario::RemainsActive),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: replace rollback finds an undesired instance already terminated with an error.
+/// Guarantees: confirmed termination satisfies cleanup and preserves the original rollout failure.
+#[test]
+fn replace_rollback_accepts_already_terminal_undesired_instance() {
+    assert!(matches!(
+        run_replace_undesired_instance_scenario(
+            UndesiredInstanceScenario::AlreadyExitedWithError
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired replace candidate exits with an error after rollback requests shutdown.
+/// Guarantees: the confirmed terminal state satisfies cleanup despite the exit error.
+#[test]
+fn replace_rollback_accepts_undesired_instance_error_exit_after_shutdown() {
+    assert!(matches!(
+        run_replace_undesired_instance_scenario(
+            UndesiredInstanceScenario::ExitsWithErrorAfterShutdown
+        ),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: an undesired replace candidate remains active through its shutdown completion window.
+/// Guarantees: replace rollback reports rollback failure because termination was not confirmed.
+#[test]
+fn replace_rollback_fails_when_undesired_instance_remains_active() {
+    assert!(matches!(
+        run_replace_undesired_instance_scenario(UndesiredInstanceScenario::RemainsActive),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: an added core misses the rollback drain deadline and exits later.
+/// Guarantees: it is visible while draining but never counts against the committed core's readiness.
+#[test]
+fn replace_rollback_does_not_count_draining_added_core_as_serving() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime(&config);
+    let _runner = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let _existing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, true), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Replace);
+    let core_id = plan.added_assigned_cores[0];
+    let target_generation = plan.target_deployment.baseline_generation;
+    let key = deployed_key("g1", "p1", core_id, target_generation);
+    let harness = install_undesired_instance(
+        &runtime,
+        &key,
+        UndesiredInstanceScenario::RemainsActive,
+        "rollback cleanup",
+    );
+    report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
+    runtime
+        .engine_event_reporter
+        .report(EngineEvent::admitted(key.clone(), None));
+    let _ = wait_for_observed_status(&runtime, &plan.pipeline_key, |s| {
+        s.per_instance().len() == 2
+    });
+    let result = runtime.rollback_replace_rollout(
+        &plan,
+        &[],
+        &[core_id],
+        &[],
+        "original failure".to_owned(),
+    );
+    harness.join();
+
+    assert!(matches!(
+        result,
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+    runtime.finish_rollout(&plan.pipeline_key, &plan.rollout.rollout_id);
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&plan.pipeline_key)
+        .expect("pipeline status should remain available");
+    assert!(status.instance_status(core_id, target_generation).is_some());
+    assert_eq!(status.total_cores(), 1);
+    assert!(status.readiness());
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    let status = wait_for_observed_status(&runtime, &plan.pipeline_key, |s| {
+        s.instance_status(core_id, target_generation)
+            .is_none_or(|instance| matches!(instance.phase(), PipelinePhase::Stopped))
+    });
+    assert_eq!(status.total_cores(), 1);
+    assert!(status.readiness());
+}
+
+/// Scenario: a common-core candidate fails before cutover and cannot be stopped.
+/// Guarantees: rollback keeps the healthy incumbent selected for readiness, and
+/// finishing the rollout retains both active instances for diagnostics.
+#[test]
+fn replace_rollback_preserves_incumbent_when_unready_candidate_cleanup_fails() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime(&config);
+    let _runner = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let _incumbent =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, true), 1, 1);
+    let target_generation = plan.target_deployment.baseline_generation;
+    let key = deployed_key("g1", "p1", 0, target_generation);
+    let harness = install_undesired_instance(
+        &runtime,
+        &key,
+        UndesiredInstanceScenario::RemainsActive,
+        "rollback cleanup",
+    );
+    report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
+    runtime
+        .engine_event_reporter
+        .report(EngineEvent::admitted(key, None));
+    let _ = wait_for_observed_status(&runtime, &plan.pipeline_key, |status| {
+        status.per_instance().len() == 2 && status.readiness()
+    });
+
+    let result = runtime.rollback_replace_rollout(&plan, &[], &[0], &[], "not ready".to_owned());
+    harness.join();
+    assert!(matches!(
+        result,
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+    runtime.finish_rollout(&plan.pipeline_key, &plan.rollout.rollout_id);
+
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&plan.pipeline_key)
+        .expect("pipeline status should remain available");
+    assert_ne!(
+        status.serving_generations().get(&0),
+        Some(&target_generation)
+    );
+    assert!(status.instance_status(0, 0).is_some());
+    assert!(status.instance_status(0, target_generation).is_some());
+    assert_eq!(status.total_cores(), 1);
+    assert!(
+        status.readiness(),
+        "unready overlap must not replace the incumbent"
+    );
+}
+
+/// Scenario: replace rollback restores the predecessor but its candidate cannot
+/// be stopped.
+/// Guarantees: finishing the rollout keeps both generations visible while the
+/// restored predecessor, not the stuck candidate, determines readiness.
+#[test]
+fn replace_rollback_retains_stuck_candidate_after_restoring_predecessor() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime_with_factory(&config, &RECOVERY_TEST_PIPELINE_FACTORY);
+    let _runner = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let _incumbent =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, true), 1, 1);
+    runtime.note_instance_exit(deployed_key("g1", "p1", 0, 0), RuntimeInstanceExit::Success);
+    let target_generation = plan.target_deployment.baseline_generation;
+    let key = deployed_key("g1", "p1", 0, target_generation);
+    let harness = install_undesired_instance(
+        &runtime,
+        &key,
+        UndesiredInstanceScenario::RemainsActive,
+        "rollback drain",
+    );
+    runtime
+        .engine_event_reporter
+        .report(EngineEvent::admitted(key.clone(), None));
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let result =
+            runtime.rollback_replace_rollout(&plan, &[0], &[], &[], "original failure".to_owned());
+        runtime.finish_rollout(&plan.pipeline_key, &plan.rollout.rollout_id);
+        let status =
+            wait_for_observed_status(&runtime, &plan.pipeline_key, PipelineStatus::readiness);
+        (result, status)
+    }));
+
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    harness.join();
+    shut_down_test_instances(&runtime);
+    let (result, status) = outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+    assert!(matches!(
+        result,
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+    assert!(status.instance_status(0, 0).is_some());
+    assert!(status.instance_status(0, target_generation).is_some());
+    assert_ne!(
+        status.serving_generations().get(&0),
+        Some(&target_generation)
+    );
+    assert_eq!(status.total_cores(), 1);
+    assert!(status.readiness());
+}
+
+/// Scenario: replace rollback restores two switched cores, and the previous
+/// instance relaunched on the first core never becomes ready.
+/// Guarantees: rollback does not relaunch the previous instance on the next
+/// core, so an unresolved overlap stays limited to one core; the skipped core
+/// is reported `rollback_failed` with the reason.
+#[test]
+fn replace_rollback_stops_restoring_after_unresolved_overlap() {
+    check_replace_restore_after_readiness_failure(RestoreFailure::Stuck);
+}
+
+/// Scenario: the predecessor exits before readiness while restoring switched cores.
+/// Guarantees: confirmed exit does not block the restore attempt on the next core.
+#[test]
+fn replace_rollback_continues_after_confirmed_predecessor_exit() {
+    check_replace_restore_after_readiness_failure(RestoreFailure::Exited);
+}
+
+/// Scenario: the predecessor misses readiness but terminates in response to rollback's stop request.
+/// Guarantees: rollback keeps the candidate serving and attempts the next core after confirming the exit.
+#[test]
+fn replace_rollback_continues_after_unready_predecessor_drains() {
+    check_replace_restore_after_readiness_failure(RestoreFailure::Drains);
+}
+
+#[derive(Clone, Copy)]
+enum RestoreFailure {
+    Exited,
+    Drains,
+    Stuck,
+}
+
+// Only the stuck test config requests this gate. Holding construction prevents
+// the runtime from processing even a forced stop until the test releases it.
+static STUCK_PREDECESSOR_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+static RESTORE_TEST_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    &[
+        ReceiverFactory {
+            name: "urn:test:receiver:example",
+            create: |pipeline, node, config, settings, caps| {
+                if pipeline.core_id() == 0 {
+                    return startup_failing_receiver_create(pipeline, node, config, settings, caps);
+                }
+                if config.config["hold_construction"] == true {
+                    let release = STUCK_PREDECESSOR_GATE.lock().unwrap().take().unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(30));
+                }
+                Ok(
+                    ReceiverWrapper::local(RecoveryTestReceiver, node, config, settings)
+                        .with_startup_readiness(),
+                )
+            },
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ReceiverFactory {
+            name: "urn:otel:receiver:internal_telemetry",
+            create: recovery_test_receiver_create,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+    ],
+    TEST_PROCESSOR_FACTORIES,
+    RECOVERY_TEST_EXPORTER_FACTORIES,
+    &[],
+);
+
+fn check_replace_restore_after_readiness_failure(failure: RestoreFailure) {
+    let mut yaml = rollback_test_pipeline_yaml(2, false);
+    let release = matches!(failure, RestoreFailure::Stuck).then(|| {
+        yaml = yaml.replacen("config: null", "config: {hold_construction: true}", 1);
+        let (release, gate) = std::sync::mpsc::channel();
+        *STUCK_PREDECESSOR_GATE.lock().unwrap() = Some(gate);
+        release
+    });
+    let factory = if matches!(failure, RestoreFailure::Exited) {
+        &STARTUP_FAILING_PIPELINE_FACTORY
+    } else {
+        &RESTORE_TEST_FACTORY
+    };
+    let config = engine_config_with_pipeline(&yaml);
+    let runtime = test_runtime_with_factory(&config, factory);
+    register_existing_pipeline(&runtime, &config);
+    let _core0 =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let _core1 =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, true), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Replace);
+    let target_generation = plan.target_deployment.baseline_generation;
+    let mut candidates = Vec::new();
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for core_id in [0, 1] {
+            let removed = state
+                .runtime_instances
+                .remove(&deployed_key("g1", "p1", core_id, 0));
+            assert!(removed.is_some(), "replaced instance should exist");
+            state.active_instances -= 1;
+        }
+    }
+    for core_id in [0, 1] {
+        candidates.push(register_runtime_instance(
+            &runtime,
+            "g1",
+            "p1",
+            core_id,
+            target_generation,
+            RuntimeInstanceLifecycle::Active,
+        ));
+    }
+
+    // Switched cores are restored in reverse order, so core 1 goes first.
+    let result =
+        runtime.rollback_replace_rollout(&plan, &[0, 1], &[], &[], "original failure".to_owned());
+    if let Some(release) = release {
+        release.send(()).unwrap();
+        assert_predecessor_exits_after_pending_stop(&runtime, &deployed_key("g1", "p1", 1, 0));
+    }
+
+    assert!(matches!(
+        result,
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+    let status = runtime
+        .rollout_status_snapshot(&plan.rollout.rollout_id)
+        .expect("rollback status should remain queryable");
+    let core_status = |core_id: usize| {
+        status
+            .cores
+            .iter()
+            .find(|core| core.core_id == core_id)
+            .expect("core status should exist")
+    };
+    assert_eq!(core_status(1).state, "rollback_failed");
+    assert!(
+        !core_status(1)
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("earlier core still overlaps"))
+    );
+    assert_eq!(core_status(0).state, "rollback_failed");
+    let detail = core_status(0).detail.as_deref().unwrap();
+    if matches!(failure, RestoreFailure::Stuck) {
+        assert!(detail.contains("earlier core still overlaps"), "{detail}");
+        assert!(
+            core_status(1)
+                .detail
+                .as_ref()
+                .unwrap()
+                .contains("unready predecessor cleanup failed")
+        );
+    } else {
+        assert!(
+            detail.contains("simulated receiver bind failure"),
+            "{detail}"
+        );
+        if matches!(failure, RestoreFailure::Drains) {
+            assert!(
+                runtime
+                    .instance_exit(&deployed_key("g1", "p1", 1, 0))
+                    .is_some()
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DesiredInstanceScenario {
+    FailsAfterReadiness,
+    ExitsBeforeReadiness,
+    MissesReadinessDeadline,
+}
+
+fn desired_instance_factory(scenario: DesiredInstanceScenario) -> &'static PipelineFactory<()> {
+    match scenario {
+        DesiredInstanceScenario::FailsAfterReadiness => &READY_THEN_FAILING_PIPELINE_FACTORY,
+        DesiredInstanceScenario::ExitsBeforeReadiness => &STARTUP_FAILING_PIPELINE_FACTORY,
+        DesiredInstanceScenario::MissesReadinessDeadline => &DELAYED_READY_PIPELINE_FACTORY,
+    }
+}
+
+fn reset_delayed_ready_receiver() {
+    DELAYED_READY_RECEIVER_STARTED.store(false, Ordering::SeqCst);
+    DELAYED_READY_RECEIVER_RELEASED.store(false, Ordering::SeqCst);
+    DELAYED_READY_RECEIVER_SIGNALLED.store(false, Ordering::SeqCst);
+}
+
+fn assert_predecessor_exits_after_pending_stop(
+    runtime: &ControllerRuntime<()>,
+    key: &DeployedPipelineKey,
+) {
+    let result = runtime.wait_for_instance_exit(key, Instant::now() + Duration::from_secs(5));
+    assert!(
+        runtime.instance_exit(key).is_some(),
+        "unblocked predecessor must exit after rollback requested shutdown: {result:?}"
+    );
+}
+
+fn release_delayed_ready_receiver(runtime: &Arc<ControllerRuntime<()>>, key: &DeployedPipelineKey) {
+    DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !DELAYED_READY_RECEIVER_SIGNALLED.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "delayed rollback receiver did not signal readiness"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    runtime
+        .shutdown_instance(key, 1, "delayed readiness test cleanup")
+        .expect("delayed rollback receiver should shut down during test cleanup");
+}
+
+fn run_resize_desired_instance_scenario(
+    scenario: DesiredInstanceScenario,
+) -> Result<(), RolloutExecutionError> {
+    let _delayed_lock =
+        matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline).then(|| {
+            DELAYED_READY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+    if matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline) {
+        reset_delayed_ready_receiver();
+    }
+
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(2, false));
+    let runtime = test_runtime_with_factory(&config, desired_instance_factory(scenario));
+    register_existing_pipeline(&runtime, &config);
+    let _core0 =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let _core1 =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Resize);
+    let core_id = plan.resize_stop_cores[0];
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = state
+            .runtime_instances
+            .remove(&deployed_key("g1", "p1", core_id, 0));
+        assert!(removed.is_some(), "retired resize instance should exist");
+        state.active_instances -= 1;
+    }
+
+    let result =
+        runtime.rollback_resize_rollout(&plan, &[], &[core_id], "original failure".to_owned());
+    if matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline) {
+        release_delayed_ready_receiver(&runtime, &deployed_key("g1", "p1", core_id, 0));
+    }
+    result
+}
+
+fn run_replace_desired_instance_scenario(
+    scenario: DesiredInstanceScenario,
+) -> Result<(), RolloutExecutionError> {
+    let _delayed_lock =
+        matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline).then(|| {
+            DELAYED_READY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+    if matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline) {
+        reset_delayed_ready_receiver();
+    }
+
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime_with_factory(&config, desired_instance_factory(scenario));
+    register_existing_pipeline(&runtime, &config);
+    let _old =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, true), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Replace);
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = state
+            .runtime_instances
+            .remove(&deployed_key("g1", "p1", 0, 0));
+        assert!(removed.is_some(), "replaced instance should exist");
+        state.active_instances -= 1;
+    }
+
+    let target_key = deployed_key("g1", "p1", 0, plan.target_deployment.baseline_generation);
+    let target_rx = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        0,
+        plan.target_deployment.baseline_generation,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let target_exit = matches!(scenario, DesiredInstanceScenario::FailsAfterReadiness).then(|| {
+        complete_instance_exit_on_shutdown(
+            Arc::clone(&runtime),
+            target_rx,
+            target_key,
+            "rollback drain",
+        )
+    });
+
+    let result =
+        runtime.rollback_replace_rollout(&plan, &[0], &[], &[], "original failure".to_owned());
+    if let Some(target_exit) = target_exit {
+        target_exit
+            .join()
+            .expect("replacement target exit helper should not panic");
+    }
+    if matches!(scenario, DesiredInstanceScenario::MissesReadinessDeadline) {
+        DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+        assert_predecessor_exits_after_pending_stop(&runtime, &deployed_key("g1", "p1", 0, 0));
+    }
+    result
+}
+
+/// Scenario: resize rollback restores a desired instance that fails after signaling readiness.
+/// Guarantees: readiness satisfies restoration and the original rollout failure is preserved.
+#[test]
+fn resize_rollback_accepts_desired_instance_failure_after_readiness() {
+    assert!(matches!(
+        run_resize_desired_instance_scenario(DesiredInstanceScenario::FailsAfterReadiness),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: a desired resize rollback instance exits before signaling readiness.
+/// Guarantees: rollback reports rollback failure because restoration never reached readiness.
+#[test]
+fn resize_rollback_fails_when_desired_instance_exits_before_readiness() {
+    assert!(matches!(
+        run_resize_desired_instance_scenario(DesiredInstanceScenario::ExitsBeforeReadiness),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: a desired resize rollback instance remains active without signaling readiness.
+/// Guarantees: missing the startup deadline produces rollback failure.
+#[test]
+fn resize_rollback_fails_when_desired_instance_misses_readiness_deadline() {
+    assert!(matches!(
+        run_resize_desired_instance_scenario(DesiredInstanceScenario::MissesReadinessDeadline),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: replace rollback restores a desired instance that fails after signaling readiness.
+/// Guarantees: readiness satisfies restoration and the original rollout failure is preserved.
+#[test]
+fn replace_rollback_accepts_desired_instance_failure_after_readiness() {
+    assert!(matches!(
+        run_replace_desired_instance_scenario(DesiredInstanceScenario::FailsAfterReadiness),
+        Err(RolloutExecutionError::Failed(reason)) if reason == "original failure"
+    ));
+}
+
+/// Scenario: a desired replace rollback instance exits before signaling readiness.
+/// Guarantees: rollback reports rollback failure because restoration never reached readiness.
+#[test]
+fn replace_rollback_fails_when_desired_instance_exits_before_readiness() {
+    assert!(matches!(
+        run_replace_desired_instance_scenario(DesiredInstanceScenario::ExitsBeforeReadiness),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: a desired replace rollback instance remains active without signaling readiness.
+/// Guarantees: missing the startup deadline produces rollback failure.
+#[test]
+fn replace_rollback_fails_when_desired_instance_misses_readiness_deadline() {
+    assert!(matches!(
+        run_replace_desired_instance_scenario(DesiredInstanceScenario::MissesReadinessDeadline),
+        Err(RolloutExecutionError::RollbackFailed(_))
+    ));
+}
+
+/// Scenario: a create candidate exits before readiness during normal rollout execution.
+/// Guarantees: create enters rollback, confirms candidate termination, and preserves the startup
+/// failure as the rollout result.
+#[test]
+fn create_rollout_cleans_undesired_instances_after_candidate_readiness_failure() {
+    let runtime = test_runtime_with_factory(
+        &empty_pipeline_group_config(),
+        &STARTUP_FAILING_PIPELINE_FACTORY,
+    );
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+
+    assert!(matches!(
+        runtime.run_create_rollout(&plan),
+        Err(RolloutExecutionError::Failed(reason))
+            if reason.contains("simulated receiver bind failure")
+    ));
+    assert_eq!(
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_instances,
+        0
+    );
+}
+
+/// Scenario: a resize candidate exits before readiness during normal rollout execution.
+/// Guarantees: resize enters rollback, confirms candidate termination, and preserves the startup
+/// failure as the rollout result.
+#[test]
+fn resize_rollout_cleans_undesired_instances_after_candidate_readiness_failure() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime_with_factory(&config, &STARTUP_FAILING_PIPELINE_FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let _existing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+
+    assert!(matches!(
+        runtime.run_resize_rollout(&plan),
+        Err(RolloutExecutionError::Failed(reason))
+            if reason.contains("simulated receiver bind failure")
+    ));
+}
+
+/// Scenario: a replace candidate exits before readiness during normal rollout execution.
+/// Guarantees: replace enters rollback, confirms candidate termination, and preserves the startup
+/// failure as the rollout result.
+#[test]
+fn replace_rollout_cleans_undesired_instances_after_candidate_readiness_failure() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime_with_factory(&config, &STARTUP_FAILING_PIPELINE_FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let _existing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, true), 1, 1);
+
+    assert!(matches!(
+        runtime.run_replace_rollout(&plan),
+        Err(RolloutExecutionError::Failed(reason))
+            if reason.contains("simulated receiver bind failure")
+    ));
+}
+
+/// Scenario: create rollback encounters an already-terminal candidate before another candidate
+/// that is still running.
+/// Guarantees: rollback accepts the terminal error, shuts down the active candidate, marks both
+/// cores rolled back, and preserves the original rollout failure.
+#[test]
+fn create_rollback_cleans_active_candidate_after_already_terminal_candidate() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 1);
+    assert_eq!(plan.action, RolloutAction::Create);
+    let terminal_key = deployed_key(
+        "g1",
+        "p1",
+        plan.target_assigned_cores[0],
+        plan.target_deployment.baseline_generation,
+    );
+    let active_key = deployed_key(
+        "g1",
+        "p1",
+        plan.target_assigned_cores[1],
+        plan.target_deployment.baseline_generation,
+    );
+    let _terminal = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        terminal_key.core_id,
+        terminal_key.deployment_generation,
+        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+            RuntimeInstanceError::runtime("receiver bind failure".to_owned()),
+        )),
+    );
+    let active_rx = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        active_key.core_id,
+        active_key.deployment_generation,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let exit_thread = complete_instance_exit_on_shutdown(
+        Arc::clone(&runtime),
+        active_rx,
+        active_key.clone(),
+        "candidate cleanup",
+    );
+
+    let result = runtime.rollback_create_rollout(
+        &plan,
+        &[terminal_key.clone(), active_key.clone()],
+        "receiver bind failure".to_owned(),
+    );
+
+    assert!(matches!(
+        result,
+        Err(RolloutExecutionError::Failed(reason)) if reason == "receiver bind failure"
+    ));
+    exit_thread
+        .join()
+        .expect("create rollback shutdown helper should join cleanly");
+    assert!(matches!(
+        runtime.instance_exit(&terminal_key),
+        Some(RuntimeInstanceExit::Error(error)) if error.message == "receiver bind failure"
+    ));
+    assert!(matches!(
+        runtime.instance_exit(&active_key),
+        Some(RuntimeInstanceExit::Success)
+    ));
+    let status = runtime
+        .rollout_status_snapshot(&plan.rollout.rollout_id)
+        .expect("rollback status should remain queryable");
+    assert!(
+        status.cores.iter().all(|core| core.state == "rolled_back"),
+        "both processed candidates should be reported as rolled back"
+    );
+}
+
+/// Scenario: resize rollback encounters an already-exited candidate before another candidate that
+/// is still running.
+/// Guarantees: rollback continues cleanup, leaves no candidate running, preserves the previous
+/// deployment, and reports the original startup error.
+#[test]
+fn resize_rollback_cleans_active_candidate_after_already_terminal_candidate() {
     let config = engine_config_with_pipeline(
         r#"
         policies:
@@ -3578,7 +5393,7 @@ policies:
   resources:
     core_allocation:
       type: core_count
-      count: 2
+      count: 3
 nodes:
   receiver:
     type: "urn:test:receiver:example"
@@ -3607,6 +5422,7 @@ connections:
         .insert_rollout(&plan.pipeline_key, plan.rollout.clone())
         .expect("rollout should register");
 
+    let previous_key = deployed_key("g1", "p1", 0, 0);
     let started_key = deployed_key("g1", "p1", 1, plan.target_deployment.baseline_generation);
     let started_rx = register_runtime_instance(
         &runtime,
@@ -3622,12 +5438,24 @@ connections:
         started_key.clone(),
         "rollback cleanup",
     );
+    let failed_key = deployed_key("g1", "p1", 2, plan.target_deployment.baseline_generation);
+    let _failed = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        2,
+        plan.target_deployment.baseline_generation,
+        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+            RuntimeInstanceError::runtime("receiver bind failure".to_owned()),
+        )),
+    );
 
-    let result = runtime.rollback_resize_rollout(&plan, &[1], &[], "boom".to_owned());
+    let result =
+        runtime.rollback_resize_rollout(&plan, &[1, 2], &[], "receiver bind failure".to_owned());
 
     assert!(matches!(
         result,
-        Err(RolloutExecutionError::Failed(reason)) if reason == "boom"
+        Err(RolloutExecutionError::Failed(reason)) if reason == "receiver bind failure"
     ));
     exit_thread
         .join()
@@ -3636,14 +5464,27 @@ connections:
         runtime.instance_exit(&started_key),
         Some(RuntimeInstanceExit::Success)
     ));
+    assert!(matches!(
+        runtime.instance_exit(&failed_key),
+        Some(RuntimeInstanceExit::Error(error)) if error.message == "receiver bind failure"
+    ));
+    assert!(runtime.instance_exit(&previous_key).is_none());
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        state.logical_pipelines[&plan.pipeline_key].baseline_generation,
+        0
+    );
 }
 
-/// Scenario: a replace rollback must clean up added candidate cores that were
-/// already serving the target generation before a later step fails.
-/// Guarantees: rollback sends shutdown to those activated added cores instead
-/// of leaving the candidate generation running.
+/// Scenario: replace rollback encounters an already-exited candidate before another candidate that
+/// is still running.
+/// Guarantees: rollback continues cleanup, leaves no candidate running, restores the previous
+/// deployment, and reports the original startup error.
 #[test]
-fn rollback_replace_rollout_cleans_up_activated_added_cores() {
+fn replace_rollback_cleans_active_candidate_after_already_terminal_candidate() {
     let config = engine_config_with_pipeline(
         r#"
         policies:
@@ -3676,7 +5517,7 @@ policies:
   resources:
     core_allocation:
       type: core_count
-      count: 2
+      count: 3
 nodes:
   input:
     type: "urn:test:receiver:example"
@@ -3705,6 +5546,7 @@ connections:
         .insert_rollout(&plan.pipeline_key, plan.rollout.clone())
         .expect("rollout should register");
 
+    let previous_key = deployed_key("g1", "p1", 0, 0);
     let added_key = deployed_key("g1", "p1", 1, plan.target_deployment.baseline_generation);
     let added_rx = register_runtime_instance(
         &runtime,
@@ -3720,12 +5562,29 @@ connections:
         added_key.clone(),
         "rollback cleanup",
     );
+    let failed_key = deployed_key("g1", "p1", 2, plan.target_deployment.baseline_generation);
+    let _failed = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        2,
+        plan.target_deployment.baseline_generation,
+        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+            RuntimeInstanceError::runtime("receiver bind failure".to_owned()),
+        )),
+    );
 
-    let result = runtime.rollback_replace_rollout(&plan, &[], &[1], &[], "boom".to_owned());
+    let result = runtime.rollback_replace_rollout(
+        &plan,
+        &[],
+        &[1, 2],
+        &[],
+        "receiver bind failure".to_owned(),
+    );
 
     assert!(matches!(
         result,
-        Err(RolloutExecutionError::Failed(reason)) if reason == "boom"
+        Err(RolloutExecutionError::Failed(reason)) if reason == "receiver bind failure"
     ));
     exit_thread
         .join()
@@ -3734,6 +5593,19 @@ connections:
         runtime.instance_exit(&added_key),
         Some(RuntimeInstanceExit::Success)
     ));
+    assert!(matches!(
+        runtime.instance_exit(&failed_key),
+        Some(RuntimeInstanceExit::Error(error)) if error.message == "receiver bind failure"
+    ));
+    assert!(runtime.instance_exit(&previous_key).is_none());
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        state.logical_pipelines[&plan.pipeline_key].baseline_generation,
+        0
+    );
 }
 
 /// Scenario: a replace rollout starts with one recovered core on generation 1
@@ -3852,7 +5724,7 @@ connections:
 
     runtime
         .observed_state_store
-        .compact_pipeline_instances(&pipeline_key);
+        .compact_pipeline_instances(&pipeline_key, []);
     let compacted = runtime
         .observed_state_handle
         .pipeline_status(&pipeline_key)
@@ -4011,7 +5883,8 @@ fn delete_pipeline_removes_stopped_pipeline_from_live_config() {
 }
 
 /// Scenario: a pipeline with context declarations is launched and deleted.
-/// Guarantees: the runtime receives its policy. Deletion updates the policy and releases the old one.
+/// Guarantees: the runtime receives its policy. Deletion installs bindings with the remaining
+/// configuration's declarations and releases the old ones.
 #[test]
 fn delete_pipeline_recompiles_context_bindings_without_removed_declarations() {
     let _capture_guard = CONTEXT_BINDINGS_TEST_LOCK
@@ -4104,7 +5977,7 @@ fn delete_pipeline_recompiles_context_bindings_without_removed_declarations() {
         .expect("post-delete policy should compile")
         .bindings;
 
-    assert!(committed_policy.eq(&expected_bindings));
+    assert!(committed_policy.declarations_eq(&expected_bindings));
     assert!(
         installed_bindings.upgrade().is_none(),
         "deleted pipeline policy should be released"
@@ -4173,9 +6046,10 @@ groups:
 }
 
 /// Scenario: reconfiguration changes a deployed pipeline's context declaration.
-/// Guarantees: the update is rejected because old and new generations may overlap.
+/// Guarantees: changed declarations do not force an engine restart when the engine's
+/// original-name retention already satisfies the candidate.
 #[test]
-fn reconfigure_rejects_context_bindings_changes_to_target_pipeline() {
+fn reconfigure_accepts_context_declaration_changes_to_target_pipeline() {
     let config = engine_config_with_pipeline(
         r#"
         nodes:
@@ -4212,7 +6086,7 @@ connections:
 "#,
     )
     .expect("replacement should parse");
-    let error = runtime
+    let _ = runtime
         .prepare_rollout_plan(
             "g1",
             "p1",
@@ -4222,14 +6096,105 @@ connections:
                 drain_timeout_secs: 5,
             },
         )
-        .expect_err("target pipeline context binding changes should be rejected");
+        .expect("target pipeline context declaration changes should be accepted");
+}
 
-    match error {
-        ControlPlaneError::InvalidRequest { message } => {
-            assert!(message.contains("g1:p1"), "{message}");
-            assert!(message.contains("restart the engine"), "{message}");
-        }
-        other => panic!("expected invalid request, got {other:?}"),
+/// Scenario: reconfiguration adds a second receiver with a context declaration, and a
+/// separate deployment with two declaring receivers removes one of them.
+/// Guarantees: adding or removing nodes with context declarations is planned as a live
+/// update rather than rejected with a restart requirement.
+#[test]
+fn reconfigure_accepts_adding_and_removing_context_declaring_nodes() {
+    let one_receiver = r#"
+nodes:
+  receiver:
+    type: "urn:test:receiver:context-bindings"
+    config:
+      produces: X-Tenant
+  exporter:
+    type: "urn:test:exporter:example"
+    config: null
+connections:
+  - from: receiver
+    to: exporter
+"#;
+    let two_receivers = r#"
+nodes:
+  receiver:
+    type: "urn:test:receiver:context-bindings"
+    config:
+      produces: X-Tenant
+  second:
+    type: "urn:test:receiver:context-bindings"
+    config:
+      produces: X-Account
+  exporter:
+    type: "urn:test:exporter:example"
+    config: null
+connections:
+  - from: receiver
+    to: exporter
+  - from: second
+    to: exporter
+"#;
+    for (installed, replacement) in [(one_receiver, two_receivers), (two_receivers, one_receiver)] {
+        let config = engine_config_with_pipeline(&installed.replace('\n', "\n        "));
+        let runtime = test_runtime_with_factory(&config, &CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY);
+        register_existing_pipeline(&runtime, &config);
+        let _ = runtime
+            .prepare_rollout_plan(
+                "g1",
+                "p1",
+                &ReconfigureRequest {
+                    pipeline: PipelineConfig::from_yaml("g1".into(), "p1".into(), replacement)
+                        .expect("replacement should parse"),
+                    step_timeout_secs: 5,
+                    drain_timeout_secs: 5,
+                },
+            )
+            .expect("adding or removing a context-declaring node should be accepted");
+    }
+}
+
+/// Scenario: reconfiguration keeps the same consumed entry but changes its read take from
+/// `Exists` to `All`, as when validation switches from a key check to a key-value check.
+/// Guarantees: both the unchanged and the changed take are accepted as live updates, since
+/// capture retains all values and the change needs no additional captured information.
+#[test]
+fn reconfigure_accepts_context_read_take_changes_to_target_pipeline() {
+    let pipeline_yaml = |all: bool| {
+        format!(
+            r#"
+nodes:
+  receiver:
+    type: "urn:test:receiver:context-bindings"
+    config:
+      produces: X-Tenant
+  exporter:
+    type: "urn:test:exporter:context-reads"
+    config:
+      consumes: X-Tenant
+      all: {all}
+connections:
+  - from: receiver
+    to: exporter
+"#
+        )
+    };
+    let config = engine_config_with_pipeline(&pipeline_yaml(false).replace('\n', "\n        "));
+    let runtime = test_runtime_with_factory(&config, &CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let request = |all: bool| ReconfigureRequest {
+        pipeline: PipelineConfig::from_yaml("g1".into(), "p1".into(), &pipeline_yaml(all))
+            .expect("replacement should parse"),
+        step_timeout_secs: 5,
+        drain_timeout_secs: 5,
+    };
+
+    for all in [false, true] {
+        let _ = runtime
+            .prepare_rollout_plan("g1", "p1", &request(all))
+            .expect("a context read take change should be accepted");
     }
 }
 
@@ -4251,8 +6216,7 @@ groups:
               headers:
                 - match_names: ["x-tenant-id"]
                   store_as: tenant
-            config:
-              produces: capture-marker
+            config: {}
           exporter:
             type: "urn:test:exporter:example"
             config: null
@@ -4335,6 +6299,8 @@ connections:
 /// Guarantees: deletion succeeds and the remaining generation keeps preserving original names.
 #[test]
 fn delete_preserves_installed_context_runtime_requirements() {
+    use otel_arrow_dfe_engine::pdata_context::{Arrival, ArrivalHeaders};
+
     let config = OtelDataflowSpec::from_yaml(
         r#"
 version: otel_dataflow/v1
@@ -4349,8 +6315,7 @@ groups:
               headers:
                 - match_names: ["x-tenant-id"]
                   store_as: tenant
-            config:
-              produces: capture-marker
+            config: {}
           exporter:
             type: "urn:test:exporter:example"
             config: null
@@ -4402,18 +6367,36 @@ groups:
             .pipelines
             .contains_key(&PipelineId::from("propagate"))
     );
-    assert!(initial_bindings.pipeline_bindings_match(
-        &state.latest_context_bindings,
-        &PipelineKey::new("g1".into(), "capture".into())
-    ));
     let unpinned_bindings = CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY
         .compile_initial_context(&state.live_config.resolve())
         .expect("remaining config should compile without installed requirements")
         .bindings;
-    assert!(!state.latest_context_bindings.pipeline_bindings_match(
-        &unpinned_bindings,
-        &PipelineKey::new("g1".into(), "capture".into())
-    ));
+    for (bindings, original_name) in [
+        (&initial_bindings, Some("X-Tenant-Id")),
+        (&state.latest_context_bindings, Some("X-Tenant-Id")),
+        (&unpinned_bindings, None),
+    ] {
+        let (metadata, _) = bindings
+            .node_bindings(
+                &PipelineKey::new("g1".into(), "capture".into()),
+                &"receiver".into(),
+            )
+            .expect("capture receiver bindings")
+            .arrival()
+            .expect("arrival binding")
+            .form(Arrival {
+                headers: ArrivalHeaders::Pairs(&[("X-Tenant-Id", b"acme")]),
+                identity: None,
+                peer: None,
+            })
+            .expect("arrival forms");
+        let header = metadata
+            .transport_headers()
+            .expect("captured headers")
+            .get(0)
+            .expect("captured tenant");
+        assert_eq!(header.value.original_name, original_name);
+    }
 }
 
 /// Scenario: a new pipeline requires an original name already preserved by the engine.
@@ -4905,13 +6888,13 @@ fn initial_config_activation_applies_log_level_before_noop_reconciliation() {
     assert_eq!(event_count.load(Ordering::SeqCst), 1);
 }
 
-/// Scenario: a full-config reconciliation request omits live stopped
-/// resources with `delete_missing` enabled.
-/// Guarantees: reconciliation deletes the omitted pipeline and then the
-/// now-empty group from committed live config.
+/// Scenario: a full-config reconciliation request omits a stopped pipeline and
+/// its policy-bearing group with `delete_missing` enabled.
+/// Guarantees: reconciliation deletes the omitted pipeline and group instead
+/// of treating removal of the group's policy declaration as unsupported.
 #[test]
 fn reconcile_engine_config_deletes_missing_resources_by_default() {
-    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let config = engine_config_with_group_policy_and_pipeline();
     let runtime = test_runtime(&config);
 
     let status = runtime
@@ -5031,7 +7014,7 @@ groups:
 /// omitting deployed pipeline p2 with context declarations.
 /// Guarantees: `delete_missing=false` plans p1 as a no-op and retains p2.
 #[test]
-fn reconcile_engine_config_preserves_missing_resources_when_requested() {
+fn reconcile_engine_config_preserves_missing_context_pipeline() {
     let desired_config = engine_config_with_pipeline(
         r#"
         policies:
@@ -5088,6 +7071,594 @@ fn reconcile_engine_config_preserves_missing_resources_when_requested() {
     }
 }
 
+/// Scenario: Partial reconciliation adds and then clears root and group codec definitions while omitting an existing pipeline.
+/// Guarantees: Codec scopes follow the desired config, unused definitions do not restart pipelines, and omitted pipelines remain present.
+#[test]
+fn reconcile_engine_config_preserves_codec_scopes_and_missing_pipelines() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    let root = serde_yaml::from_str(
+        "configurations: {checked: {implementation: otel.otlp, decode: {validation: strict}}}",
+    )
+    .unwrap();
+    let group =
+        serde_yaml::from_str("configurations: {ordinary: {implementation: otel.otlp}}").unwrap();
+    for (root, group) in [(Some(root), Some(group)), (None, None)] {
+        let mut desired = config.clone();
+        desired.codecs = root;
+        let desired_group = desired
+            .groups
+            .get_mut(&PipelineGroupId::from("g1"))
+            .unwrap();
+        desired_group.codecs = group;
+        desired_group.pipelines.clear();
+        let status = runtime
+            .reconcile_engine_config(reconcile_request(desired.clone(), false))
+            .expect("partial codec updates must preserve missing pipelines");
+        assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+        assert!(
+            status
+                .changes
+                .iter()
+                .all(|change| change.action == ConfigChangeAction::Noop)
+        );
+        let snapshot = runtime.engine_config_snapshot();
+        assert_eq!(snapshot.codecs, desired.codecs);
+        assert_eq!(
+            snapshot.groups[&PipelineGroupId::from("g1")].codecs,
+            desired.groups[&PipelineGroupId::from("g1")].codecs,
+        );
+        assert!(
+            snapshot.groups[&PipelineGroupId::from("g1")]
+                .pipelines
+                .contains_key(&PipelineId::from("p1"))
+        );
+    }
+}
+
+/// Scenario: A partial no-op update adds an invalid unused codec definition at root or group scope.
+/// Guarantees: Preflight rejects unknown implementations and invalid options without committing configuration or exposing option values.
+#[test]
+fn reconcile_rejects_invalid_unused_codecs_before_noop() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    for scope in ["root", "group"] {
+        for declaration in [
+            "configurations: {unused: {implementation: unknown.codec}}",
+            "configurations: {unused: {implementation: otel.otlp, options: {unknown: SECRET_VALUE}}}",
+            "bindings: {otlp-bytes: {implementation: unknown.codec}}",
+            "bindings: {otlp-bytes: {options: {unknown: SECRET_VALUE}}}",
+        ] {
+            let codecs = serde_yaml::from_str(declaration).unwrap();
+            let mut desired = config.clone();
+            let group = desired
+                .groups
+                .get_mut(&PipelineGroupId::from("g1"))
+                .unwrap();
+            group.pipelines.clear();
+            if scope == "root" {
+                desired.codecs = Some(codecs);
+            } else {
+                group.codecs = Some(codecs);
+            }
+            let error = runtime
+                .reconcile_engine_config(reconcile_request(desired, false))
+                .expect_err("invalid unused definitions must fail before a no-op commit");
+            assert!(
+                matches!(error, ControlPlaneError::InvalidRequest { ref message }
+                if !message.contains("SECRET_VALUE"))
+            );
+            assert_eq!(runtime.engine_config_snapshot(), config);
+        }
+    }
+}
+
+/// Scenario: An empty group declares invalid or inherited valid codec settings at startup and through admin APIs.
+/// Guarantees: Invalid unused declarations fail before commit without leaking option values; valid root references remain usable.
+#[test]
+fn empty_group_codec_validation_precedes_startup_and_live_commit() {
+    let mut base = empty_engine_config();
+    base.codecs = Some(
+        serde_yaml::from_str("configurations: {ordinary: {implementation: otel.otlp}}").unwrap(),
+    );
+    let reconcile_runtime = test_runtime(&base);
+    let create_runtime = test_runtime(&base);
+    for declaration in [
+        "configurations: {unused: {implementation: unknown.codec}}",
+        "configurations: {unused: {implementation: otel.otlp, options: {unknown: SECRET_VALUE}}}",
+        "bindings: {unknown-encoding: {}}",
+        "bindings: {otlp-bytes: {implementation: unknown.codec}}",
+        "bindings: {otlp-bytes: {configuration: missing}}",
+    ] {
+        let mut group = PipelineGroupConfig::new();
+        group.codecs = Some(serde_yaml::from_str(declaration).unwrap());
+        let mut desired = base.clone();
+        _ = desired.groups.insert("g1".into(), group.clone());
+        let error = startup::validate_engine_components(&desired, &TEST_PIPELINE_FACTORY)
+            .expect_err("empty group declarations must be validated before startup");
+        assert!(error.to_string().contains("empty group=g1"));
+        assert!(!error.to_string().contains("SECRET_VALUE"));
+        for error in [
+            reconcile_runtime
+                .reconcile_engine_config(reconcile_request(desired, false))
+                .expect_err("invalid empty groups must not be reconciled"),
+            create_runtime
+                .create_group("g1", group)
+                .expect_err("invalid empty groups must not be created"),
+        ] {
+            assert!(
+                matches!(error, ControlPlaneError::InvalidRequest { ref message }
+                if message.contains("empty group=g1") && !message.contains("SECRET_VALUE"))
+            );
+        }
+        assert_eq!(reconcile_runtime.engine_config_snapshot(), base);
+        assert_eq!(create_runtime.engine_config_snapshot(), base);
+    }
+    let mut group = PipelineGroupConfig::new();
+    group.codecs =
+        Some(serde_yaml::from_str("bindings: {otlp-bytes: {configuration: ordinary}}").unwrap());
+    let mut desired = base.clone();
+    _ = desired.groups.insert("g1".into(), group.clone());
+    startup::validate_engine_components(&desired, &TEST_PIPELINE_FACTORY).unwrap();
+    assert_eq!(
+        reconcile_runtime
+            .reconcile_engine_config(reconcile_request(desired.clone(), false))
+            .unwrap()
+            .state,
+        EngineConfigReconcileState::Succeeded
+    );
+    _ = create_runtime.create_group("g1", group).unwrap();
+    assert_eq!(reconcile_runtime.engine_config_snapshot(), desired);
+    assert_eq!(create_runtime.engine_config_snapshot(), desired);
+}
+
+/// Scenario: A partial update omits a pipeline providing the named configuration referenced by its group.
+/// Guarantees: Codec preflight validates the merged scope and preserves a valid retained pipeline without a rollout.
+#[test]
+fn partial_reconcile_validates_codecs_in_retained_pipeline_scope() {
+    let pipeline = format!(
+        "        codecs:\n          configurations:\n            ordinary:\n              implementation: otel.otlp\n{}",
+        simple_pipeline_yaml(),
+    );
+    let mut config = engine_config_with_pipeline(&pipeline);
+    config
+        .groups
+        .get_mut(&PipelineGroupId::from("g1"))
+        .unwrap()
+        .codecs =
+        Some(serde_yaml::from_str("bindings: {otlp-bytes: {configuration: ordinary}}").unwrap());
+    startup::validate_engine_components(&config, &TEST_PIPELINE_FACTORY).unwrap();
+    let runtime = test_runtime(&config);
+    let mut desired = config.clone();
+    desired
+        .groups
+        .get_mut(&PipelineGroupId::from("g1"))
+        .unwrap()
+        .pipelines
+        .clear();
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, false))
+        .unwrap();
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert!(status.changes.is_empty());
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: A root binding changes only the observability pipeline during partial reconciliation.
+/// Guarantees: The unsupported effective change requires an engine restart and leaves live configuration unchanged.
+#[test]
+fn reconcile_rejects_inherited_observability_codec_changes() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    let mut desired = config.clone();
+    desired.codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: strict}}}").unwrap(),
+    );
+    desired
+        .groups
+        .get_mut(&PipelineGroupId::from("g1"))
+        .unwrap()
+        .pipelines
+        .clear();
+    let error = runtime
+        .reconcile_engine_config(reconcile_request(desired, false))
+        .expect_err("observability decoder settings cannot change without restarting it");
+    assert!(
+        matches!(error, ControlPlaneError::UnsupportedMutation { ref message }
+        if message.contains("observability codec settings"))
+    );
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: A fixed observability binding shields it from a root change, then switches to an equivalent named declaration.
+/// Guarantees: Effective equality permits both updates without changing the observability runtime settings.
+#[test]
+fn reconcile_preserves_effective_observability_codec_settings() {
+    let mut config = empty_engine_config();
+    config.engine.observability.pipeline.codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: best_effort}}}")
+            .unwrap(),
+    );
+    let runtime = test_runtime(&config);
+    let mut desired = config.clone();
+    desired.codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: strict}}}").unwrap(),
+    );
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired.clone(), false))
+        .expect("an explicit observability override permits root changes");
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    desired.engine.observability.pipeline.codecs = Some(serde_yaml::from_str(
+        "configurations: {ordinary: {implementation: otel.otlp}}\nbindings: {otlp-bytes: {configuration: ordinary}}",
+    ).unwrap());
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired.clone(), false))
+        .expect("equivalent named observability settings need no restart");
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(runtime.engine_config_snapshot(), desired);
+}
+
+/// Scenario: A partial update changes inherited codec defaults while retaining an omitted regular pipeline.
+/// Guarantees: Changed effective settings schedule that pipeline, while equivalent defaults leave it omitted.
+#[test]
+fn reconcile_includes_retained_pipelines_with_changed_codec_settings() {
+    let mut config = engine_config_with_pipeline(simple_pipeline_yaml());
+    config.engine.observability.pipeline.codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: best_effort}}}")
+            .unwrap(),
+    );
+    let runtime = test_runtime(&config);
+    for (validation, expected) in [("strict", 1), ("best_effort", 0)] {
+        let mut desired = config.clone();
+        desired.codecs = Some(
+            serde_yaml::from_str(&format!(
+                "bindings: {{otlp-bytes: {{decode: {{validation: {validation}}}}}}}",
+            ))
+            .unwrap(),
+        );
+        desired
+            .groups
+            .get_mut(&PipelineGroupId::from("g1"))
+            .unwrap()
+            .pipelines
+            .clear();
+        // Retain p1 as the reconciliation merge does, then resolve its inherited settings.
+        let mut target = config.clone();
+        target.codecs = desired.codecs.clone();
+        let target =
+            startup::resolve_and_validate_engine_components(&target, runtime.pipeline_factory)
+                .unwrap();
+        let bindings = runtime.compile_context_bindings(&target).unwrap();
+        let requests = runtime
+            .reconcile_pipeline_requests(&config, &desired, &target, &bindings)
+            .unwrap();
+        assert_eq!(requests.len(), expected);
+        if expected == 1 {
+            assert_eq!(requests[0].0, PipelineKey::new("g1".into(), "p1".into()));
+        }
+    }
+}
+
+/// Scenario: A partial update changes an inherited top-level composite definition that an
+/// omitted, deployed pipeline propagates, or leaves that definition unchanged.
+/// Guarantees: Changed context declarations schedule the omitted pipeline for rollout,
+/// while unchanged declarations leave it omitted.
+#[test]
+fn reconcile_includes_retained_pipelines_with_changed_context_declarations() {
+    let engine_yaml = |environment: &str| {
+        format!(
+            r#"
+version: otel_dataflow/v1
+policies:
+  context:
+    entries:
+      tenant:
+        - type: transport_header
+          name: workspace
+          store_as: workspace_id
+        - type: transport_header_match
+          name: environment
+          value: {environment}
+groups:
+  g1:
+    pipelines:
+      p1:
+        nodes:
+          receiver:
+            type: "urn:test:receiver:context-bindings"
+            config: {{}}
+          exporter:
+            type: "urn:test:exporter:example"
+            header_propagation:
+              default:
+                selector:
+                  type: named
+                  named: ["tenant:workspace_id"]
+                name: stored_name
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#
+        )
+    };
+    let config = OtelDataflowSpec::from_yaml(&engine_yaml("production"))
+        .expect("engine config should parse");
+    let runtime = test_runtime_with_factory(&config, &CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    for (environment, expected) in [("staging", 1), ("production", 0)] {
+        // The target retains p1 as the reconciliation merge does; desired omits it.
+        let target = OtelDataflowSpec::from_yaml(&engine_yaml(environment))
+            .expect("target config should parse");
+        let mut desired = target.clone();
+        desired
+            .groups
+            .get_mut(&PipelineGroupId::from("g1"))
+            .unwrap()
+            .pipelines
+            .clear();
+        let target =
+            startup::resolve_and_validate_engine_components(&target, runtime.pipeline_factory)
+                .unwrap();
+        let bindings = runtime.compile_context_bindings(&target).unwrap();
+        let requests = runtime
+            .reconcile_pipeline_requests(&config, &desired, &target, &bindings)
+            .unwrap();
+        assert_eq!(requests.len(), expected, "environment={environment}");
+        if expected == 1 {
+            assert_eq!(requests[0].0, PipelineKey::new("g1".into(), "p1".into()));
+        }
+    }
+}
+
+/// Scenario: the controller compiles context bindings for its installed configuration, whose
+/// receiver produces its context, and for a candidate that changes the produced entry.
+/// Guarantees: the unchanged configuration reuses the installed bindings, and the changed
+/// declaration yields new bindings.
+#[test]
+fn compile_context_bindings_reuses_installed_bindings_for_equal_declarations() {
+    let config = |produces: &str| {
+        engine_config_with_pipeline(&format!(
+            r#"
+        nodes:
+          receiver:
+            type: "urn:test:receiver:context-bindings"
+            config:
+              produces: {produces}
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#
+        ))
+    };
+    let runtime =
+        test_runtime_with_factory(&config("X-Tenant"), &CONTEXT_BINDINGS_TEST_PIPELINE_FACTORY);
+    let installed = Arc::clone(
+        &runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest_context_bindings,
+    );
+    for (produces, reused) in [("X-Tenant", true), ("X-Account", false)] {
+        let candidate = runtime
+            .compile_context_bindings(&config(produces).resolve())
+            .expect("candidate context bindings compile");
+        assert_eq!(
+            Arc::ptr_eq(&installed, &candidate),
+            reused,
+            "produces={produces}"
+        );
+    }
+}
+
+/// Scenario: An inherited codec rollout commits p1, fails p2, then a revert omits both pipelines.
+/// Guarantees: Reconciliation restores p1's committed codec settings instead of mistaking old declarations for its running state.
+#[test]
+fn reconcile_restores_committed_codecs_after_partial_failure() {
+    fn create_receiver(
+        ctx: PipelineContext,
+        node: otel_arrow_dfe_engine::node::NodeId,
+        config: Arc<NodeUserConfig>,
+        receiver_config: &ReceiverConfig,
+        capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+    ) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+        if config
+            .config
+            .get("fail_startup")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            startup_failing_receiver_create(ctx, node, config, receiver_config, capabilities)
+        } else {
+            recovery_test_receiver_create(ctx, node, config, receiver_config, capabilities)
+        }
+    }
+    static RECEIVERS: &[ReceiverFactory<()>] = &[
+        ReceiverFactory {
+            name: "urn:test:receiver:example",
+            create: create_receiver,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ReceiverFactory {
+            name: "urn:otel:receiver:internal_telemetry",
+            create: recovery_test_receiver_create,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+    ];
+    static FACTORY: PipelineFactory<()> = PipelineFactory::new(
+        RECEIVERS,
+        TEST_PROCESSOR_FACTORIES,
+        RECOVERY_TEST_EXPORTER_FACTORIES,
+        &[],
+    );
+    let mut config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let group = config.groups.get_mut(&PipelineGroupId::from("g1")).unwrap();
+    group.codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: best_effort}}}")
+            .unwrap(),
+    );
+    _ = group.pipelines.insert(
+        "p2".into(),
+        group.pipelines[&PipelineId::from("p1")].clone(),
+    );
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    let _observed = ObservedStateRunner::start(&runtime);
+    // Wait for runtime shutdown before propagating a failed assertion.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let initial = runtime
+            .reconcile_engine_config(reconcile_request(config.clone(), false))
+            .unwrap();
+        assert_eq!(initial.state, EngineConfigReconcileState::Succeeded);
+        let key = PipelineKey::new("g1".into(), "p1".into());
+        let deployed_codecs = || {
+            runtime.state.lock().unwrap().logical_pipelines[&key]
+                .resolved
+                .codecs
+                .clone()
+        };
+        let original = startup::canonical_codec_configuration(&deployed_codecs()).unwrap();
+
+        let mut desired = config.clone();
+        let group = desired
+            .groups
+            .get_mut(&PipelineGroupId::from("g1"))
+            .unwrap();
+        group.codecs = Some(
+            serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: strict}}}").unwrap(),
+        );
+        let failing = rollback_test_pipeline_yaml(1, false).replacen(
+            "config: null",
+            "config: {fail_startup: true}",
+            1,
+        );
+        _ = group.pipelines.insert(
+            "p2".into(),
+            PipelineConfig::from_yaml("g1".into(), "p2".into(), &failing).unwrap(),
+        );
+        let failed = runtime
+            .reconcile_engine_config(reconcile_request(desired, false))
+            .unwrap();
+        assert_eq!(failed.state, EngineConfigReconcileState::Failed);
+        assert_eq!(failed.changes.len(), 2);
+        assert_eq!(failed.changes[0].pipeline_id, Some("p1".into()));
+        assert_eq!(failed.changes[0].state, "succeeded");
+        assert_eq!(failed.changes[1].pipeline_id, Some("p2".into()));
+        assert_eq!(failed.changes[1].state, "failed");
+        assert_eq!(runtime.engine_config_snapshot(), config);
+        assert_ne!(
+            startup::canonical_codec_configuration(&deployed_codecs()).unwrap(),
+            original
+        );
+
+        let mut revert = config.clone();
+        revert
+            .groups
+            .get_mut(&PipelineGroupId::from("g1"))
+            .unwrap()
+            .pipelines
+            .clear();
+        let restored = runtime
+            .reconcile_engine_config(reconcile_request(revert, false))
+            .unwrap();
+        assert_eq!(restored.state, EngineConfigReconcileState::Succeeded);
+        assert_eq!(restored.changes.len(), 1);
+        assert_eq!(restored.changes[0].pipeline_id, Some("p1".into()));
+        assert_eq!(restored.changes[0].action, ConfigChangeAction::Replace);
+        assert_eq!(
+            startup::canonical_codec_configuration(&deployed_codecs()).unwrap(),
+            original
+        );
+        assert_eq!(runtime.engine_config_snapshot(), config);
+    }));
+    let shutdown = runtime.request_shutdown_all(5);
+    let stopped = runtime.wait_for_global_shutdown_completion() && runtime.all_instances_exited();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    shutdown.unwrap();
+    assert!(
+        stopped,
+        "test runtimes must stop before the observed-state runner exits"
+    );
+}
+
+/// Scenario: An active pipeline switches from an inline strict binding to its equivalent named configuration.
+/// Guarantees: Reconciliation preserves its generation and reports a no-op instead of replacing the runtime.
+#[test]
+fn reconcile_keeps_generation_for_equivalent_codec_declarations() {
+    let resources = "        policies:\n          resources:\n            core_allocation: {type: core_count, count: 1}\n";
+    let pipeline = format!(
+        "{resources}        codecs:\n          bindings:\n            otlp-bytes:\n              decode: {{validation: strict}}\n{}",
+        simple_pipeline_yaml()
+    );
+    let config = engine_config_with_pipeline(&pipeline);
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _rx =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let mut desired = config.clone();
+    let pipeline = format!(
+        "{resources}        codecs:\n          configurations:\n            checked:\n              implementation: otel.otlp\n              decode: {{validation: strict}}\n          bindings:\n            otlp-bytes: {{configuration: checked}}\n{}",
+        simple_pipeline_yaml()
+    );
+    let pipeline = PipelineConfig::from_yaml("g1".into(), "p1".into(), &pipeline).unwrap();
+    _ = desired
+        .groups
+        .get_mut(&PipelineGroupId::from("g1"))
+        .unwrap()
+        .pipelines
+        .insert("p1".into(), pipeline);
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, false))
+        .expect("equivalent codec settings must reconcile without replacement");
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(status.changes.len(), 1);
+    assert_eq!(status.changes[0].action, ConfigChangeAction::Noop);
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    assert_eq!(state.logical_pipelines[&key].baseline_generation, 0);
+    assert_eq!(state.generation_counters[&key], 1);
+}
+
+/// Scenario: a full-config reconciliation request omits a pipeline and its
+/// policy-bearing group with `delete_missing` disabled.
+/// Guarantees: reconciliation preserves the omitted pipeline, group, and
+/// group policy.
+#[test]
+fn reconcile_engine_config_preserves_missing_resources_when_requested() {
+    let config = engine_config_with_group_policy_and_pipeline();
+    let runtime = test_runtime(&config);
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(empty_engine_config(), false))
+        .expect("missing resources should be preserved");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert!(status.changes.is_empty());
+    let snapshot = runtime.engine_config_snapshot();
+    assert!(
+        snapshot.groups[&PipelineGroupId::from("g1")]
+            .pipelines
+            .contains_key(&PipelineId::from("p1"))
+    );
+    assert!(
+        snapshot.groups[&PipelineGroupId::from("g1")]
+            .policies
+            .is_some()
+    );
+}
+
 /// Scenario: full-config reconciliation is rejected after validation because a
 /// target pipeline already has an active rollout.
 /// Guarantees: desired engine-level fields and the active log filter remain
@@ -5121,6 +7692,50 @@ fn reconcile_engine_config_does_not_publish_scaffold_on_conflict() {
     let err = runtime
         .reconcile_engine_config(reconcile_request(desired, true))
         .expect_err("active rollout should reject full-config reconciliation");
+
+    assert_eq!(err, ControlPlaneError::RolloutConflict);
+    assert!(runtime.engine_config_snapshot().engine.custom.is_empty());
+    assert_eq!(log_filter_handle.effective_level().as_str(), "warn");
+}
+
+/// Scenario: full-config reconciliation is attempted while a pipeline not
+/// mentioned in the desired config (and therefore retained under
+/// `delete_missing: false`) has an active rollout in flight.
+/// Guarantees: reconciliation is rejected before `apply_reconcile_success`
+/// can overwrite the live config snapshot, so the in-flight rollout's
+/// eventual update to that pipeline cannot be silently reverted.
+#[test]
+fn reconcile_engine_config_rejects_when_omitted_pipeline_has_active_rollout() {
+    let mut config = engine_config_with_pipeline(simple_pipeline_yaml());
+    config.engine.telemetry.logs.level =
+        Some(serde_json::from_value(serde_json::json!("warn")).expect("warn level should parse"));
+    let (runtime, log_filter_handle, _log_filter) =
+        test_runtime_with_log_filter(&config, &TEST_PIPELINE_FACTORY);
+    let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        _ = state
+            .active_rollouts
+            .insert(pipeline_key, "rollout-42".to_owned());
+    }
+
+    // The desired config omits g1/p1 entirely; with `delete_missing: false`
+    // this pipeline should be retained rather than deleted, but it still
+    // must not be silently re-snapshotted while its rollout is in flight.
+    let mut desired = empty_engine_config();
+    desired.engine.telemetry.logs.level =
+        Some(serde_json::from_value(serde_json::json!("info")).expect("info level should parse"));
+    _ = desired
+        .engine
+        .custom
+        .insert("desired".to_owned(), serde_json::json!({"enabled": true}));
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(desired, false))
+        .expect_err("active rollout on an omitted pipeline should reject reconciliation");
 
     assert_eq!(err, ControlPlaneError::RolloutConflict);
     assert!(runtime.engine_config_snapshot().engine.custom.is_empty());
@@ -5199,8 +7814,9 @@ groups:
         .expect_err("topic runtime changes should be rejected");
 
     match err {
-        ControlPlaneError::InvalidRequest { message } => {
-            assert!(message.contains("runtime topic broker mutation"));
+        ControlPlaneError::UnsupportedMutation { message } => {
+            assert!(message.contains("topic broker configuration"));
+            assert!(message.contains("restart required"));
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -5397,12 +8013,951 @@ groups:
     );
 }
 
-/// Scenario: a detached shutdown worker panics before it reaches the normal
-/// terminal-state bookkeeping path.
-/// Guarantees: the shutdown is forced into a failed terminal state and the
-/// logical pipeline no longer stays blocked by a stale active-shutdown entry.
+struct ReconcileTopicReceiver {
+    topic: PipelineTopicBinding<()>,
+    hold: bool,
+}
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for ReconcileTopicReceiver {
+    async fn start(
+        self: Box<Self>,
+        ctrl: receiver::ControlChannel<()>,
+        effects: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        if self.hold {
+            hold_test_receiver_before_readiness().await;
+        }
+        let mut subscription = self
+            .topic
+            .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())?;
+        effects.signal_ready();
+        let shutdown = Box::new(RecoveryTestReceiver).start(ctrl, effects.clone());
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                result = &mut shutdown => return result,
+                record = subscription.recv() => {
+                    assert!(matches!(record?, RecvItem::Message(_)));
+                    effects.send_message(()).await?;
+                }
+            }
+        }
+    }
+}
+
+// Factories are function pointers. The two data-path tests hold DELAYED_READY_TEST_LOCK
+// through shutdown; only their external receiver and final exporter take these endpoints.
+struct DataPathEndpoints {
+    input: Option<tokio::sync::oneshot::Receiver<()>>,
+    output: Option<std::sync::mpsc::Sender<()>>,
+}
+
+static DATA_PATH_ENDPOINTS: Mutex<DataPathEndpoints> = Mutex::new(DataPathEndpoints {
+    input: None,
+    output: None,
+});
+
+fn data_path_channels() -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let (send, input) = tokio::sync::oneshot::channel();
+    let (output, receive) = std::sync::mpsc::channel();
+    *DATA_PATH_ENDPOINTS.lock().unwrap() = DataPathEndpoints {
+        input: Some(input),
+        output: Some(output),
+    };
+    (send, receive)
+}
+
+struct ExternalInput(tokio::sync::oneshot::Receiver<()>);
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for ExternalInput {
+    async fn start(
+        self: Box<Self>,
+        ctrl: receiver::ControlChannel<()>,
+        effects: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        let shutdown = Box::new(RecoveryTestReceiver).start(ctrl, effects.clone());
+        tokio::pin!(shutdown);
+        tokio::select! {
+            result = &mut shutdown => return result,
+            record = self.0 => {
+                if let Ok(data) = record { effects.send_message(data).await?; }
+            }
+        }
+        shutdown.await
+    }
+}
+
+enum DataPathExporter {
+    Topic(PipelineTopicBinding<()>),
+    Final(std::sync::mpsc::Sender<()>),
+}
+
+#[async_trait(?Send)]
+impl exporter::Exporter<()> for DataPathExporter {
+    async fn start(
+        self: Box<Self>,
+        mut inbox: ExporterInbox<()>,
+        _: exporter::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        loop {
+            match inbox.recv().await? {
+                Message::PData(data) => match &*self {
+                    Self::Topic(topic) => topic.publish(Arc::new(data)).await?,
+                    Self::Final(output) => output.send(data).unwrap(),
+                },
+                Message::Control(NodeControlMsg::Shutdown { deadline, .. }) => {
+                    return Ok(TerminalState::new::<[MetricSetSnapshot; 0]>(deadline, []));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:external",
+        create: |_, node, config, settings, _| {
+            let input = DATA_PATH_ENDPOINTS.lock().unwrap().input.take().unwrap();
+            Ok(ReceiverWrapper::local(
+                ExternalInput(input),
+                node,
+                config,
+                settings,
+            ))
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:topic",
+        create: |pipeline, node, config, settings, caps| {
+            if config.config["fail_before_subscribe"] == true {
+                return startup_failing_receiver_create(pipeline, node, config, settings, caps);
+            }
+            let topics = pipeline.topic_set::<()>().unwrap();
+            let topic = topics
+                .get(config.config["topic"].as_str().unwrap())
+                .unwrap();
+            let hold = config.config["hold_before_subscribe"] == true;
+            Ok(ReceiverWrapper::local(
+                ReconcileTopicReceiver { topic, hold },
+                node,
+                config,
+                settings,
+            )
+            .with_startup_readiness())
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:example",
+        create: recovery_test_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:failing",
+        create: startup_failing_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:delayed_ready",
+        create: delayed_ready_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:internal_telemetry",
+        create: recovery_test_receiver_create,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+];
+
+static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    RECONCILE_CREATE_TEST_RECEIVER_FACTORIES,
+    TEST_PROCESSOR_FACTORIES,
+    &[
+        ExporterFactory {
+            name: "urn:otel:exporter:console",
+            create: recovery_test_exporter_create,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ExporterFactory {
+            name: "urn:test:exporter:example",
+            create: recovery_test_exporter_create,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ExporterFactory {
+            name: "urn:test:exporter:final",
+            create: |_, node, config, settings, _| {
+                let output = DATA_PATH_ENDPOINTS.lock().unwrap().output.take().unwrap();
+                Ok(ExporterWrapper::local(
+                    DataPathExporter::Final(output),
+                    node,
+                    config,
+                    settings,
+                ))
+            },
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ExporterFactory {
+            name: "urn:otel:exporter:topic",
+            create: |pipeline, node, config, settings, _| {
+                let topic = pipeline
+                    .topic_set::<()>()
+                    .unwrap()
+                    .get(config.config["topic"].as_str().unwrap())
+                    .unwrap();
+                Ok(ExporterWrapper::local(
+                    DataPathExporter::Topic(topic),
+                    node,
+                    config,
+                    settings,
+                ))
+            },
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+        ExporterFactory {
+            name: "urn:otel:exporter:noop",
+            create: recovery_test_exporter_create,
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        },
+    ],
+    &[],
+);
+
+/// Builds a one-core pipeline whose receiver feeds one exporter.
+fn reconcile_create_pipeline_yaml(receiver_urn: &str) -> String {
+    format!(
+        r#"        policies:
+          resources:
+            core_allocation:
+              type: core_count
+              count: 1
+        nodes:
+          receiver:
+            type: "{receiver_urn}"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#
+    )
+}
+
+fn reconcile_create_config(pipelines: &[(&str, String)]) -> OtelDataflowSpec {
+    let mut yaml = String::from("version: otel_dataflow/v1\ngroups:\n  g1:\n    pipelines:");
+    if pipelines.is_empty() {
+        yaml.push_str(" {}\n");
+    } else {
+        yaml.push('\n');
+        for (pipeline_id, pipeline_yaml) in pipelines {
+            yaml.push_str(&format!("      {pipeline_id}:\n{pipeline_yaml}"));
+        }
+    }
+    OtelDataflowSpec::from_yaml(&yaml).expect("reconcile create config should parse")
+}
+
+fn shut_down_test_instances(runtime: &Arc<ControllerRuntime<()>>) {
+    runtime
+        .request_shutdown_all(5)
+        .expect("test instances should accept shutdown");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .active_instances
+        > 0
+    {
+        assert!(Instant::now() < deadline, "test instances did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct DelayedReconcileGuard<'a> {
+    runtime: &'a Arc<ControllerRuntime<()>>,
+    worker: Option<thread::JoinHandle<EngineConfigReconcileStatus>>,
+}
+
+impl DelayedReconcileGuard<'_> {
+    fn join(&mut self) -> EngineConfigReconcileStatus {
+        DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+        self.worker
+            .take()
+            .expect("reconcile worker should still be owned")
+            .join()
+            .expect("reconcile thread should not panic")
+    }
+}
+
+impl Drop for DelayedReconcileGuard<'_> {
+    fn drop(&mut self) {
+        // Release the fixture and join its worker before the caller's lock drops,
+        // including when a progress assertion unwinds.
+        DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+        let shutdown = self.runtime.request_shutdown_all(5);
+        let worker = self.worker.take().map(|worker| worker.join());
+        let drained = self.runtime.wait_for_global_shutdown_completion()
+            && self.runtime.all_instances_exited();
+        if !thread::panicking() {
+            shutdown.expect("test instances should accept shutdown");
+            if let Some(result) = worker {
+                let _ = result.expect("reconcile thread should not panic");
+            }
+            assert!(
+                drained,
+                "test instances should exit before releasing the fixture"
+            );
+        }
+    }
+}
+
+fn reconcile_topic_config(pipelines: &str) -> OtelDataflowSpec {
+    OtelDataflowSpec::from_yaml(&format!(
+        r#"
+version: otel_dataflow/v1
+engine:
+  topics: {{impl_selection: force_mixed}}
+topics: {{t1: {{}}, t2: {{}}}}
+groups:
+  g1:
+    policies:
+      resources:
+        core_allocation: {{type: core_set, set: [{{start: 0, end: 0}}]}}
+    pipelines: {pipelines}
+"#
+    ))
+    .unwrap()
+}
+
+/// Scenario: a consumer is held before subscribing while its publisher and an independent pipeline are reconciled.
+/// Guarantees: the independent rollout commits during the hold and the subscriber receives the publisher's first and only record.
+#[test]
+fn reconcile_engine_config_delivers_first_record_to_earlier_consumer() {
+    let _lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    reset_delayed_ready_receiver();
+    let (input, delivered) = data_path_channels();
+    input.send(()).unwrap();
+    let runtime = test_runtime_with_factory(
+        &reconcile_topic_config("{}"),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_topic_config(
+        r#"
+      a_consumer:
+        nodes:
+          src: {type: "urn:otel:receiver:topic", config: {topic: t1, hold_before_subscribe: true}}
+          dst: {type: "urn:test:exporter:final", config: null}
+        connections: [{from: src, to: dst}]
+      b_publisher:
+        nodes:
+          src: {type: "urn:test:receiver:external", config: null}
+          dst: {type: "urn:otel:exporter:topic", config: {topic: t1}}
+        connections: [{from: src, to: dst}]
+      c_independent:
+        nodes:
+          src: {type: "urn:test:receiver:example", config: null}
+          dst: {type: "urn:test:exporter:example", config: null}
+        connections: [{from: src, to: dst}]"#,
+    );
+    let runner = runtime.clone();
+    let mut reconcile = DelayedReconcileGuard {
+        runtime: &runtime,
+        worker: Some(thread::spawn(move || {
+            let mut request = reconcile_request(desired, true);
+            request.step_timeout_secs = 30;
+            runner.reconcile_engine_config(request).unwrap()
+        })),
+    };
+    let witness = PipelineKey::new("g1".into(), "c_independent".into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = runtime.state.lock().unwrap();
+        if state.logical_pipelines.contains_key(&witness)
+            && DELAYED_READY_RECEIVER_STARTED.load(Ordering::SeqCst)
+        {
+            // The old loop had already admitted B before it could admit C.
+            assert!(
+                !state
+                    .rollouts
+                    .values()
+                    .any(|r| r.pipeline_id.as_ref() == "b_publisher")
+            );
+            break;
+        }
+        drop(state);
+        assert!(
+            Instant::now() < deadline,
+            "independent rollout did not commit during hold"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        reconcile.join().state,
+        EngineConfigReconcileState::Succeeded
+    );
+    delivered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("first record must reach the consumer's exporter");
+}
+
+/// Scenario: the first T1 consumer fails before subscribing; a T2-to-T1 publisher, a T2 publisher,
+/// and an unrelated pipeline are in the same reconcile.
+/// Guarantees: both waiting publishers are reported as skipped in plan order without starting a
+/// rollout, the consumer's failure is preserved, and the unrelated pipeline still commits.
+#[test]
+fn reconcile_engine_config_skips_topic_chain_after_consumer_failure() {
+    let runtime = test_runtime_with_factory(
+        &reconcile_topic_config("{}"),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_topic_config(
+        r#"
+      a_consumer:
+        nodes:
+          src: {type: "urn:otel:receiver:topic", config: {topic: t1, fail_before_subscribe: true}}
+          dst: {type: "urn:test:exporter:example", config: null}
+        connections: [{from: src, to: dst}]
+      b_forwarder:
+        nodes:
+          src: {type: "urn:otel:receiver:topic", config: {topic: t2}}
+          dst: {type: "urn:otel:exporter:topic", config: {topic: t1}}
+        connections: [{from: src, to: dst}]
+      c_publisher:
+        nodes:
+          src: {type: "urn:test:receiver:example", config: null}
+          dst: {type: "urn:otel:exporter:topic", config: {topic: t2}}
+        connections: [{from: src, to: dst}]
+      d_independent:
+        nodes:
+          src: {type: "urn:test:receiver:example", config: null}
+          dst: {type: "urn:test:exporter:example", config: null}
+        connections: [{from: src, to: dst}]"#,
+    );
+    let result = runtime.reconcile_engine_config(reconcile_request(desired, true));
+    let live = runtime.engine_config_snapshot();
+    shut_down_test_instances(&runtime);
+
+    let status = result.unwrap();
+    assert_eq!(status.state, EngineConfigReconcileState::Failed);
+    assert!(
+        status
+            .failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("simulated receiver bind failure")
+    );
+    let changes: Vec<_> = status
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.pipeline_id.as_ref().unwrap().as_ref(),
+                change.state.as_str(),
+                change.rollout.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("a_consumer", "failed", true),
+            ("b_forwarder", "skipped", false),
+            ("c_publisher", "skipped", false),
+            ("d_independent", "succeeded", true),
+        ]
+    );
+    let state = runtime.state.lock().unwrap();
+    assert!(
+        !state
+            .rollouts
+            .values()
+            .any(|rollout| matches!(rollout.pipeline_id.as_ref(), "b_forwarder" | "c_publisher"))
+    );
+    let pipelines = &live.groups[&PipelineGroupId::from("g1")].pipelines;
+    assert_eq!(pipelines.len(), 1);
+    assert!(pipelines.contains_key(&PipelineId::from("d_independent")));
+}
+
+/// Scenario: A has separate ingress-to-T1 and T2-to-egress paths, while B forwards T1 to T2.
+/// Guarantees: after live reconcile deploys both pipelines, A's external record traverses both topics and reaches A's final exporter.
+#[test]
+fn reconcile_engine_config_accepts_disconnected_topic_paths() {
+    let _lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (input, delivered) = data_path_channels();
+    let runtime = test_runtime_with_factory(
+        &reconcile_topic_config("{}"),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_topic_config(
+        r#"
+      a:
+        nodes:
+          ingress: {type: "urn:test:receiver:external", config: null}
+          publish: {type: "urn:otel:exporter:topic", config: {topic: t1}}
+          consume: {type: "urn:otel:receiver:topic", config: {topic: t2}}
+          egress: {type: "urn:test:exporter:final", config: null}
+        connections: [{from: ingress, to: publish}, {from: consume, to: egress}]
+      b:
+        nodes:
+          consume: {type: "urn:otel:receiver:topic", config: {topic: t1}}
+          publish: {type: "urn:otel:exporter:topic", config: {topic: t2}}
+        connections: [{from: consume, to: publish}]"#,
+    );
+    let result = runtime.reconcile_engine_config(reconcile_request(desired, true));
+    let delivery = result
+        .as_ref()
+        .ok()
+        .filter(|s| s.state == EngineConfigReconcileState::Succeeded)
+        .and_then(|_| input.send(()).ok())
+        .map(|()| delivered.recv_timeout(Duration::from_secs(10)));
+    shut_down_test_instances(&runtime);
+    let status = result.unwrap();
+    assert_eq!(
+        status.state,
+        EngineConfigReconcileState::Succeeded,
+        "{status:?}"
+    );
+    assert_eq!(status.changes.len(), 2);
+    assert_eq!(
+        delivery,
+        Some(Ok(())),
+        "external -> T1 -> B -> T2 -> final exporter"
+    );
+}
+
+/// Scenario: one reconcile creates a pipeline that fails before readiness and
+/// a healthy pipeline that sorts after it.
+/// Guarantees: the failing create does not stop the healthy one; the healthy
+/// pipeline is committed, the failing one is rolled back, the request reports
+/// `Failed`, and both outcomes appear in the change list in plan order.
+#[test]
+fn reconcile_engine_config_isolates_failed_create() {
+    let runtime = test_runtime_with_factory(
+        &reconcile_create_config(&[]),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_create_config(&[
+        (
+            "a_bad",
+            reconcile_create_pipeline_yaml("urn:test:receiver:failing"),
+        ),
+        (
+            "b_good",
+            reconcile_create_pipeline_yaml("urn:test:receiver:example"),
+        ),
+    ]);
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect("reconcile should run every create");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Failed);
+    assert!(
+        status
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("simulated receiver bind failure"))
+    );
+    assert_eq!(
+        status
+            .changes
+            .iter()
+            .map(|change| (
+                change.pipeline_id.as_ref().map(|id| id.as_ref()),
+                change.state.as_str(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![(Some("a_bad"), "failed"), (Some("b_good"), "succeeded")]
+    );
+    {
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live_pipelines = &state
+            .live_config
+            .groups
+            .get(&PipelineGroupId::from("g1"))
+            .expect("group should stay live")
+            .pipelines;
+        assert!(live_pipelines.contains_key(&PipelineId::from("b_good")));
+        assert!(!live_pipelines.contains_key(&PipelineId::from("a_bad")));
+    }
+    shut_down_test_instances(&runtime);
+}
+
+/// Scenario: one reconcile creates a pipeline whose receiver is held before
+/// readiness and a healthy pipeline that sorts after it.
+/// Guarantees: the second rollout starts and commits while the first is still
+/// held, so creates are not serialized; once released, both succeed and are
+/// reported in plan order.
+#[test]
+fn reconcile_engine_config_starts_rollouts_concurrently() {
+    let _delayed_lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_delayed_ready_receiver();
+
+    let runtime = test_runtime_with_factory(
+        &reconcile_create_config(&[]),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_create_config(&[
+        (
+            "a_held",
+            reconcile_create_pipeline_yaml("urn:test:receiver:delayed_ready"),
+        ),
+        (
+            "b_ready",
+            reconcile_create_pipeline_yaml("urn:test:receiver:example"),
+        ),
+    ]);
+    let reconcile_runtime = Arc::clone(&runtime);
+    let mut reconcile = DelayedReconcileGuard {
+        runtime: &runtime,
+        worker: Some(thread::spawn(move || {
+            reconcile_runtime
+                .reconcile_engine_config(reconcile_request(desired, true))
+                .expect("reconcile should run every create")
+        })),
+    };
+
+    let held_key = PipelineKey::new("g1".into(), "a_held".into());
+    let ready_key = PipelineKey::new("g1".into(), "b_ready".into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let committed = {
+            let state = runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.logical_pipelines.contains_key(&ready_key)
+        };
+        if committed && DELAYED_READY_RECEIVER_STARTED.load(Ordering::SeqCst) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second rollout must commit while the first is held before readiness"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .logical_pipelines
+            .contains_key(&held_key),
+        "held pipeline must not commit before readiness"
+    );
+    assert!(
+        !reconcile
+            .worker
+            .as_ref()
+            .expect("worker should be owned")
+            .is_finished(),
+        "reconcile must wait for the held rollout"
+    );
+
+    let status = reconcile.join();
+
+    assert_eq!(
+        status.state,
+        EngineConfigReconcileState::Succeeded,
+        "unexpected reconcile result: {:?}",
+        status.failure_reason
+    );
+    assert_eq!(
+        status
+            .changes
+            .iter()
+            .map(|change| (
+                change.pipeline_id.as_ref().map(|id| id.as_ref()),
+                change.state.as_str(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("a_held"), "succeeded"),
+            (Some("b_ready"), "succeeded")
+        ]
+    );
+}
+
+/// Scenario: a progress assertion unwinds while a reconcile receiver is held
+/// before readiness.
+/// Guarantees: the guard releases the receiver, joins reconciliation, and drains
+/// the runtime before the shared fixture can be reused.
+#[test]
+fn reconcile_engine_config_guard_cleans_up_on_unwind() {
+    let _delayed_lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_delayed_ready_receiver();
+    let runtime = test_runtime_with_factory(
+        &reconcile_create_config(&[]),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let desired = reconcile_create_config(&[(
+        "held",
+        reconcile_create_pipeline_yaml("urn:test:receiver:delayed_ready"),
+    )]);
+    let reconcile_runtime = Arc::clone(&runtime);
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = DelayedReconcileGuard {
+            runtime: &runtime,
+            worker: Some(thread::spawn(move || {
+                let result = reconcile_runtime
+                    .reconcile_engine_config(reconcile_request(desired, true))
+                    .expect("reconcile should complete during cleanup");
+                completed_tx
+                    .send(())
+                    .expect("completion should be observed");
+                result
+            })),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !DELAYED_READY_RECEIVER_STARTED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "receiver must enter startup");
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("simulated progress assertion failure");
+    }));
+
+    assert_eq!(
+        result
+            .expect_err("simulated failure should unwind")
+            .downcast_ref::<&str>(),
+        Some(&"simulated progress assertion failure")
+    );
+    completed_rx
+        .try_recv()
+        .expect("reconcile worker must finish");
+    assert!(runtime.all_instances_exited());
+    assert!(
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_rollouts
+            .is_empty()
+    );
+}
+
+/// Scenario: full-config reconciliation changes a startup-owned engine telemetry setting.
+/// Guarantees: the request is rejected before committed configuration diverges from runtime behavior.
+#[test]
+fn reconcile_engine_config_rejects_unsupported_engine_mutation() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let mut desired = config.clone();
+    desired.engine.telemetry.reporting_interval = Duration::from_secs(5);
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect_err("startup-owned engine settings should be rejected");
+
+    match err {
+        ControlPlaneError::UnsupportedMutation { message } => {
+            assert!(message.contains("engine configuration"));
+            assert!(message.contains("restart required"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: one request combines a supported pipeline creation with an unsupported engine change.
+/// Guarantees: admission rejects the complete request before recording a rollout or changing config.
+#[test]
+fn reconcile_engine_config_rejects_mixed_supported_and_unsupported_changes() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let mut desired = engine_config_with_pipeline(simple_pipeline_yaml());
+    desired.engine.telemetry.reporting_interval = Duration::from_secs(5);
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect_err("a partially unsupported request should be rejected as a whole");
+
+    assert!(matches!(err, ControlPlaneError::UnsupportedMutation { .. }));
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(state.rollouts.is_empty());
+    assert_eq!(state.live_config, config);
+}
+
+/// Scenario: full reconciliation changes a top-level policy declaration.
+/// Guarantees: admission rejects the shared-scope mutation and directs the caller to pipeline scope.
+#[test]
+fn reconcile_engine_config_rejects_top_level_policy_mutation() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let desired = OtelDataflowSpec::from_json(
+        r#"
+{
+    "version": "otel_dataflow/v1",
+    "policies": {
+        "channel_capacity": {
+            "control": { "node": 257, "pipeline": 256 },
+            "pdata": 128
+        }
+    }
+}
+"#,
+    )
+    .expect("policy config should parse");
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect_err("top-level policy changes should be rejected");
+
+    match err {
+        ControlPlaneError::UnsupportedMutation { message } => {
+            assert!(message.contains("top-level or group policy"));
+            assert!(message.contains("pipeline-level policies"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: full reconciliation creates an empty group with a policy declaration.
+/// Guarantees: the metadata-only group is committed because no running pipeline inherits it.
+#[test]
+fn reconcile_engine_config_accepts_policy_bearing_empty_group() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let desired = OtelDataflowSpec::from_yaml(
+        r#"
+version: otel_dataflow/v1
+groups:
+    g1:
+        policies:
+            runtime_recovery:
+                max_restarts: 5
+                initial_backoff: 1s
+                max_backoff: 5s
+                startup_timeout: 1s
+                reset_after: 1m
+"#,
+    )
+    .expect("group policy should parse");
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired.clone(), true))
+        .expect("policy-bearing empty group should reconcile");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(runtime.engine_config_snapshot(), desired);
+}
+
+/// Scenario: full reconciliation adds a group policy inherited by an existing pipeline.
+/// Guarantees: admission rejects the shared-scope runtime mutation before rollout planning.
+#[test]
+fn reconcile_engine_config_rejects_group_policy_change_for_existing_pipeline() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    let desired = engine_config_with_group_policy_and_pipeline();
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect_err("group policy changes affecting a pipeline should be rejected");
+
+    assert!(matches!(err, ControlPlaneError::UnsupportedMutation { .. }));
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: full-config reconciliation changes only application-owned engine metadata.
+/// Guarantees: metadata commits without requiring a runtime subsystem update.
+#[test]
+fn reconcile_engine_config_accepts_custom_engine_metadata() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let mut desired = config.clone();
+    _ = desired
+        .engine
+        .custom
+        .insert("fleet".to_owned(), serde_json::json!("canary"));
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired.clone(), true))
+        .expect("custom engine metadata should reconcile");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(runtime.engine_config_snapshot(), desired);
+}
+
+/// Scenario: full-config reconciliation changes only a declared topic's description.
+/// Guarantees: metadata updates without requiring topic broker mutation or restart.
+#[test]
+fn reconcile_engine_config_accepts_topic_description_metadata() {
+    let config = OtelDataflowSpec::from_yaml(
+        r#"
+version: otel_dataflow/v1
+topics:
+  shared: {}
+"#,
+    )
+    .expect("topic config should parse");
+    let runtime = test_runtime(&config);
+    let desired = OtelDataflowSpec::from_yaml(
+        r#"
+version: otel_dataflow/v1
+topics:
+  shared:
+    description: "shared telemetry"
+"#,
+    )
+    .expect("topic metadata should parse");
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired.clone(), true))
+        .expect("topic metadata should reconcile");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(runtime.engine_config_snapshot(), desired);
+}
+
 /// Scenario: full-config reconciliation changes the process-wide memory limiter policy.
-/// Guarantees: live reconciliation rejects startup-owned sampler changes before mutating committed config.
+/// Guarantees: live reconciliation requires restart before mutating committed config.
 #[test]
 fn reconcile_engine_config_rejects_runtime_memory_limiter_mutation() {
     let config = OtelDataflowSpec::from_yaml(
@@ -5468,8 +9023,9 @@ groups:
         .expect_err("memory limiter runtime changes should be rejected");
 
     match err {
-        ControlPlaneError::InvalidRequest { message } => {
-            assert!(message.contains("runtime memory_limiter mutation"));
+        ControlPlaneError::UnsupportedMutation { message } => {
+            assert!(message.contains("process memory limiter"));
+            assert!(message.contains("restart required"));
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -6117,6 +9673,7 @@ fn register_launched_instance_retries_failed_sends() {
         pipeline_key: key0.clone(),
         control_sender: sender0,
         context_bindings,
+        startup_ready: Arc::new(AtomicBool::new(false)),
         _marker: std::marker::PhantomData,
     };
 
@@ -6191,6 +9748,7 @@ fn register_launched_instance_respects_global_shutdown_timeout() {
         pipeline_key: key0,
         control_sender: sender0,
         context_bindings,
+        startup_ready: Arc::new(AtomicBool::new(false)),
         _marker: std::marker::PhantomData,
     };
 
@@ -7198,7 +10756,7 @@ fn runtime_thread_panic_populates_error_source_in_observed_status() {
 }
 
 static LAUNCH_STARTED: AtomicUsize = AtomicUsize::new(0);
-static LAUNCH_PROCEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static LAUNCH_PROCEED: AtomicBool = AtomicBool::new(true);
 
 fn blocking_create(
     _pipeline_ctx: PipelineContext,

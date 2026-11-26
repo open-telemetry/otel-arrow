@@ -34,10 +34,13 @@ use crate::pipeline_ctrl::{
     snapshot_node_metrics_with_handles,
 };
 use crate::processor::FlowMetricHook;
+use crate::readiness::ReadinessProbeError;
+use crate::runtime::build_local_runtime;
 use crate::runtime_services::PipelineRuntimeServices;
 use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
 use crate::{exporter::ExporterWrapper, processor::ProcessorWrapper, receiver::ReceiverWrapper};
 use otel_arrow_dfe_config::DeployedPipelineKey;
+use otel_arrow_dfe_config::engine::TokioRuntimeSettings;
 use otel_arrow_dfe_config::pipeline::PipelineConfig;
 use otel_arrow_dfe_config::policy::TelemetryPolicy;
 use otel_arrow_dfe_telemetry::event::ObservedEventReporter;
@@ -48,9 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tokio::sync::watch;
-use tokio::task::LocalSet;
 
 /// Cadence at which the per-pipeline extension monitor reports its
 /// lifecycle and aggregate metric sets.
@@ -279,6 +280,14 @@ pub struct RuntimePipeline<PData: Debug> {
     admission_metrics: Vec<crate::admission::metrics::AdmissionMetricsHandle>,
     /// Flags controlling pipeline-internal metrics collection/reporting.
     telemetry_policy: TelemetryPolicy,
+    /// Settings applied when creating this pipeline's Tokio `LocalRuntime`.
+    local_runtime_settings: TokioRuntimeSettings,
+    /// Validated services shared by this pipeline; mutable codec instances remain lazy.
+    runtime_services: PipelineRuntimeServices,
+    /// Optional one-shot notification fired at the runtime-ready boundary.
+    startup_callback: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    readiness_drop_callback: Option<Box<dyn FnMut()>>,
 }
 
 async fn flush_metrics_reporter(
@@ -410,6 +419,7 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
         )>,
         nodes: NodeDefs<PData, PipeNode>,
         telemetry_policy: TelemetryPolicy,
+        runtime_services: PipelineRuntimeServices,
     ) -> Self {
         Self {
             config,
@@ -421,7 +431,31 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
             channel_metrics: Default::default(),
             admission_metrics: Default::default(),
             telemetry_policy,
+            local_runtime_settings: TokioRuntimeSettings::default(),
+            runtime_services,
+            startup_callback: None,
+            #[cfg(test)]
+            readiness_drop_callback: None,
         }
+    }
+
+    /// Overrides the settings used when this pipeline creates its Tokio `LocalRuntime`.
+    pub fn set_local_runtime_settings(&mut self, settings: TokioRuntimeSettings) {
+        self.local_runtime_settings = settings;
+    }
+
+    /// Registers a one-shot callback for successful runtime initialization.
+    #[must_use]
+    pub fn with_startup_callback(mut self, callback: impl FnOnce() + 'static) -> Self {
+        self.startup_callback = Some(Box::new(callback));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_readiness_drop_callback(mut self, callback: impl FnMut() + 'static) -> Self {
+        self.readiness_drop_callback = Some(Box::new(callback));
+        self
     }
 
     pub(crate) fn set_channel_metrics(&mut self, channel_metrics: Vec<ChannelMetricsHandle>) {
@@ -478,40 +512,47 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             channel_metrics,
             admission_metrics,
             telemetry_policy,
+            local_runtime_settings,
+            runtime_services,
+            mut startup_callback,
+            #[cfg(test)]
+            mut readiness_drop_callback,
         } = self;
 
         let metric_level = telemetry_policy.runtime_metrics;
-        // Single-threaded runtime so we can drive !Send node tasks on the core thread.
-        let rt = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create runtime");
-        let local_tasks = LocalSet::new();
-        let runtime_services = PipelineRuntimeServices::new(Default::default())?;
+        // Local runtime so we can drive !Send node tasks on the core thread.
+        let rt = build_local_runtime(
+            format!(
+                "pipeline:{}:{}:core{}:gen{}",
+                pipeline_key.pipeline_group_id,
+                pipeline_key.pipeline_id,
+                pipeline_key.core_id,
+                pipeline_key.deployment_generation
+            ),
+            &local_runtime_settings,
+        )
+        .map_err(|err| Error::InternalError {
+            message: format!("failed to create local runtime: {err}"),
+        })?;
+
         // ToDo create an optimized version of FuturesUnordered that can be used for !Send, !Sync tasks
         let mut futures = FuturesUnordered::new();
+        let mut receiver_readiness = FuturesUnordered::new();
 
         // Build the extension monitor (or its no-op variant when
         // pipeline-internal telemetry is disabled) and pass it into
         // the lifecycle. The lifecycle records spawn/shutdown/
         // completion events and drives the monitor's `CollectTelemetry`
         // fan-out from its own tick cadence.
-        //
-        // Construction enters the runtime so `tokio::time::interval_at`
-        // can attach to the timer driver; the guard is dropped before
-        // `rt.block_on` so the runtime can be re-entered there.
         let ext_ctx = pipeline_context.extension_context();
-        let ext_monitor = {
-            let _enter = rt.enter();
-            if telemetry_policy.pipeline_metrics {
-                crate::extension_monitor::ExtensionMetricsMonitor::new(
-                    ext_ctx.clone(),
-                    EXTENSION_MONITOR_TICK_INTERVAL,
-                    EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL,
-                )
-            } else {
-                crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.clone())
-            }
+        let ext_monitor = if telemetry_policy.pipeline_metrics {
+            crate::extension_monitor::ExtensionMetricsMonitor::new(
+                ext_ctx.clone(),
+                EXTENSION_MONITOR_TICK_INTERVAL,
+                EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL,
+            )
+        } else {
+            crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.clone())
         };
 
         // Lifecycle invariant: extensions start first, shut down last.
@@ -530,18 +571,16 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             crate::forced_shutdown::ForcedShutdownTrigger::pair();
         let mut extension_lifecycle = crate::extension_lifecycle::ExtensionLifecycle::spawn(
             extensions,
-            &local_tasks,
+            &rt,
             metrics_reporter.clone(),
             terminal_metrics_deadline.clone(),
             &ext_ctx,
             ext_monitor,
         );
 
-        if let Err(barrier_err) =
-            rt.block_on(local_tasks.run_until(extension_lifecycle.wait_all_spawned()))
-        {
+        if let Err(barrier_err) = rt.block_on(extension_lifecycle.wait_all_spawned()) {
             extension_lifecycle.initiate_shutdown(Some("spawn barrier failed"));
-            rt.block_on(local_tasks.run_until(extension_lifecycle.drain_until_deadline()));
+            rt.block_on(extension_lifecycle.drain_until_deadline());
             return Err(barrier_err);
         }
 
@@ -552,11 +591,9 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         // times out. With a long timeout override this can delay an operator
         // stop. Plumbing the runtime control receiver into this wait is a
         // follow-up; today the per-probe timeout bounds the worst-case wait.
-        if let Err(readiness_err) =
-            rt.block_on(local_tasks.run_until(extension_lifecycle.wait_all_ready()))
-        {
+        if let Err(readiness_err) = rt.block_on(extension_lifecycle.wait_all_ready()) {
             extension_lifecycle.initiate_shutdown(Some("extension readiness gate failed"));
-            rt.block_on(local_tasks.run_until(extension_lifecycle.drain_until_deadline()));
+            rt.block_on(extension_lifecycle.drain_until_deadline());
             return Err(readiness_err);
         }
 
@@ -669,12 +706,12 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 let output_keys = handle.output_channel_keys();
                 let node_ctx =
                     NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
                 let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
-                futures.push(local_tasks.spawn_local(fut));
+                futures.push(rt.spawn_local(fut));
             }
         }
         for processor in processors {
@@ -810,17 +847,32 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 let output_keys = handle.output_channel_keys();
                 let node_ctx =
                     NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
                 let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
-                futures.push(local_tasks.spawn_local(fut));
+                futures.push(rt.spawn_local(fut));
             }
         }
         for receiver in receivers {
             let mut receiver = receiver;
             let node_id = receiver.node_id();
+            let startup_error_slot = if let Some(probe) = receiver.take_startup_readiness_probe() {
+                let error_slot = Rc::new(RefCell::new(None));
+                let readiness_node_id = node_id.clone();
+                let readiness_error_slot = Rc::clone(&error_slot);
+                receiver_readiness.push(async move {
+                    (
+                        readiness_node_id,
+                        probe.wait_ready().await,
+                        readiness_error_slot,
+                    )
+                });
+                Some(error_slot)
+            } else {
+                None
+            };
             let node_config = pipeline_config
                 .nodes()
                 .get(node_id.name.as_ref())
@@ -855,11 +907,12 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             let receiver_runtime_services = runtime_services.clone();
             let fut = async move {
                 match receiver
-                    .start(
+                    .start_with_terminal_metrics_deadline(
                         runtime_ctrl_msg_tx,
                         pipeline_completion_msg_tx,
                         effect_metrics_reporter,
                         node_interests,
+                        receiver_terminal_metrics_deadline.clone(),
                         receiver_runtime_services,
                     )
                     .await
@@ -873,15 +926,30 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                         .await;
                         Ok(())
                     }
-                    Err(err) => {
-                        flush_metrics_reporter(
-                            &final_metrics_reporter,
-                            "terminal_error",
-                            &receiver_terminal_metrics_deadline,
-                        )
-                        .await;
-                        Err(err)
-                    }
+                    Err(err) => match startup_error_slot {
+                        Some(error_slot) => {
+                            *error_slot.borrow_mut() = Some(err);
+                            flush_metrics_reporter(
+                                &final_metrics_reporter,
+                                "terminal_error",
+                                &receiver_terminal_metrics_deadline,
+                            )
+                            .await;
+                            match error_slot.borrow_mut().take() {
+                                Some(err) => Err(err),
+                                None => Ok(()),
+                            }
+                        }
+                        None => {
+                            flush_metrics_reporter(
+                                &final_metrics_reporter,
+                                "terminal_error",
+                                &receiver_terminal_metrics_deadline,
+                            )
+                            .await;
+                            Err(err)
+                        }
+                    },
                 }
             };
             if let Some(handle) = telemetry_handle {
@@ -889,12 +957,12 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 let output_keys = handle.output_channel_keys();
                 let node_ctx =
                     NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
                 let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
-                futures.push(local_tasks.spawn_local(instrument_with_node_context(node_ctx, fut)));
+                futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
-                futures.push(local_tasks.spawn_local(fut));
+                futures.push(rt.spawn_local(fut));
             }
         }
 
@@ -933,7 +1001,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         let dispatcher_metrics_reporter = metrics_reporter.clone();
         let dispatcher_telemetry_policy = telemetry_policy.clone();
         let dispatcher_terminal_metrics_deadline = terminal_metrics_deadline.clone();
-        futures.push(local_tasks.spawn_local(async move {
+        futures.push(rt.spawn_local(async move {
             let manager = RuntimeCtrlMsgManager::new(
                 pipeline_key,
                 manager_pipeline_context,
@@ -953,7 +1021,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             manager.run().await
         }));
 
-        futures.push(local_tasks.spawn_local(async move {
+        futures.push(rt.spawn_local(async move {
             let dispatcher = PipelineCompletionMsgDispatcher::new(
                 dispatcher_pipeline_context,
                 pipeline_completion_msg_rx,
@@ -974,10 +1042,16 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         // guarantee applies to the normal drain path only; see the
         // `extension_lifecycle` module docs.
         let result = rt.block_on(async {
-            local_tasks
-                .run_until(async {
+            async {
                     let loop_result: Result<Vec<_>, Error> = async {
                         let mut task_results = Vec::new();
+                        let mut startup_complete = receiver_readiness.is_empty();
+                        if startup_complete
+                            && let Some(callback) = startup_callback.take()
+                        {
+                            callback();
+                        }
+
                         loop {
                             tokio::select! {
                                 biased;
@@ -1011,13 +1085,36 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                                         }
                                     }
                                 }
+                                Some((receiver, result, startup_error_slot)) = receiver_readiness.next(),
+                                    if !receiver_readiness.is_empty() =>
+                                {
+                                    if let Err(ReadinessProbeError::SignallerDropped) = result {
+                                        #[cfg(test)]
+                                        if let Some(callback) = readiness_drop_callback.as_mut() {
+                                            callback();
+                                        }
+                                        if let Some(error) = startup_error_slot.borrow_mut().take() {
+                                            return Err(error);
+                                        }
+                                        return Err(Error::ReceiverReadinessSignallerDropped {
+                                            receiver,
+                                        });
+                                    }
+                                }
                                 else => break,
+                            }
+
+                            if !startup_complete && receiver_readiness.is_empty() {
+                                startup_complete = true;
+                                if let Some(callback) = startup_callback.take() {
+                                    callback();
+                                }
                             }
 
                             // Data path drained: hand off the bounded wait
                             // for remaining extension tasks to
                             // `drain_until_deadline` below.
-                            if futures.is_empty() {
+                            if startup_complete && futures.is_empty() {
                                 extension_lifecycle
                                     .initiate_shutdown(Some("pipeline data-path drained"));
                                 break;
@@ -1074,7 +1171,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
 
                     let task_results = loop_result?;
                     Ok(task_results)
-                })
+                }
                 .await
         });
         drop(node_telemetry_guards);
@@ -1189,18 +1286,145 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
     use super::*;
     use crate::attributes::{
         ChannelImplementation, ChannelKind, ChannelMode, ChannelType, EngineEntityAttributeSet,
     };
     use crate::channel_metrics::ChannelSenderMetrics;
+    use crate::config::{ExporterConfig, ReceiverConfig};
+    use crate::context::ControllerContext;
+    use crate::control::{pipeline_completion_msg_channel, runtime_ctrl_msg_channel};
     use crate::entity_context::{NodeTelemetryGuard, NodeTelemetryHandle};
-    use otel_arrow_dfe_config::SignalType;
-    use otel_arrow_dfe_config::observed_state::SendPolicy;
+    use crate::exporter::ExporterWrapper;
+    use crate::local::{exporter as local_exporter, receiver as local_receiver};
+    use crate::message::ExporterInbox;
+    use crate::receiver::ReceiverWrapper;
+    use crate::terminal_state::TerminalState;
+    use crate::wiring_contract::WiringContract;
+    use crate::{ExporterFactory, PipelineFactory, ReceiverFactory};
+    use otel_arrow_dfe_config::node::NodeUserConfig;
+    use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
+    use otel_arrow_dfe_config::pipeline::PipelineConfig;
     use otel_arrow_dfe_config::pipeline::telemetry::TelemetryConfig;
+    use otel_arrow_dfe_config::policy::{ChannelCapacityPolicy, TelemetryPolicy};
+    use otel_arrow_dfe_config::{DeployedPipelineKey, PipelineGroupId, PipelineId, SignalType};
+    use otel_arrow_dfe_state::store::ObservedStateStore;
     use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttributes};
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
+    use tokio::time::{Duration, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    const STARTUP_FAILURE_MESSAGE: &str = "distinctive receiver startup failure";
+
+    struct StartupFailingReceiver;
+
+    #[async_trait::async_trait(?Send)]
+    impl local_receiver::Receiver<()> for StartupFailingReceiver {
+        async fn start(
+            self: Box<Self>,
+            _ctrl: local_receiver::ControlChannel<()>,
+            effect_handler: local_receiver::EffectHandler<()>,
+        ) -> Result<TerminalState, Error> {
+            let receiver = effect_handler.receiver_id();
+            Err(Error::ReceiverError {
+                receiver,
+                kind: crate::error::ReceiverErrorKind::Connect,
+                error: STARTUP_FAILURE_MESSAGE.to_owned(),
+                source_detail: "test receiver failed before signaling readiness".to_owned(),
+            })
+        }
+    }
+
+    struct PendingExporter;
+
+    struct TerminalHandoffFailingReceiver {
+        terminal: TerminalState,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl local_receiver::Receiver<()> for TerminalHandoffFailingReceiver {
+        async fn start(
+            self: Box<Self>,
+            _ctrl: local_receiver::ControlChannel<()>,
+            effect_handler: local_receiver::EffectHandler<()>,
+        ) -> Result<TerminalState, Error> {
+            let should_time_out = self.terminal.metrics().len() > 1;
+            let handoff = effect_handler.report_terminal_metrics(self.terminal).await;
+            if should_time_out {
+                assert!(matches!(
+                    handoff,
+                    Err(otel_arrow_dfe_telemetry::error::Error::ShutdownError(_))
+                ));
+            } else {
+                handoff.expect("terminal snapshots should fit in the collector channel");
+            }
+            Err(Error::ReceiverError {
+                receiver: effect_handler.receiver_id(),
+                kind: crate::error::ReceiverErrorKind::Connect,
+                error: STARTUP_FAILURE_MESSAGE.to_owned(),
+                source_detail: "test receiver failed after terminal handoff".to_owned(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl local_exporter::Exporter<()> for PendingExporter {
+        async fn start(
+            self: Box<Self>,
+            _inbox: ExporterInbox<()>,
+            _effect_handler: local_exporter::EffectHandler<()>,
+        ) -> Result<TerminalState, Error> {
+            std::future::pending().await
+        }
+    }
+
+    fn create_startup_failing_receiver(
+        _pipeline_ctx: PipelineContext,
+        node: NodeId,
+        node_config: Arc<NodeUserConfig>,
+        receiver_config: &ReceiverConfig,
+        _capabilities: &crate::capability::registry::Capabilities,
+    ) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+        Ok(
+            ReceiverWrapper::local(StartupFailingReceiver, node, node_config, receiver_config)
+                .with_startup_readiness(),
+        )
+    }
+
+    fn create_pending_exporter(
+        _pipeline_ctx: PipelineContext,
+        node: NodeId,
+        node_config: Arc<NodeUserConfig>,
+        exporter_config: &ExporterConfig,
+        _capabilities: &crate::capability::registry::Capabilities,
+    ) -> Result<ExporterWrapper<()>, otel_arrow_dfe_config::error::Error> {
+        Ok(ExporterWrapper::local(
+            PendingExporter,
+            node,
+            node_config,
+            exporter_config,
+        ))
+    }
+
+    static STARTUP_FAILURE_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[ReceiverFactory {
+        name: "urn:test:receiver:startup-failure",
+        create: create_startup_failing_receiver,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    }];
+
+    static PENDING_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[ExporterFactory {
+        name: "urn:test:exporter:pending",
+        create: create_pending_exporter,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    }];
 
     /// Scenario: completion duration, item counts, and size are enabled without message interests.
     /// Guarantees: optional node measurements register independently without input/output message sets.
@@ -1329,5 +1553,306 @@ mod tests {
                 .expect_err("collector task should be cancelled")
                 .is_cancelled()
         );
+    }
+
+    /// Scenario: A fatal receiver hands off zero, one, or two snapshots to a blocked one-slot collector.
+    /// Guarantees: Both publishing and the runtime error-path flush honor the earliest shared deadline without a fresh fallback.
+    #[tokio::test(start_paused = true)]
+    async fn terminal_metrics_handoff_and_error_flush_share_deadline() {
+        use crate::node::NodeWithPDataSender;
+
+        for earlier_shared_deadline in [false, true] {
+            for snapshot_count in 0..=2 {
+                let (pipeline, registry) = crate::testing::test_pipeline_ctx();
+                let config = TelemetryConfig {
+                    reporting_channel_size: 1,
+                    ..TelemetryConfig::default()
+                };
+                let telemetry = InternalTelemetrySystem::new(
+                    &config,
+                    config.reporting_interval,
+                    registry,
+                    None,
+                    SendPolicy::default(),
+                    LogContext::new,
+                    None,
+                )
+                .expect("telemetry should initialize");
+                let reporter = telemetry.reporter();
+                let cancel = CancellationToken::new();
+                // Enter Running synchronously, but do not poll the collector until after the flush.
+                let collection_loop = telemetry.collector().run(cancel.clone());
+                let mut metrics = crate::engine_metrics::EngineMetrics::register(&pipeline);
+                metrics.cpu_utilization.set(0.5);
+                let snapshots = (0..snapshot_count)
+                    .map(|_| metrics.snapshot())
+                    .collect::<Vec<_>>();
+                let started = tokio::time::Instant::now();
+                let supplied_deadline = started + Duration::from_millis(100);
+                let shared_deadline = TerminalMetricsDeadline::default();
+                let expected_deadline = if earlier_shared_deadline {
+                    let earlier = started + Duration::from_millis(50);
+                    shared_deadline.record(earlier.into_std());
+                    earlier
+                } else {
+                    supplied_deadline
+                };
+                let node = crate::testing::test_node("recv");
+                let mut receiver = ReceiverWrapper::local(
+                    TerminalHandoffFailingReceiver {
+                        terminal: TerminalState::new(supplied_deadline.into_std(), snapshots),
+                    },
+                    node.clone(),
+                    Arc::new(NodeUserConfig::new_receiver_config("test_receiver")),
+                    &ReceiverConfig::new("recv"),
+                );
+                let (sender, _output) = otel_arrow_dfe_channel::mpsc::Channel::new(1);
+                receiver
+                    .set_pdata_sender(
+                        node,
+                        "".into(),
+                        crate::message::Sender::Local(crate::local::message::LocalSender::mpsc(
+                            sender,
+                        )),
+                    )
+                    .expect("receiver output should connect");
+                let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(1);
+                let (completion_tx, _completion_rx) = pipeline_completion_msg_channel(1);
+                let receiver_exit = async {
+                    let result = receiver
+                        .start_with_terminal_metrics_deadline(
+                            ctrl_tx,
+                            completion_tx,
+                            reporter.clone(),
+                            Interests::empty(),
+                            shared_deadline.clone(),
+                            crate::testing::test_pipeline_runtime_services(),
+                        )
+                        .await;
+                    assert!(result.is_err(), "receiver must take the error path");
+                    flush_metrics_reporter(&reporter, "terminal_error", &shared_deadline).await;
+                    result
+                };
+                tokio::pin!(receiver_exit);
+                assert!(futures::poll!(&mut receiver_exit).is_pending());
+                tokio::time::advance(expected_deadline - started - Duration::from_millis(1)).await;
+                assert!(
+                    futures::poll!(&mut receiver_exit).is_pending(),
+                    "blocked collection must wait until the shared deadline"
+                );
+                tokio::time::advance(Duration::from_millis(2)).await;
+                assert!(
+                    matches!(
+                        futures::poll!(&mut receiver_exit),
+                        std::task::Poll::Ready(Err(Error::ReceiverError { error, .. }))
+                            if error == STARTUP_FAILURE_MESSAGE
+                    ),
+                    "fatal handoff and error flush must not extend the shared budget"
+                );
+                assert_eq!(shared_deadline.get(), expected_deadline.into_std());
+                cancel.cancel();
+                collection_loop
+                    .await
+                    .expect("collector should drain and stop");
+            }
+        }
+    }
+
+    /// Scenario: a runtime receiver fails before readiness while its terminal metrics flush waits
+    /// for collector acknowledgement.
+    /// Guarantees: the runtime consumes the dropped-signaller result before collector release,
+    /// never invokes its startup callback, and returns the original receiver error and diagnostic.
+    #[test]
+    fn receiver_bind_error_wins_over_signaller_drop_during_metrics_flush() {
+        let pipeline_group_id = PipelineGroupId::from("test-group");
+        let pipeline_id = PipelineId::from("test-pipeline");
+        let pipeline_config = PipelineConfig::from_yaml(
+            pipeline_group_id.clone(),
+            pipeline_id.clone(),
+            "
+nodes:
+  receiver:
+    type: urn:test:receiver:startup-failure
+  exporter:
+    type: urn:test:exporter:pending
+connections:
+  - from: receiver
+    to: exporter
+",
+        )
+        .expect("startup failure test pipeline config should parse");
+        let telemetry = InternalTelemetrySystem::default();
+        let registry = telemetry.registry();
+        let metrics_reporter = telemetry.reporter();
+        let collector = telemetry.collector();
+        let (collector_running_tx, collector_running_rx) = mpsc::channel();
+        let (release_collector_tx, release_collector_rx) = mpsc::channel();
+        let collector_cancel = CancellationToken::new();
+        let collector_cancel_for_thread = collector_cancel.clone();
+        let collector_thread = thread::spawn(move || {
+            let collection_loop = collector.run(collector_cancel_for_thread);
+            collector_running_tx
+                .send(())
+                .expect("collector running notification should be observed");
+            release_collector_rx
+                .recv()
+                .expect("collector release signal should be sent");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("collector test runtime should build")
+                .block_on(collection_loop)
+        });
+        collector_running_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("collector should enter the running state");
+        let pipeline_ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+            pipeline_group_id.clone(),
+            pipeline_id.clone(),
+            0,
+            1,
+            0,
+        );
+        let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
+        let observed_state_store =
+            ObservedStateStore::new(&ObservedStateSettings::default(), registry);
+        let event_reporter = observed_state_store.reporter(SendPolicy::default());
+        let (readiness_drop_tx, readiness_drop_rx) = mpsc::channel();
+        let (startup_callback_tx, startup_callback_rx) = mpsc::channel();
+        let (pipeline_result_tx, pipeline_result_rx) = mpsc::channel();
+
+        let pipeline_thread = thread::spawn(move || {
+            let channel_capacity_policy = ChannelCapacityPolicy::default();
+            let (runtime_ctrl_tx, runtime_ctrl_rx) =
+                runtime_ctrl_msg_channel(channel_capacity_policy.control.pipeline);
+            let (pipeline_completion_tx, _pipeline_completion_rx) =
+                pipeline_completion_msg_channel(channel_capacity_policy.control.completion);
+            let pipeline_factory = PipelineFactory::new(
+                STARTUP_FAILURE_RECEIVER_FACTORIES,
+                &[],
+                PENDING_EXPORTER_FACTORIES,
+                &[],
+            );
+            let pipeline = pipeline_factory
+                .build(
+                    pipeline_ctx.clone(),
+                    pipeline_config,
+                    channel_capacity_policy,
+                    TelemetryPolicy::default(),
+                    Default::default(), // codec configuration
+                    std::collections::BTreeMap::new(),
+                    None,
+                    None,
+                )
+                .expect("startup failure test pipeline should build")
+                .with_startup_callback(move || {
+                    startup_callback_tx
+                        .send(())
+                        .expect("startup callback receiver should remain available");
+                })
+                .with_readiness_drop_callback(move || {
+                    readiness_drop_tx
+                        .send(())
+                        .expect("readiness drop notification should be observed");
+                });
+            let pipeline_key = DeployedPipelineKey {
+                pipeline_group_id,
+                pipeline_id,
+                core_id: 0,
+                deployment_generation: 0,
+            };
+            let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
+                pipeline_ctx.metrics_registry(),
+                pipeline_entity_key,
+            );
+            let (_memory_pressure_tx, memory_pressure_rx) =
+                watch::channel(MemoryPressureChanged::initial());
+
+            pipeline_result_tx
+                .send(pipeline.run_forever(
+                    pipeline_key,
+                    pipeline_ctx,
+                    event_reporter,
+                    metrics_reporter,
+                    Duration::from_secs(1),
+                    memory_pressure_rx,
+                    runtime_ctrl_tx,
+                    runtime_ctrl_rx,
+                    pipeline_completion_tx,
+                    _pipeline_completion_rx,
+                ))
+                .expect("pipeline result receiver should remain available");
+        });
+
+        readiness_drop_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("runtime should observe the dropped readiness signaller");
+        assert!(
+            !matches!(startup_callback_rx.try_recv(), Ok(())),
+            "startup callback must not run before the receiver reports readiness"
+        );
+        assert!(
+            matches!(
+                pipeline_result_rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ),
+            "the collector must hold the receiver's terminal metrics flush acknowledgment"
+        );
+
+        release_collector_tx
+            .send(())
+            .expect("collector should remain gated until terminal flush is observed");
+        let result = pipeline_result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("startup failure pipeline should terminate within the timeout");
+
+        pipeline_thread
+            .join()
+            .expect("startup failure pipeline thread should not panic");
+        assert!(
+            startup_callback_rx.try_recv().is_err(),
+            "startup callback must never run after a receiver startup failure"
+        );
+        assert!(matches!(
+            result,
+            Err(Error::ReceiverError {
+                kind: crate::error::ReceiverErrorKind::Connect,
+                ref error,
+                ref source_detail,
+                ..
+            }) if error == STARTUP_FAILURE_MESSAGE
+                && source_detail == "test receiver failed before signaling readiness"
+        ));
+        collector_cancel.cancel();
+        collector_thread
+            .join()
+            .expect("collector thread should not panic")
+            .expect("collector loop should stop after cancellation");
+    }
+
+    /// Scenario: a receiver drops its readiness signaller but remains running without producing a
+    /// startup error.
+    /// Guarantees: the readiness probe still reports SignallerDropped immediately instead of
+    /// being kept open by engine-owned state.
+    #[tokio::test(flavor = "current_thread")]
+    async fn receiver_signaller_drop_is_not_masked_while_task_remains_running() {
+        let (signaller, probe) = crate::readiness::ReadinessSignaller::pair(Duration::from_secs(1));
+        let receiver_task = async move {
+            drop(signaller);
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(receiver_task);
+
+        let result = timeout(Duration::from_millis(20), async {
+            tokio::select! {
+                biased;
+                _ = &mut receiver_task => panic!("receiver task must remain running"),
+                result = probe.wait_ready() => result,
+            }
+        })
+        .await
+        .expect("signaller drop should be observed without waiting for the receiver task");
+
+        assert_eq!(result, Err(ReadinessProbeError::SignallerDropped));
     }
 }

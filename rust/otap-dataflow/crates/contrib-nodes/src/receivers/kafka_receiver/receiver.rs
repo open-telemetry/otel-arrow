@@ -20,16 +20,19 @@ use linkme::distributed_slice;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
-use otel_arrow_dfe_config::transport_headers_policy::CompiledHeaderCapturePolicy;
-#[cfg(test)]
-use otel_arrow_dfe_config::transport_headers_policy::HeaderCapturePolicy;
 use otel_arrow_dfe_config::validation::validate_typed_config;
+use otel_arrow_dfe_engine::capability::auth::SaslCredential;
+use otel_arrow_dfe_engine::capability::auth::sasl_credential_provider::{
+    SASL_CREDENTIAL_USABLE_MARGIN, SaslCredentialProvider as SaslCredentialProviderCapability,
+};
 use otel_arrow_dfe_engine::config::ReceiverConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
 use otel_arrow_dfe_engine::error::{Error as EngineError, ReceiverErrorKind, format_error_sources};
+use otel_arrow_dfe_engine::local::capability::auth::sasl_credential_provider::SaslCredentialProvider;
 use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::{ArrivalBinding, ContextDeclarationProvider};
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{Interests, ProducerEffectHandlerExtension, ReceiverFactory};
@@ -61,13 +64,22 @@ use topics::{
     TopicRegistry, compile_exclude_regexes, compile_topic_regexes, detect_message_format,
     matches_any_exclude, matches_any_topic,
 };
-use transport_headers::capture_transport_headers;
+use transport_headers::form_arrival_context;
 
 /// URN for the Kafka Receiver
 pub const KAFKA_RECEIVER_URN: &str = "urn:otel:receiver:kafka";
 
 /// Max character limit for kafka group instance id
 const MAX_GROUP_INSTANCE_ID_LEN: usize = 249;
+
+/// Maximum time allowed to acquire the initial capability-backed SASL credential.
+const SASL_CREDENTIAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum InitialSaslCredentialOutcome {
+    Credential(SaslCredential),
+    Drain(Instant),
+    Shutdown(Instant),
+}
 
 /// Kafka receiver for OpenTelemetry data.
 ///
@@ -78,6 +90,9 @@ const MAX_GROUP_INSTANCE_ID_LEN: usize = 249;
 /// offset skipping when acknowledgements arrive out-of-order from the downstream pipeline.
 pub struct KafkaReceiver {
     config: KafkaReceiverConfig,
+    /// Forms each message's context from its Kafka headers.
+    arrival: ArrivalBinding,
+    sasl_credential_provider: Option<Box<dyn SaslCredentialProvider>>,
     metrics: KafkaReceiverMetrics,
     /// Per-offset tracker. Only active when auto-commit is disabled.
     offset_tracker: OffsetTracker,
@@ -114,21 +129,32 @@ pub struct KafkaReceiver {
 #[distributed_slice(OTAP_RECEIVER_FACTORIES)]
 pub static KAFKA_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
     name: KAFKA_RECEIVER_URN,
-    create:
-        |pipeline: PipelineContext,
-         node: NodeId,
-         node_config: Arc<NodeUserConfig>,
-         receiver_config: &ReceiverConfig,
-         _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
-            Ok(ReceiverWrapper::local(
-                KafkaReceiver::from_config(pipeline, &node_config.config)?,
-                node,
-                node_config,
-                receiver_config,
-            ))
-        },
+    create: |pipeline: PipelineContext,
+             node: NodeId,
+             node_config: Arc<NodeUserConfig>,
+             receiver_config: &ReceiverConfig,
+             capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
+        let receiver = KafkaReceiver::from_config(pipeline, &node_config.config)?;
+        let receiver = if receiver.config.uses_sasl_credential_provider() {
+            receiver.with_sasl_credential_provider(
+                capabilities
+                    .require_local::<SaslCredentialProviderCapability>()
+                    .map_err(|error| ConfigError::InvalidUserConfig {
+                        error: error.to_string(),
+                    })?,
+            )
+        } else {
+            receiver
+        };
+        Ok(ReceiverWrapper::local(
+            receiver,
+            node,
+            node_config,
+            receiver_config,
+        ))
+    },
     validate_config: validate_typed_config::<KafkaReceiverConfig>,
-    context_declarations: None,
+    context_declarations: Some(ContextDeclarationProvider::arriving()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
 };
 
@@ -136,11 +162,20 @@ impl KafkaReceiver {
     /// Create a new kafka receiver from the config.
     ///
     /// Config is already validated via [`KafkaReceiverConfig`]'s `TryFrom`
-    /// implementation, so this only performs regex compilation.
+    /// implementation, so this only performs regex compilation and resolves
+    /// the arrival binding compiled for this node. Fails before any Kafka
+    /// client is created when the binding is missing.
     pub fn new(
         pipeline_ctx: PipelineContext,
         mut config: KafkaReceiverConfig,
     ) -> Result<Self, ConfigError> {
+        let arrival = pipeline_ctx
+            .node_bindings()
+            .and_then(|bindings| bindings.arrival().cloned())
+            .ok_or_else(|| ConfigError::InvalidUserConfig {
+                error: "Kafka receiver requires a compiled arrival binding".to_owned(),
+            })?;
+
         // Kafka static membership requires each consumer-group member to have a
         // unique group.instance.id. Two situations would otherwise make separate
         // members share the configured ID and fence one another:
@@ -206,6 +241,8 @@ impl KafkaReceiver {
 
         Ok(Self {
             config,
+            arrival,
+            sasl_credential_provider: None,
             metrics,
             offset_tracker: OffsetTracker::new(),
             retry_manager: RetryManager::new(),
@@ -228,6 +265,117 @@ impl KafkaReceiver {
                 error: e.to_string(),
             })?,
         )
+    }
+
+    fn with_sasl_credential_provider(mut self, provider: Box<dyn SaslCredentialProvider>) -> Self {
+        self.sasl_credential_provider = Some(provider);
+        self
+    }
+
+    fn require_initial_sasl_credential_provider<'a>(
+        provider: Option<&'a dyn SaslCredentialProvider>,
+        receiver: &NodeId,
+    ) -> Result<&'a dyn SaslCredentialProvider, EngineError> {
+        provider.ok_or_else(|| EngineError::ReceiverError {
+            receiver: receiver.clone(),
+            kind: ReceiverErrorKind::Configuration,
+            error: "SASL capability credentials require a bound \
+                        'sasl_credential_provider'"
+                .to_string(),
+            source_detail: String::new(),
+        })
+    }
+
+    async fn acquire_initial_sasl_credential(
+        provider: &dyn SaslCredentialProvider,
+        receiver: &NodeId,
+    ) -> Result<SaslCredential, EngineError> {
+        provider
+            .get_credential()
+            .await
+            .map_err(|error| EngineError::ReceiverError {
+                receiver: receiver.clone(),
+                kind: ReceiverErrorKind::Configuration,
+                error: format!(
+                    "failed to acquire the initial SASL credential from capability '{}' \
+                     on extension '{}'",
+                    error.capability, error.extension
+                ),
+                source_detail: String::new(),
+            })
+    }
+
+    fn apply_sasl_credential(
+        client_config: &mut rdkafka::ClientConfig,
+        credential: SaslCredential,
+        receiver: &NodeId,
+    ) -> Result<(), EngineError> {
+        if credential.expires_on().is_some_and(|expiry| {
+            expiry.saturating_duration_since(Instant::now()) <= SASL_CREDENTIAL_USABLE_MARGIN
+        }) {
+            return Err(EngineError::ReceiverError {
+                receiver: receiver.clone(),
+                kind: ReceiverErrorKind::Configuration,
+                error: format!(
+                    "the initial SASL credential is unusable because it expires within {} seconds",
+                    SASL_CREDENTIAL_USABLE_MARGIN.as_secs()
+                ),
+                source_detail: String::new(),
+            });
+        }
+
+        _ = client_config.set("sasl.username", credential.expose_username());
+        _ = client_config.set("sasl.password", credential.expose_password());
+        Ok(())
+    }
+
+    async fn await_initial_sasl_credential(
+        provider: &dyn SaslCredentialProvider,
+        receiver: &NodeId,
+        ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
+        metrics: &mut KafkaReceiverMetrics,
+    ) -> Result<InitialSaslCredentialOutcome, EngineError> {
+        let credential = Self::acquire_initial_sasl_credential(provider, receiver);
+        tokio::pin!(credential);
+        let timeout = tokio::time::sleep(SASL_CREDENTIAL_LOOKUP_TIMEOUT);
+        tokio::pin!(timeout);
+
+        loop {
+            tokio::select! {
+                biased;
+
+                control = ctrl_msg_recv.recv() => {
+                    match control {
+                        Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
+                            return Ok(InitialSaslCredentialOutcome::Drain(deadline));
+                        }
+                        Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
+                            return Ok(InitialSaslCredentialOutcome::Shutdown(deadline));
+                        }
+                        Ok(NodeControlMsg::CollectTelemetry { mut metrics_reporter }) => {
+                            _ = metrics.report(&mut metrics_reporter);
+                        }
+                        Err(error) => return Err(EngineError::ChannelRecvError(error)),
+                        _ => {}
+                    }
+                }
+                result = &mut credential => {
+                    return result.map(InitialSaslCredentialOutcome::Credential);
+                }
+                _ = &mut timeout => {
+                    return Err(EngineError::ReceiverError {
+                        receiver: receiver.clone(),
+                        kind: ReceiverErrorKind::Configuration,
+                        error: format!(
+                            "timed out after {} seconds while acquiring the initial SASL \
+                             credential",
+                            SASL_CREDENTIAL_LOOKUP_TIMEOUT.as_secs()
+                        ),
+                        source_detail: String::new(),
+                    });
+                }
+            }
+        }
     }
 
     /// Returns the shared rebalance state for synchronization in component tests.
@@ -264,12 +412,11 @@ impl KafkaReceiver {
     /// Decodes a Kafka message into [`OtapPdata`].
     ///
     /// The caller tracks offsets, including decode failures.
-    /// A capture policy attaches matching headers to the returned context.
+    /// The arrival binding forms the returned context from the message headers.
     /// `resource_attrs_from_headers` separately controls resource attributes.
     fn process_kafka(
-        &mut self,
+        &self,
         kafka_message: BorrowedMessage<'_>,
-        capture_policy: Option<&CompiledHeaderCapturePolicy>,
     ) -> Result<OtapPdata, KafkaReceiverError> {
         let topic = kafka_message.topic();
 
@@ -310,7 +457,8 @@ impl KafkaReceiver {
             )),
         }?;
 
-        capture_transport_headers(&kafka_message, capture_policy, &mut pdata);
+        form_arrival_context(&kafka_message, &self.arrival, &mut pdata)
+            .map_err(KafkaReceiverError::ContextFormation)?;
 
         Ok(pdata)
     }
@@ -387,10 +535,13 @@ impl KafkaReceiver {
                 .consumer
                 .partition_revocations
                 .add(delta.partition_revocations);
+            // Local async-enqueue failures of the commit-before-revoke only;
+            // broker rejections of that commit arrive on the commit callback and
+            // are folded below into `offset_commits` with `outcome="failure"`.
             self.metrics
                 .consumer
-                .rebalance_commit_failures
-                .add(delta.rebalance_commit_errors);
+                .rebalance_commit_enqueue_failures
+                .add(delta.rebalance_commit_enqueue_errors);
             self.metrics
                 .consumer
                 .rebalance_resume_failures
@@ -452,10 +603,6 @@ impl KafkaReceiver {
         let receiver_id = effect_handler.receiver_id();
         let manual_commit = !self.config.is_auto_commit();
         let idempotent = manual_commit && self.config.is_idempotent();
-
-        // Retrieve the capture policy (if configured) for extracting Kafka
-        // headers into the OtapPdata context as TransportHeaders.
-        let capture_policy = effect_handler.capture_policy();
 
         // Safety-net timer: periodically commit offsets even if no acks
         // arrive for a while. Only started when manual commit is active
@@ -794,7 +941,7 @@ impl KafkaReceiver {
                                 continue;
                             }
 
-                            match self.process_kafka(data, capture_policy) {
+                            match self.process_kafka(data) {
                                 Ok(mut otap_data) => {
                                     let signal = otap_data.signal_type();
                                     self.metrics
@@ -890,8 +1037,8 @@ impl KafkaReceiver {
                                                 offset = offset,
                                             );
                                         }
-                                        // Config variants are never produced on
-                                        // the per-message decode path.
+                                        // Context formation failures; config
+                                        // variants never reach this path.
                                         _ => {
                                             otel_error!(
                                                 "kafka.message.decode_failed",
@@ -998,10 +1145,42 @@ impl KafkaReceiver {
 impl local::Receiver<OtapPdata> for KafkaReceiver {
     async fn start(
         mut self: Box<Self>,
-        ctrl_msg_recv: local::ControlChannel<OtapPdata>,
+        mut ctrl_msg_recv: local::ControlChannel<OtapPdata>,
         effect_handler: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, EngineError> {
-        let client_config = self.config.build_client_config();
+        let mut client_config = self.config.build_client_config();
+        let receiver_id = effect_handler.receiver_id();
+        if self.config.uses_sasl_credential_provider() {
+            let provider = Self::require_initial_sasl_credential_provider(
+                self.sasl_credential_provider.as_deref(),
+                &receiver_id,
+            )?;
+            match Self::await_initial_sasl_credential(
+                provider,
+                &receiver_id,
+                &mut ctrl_msg_recv,
+                &mut self.metrics,
+            )
+            .await?
+            {
+                InitialSaslCredentialOutcome::Credential(credential) => {
+                    Self::apply_sasl_credential(&mut client_config, credential, &receiver_id)?;
+                }
+                InitialSaslCredentialOutcome::Drain(deadline) => {
+                    effect_handler.notify_receiver_drained().await?;
+                    return Ok(TerminalState::new(
+                        deadline,
+                        self.metrics.terminal_snapshots(),
+                    ));
+                }
+                InitialSaslCredentialOutcome::Shutdown(deadline) => {
+                    return Ok(TerminalState::new(
+                        deadline,
+                        self.metrics.terminal_snapshots(),
+                    ));
+                }
+            }
+        }
 
         let map_kafka_client_err = |e: KafkaError| {
             let source_detail = format_error_sources(&e);

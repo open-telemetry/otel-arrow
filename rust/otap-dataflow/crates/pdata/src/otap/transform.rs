@@ -164,8 +164,8 @@ where
 /// |   "a1"   |  str("b")  |  0        | <-- val != prev val -> no delta encoding -> parent id = 0
 /// |   "a2"   |  str("b")  |  0        | <-- key != prev val -> no delta encoding -> parent id = 0
 /// ...
-/// |   "a3"   | slice([0]) |  0        | <-- parent id = 0
-/// |   "a3"   | slice([0]) |  0        | <-- val type = slice -> no delta encoding -> parent id = 0
+/// |   "a3"   |`slice([0])`|  0        | <-- parent id = 0
+/// |   "a3"   |`slice([0])`|  0        | <-- val type = slice -> no delta encoding -> parent id = 0
 /// ...                                       (^ it would be same if value type = Map or Empty)
 /// ...
 /// |   "a4"   | str(null) |  0        | <-- parent id = 0
@@ -3267,7 +3267,9 @@ where
     let total_keep = ranges.iter().map(Range::len).sum();
     let mut mutable = MutableArrayData::new(vec![&data], false, total_keep);
     for range in ranges {
-        mutable.extend(0, range.start, range.end);
+        mutable
+            .try_extend(0, range.start, range.end)
+            .map_err(|source| Error::Batching { source })?;
     }
 
     let data = mutable.freeze();

@@ -5,11 +5,11 @@
 
 use super::*;
 
-/// Scenario (routing and payload correctness): OTLP-proto trace records produced to a Kafka topic are consumed
+/// Scenario: (routing and payload correctness) OTLP-proto trace records produced to a Kafka topic are consumed
 /// by an auto-commit receiver.
 /// Guarantees: each delivered pdata decodes to an `ExportTracesRequest` whose
 /// bytes are byte-for-byte identical to what was produced (lossless round-trip).
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_traces() {
     const TOPIC: &str = "test-traces-proto";
     with_cluster(
@@ -44,11 +44,11 @@ async fn test_kafka_receiver_traces() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): OTLP-proto log records produced to a Kafka topic are consumed
+/// Scenario: (routing and payload correctness) OTLP-proto log records produced to a Kafka topic are consumed
 /// by an auto-commit receiver.
 /// Guarantees: each delivered pdata decodes to an `ExportLogsRequest` whose
 /// bytes are byte-for-byte identical to what was produced.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_logs() {
     const TOPIC: &str = "test-logs-proto";
     with_cluster(
@@ -85,11 +85,59 @@ async fn test_kafka_receiver_logs() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): OTLP-proto metric records produced to a Kafka topic are consumed
+/// Scenario: A Kafka log record carries a UTF-8 JSON document and a
+/// `MessageFormat: plaintext` header that overrides the OTLP default.
+/// Guarantees: The end-to-end receiver emits one OTLP log record whose body is the
+/// complete original document.
+#[tokio::test(flavor = "local")]
+async fn test_kafka_receiver_plaintext_log_header_override() {
+    const TOPIC: &str = "test-logs-plaintext";
+    with_cluster(
+        KafkaTestCluster::builder().topic(TOPIC),
+        |cluster| async move {
+            let producer = cluster.producer().build();
+            let input = br#"{ "message": "Hello world", "level": "Info" }"#;
+            producer
+                .send_full(
+                    SendRecord::new(TOPIC, input)
+                        .key(b"plaintext-key")
+                        .header("MessageFormat", MSG_FORMAT_PLAINTEXT),
+                )
+                .await
+                .expect("send plaintext record");
+
+            let cfg = auto_config(
+                cluster.bootstrap_servers(),
+                &[],
+                &[],
+                &[TOPIC],
+                MessageFormat::OtlpProto,
+                HashMap::new(),
+            );
+            let mut receiver = KafkaReceiverHarness::start(&cluster, cfg);
+            let mut pdata = receiver.recv_pdata().await;
+            let proto = take_otlp_proto(&mut pdata);
+            let request =
+                ExportLogsServiceRequest::decode(proto.as_bytes()).expect("decode OTLP logs");
+            let records = &request.resource_logs[0].scope_logs[0].log_records;
+
+            assert_eq!(records.len(), 1);
+            assert!(matches!(
+                records[0].body.as_ref().and_then(|body| body.value.as_ref()),
+                Some(any_value::Value::StringValue(body)) if body.as_bytes() == input
+            ));
+
+            shutdown_receiver(receiver).await;
+        },
+    )
+    .await;
+}
+
+/// Scenario: (routing and payload correctness) OTLP-proto metric records produced to a Kafka topic are consumed
 /// by an auto-commit receiver.
 /// Guarantees: each delivered pdata decodes to an `ExportMetricsRequest` whose
 /// bytes are byte-for-byte identical to what was produced.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_metrics() {
     const TOPIC: &str = "test-metrics-proto";
     with_cluster(
@@ -126,10 +174,10 @@ async fn test_kafka_receiver_metrics() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): OTAP-Arrow trace records produced to a Kafka topic are consumed
+/// Scenario: (routing and payload correctness) OTAP-Arrow trace records produced to a Kafka topic are consumed
 /// by an auto-commit receiver configured for the OTAP format.
 /// Guarantees: each delivered pdata is an `OtapArrowRecords::Traces` payload.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_traces_otap() {
     const TOPIC: &str = "test-traces-otap";
     with_cluster(
@@ -155,10 +203,7 @@ async fn test_kafka_receiver_traces_otap() {
                 let mut pdata = receiver.recv_pdata().await;
                 let payload: OtapPayload = pdata.take_payload();
                 assert!(
-                    matches!(
-                        payload.into_data(),
-                        PayloadData::OtapArrowRecords(OtapArrowRecords::Traces(_))
-                    ),
+                    matches!(payload.otap_ref(), Some(OtapArrowRecords::Traces(_))),
                     "Expected OtapArrowRecords::Traces for message {i}"
                 );
             }
@@ -169,11 +214,11 @@ async fn test_kafka_receiver_traces_otap() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): OTAP-Arrow metric records produced to a Kafka topic are consumed
+/// Scenario: (routing and payload correctness) OTAP-Arrow metric records produced to a Kafka topic are consumed
 /// by an auto-commit receiver configured for the OTAP format.
 /// Guarantees: each delivered pdata is an `OtapArrowRecords::Metrics` payload
 /// equal to the produced default metrics records.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_metrics_otap() {
     const TOPIC: &str = "test-metrics-otap";
     with_cluster(
@@ -198,9 +243,9 @@ async fn test_kafka_receiver_metrics_otap() {
             for i in 0..3 {
                 let mut pdata = receiver.recv_pdata().await;
                 let payload: OtapPayload = pdata.take_payload();
-                if let PayloadData::OtapArrowRecords(arrow_records) = payload.into_data() {
+                if let Some(arrow_records) = payload.otap_ref() {
                     let expected = OtapArrowRecords::Metrics(Metrics::default());
-                    assert_eq!(expected, arrow_records);
+                    assert_eq!(&expected, arrow_records);
                 } else {
                     panic!("Expected OtapArrowRecords::Metrics for message {i}");
                 }
@@ -212,11 +257,11 @@ async fn test_kafka_receiver_metrics_otap() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): OTAP-Arrow log records produced to a Kafka topic are consumed
+/// Scenario: (routing and payload correctness) OTAP-Arrow log records produced to a Kafka topic are consumed
 /// by an auto-commit receiver configured for the OTAP format.
 /// Guarantees: each delivered pdata is an `OtapArrowRecords::Logs` payload
 /// equal to the produced default logs records.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_logs_otap() {
     const TOPIC: &str = "test-logs-otap";
     with_cluster(
@@ -241,9 +286,9 @@ async fn test_kafka_receiver_logs_otap() {
             for i in 0..3 {
                 let mut pdata = receiver.recv_pdata().await;
                 let payload: OtapPayload = pdata.take_payload();
-                if let PayloadData::OtapArrowRecords(arrow_records) = payload.into_data() {
+                if let Some(arrow_records) = payload.otap_ref() {
                     let expected = OtapArrowRecords::Logs(Logs::default());
-                    assert_eq!(expected, arrow_records);
+                    assert_eq!(&expected, arrow_records);
                 } else {
                     panic!("Expected OtapArrowRecords::Logs for message {i}");
                 }
@@ -255,7 +300,7 @@ async fn test_kafka_receiver_logs_otap() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): the receiver's traces signal is configured with the default
+/// Scenario: (routing and payload correctness) the receiver's traces signal is configured with the default
 /// per-signal encoding `OtlpProto`, but a record is produced with OTAP-Arrow
 /// payload bytes plus a per-message `MessageFormat: otap` Kafka header.
 /// Guarantees: closes the Area 6 "per-message header override" subtask -- the
@@ -265,7 +310,7 @@ async fn test_kafka_receiver_logs_otap() {
 /// effect; had the header been ignored, the OTAP bytes would be mis-handled as
 /// OtlpProto). Protects `detect_message_format` (`receiver.rs:115`) and its use
 /// on the per-signal decode path.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_message_format_header_overrides_signal_default() {
     const TOPIC: &str = "test-format-override";
     with_cluster(
@@ -306,10 +351,7 @@ async fn test_kafka_receiver_message_format_header_overrides_signal_default() {
                 let mut pdata = receiver.recv_pdata().await;
                 let payload: OtapPayload = pdata.take_payload();
                 assert!(
-                    matches!(
-                        payload.into_data(),
-                        PayloadData::OtapArrowRecords(OtapArrowRecords::Traces(_))
-                    ),
+                    matches!(payload.otap_ref(), Some(OtapArrowRecords::Traces(_))),
                     "message {i}: MessageFormat=otap header must override the \
                          OtlpProto per-signal default and decode via the OTAP path",
                 );
@@ -321,7 +363,7 @@ async fn test_kafka_receiver_message_format_header_overrides_signal_default() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): a single receiver subscribes
+/// Scenario: (routing and payload correctness) a single receiver subscribes
 /// simultaneously to a distinct traces topic, metrics topic, and logs topic
 /// (disjoint across signals), and one OTLP-proto record is produced to each.
 /// Guarantees: each record is routed to the decoder for its own signal --
@@ -329,7 +371,7 @@ async fn test_kafka_receiver_message_format_header_overrides_signal_default() {
 /// `ExportMetricsRequest`, and the logs topic an `ExportLogsRequest` -- so
 /// concurrent multi-signal topic routing dispatches every topic to the
 /// correct signal without cross-contamination.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn multi_signal_topics_route_to_correct_decoders() {
     const TRACES_TOPIC: &str = "route-multi-traces";
     const METRICS_TOPIC: &str = "route-multi-metrics";
@@ -410,14 +452,14 @@ async fn multi_signal_topics_route_to_correct_decoders() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): a receiver's traces signal is
+/// Scenario: (routing and payload correctness) a receiver's traces signal is
 /// configured with a single `^`-prefixed regex subscription (`^route-regex-.*`)
 /// and records are produced to three independently-created broker topics
 /// that all match the pattern.
 /// Guarantees: the receiver consumes records from every topic matching the
 /// regex subscription -- not just a literal topic name -- so pattern-based
 /// subscription delivers from all matching topics.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn regex_topic_subscription_consumes_all_matching_topics() {
     const TOPIC_A: &str = "route-regex-alpha";
     const TOPIC_B: &str = "route-regex-beta";
@@ -480,13 +522,13 @@ async fn regex_topic_subscription_consumes_all_matching_topics() {
     .await;
 }
 
-/// Scenario (routing and payload correctness): a manual-commit receiver
+/// Scenario: (routing and payload correctness) a manual-commit receiver
 /// configured with `isolation_level: read_committed` consumes records
 /// produced (non-transactionally) to its topic.
 /// Guarantees: the receiver still delivers every record and commits the full
 /// count under the read-committed isolation level -- so selecting
 /// read-committed does not break ordinary (non-transactional) consumption.
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn read_committed_isolation_delivers_and_commits() {
     const TOPIC: &str = "route-readcommitted-traces";
     const RECORDS: i64 = 3;

@@ -45,6 +45,7 @@ use crate::error::Error;
 use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
 use core_affinity::CoreId;
 use otel_arrow_dfe_admin::ControlPlane;
+use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_config::engine::{
     OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineConfig, ResolvedPipelineRole,
     SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
@@ -70,9 +71,6 @@ use otel_arrow_dfe_engine::PipelineFactory;
 use otel_arrow_dfe_engine::ReceivedAtNode;
 use otel_arrow_dfe_engine::Unwindable;
 use otel_arrow_dfe_engine::context::{ControllerContext, PipelineContext};
-use otel_arrow_dfe_engine::context_declaration::{
-    CompiledContextBindings, ContextRuntimeRequirements,
-};
 use otel_arrow_dfe_engine::control::{
     PipelineAdminSender, PipelineCompletionMsgReceiver, PipelineCompletionMsgSender,
     RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender, pipeline_completion_msg_channel,
@@ -87,6 +85,7 @@ use otel_arrow_dfe_engine::memory_limiter::{
     EffectiveMemoryLimiter, MemoryLimiterTick, MemoryPressureBehaviorConfig, MemoryPressureChanged,
     MemoryPressureLevel,
 };
+use otel_arrow_dfe_engine::pdata_context::{CompiledContextBindings, ContextRuntimeRequirements};
 use otel_arrow_dfe_engine::processor::FlowMetricHook;
 use otel_arrow_dfe_engine::topic::{
     InMemoryBackend, PipelineTopicBinding, TopicBroker, TopicOptions, TopicPublishOutcomeConfig,
@@ -1462,7 +1461,11 @@ impl<
             .transpose()?;
 
         let num_pipeline_groups = engine_config.groups.len();
-        let resolved_config = engine_config.resolve();
+        let resolved_config =
+            startup::resolve_and_validate_engine_components(&engine_config, self.pipeline_factory)
+                .map_err(|source| Error::PipelineRuntimeError {
+                    source: Box::new(std::io::Error::other(source.to_string())),
+                })?;
         let context = self
             .pipeline_factory
             .compile_initial_context(&resolved_config)
@@ -1482,7 +1485,9 @@ impl<
         // Create the shared telemetry registry first - it is used by both the
         // observed state store and the internal telemetry system, and by the
         // controller context below.
-        let telemetry_registry = TelemetryRegistryHandle::new();
+        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(
+            engine.telemetry.metric_unregister_grace_period,
+        );
         let controller_ctx = ControllerContext::new(telemetry_registry.clone());
         let controller_ctx = match state_directory {
             Some(root) => controller_ctx.with_state_directory(root),
@@ -1513,6 +1518,8 @@ impl<
         // ToDo A hierarchical metrics system will be implemented to better support hardware with multiple NUMA nodes.
         let telemetry_config = &engine.telemetry;
         let telemetry_reporting_interval = engine.telemetry.reporting_interval;
+        let metrics_sampling_interval = engine.telemetry.metrics_sampling_interval;
+        let process_metrics_enabled = engine.telemetry.process_metrics;
         otel_info!(
             "controller.start",
             num_pipeline_groups = num_pipeline_groups,
@@ -1790,6 +1797,7 @@ impl<
                 engine_reporter,
                 engine_metrics_memory_pressure_state,
                 console_baseline,
+                process_metrics_enabled,
             );
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
@@ -1797,10 +1805,7 @@ impl<
             move |cancellation_token| async move {
                 use tokio::time::{MissedTickBehavior, interval};
 
-                // TODO: Make this interval configurable via engine config.
-                const ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(5);
-
-                let mut ticker = interval(ENGINE_METRICS_INTERVAL);
+                let mut ticker = interval(metrics_sampling_interval);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
                 loop {
@@ -2771,6 +2776,7 @@ impl<
         pipeline_config: PipelineConfig,
         channel_capacity_policy: ChannelCapacityPolicy,
         telemetry_policy: TelemetryPolicy,
+        codecs_config: ResolvedCodecsConfig,
         rate_limiter_policies: BTreeMap<String, RateLimiterPolicy>,
         rate_limiter_scope: Option<otel_arrow_dfe_config::policy::RateLimiterDeclarationScope>,
         telemetry_reporting_interval: Duration,
@@ -2784,10 +2790,12 @@ impl<
         pipeline_completion_msg_rx: PipelineCompletionMsgReceiver<PData>,
         memory_pressure_rx: tokio::sync::watch::Receiver<MemoryPressureChanged>,
         tracing_setup: TracingSetup,
+        local_runtime_settings: otel_arrow_dfe_config::engine::TokioRuntimeSettings,
         internal_telemetry: Option<(
             InternalTelemetrySettings,
             std_mpsc::SyncSender<Result<(), EngineError>>,
         )>,
+        startup_ready: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<()>, Error> {
         // Pin thread to specific core. As much as possible, we pin
         // before allocating memory.
@@ -2824,12 +2832,13 @@ impl<
                 .as_ref()
                 .map(|(settings, _)| settings)
                 .cloned();
-            let runtime_pipeline = pipeline_factory
+            let mut runtime_pipeline = pipeline_factory
                 .build(
                     pipeline_context.clone(),
                     pipeline_config.clone(),
                     channel_capacity_policy,
                     telemetry_policy,
+                    codecs_config,
                     rate_limiter_policies,
                     rate_limiter_scope,
                     internal_telemetry_settings,
@@ -2852,15 +2861,23 @@ impl<
                         source: Box::new(e),
                     }
                 })?;
+            runtime_pipeline.set_local_runtime_settings(local_runtime_settings);
 
-            obs_evt_reporter.report(EngineEvent::ready(
-                pipeline_key.clone(),
-                Some("Pipeline initialization successful.".to_owned()),
-            ));
-
-            if let Some((_, startup_tx)) = internal_telemetry.as_ref() {
-                let _ = startup_tx.send(Ok(()));
-            }
+            let startup_event_reporter = obs_evt_reporter.clone();
+            let startup_pipeline_key = pipeline_key.clone();
+            let internal_startup_tx = internal_telemetry
+                .as_ref()
+                .map(|(_, startup_tx)| startup_tx.clone());
+            runtime_pipeline = runtime_pipeline.with_startup_callback(move || {
+                startup_ready.store(true, std::sync::atomic::Ordering::Release);
+                startup_event_reporter.report(EngineEvent::ready(
+                    startup_pipeline_key,
+                    Some("Pipeline runtime initialization successful.".to_owned()),
+                ));
+                if let Some(startup_tx) = internal_startup_tx {
+                    let _ = startup_tx.send(Ok(()));
+                }
+            });
 
             // Start the pipeline (this will use the current thread's Tokio runtime)
             runtime_pipeline
@@ -2877,6 +2894,11 @@ impl<
                     pipeline_completion_msg_rx,
                 )
                 .map_err(|e| {
+                    if let Some((_, startup_tx)) = internal_telemetry.as_ref() {
+                        let _ = startup_tx.send(Err(EngineError::InternalError {
+                            message: e.to_string(),
+                        }));
+                    }
                     otel_error!(
                         "controller.pipeline_runtime_failed",
                         core_id = core_id.id,
@@ -4289,6 +4311,7 @@ groups: {{}}
                 },
                 ..Default::default()
             },
+            codecs: Default::default(),
             role: ResolvedPipelineRole::Regular,
         }
     }

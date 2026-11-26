@@ -1287,7 +1287,8 @@ mod tests {
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
     use otel_arrow_dfe_pdata::testing::{fixtures, round_trip::encode_logs};
-    use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayload, OtlpProtoBytes, TryIntoWithOptions};
+    use otel_arrow_dfe_pdata::{OtapArrowRecords, OtlpProtoBytes, TryIntoWithOptions};
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
     use prost::Message;
 
     use crate::exporters::clickhouse_exporter::transform::logs_fast::{
@@ -1808,8 +1809,10 @@ mod tests {
             "async_insert": false,
         }))
         .expect("valid ClickHouse config");
-        let config = Config::from_patch(patch);
+        let config = Config::from_patch(patch).expect("valid ClickHouse config");
         build_client(&config, "default")
+            .await
+            .expect("build bootstrap client")
             .query("DROP DATABASE IF EXISTS otap_e2e_raw_otlp_logs")
             .execute()
             .await
@@ -1830,6 +1833,8 @@ mod tests {
             .expect("insert raw OTLP logs batch");
 
         let summary = build_client(&config, &config.database)
+            .await
+            .expect("build query client")
             .query(
                 "SELECT count() AS row_count, CAST(any(ServiceName) AS String) AS service_name, \
                  any(Body) AS body FROM otap_e2e_raw_otlp_logs.otel_logs",
