@@ -90,7 +90,8 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
     },
     context_declarations: None,
     wiring_contract: WiringContract {
-        topic_requirements: TopicRequirements::SUBSCRIBER_ACK,
+        topic_requirements: TopicRequirements::SUBSCRIBER_ACK
+            .union(TopicRequirements::SINGLE_SUBSCRIBER),
         ..WiringContract::at_most_per_output(1)
     },
     validate_config: |value| compile(value, "group", "pipeline", "filelog").map(drop),
