@@ -12,10 +12,16 @@
 //! forming the context. `arrival_form` measures forming context with
 //! composites at arrival.
 //!
-//! Run with:
+//! Run the propagation groups with:
 //!
 //! ```text
 //! cargo bench -p benchmarks --bench request_context -- header_propagation
+//! ```
+//!
+//! Run the arrival group with:
+//!
+//! ```text
+//! cargo bench -p benchmarks --bench request_context -- arrival_form
 //! ```
 
 use criterion::{BenchmarkId, Criterion, Throughput};
@@ -41,7 +47,8 @@ const CONDITION_NAME_VARIANTS: [&str; 4] = ["header", "HEADER", "Header", "hEaDe
 const DUPLICATE_SOURCE_COUNTS: [usize; 4] = [1, 4, 16, 28];
 const DUPLICATE_TOTAL_HEADERS: usize = 32;
 const SHARED_CONDITION_BINDING_COUNTS: [usize; 3] = [4, 5, 32];
-const SINK: &str = "out";
+/// Node id of the compile-only sink in every benchmark pipeline.
+pub(super) const SINK: &str = "out";
 
 /// Inbound header names and values, in arrival order.
 type Inbound = Vec<(String, String)>;
@@ -60,10 +67,7 @@ impl Bound {
         propagation: &HeaderPropagationConfig,
         context: Option<ContextPolicy>,
     ) -> Self {
-        let mut builder = capture(ContextFixture::builder(), headers).sink(
-            SINK,
-            serde_json::to_value(propagation).expect("serializable propagation policy"),
-        );
+        let mut builder = capture(ContextFixture::builder(), headers).sink(SINK, propagation);
         if let Some(context) = context {
             builder = builder.policy("context", context);
         }
@@ -263,10 +267,7 @@ fn arrival_form_benchmarks(c: &mut Criterion) {
                 named_policy((0..composite_count).map(|index| format!("composite_{index}:route")));
             builder = builder
                 .policy("context", ContextPolicy::from_iter(declarations))
-                .sink(
-                    SINK,
-                    serde_json::to_value(&propagation).expect("serializable propagation policy"),
-                );
+                .sink(SINK, &propagation);
         }
         let arrival = builder.compile_standalone().arrival();
         let pairs = pairs(&headers);

@@ -28,10 +28,7 @@ mod tests {
     ) -> ContextFixture {
         ContextFixture::builder()
             .header_capture(&HeaderCapturePolicy::new(CaptureDefaults::default(), rules))
-            .sink(
-                EXPORTER,
-                serde_json::to_value(propagation).expect("serializable propagation policy"),
-            )
+            .sink(EXPORTER, propagation)
             .compile_standalone()
     }
 

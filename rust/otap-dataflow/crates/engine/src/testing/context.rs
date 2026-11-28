@@ -16,8 +16,8 @@ use crate::capability::auth::ClaimValue;
 use crate::context::PipelineContext;
 use crate::pdata_context::{
     Arrival, ArrivalBinding, ArrivalHeaders, ContextConsumerSelector, ContextDeclaration,
-    ContextDeclarationProvider, ContextDomain, ContextEntrySelector, MaterializedContextValues,
-    Metadata, NodeBindings, NodeContextDeclarations,
+    ContextDeclarationProvider, ContextEntrySelector, MaterializedContextValues, Metadata,
+    NodeBindings, NodeContextDeclarations,
 };
 use otel_arrow_dfe_config::ContextEntryName;
 use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
@@ -141,10 +141,16 @@ fn leak<T>(factories: Vec<T>) -> &'static [T] {
     Box::leak(factories.into_boxed_slice())
 }
 
+/// Returns the compile-only fixture factories, built once per process.
+fn standalone_factory() -> &'static PipelineFactory<()> {
+    static STANDALONE: OnceLock<PipelineFactory<()>> = OnceLock::new();
+    STANDALONE.get_or_init(|| with_fixture_factories(&PipelineFactory::new(&[], &[], &[], &[])))
+}
+
 /// Returns `base` plus the compile-only fixture factories.
 ///
 /// The fixture factories are never registered in a distributed slice, so
-/// component inventories do not see them.
+/// component inventories do not see them. The factory slices are leaked.
 fn with_fixture_factories<PData: 'static + Clone>(
     base: &PipelineFactory<PData>,
 ) -> PipelineFactory<PData> {
@@ -194,7 +200,6 @@ pub struct ContextFixtureBuilder {
     policies: Map<String, Value>,
     arrival: Map<String, Value>,
     nodes: Map<String, Value>,
-    pipeline_ctx: Option<PipelineContext>,
 }
 
 impl ContextFixtureBuilder {
@@ -304,16 +309,6 @@ impl ContextFixtureBuilder {
         self
     }
 
-    /// Adds a node from its configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the configuration does not serialize.
-    pub fn node_config(self, id: &str, config: &NodeUserConfig) -> Self {
-        let config = serde_json::to_value(config).expect("serializable node configuration");
-        self.node(id, config)
-    }
-
     /// Adds a compile-only processor with the given declarations.
     pub fn declaring(
         self,
@@ -343,31 +338,19 @@ impl ContextFixtureBuilder {
         )
     }
 
-    /// Adds a compile-only processor that reads every captured header.
-    pub fn headers_consumer(self, id: &str) -> Self {
-        self.declaring(
-            id,
-            [ContextDeclaration::Consumes {
-                selector: ContextConsumerSelector::AllCaptured {
-                    domain: ContextDomain::TransportHeader,
-                },
-            }],
-        )
-    }
-
-    /// Adds a compile-only exporter with the given header propagation policy
-    /// in its configuration form.
-    pub fn sink(self, id: &str, header_propagation: Value) -> Self {
+    /// Adds a compile-only exporter with the given header propagation policy,
+    /// typed or in its configuration form.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the policy does not serialize.
+    pub fn sink(self, id: &str, header_propagation: impl serde::Serialize) -> Self {
+        let header_propagation =
+            serde_json::to_value(header_propagation).expect("serializable propagation policy");
         self.node(
             id,
             json!({ "type": SINK_EXPORTER_URN, "header_propagation": header_propagation }),
         )
-    }
-
-    /// Uses `pipeline_ctx` instead of a fresh test pipeline context.
-    pub fn pipeline_context(mut self, pipeline_ctx: PipelineContext) -> Self {
-        self.pipeline_ctx = Some(pipeline_ctx);
-        self
     }
 
     /// Compiles the fixture pipeline with `factory`'s components.
@@ -386,15 +369,22 @@ impl ContextFixtureBuilder {
 
     /// Compiles the fixture pipeline with only compile-only components.
     ///
+    /// The compile-only factory is built once and shared, so this can be
+    /// called repeatedly without growing memory.
+    ///
     /// # Panics
     ///
     /// Panics if the pipeline does not compile.
     #[must_use]
     pub fn compile_standalone(self) -> ContextFixture {
-        self.compile(&PipelineFactory::<()>::new(&[], &[], &[], &[]))
+        self.compile_extended(standalone_factory())
+            .expect("context fixture pipeline compiles")
     }
 
     /// Compiles the fixture pipeline with `factory`'s components.
+    ///
+    /// Each call leaks a copy of `factory`'s component slices; compile once
+    /// per test rather than in a loop.
     ///
     /// # Errors
     ///
@@ -403,11 +393,19 @@ impl ContextFixtureBuilder {
         self,
         factory: &PipelineFactory<PData>,
     ) -> Result<ContextFixture, crate::error::Error> {
+        self.compile_extended(&with_fixture_factories(factory))
+    }
+
+    /// Compiles the fixture pipeline with a factory that already contains
+    /// the fixture factories.
+    fn compile_extended<PData: 'static + Clone + std::fmt::Debug>(
+        self,
+        factory: &PipelineFactory<PData>,
+    ) -> Result<ContextFixture, crate::error::Error> {
         let Self {
             policies,
             mut arrival,
             mut nodes,
-            pipeline_ctx,
         } = self;
         _ = arrival.insert("type".to_owned(), json!(ARRIVAL_RECEIVER_URN));
         _ = nodes.insert(ARRIVAL_NODE.to_owned(), Value::Object(arrival));
@@ -433,13 +431,8 @@ impl ContextFixtureBuilder {
             .node_iter()
             .map(|(id, node)| (id.to_string(), Arc::clone(node)))
             .collect();
-        let mut pipeline_ctx = pipeline_ctx.unwrap_or_else(|| super::test_pipeline_ctx().0);
-        super::install_bindings_with_context_policy(
-            &mut pipeline_ctx,
-            &with_fixture_factories(factory),
-            pipeline,
-            context,
-        )?;
+        let mut pipeline_ctx = super::test_pipeline_ctx().0;
+        super::install_bindings_with_context_policy(&mut pipeline_ctx, factory, pipeline, context)?;
         Ok(ContextFixture {
             pipeline_ctx,
             nodes,
@@ -457,28 +450,6 @@ impl ContextFixture {
     /// Starts a fixture pipeline that contains only the arrival receiver.
     pub fn builder() -> ContextFixtureBuilder {
         ContextFixtureBuilder::default()
-    }
-
-    /// Returns the pipeline context holding the compiled bindings.
-    #[must_use]
-    pub fn pipeline_context(&self) -> &PipelineContext {
-        &self.pipeline_ctx
-    }
-
-    /// Returns the context for constructing node `id` from its factory.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the pipeline has no node `id`.
-    #[must_use]
-    pub fn node_context(&self, id: &str) -> PipelineContext {
-        let node = self.node(id);
-        self.pipeline_ctx.with_node_context(
-            id.to_owned().into(),
-            node.r#type.clone(),
-            node.kind(),
-            HashMap::new(),
-        )
     }
 
     /// Returns the compiled bindings of node `id`.
@@ -522,16 +493,6 @@ impl ContextFixture {
             .0
     }
 
-    /// Forms context from header pairs, in order.
-    #[must_use]
-    pub fn form_headers(&self, headers: &[(&str, &[u8])]) -> Metadata {
-        self.form(Arrival {
-            headers: ArrivalHeaders::Pairs(headers),
-            identity: None,
-            peer: None,
-        })
-    }
-
     /// Forms context by sending `headers` under their wire names.
     ///
     /// With [`ContextFixtureBuilder::capture`] for the same headers, the
@@ -552,7 +513,11 @@ impl ContextFixture {
     /// Forms context with no request inputs.
     #[must_use]
     pub fn form_empty(&self) -> Metadata {
-        self.form_headers(&[])
+        self.form(Arrival {
+            headers: ArrivalHeaders::Pairs(&[]),
+            identity: None,
+            peer: None,
+        })
     }
 
     /// Returns the configuration of node `id`.
@@ -650,8 +615,8 @@ mod tests {
     use super::*;
     use crate::capability::auth::AuthorizedIdentity;
     use crate::pdata_context::{
-        ContextEntrySelectorForm, ContextEntryTake, ContextEntryTarget, ContextNameMatching,
-        PropagatedValue,
+        ContextDomain, ContextEntrySelectorForm, ContextEntryTake, ContextEntryTarget,
+        ContextNameMatching, PropagatedValue,
     };
     use otel_arrow_dfe_config::context::transport_headers::TransportHeader;
 
@@ -688,6 +653,90 @@ mod tests {
 
         assert_eq!(captured_headers(&metadata), Some(headers));
         assert_eq!(peer(&metadata), None);
+    }
+
+    /// Scenario: two headers share a wire name, compared case-insensitively,
+    /// but map to different stored names.
+    /// Guarantees: `capture` rejects the input instead of silently keeping
+    /// the first mapping.
+    #[test]
+    #[should_panic(expected = "captured under two names or kinds")]
+    fn capture_rejects_wire_name_with_two_stored_names() {
+        let mut headers = TransportHeaders::new();
+        headers.push(TransportHeader::captured(
+            name("tenant"),
+            "X-Tenant",
+            true,
+            ValueKind::Text,
+            b"a".to_vec(),
+        ));
+        headers.push(TransportHeader::captured(
+            name("customer"),
+            "x-tenant",
+            true,
+            ValueKind::Text,
+            b"b".to_vec(),
+        ));
+
+        let _ = ContextFixture::builder().capture(&headers);
+    }
+
+    /// Scenario: two headers share a wire name, compared case-insensitively,
+    /// but differ in text and binary kind.
+    /// Guarantees: `capture` rejects the input instead of silently keeping
+    /// the first kind.
+    #[test]
+    #[should_panic(expected = "captured under two names or kinds")]
+    fn capture_rejects_wire_name_with_two_kinds() {
+        let mut headers = TransportHeaders::new();
+        headers.push(TransportHeader::captured(
+            name("tenant"),
+            "X-Tenant",
+            true,
+            ValueKind::Text,
+            b"a".to_vec(),
+        ));
+        headers.push(TransportHeader::captured(
+            name("tenant"),
+            "x-tenant",
+            true,
+            ValueKind::Binary,
+            b"b".to_vec(),
+        ));
+
+        let _ = ContextFixture::builder().capture(&headers);
+    }
+
+    /// Scenario: two headers use the same wire name in different cases with
+    /// the same stored name and kind.
+    /// Guarantees: `capture` accepts them as one rule and the formed context
+    /// holds both values.
+    #[test]
+    fn capture_merges_wire_names_that_differ_only_in_case() {
+        let mut headers = TransportHeaders::new();
+        headers.push(TransportHeader::captured(
+            name("tenant"),
+            "X-Tenant",
+            true,
+            ValueKind::Text,
+            b"a".to_vec(),
+        ));
+        headers.push(TransportHeader::captured(
+            name("tenant"),
+            "x-tenant",
+            true,
+            ValueKind::Text,
+            b"b".to_vec(),
+        ));
+
+        let metadata = headers_metadata(&headers);
+
+        let values: Vec<Vec<u8>> = captured_headers(&metadata)
+            .expect("captured headers")
+            .iter()
+            .map(|header| header.value.bytes.to_vec())
+            .collect();
+        assert_eq!(values, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
     /// Scenario: a fixture forms context from no inputs and from a peer only.

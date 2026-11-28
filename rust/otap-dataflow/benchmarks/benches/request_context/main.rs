@@ -327,20 +327,17 @@ fn bench_end_to_end(c: &mut Criterion) {
     for header_count in HEADER_COUNTS {
         for producer in PRODUCER_CASES {
             for consumer in CONSUMER_CASES {
+                let propagation = consumer.propagation_policy();
                 let mut builder = ContextFixture::builder()
                     .header_capture(&capture_policy(header_count, producer));
-                if let Some(propagation) = consumer.propagation_policy() {
-                    builder = builder.sink(
-                        "out",
-                        serde_json::to_value(&propagation)
-                            .expect("serializable propagation policy"),
-                    );
+                if let Some(propagation) = &propagation {
+                    builder = builder.sink(header_propagation::SINK, propagation);
                 }
                 let fixture = builder.compile_standalone();
                 let arrival = fixture.arrival();
-                let sink = consumer.propagation_policy().map(|_| {
+                let sink = propagation.map(|_| {
                     fixture
-                        .node_bindings("out")
+                        .node_bindings(header_propagation::SINK)
                         .sink()
                         .cloned()
                         .expect("sink binding")

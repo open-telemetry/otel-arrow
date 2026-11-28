@@ -3767,7 +3767,7 @@ mod tests {
     /// the optional pipeline `context` policy, and adds an exporter node that
     /// propagates with `propagation`.
     fn propagation_fixture(
-        propagation: &HeaderPropagationConfig,
+        propagation: impl serde::Serialize,
         context_policy: Option<serde_json::Value>,
         headers: &TransportHeaders,
     ) -> ContextFixture {
@@ -3776,10 +3776,7 @@ mod tests {
             builder = builder.policy("context", context_policy);
         }
         builder
-            .sink(
-                EXPORTER_NODE,
-                serde_json::to_value(propagation).expect("serializable propagation policy"),
-            )
+            .sink(EXPORTER_NODE, propagation)
             .compile_standalone()
     }
 
@@ -3816,7 +3813,7 @@ mod tests {
 
     /// Helper: Fixture that captures `headers` and propagates all of them.
     fn propagate_all_fixture(headers: &TransportHeaders) -> ContextFixture {
-        propagation_fixture(&propagate_all_policy(), None, headers)
+        propagation_fixture(propagate_all_policy(), None, headers)
     }
 
     /// Helper: Fixture whose `tenant` composite stores `workspace` only in
@@ -3838,7 +3835,7 @@ mod tests {
                 ]
             }
         });
-        let policy: HeaderPropagationConfig = serde_json::from_value(serde_json::json!({
+        let policy = serde_json::json!({
             "default": {
                 "selector": {
                     "type": "named",
@@ -3846,8 +3843,7 @@ mod tests {
                 },
                 "name": "preserve"
             }
-        }))
-        .expect("valid conditional propagation policy");
+        });
         propagation_fixture(&policy, Some(context), headers)
     }
 
@@ -3875,7 +3871,7 @@ mod tests {
                 ]
             }
         });
-        let policy: HeaderPropagationConfig = serde_json::from_value(serde_json::json!({
+        let policy = serde_json::json!({
             "default": {
                 "selector": {
                     "type": "named",
@@ -3883,8 +3879,7 @@ mod tests {
                 },
                 "name": "stored_name"
             }
-        }))
-        .expect("valid generated propagation policy");
+        });
         propagation_fixture(&policy, Some(context), &TransportHeaders::new())
     }
 
