@@ -3,24 +3,27 @@
 
 //! This test suite contains tests exercising the function library that accesses batch metadata.
 //!
-//! Note that many of the tests in this module are manually creating both the `Metadata` (required
-//! to be populated on the execution state) and the `NodeBindings` (required to be populated on
-//! `PipelineOptions` for planning). Because of this, these test cases only cover the evaluation of
-//! the pipeline. Some Additional test coverage must exist on the DFE node implementations to
-//! ensure that these are properly populated when the query-engine is embedded within some
-//! pipeline component.
+//! Note that the tests in this module compile a context fixture pipeline whose query node reads
+//! one transport header, then take that node's `NodeBindings` (required to be populated on
+//! `PipelineOptions` for planning) and form the `Metadata` (required to be populated on the
+//! execution state) from the same compile. Because of this, these test cases only cover the
+//! evaluation of the pipeline. Some Additional test coverage must exist on the DFE node
+//! implementations to ensure that these are properly populated when the query-engine is embedded
+//! within some pipeline component.
 //!
 
 use std::sync::Arc;
 
 use otel_arrow_contrib_data_engine_kql_parser::Parser;
 use otel_arrow_dfe_config::ContextEntryName;
-use otel_arrow_dfe_config::context::transport_headers::{TransportHeader, ValueKind};
+use otel_arrow_dfe_config::context::transport_headers::{
+    TransportHeader, TransportHeaders, ValueKind,
+};
 use otel_arrow_dfe_engine::pdata_context::{
     ContextDomain, ContextEntrySelector, ContextEntrySelectorForm, ContextEntryTake,
-    ContextEntryTarget, ContextMaterializationPlan, ContextNameMatching, Metadata, NodeBindings,
-    ValueRead,
+    ContextEntryTarget, ContextNameMatching, Metadata, NodeBindings,
 };
+use otel_arrow_dfe_engine::testing::context::ContextFixture;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::*;
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::*;
@@ -50,56 +53,77 @@ fn create_multi_row_log_batch(num_records: usize) -> OtapArrowRecords {
     otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(records)))
 }
 
-/// create node bindings with a selector for the given header name
-fn node_bindings_for_transport_header(header_name: &str, take: ContextEntryTake) -> NodeBindings {
-    let context_entry_selector = ContextEntrySelector {
-        target: ContextEntryTarget::Primitive {
-            domain: ContextDomain::TransportHeader,
-            name: ContextEntryName::try_from(header_name).unwrap(),
-            matching: ContextNameMatching::Exact,
-        },
-        form: ContextEntrySelectorForm::StoredKeyValue,
-        take,
-    };
+/// Node id of the compile-only query node that reads the transport header.
+const QUERY_NODE: &str = "query";
 
-    let context_materialization_plan = ContextMaterializationPlan::default();
-    let value_read =
-        ValueRead::compile_for_test(&context_entry_selector, &context_materialization_plan)
-            .unwrap();
-    let mut node_bindings = NodeBindings::default();
-    node_bindings.set_value_reads(vec![value_read]);
-
-    node_bindings
+/// Compiled context in which the query node reads one transport header.
+struct HeaderContext {
+    fixture: ContextFixture,
+    header_name: String,
 }
 
-/// insert a new transport header into the metadata
-///
-/// note: does not replace existing with same name, so duplicates may be created.
-fn add_text_transport_header(metadata: &mut Metadata, header_name: &str, header_value: &str) {
-    let transport_header = TransportHeader::new(
-        ContextEntryName::try_from(header_name).unwrap(),
-        ValueKind::Text,
-        header_value.as_bytes().to_vec().into_boxed_slice(),
-    );
+impl HeaderContext {
+    /// Compiles a pipeline that captures `header_name` as text at arrival and whose query node
+    /// reads it with `take`.
+    fn text(header_name: &str, take: ContextEntryTake) -> Self {
+        Self::new(header_name, ValueKind::Text, take)
+    }
 
-    let mut transport_headers = metadata.take_transport_headers().unwrap_or_default();
-    transport_headers.push(transport_header);
-    metadata.set_transport_headers(transport_headers);
-}
+    /// Like [`HeaderContext::text`], but captures the header value as binary.
+    fn binary(header_name: &str, take: ContextEntryTake) -> Self {
+        Self::new(header_name, ValueKind::Binary, take)
+    }
 
-/// insert a new transport header with a binary value into the metadata
-///
-/// note: does not replace existing with same name, so duplicates may be created.
-fn add_binary_transport_header(metadata: &mut Metadata, header_name: &str, header_value: &[u8]) {
-    let transport_header = TransportHeader::new(
-        ContextEntryName::try_from(header_name).unwrap(),
-        ValueKind::Binary,
-        header_value.to_vec().into_boxed_slice(),
-    );
+    fn new(header_name: &str, kind: ValueKind, take: ContextEntryTake) -> Self {
+        let name = ContextEntryName::try_from(header_name).unwrap();
+        let context_entry_selector = ContextEntrySelector {
+            target: ContextEntryTarget::Primitive {
+                domain: ContextDomain::TransportHeader,
+                name: name.clone(),
+                matching: ContextNameMatching::Exact,
+            },
+            form: ContextEntrySelectorForm::StoredKeyValue,
+            take,
+        };
+        let mut captured = TransportHeaders::new();
+        captured.push(match kind {
+            ValueKind::Text => TransportHeader::text(name, Vec::new()),
+            ValueKind::Binary => TransportHeader::binary(name, Vec::new()),
+        });
+        let fixture = ContextFixture::builder()
+            .capture(&captured)
+            .consumer(QUERY_NODE, [context_entry_selector])
+            .compile_standalone();
+        Self {
+            fixture,
+            header_name: header_name.to_owned(),
+        }
+    }
 
-    let mut transport_headers = metadata.take_transport_headers().unwrap_or_default();
-    transport_headers.push(transport_header);
-    metadata.set_transport_headers(transport_headers);
+    /// Returns the query node's bindings, which read the header.
+    fn node_bindings(&self) -> Arc<NodeBindings> {
+        self.fixture.node_bindings(QUERY_NODE)
+    }
+
+    /// Returns context in which the header arrived once per value, in order.
+    fn with_values(&self, values: &[&[u8]]) -> Metadata {
+        let headers: Vec<(&str, &[u8])> = values
+            .iter()
+            .map(|value| (self.header_name.as_str(), *value))
+            .collect();
+        self.fixture.form_headers(&headers)
+    }
+
+    /// Returns context in which the header arrived once per text value, in order.
+    fn with_text(&self, values: &[&str]) -> Metadata {
+        let values: Vec<&[u8]> = values.iter().map(|value| value.as_bytes()).collect();
+        self.with_values(&values)
+    }
+
+    /// Returns context formed without any headers.
+    fn without_header(&self) -> Metadata {
+        self.fixture.form_empty()
+    }
 }
 
 async fn execute_pipeline(
@@ -126,15 +150,12 @@ async fn execute_pipeline(
 async fn test_simple_filter_batches_having_transport_header() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
 
     let input_batch = create_single_row_log_batch(Default::default());
     let query = "signals | where has_transport_header(\"foo\")";
@@ -150,8 +171,13 @@ async fn test_simple_filter_batches_having_transport_header() {
     assert_eq!(result.num_items(), 1);
 
     // assert we return an empty batch (all rows filtered out) when the header isn't present
-    let result_empty =
-        execute_pipeline(query, pipeline_options, input_batch, Metadata::default()).await;
+    let result_empty = execute_pipeline(
+        query,
+        pipeline_options,
+        input_batch,
+        context.without_header(),
+    )
+    .await;
     assert!(result_empty.is_empty())
 }
 
@@ -163,15 +189,12 @@ async fn test_simple_filter_batches_having_transport_header() {
 async fn test_filter_batches_not_having_transport_header() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
 
     let input_batch = create_single_row_log_batch(Default::default());
     let query = "signals | where not(has_transport_header(\"foo\"))";
@@ -187,8 +210,13 @@ async fn test_filter_batches_not_having_transport_header() {
     assert!(result.is_empty());
 
     // assert we return an empty batch (all rows filtered out) when the header isn't present
-    let result_empty =
-        execute_pipeline(query, pipeline_options, input_batch, Metadata::default()).await;
+    let result_empty = execute_pipeline(
+        query,
+        pipeline_options,
+        input_batch,
+        context.without_header(),
+    )
+    .await;
     assert_eq!(result_empty.num_items(), 1);
 }
 
@@ -199,19 +227,16 @@ async fn test_filter_batches_not_having_transport_header() {
 async fn test_complex_filter_batches_by_metadata() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
     let query =
         "signals | where attributes[\"attr.1\"] == \"val\" or has_transport_header(\"foo\")";
 
     // this should match on the metadata
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -222,7 +247,7 @@ async fn test_complex_filter_batches_by_metadata() {
     assert_eq!(result.num_items(), 1);
 
     // this should match on the attribute, but not the header
-    let metadata = Metadata::default();
+    let metadata = context.without_header();
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -233,7 +258,7 @@ async fn test_complex_filter_batches_by_metadata() {
     assert_eq!(result.num_items(), 1);
 
     // this should not match because it has neither attr nor header
-    let metadata = Metadata::default();
+    let metadata = context.without_header();
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -251,17 +276,14 @@ async fn test_complex_filter_batches_by_metadata() {
 async fn test_simple_assign_transport_header_presence_as_property() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
     // assert it assigns "true" when it has the header
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
     let result = execute_pipeline(
         "signals | set attributes[\"has_header\"] = has_transport_header(\"foo\")",
         pipeline_options.clone(),
@@ -281,7 +303,7 @@ async fn test_simple_assign_transport_header_presence_as_property() {
         "signals | set attributes[\"has_header\"] = has_transport_header(\"foo\")",
         pipeline_options,
         create_single_row_log_batch(Default::default()),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -299,11 +321,9 @@ async fn test_simple_assign_transport_header_presence_as_property() {
 async fn test_batch_metadata_function_result_used_as_function_argument() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
@@ -311,8 +331,7 @@ async fn test_batch_metadata_function_result_used_as_function_argument() {
     // this should return a non-null "true", the result from coalesce will not be "false"
     let query = "logs | where coalesce(has_transport_header(\"foo\"), false)";
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -329,8 +348,7 @@ async fn test_batch_metadata_function_result_used_as_function_argument() {
     // call to has_transport_header
     let query = "logs | where coalesce(body, has_transport_header(\"foo\"), false)";
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -347,8 +365,7 @@ async fn test_batch_metadata_function_result_used_as_function_argument() {
     // evaluate correctly
     let query = "logs | where coalesce(has_transport_header(\"foo\"), body, false)";
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -367,17 +384,14 @@ async fn test_batch_metadata_function_result_used_as_function_argument() {
 async fn test_metadata_access_function_result_used_in_and_expr() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
 
     let input_batch = create_single_row_log_batch(Default::default());
 
@@ -407,7 +421,7 @@ async fn test_metadata_access_function_result_used_in_and_expr() {
         "logs | where event_name == \"hello.world\" and has_transport_header(\"foo\")",
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -441,17 +455,14 @@ async fn test_metadata_access_function_result_used_in_and_expr() {
 async fn test_metadata_access_function_result_used_in_or_expr() {
     let header_name = "foo";
     let header_val = "bar";
+    let context = HeaderContext::text(header_name, ContextEntryTake::First);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::First,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
 
     let input_batch =
         create_single_row_log_batch(vec![KeyValue::new("x", AnyValue::new_string("y"))]);
@@ -482,7 +493,7 @@ async fn test_metadata_access_function_result_used_in_or_expr() {
         "logs | where event_name == \"hello.world\" or has_transport_header(\"foo\")",
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -493,7 +504,7 @@ async fn test_metadata_access_function_result_used_in_or_expr() {
         "logs | where event_name == \"goodbye.world\" or has_transport_header(\"foo\")",
         pipeline_options,
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -508,16 +519,13 @@ async fn test_metadata_access_function_result_used_in_or_expr() {
 #[tokio::test]
 async fn test_is_transport_header_string_true_when_text_header_present() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
 
     let result = execute_pipeline(
         "signals | set attributes[\"is_str\"] = is_transport_header_string(\"foo\")",
@@ -539,11 +547,9 @@ async fn test_is_transport_header_string_true_when_text_header_present() {
 #[tokio::test]
 async fn test_is_transport_header_string_false_when_absent() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
@@ -551,7 +557,7 @@ async fn test_is_transport_header_string_false_when_absent() {
         "signals | set attributes[\"is_str\"] = is_transport_header_string(\"foo\")",
         pipeline_options,
         create_single_row_log_batch(Default::default()),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -567,16 +573,13 @@ async fn test_is_transport_header_string_false_when_absent() {
 #[tokio::test]
 async fn test_is_transport_header_string_false_when_binary() {
     let header_name = "foo";
+    let context = HeaderContext::binary(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_binary_transport_header(&mut metadata, header_name, &[0xDE, 0xAD, 0xBE, 0xEF]);
+    let metadata = context.with_values(&[&[0xDE, 0xAD, 0xBE, 0xEF]]);
 
     let result = execute_pipeline(
         "signals | set attributes[\"is_str\"] = is_transport_header_string(\"foo\")",
@@ -598,17 +601,13 @@ async fn test_is_transport_header_string_false_when_binary() {
 #[tokio::test]
 async fn test_is_transport_header_string_false_when_duplicate_headers() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
-    add_text_transport_header(&mut metadata, header_name, "baz");
+    let metadata = context.with_text(&["bar", "baz"]);
 
     let result = execute_pipeline(
         "signals | set attributes[\"is_str\"] = is_transport_header_string(\"foo\")",
@@ -630,11 +629,9 @@ async fn test_is_transport_header_string_false_when_duplicate_headers() {
 #[tokio::test]
 async fn test_filter_by_is_transport_header_string() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
@@ -642,8 +639,7 @@ async fn test_filter_by_is_transport_header_string() {
     let query = "signals | where is_transport_header_string(\"foo\")";
 
     // with text header present -- should keep rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -654,7 +650,13 @@ async fn test_filter_by_is_transport_header_string() {
     assert_eq!(result.num_items(), 1);
 
     // without header -- should filter out
-    let result = execute_pipeline(query, pipeline_options, input_batch, Metadata::default()).await;
+    let result = execute_pipeline(
+        query,
+        pipeline_options,
+        input_batch,
+        context.without_header(),
+    )
+    .await;
     assert!(result.is_empty());
 }
 
@@ -666,16 +668,13 @@ async fn test_filter_by_is_transport_header_string() {
 async fn test_transport_header_string_value_returns_value() {
     let header_name = "foo";
     let header_val = "my-header-value";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, header_val);
+    let metadata = context.with_text(&[header_val]);
 
     let query = "signals | set attributes[\"hdr_val\"] = transport_header_string_value(\"foo\")";
 
@@ -725,11 +724,9 @@ async fn test_transport_header_string_value_returns_value() {
 #[tokio::test]
 async fn test_transport_header_string_value_null_when_absent() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
@@ -741,7 +738,7 @@ async fn test_transport_header_string_value_null_when_absent() {
         query,
         pipeline_options,
         create_single_row_log_batch(Default::default()),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
 
@@ -753,16 +750,13 @@ async fn test_transport_header_string_value_null_when_absent() {
 #[tokio::test]
 async fn test_transport_header_string_value_null_when_binary() {
     let header_name = "foo";
+    let context = HeaderContext::binary(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_binary_transport_header(&mut metadata, header_name, &[0xDE, 0xAD, 0xBE, 0xEF]);
+    let metadata = context.with_values(&[&[0xDE, 0xAD, 0xBE, 0xEF]]);
 
     // Binary header should not match a string comparison, verifying null is returned.
     let query = "signals | where transport_header_string_value(\"foo\") == \"anything\"";
@@ -783,17 +777,13 @@ async fn test_transport_header_string_value_null_when_binary() {
 #[tokio::test]
 async fn test_transport_header_string_value_null_when_duplicate_headers() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
-    add_text_transport_header(&mut metadata, header_name, "baz");
+    let metadata = context.with_text(&["bar", "baz"]);
 
     // Duplicate headers should yield null, so this comparison should not match.
     let query = "signals | where transport_header_string_value(\"foo\") == \"bar\"";
@@ -817,11 +807,9 @@ async fn test_transport_header_string_value_null_when_duplicate_headers() {
 #[tokio::test]
 async fn test_filter_result_of_function_call_with_func_result_as_arg_is_null_as_filter_predicate() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
@@ -846,8 +834,7 @@ async fn test_filter_result_of_function_call_with_func_result_as_arg_is_null_as_
     let input_batch = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(input_logs)));
 
     // matching header value -- should keep rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -871,11 +858,9 @@ async fn test_filter_result_of_function_call_with_func_result_as_arg_is_null_as_
 #[tokio::test]
 async fn test_filter_by_transport_header_string_value() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
@@ -883,8 +868,7 @@ async fn test_filter_by_transport_header_string_value() {
     let query = "signals | where transport_header_string_value(\"foo\") == \"bar\"";
 
     // matching header value -- should keep rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -895,8 +879,7 @@ async fn test_filter_by_transport_header_string_value() {
     assert_eq!(result.num_items(), 3);
 
     // non-matching header value -- should filter out
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "not-bar");
+    let metadata = context.with_text(&["not-bar"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -907,7 +890,13 @@ async fn test_filter_by_transport_header_string_value() {
     assert!(result.is_empty());
 
     // no header -- should filter out (null != "bar")
-    let result = execute_pipeline(query, pipeline_options, input_batch, Metadata::default()).await;
+    let result = execute_pipeline(
+        query,
+        pipeline_options,
+        input_batch,
+        context.without_header(),
+    )
+    .await;
     assert!(result.is_empty());
 }
 
@@ -917,19 +906,16 @@ async fn test_filter_by_transport_header_string_value() {
 #[tokio::test]
 async fn test_assign_transport_header_value_comparison_result_to_attribute() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
 
     let input_batch = create_multi_row_log_batch(3);
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let query =
         "signals | set attributes[\"x\"] = transport_header_string_value(\"foo\") == \"bar\"";
     let result = execute_pipeline(
@@ -988,7 +974,7 @@ async fn test_assign_transport_header_value_comparison_result_to_attribute() {
         query,
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
     assert_eq!(result.num_items(), 3);
@@ -1014,18 +1000,15 @@ async fn test_assign_transport_header_value_comparison_result_to_attribute() {
 #[tokio::test]
 async fn test_assign_transport_header_value_transormed_text_to_attribute() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
     let input_batch = create_multi_row_log_batch(3);
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
 
     let query = "signals | set attributes[\"x\"] = concat(transport_header_string_value(\"foo\"), \"-suffix\")";
     let result = execute_pipeline(
@@ -1059,7 +1042,7 @@ async fn test_assign_transport_header_value_transormed_text_to_attribute() {
         query,
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
     assert_eq!(result.num_items(), 3);
@@ -1085,18 +1068,15 @@ async fn test_assign_transport_header_value_transormed_text_to_attribute() {
 #[tokio::test]
 async fn test_assign_tranport_header_as_arg_to_udf_to_attribute() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         ..Default::default()
     };
 
     let input_batch = create_multi_row_log_batch(3);
 
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
 
     let query =
         "signals | set attributes[\"x\"] = upper_case(transport_header_string_value(\"foo\"))";
@@ -1129,11 +1109,9 @@ async fn test_assign_tranport_header_as_arg_to_udf_to_attribute() {
 #[tokio::test]
 async fn test_filter_by_transport_header_contains() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
@@ -1141,8 +1119,7 @@ async fn test_filter_by_transport_header_contains() {
     let input_batch = create_multi_row_log_batch(3);
 
     // matching header value -- should keep rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let query = "signals | where contains(transport_header_string_value(\"foo\"), \"ar\")";
     let result = execute_pipeline(
         query,
@@ -1154,8 +1131,7 @@ async fn test_filter_by_transport_header_contains() {
     assert_eq!(result.num_items(), 3);
 
     // ensure all logs dropped when the batch's header doesn't contain the target text
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let query = "signals | where contains(transport_header_string_value(\"foo\"), \"baz\")";
     let result = execute_pipeline(
         query,
@@ -1172,14 +1148,13 @@ async fn test_filter_by_transport_header_contains() {
         query,
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
     assert_eq!(result.num_items(), 0);
 
     // test does not contain
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let query = "signals | where not(contains(transport_header_string_value(\"foo\"), \"ar\"))";
     let result = execute_pipeline(
         query,
@@ -1189,8 +1164,7 @@ async fn test_filter_by_transport_header_contains() {
     )
     .await;
     assert_eq!(result.num_items(), 0);
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "baz");
+    let metadata = context.with_text(&["baz"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -1207,11 +1181,9 @@ async fn test_filter_by_transport_header_contains() {
 #[tokio::test]
 async fn test_filter_by_transport_header_matches_regex() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
@@ -1219,8 +1191,7 @@ async fn test_filter_by_transport_header_matches_regex() {
     let input_batch = create_multi_row_log_batch(3);
 
     // matching header value -- should keep all rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "bar");
+    let metadata = context.with_text(&["bar"]);
     let query = "signals | where matches(transport_header_string_value(\"foo\"), \"^b.*r$\")";
     let result = execute_pipeline(
         query,
@@ -1232,8 +1203,7 @@ async fn test_filter_by_transport_header_matches_regex() {
     assert_eq!(result.num_items(), 3);
 
     // non-matching header value -- should drop all rows
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "baz");
+    let metadata = context.with_text(&["baz"]);
     let result = execute_pipeline(
         query,
         pipeline_options.clone(),
@@ -1248,14 +1218,13 @@ async fn test_filter_by_transport_header_matches_regex() {
         query,
         pipeline_options.clone(),
         input_batch.clone(),
-        Metadata::default(),
+        context.without_header(),
     )
     .await;
     assert_eq!(result.num_items(), 0);
 
     // inverted predicate -- should keep all rows when the value does not match
-    let mut metadata = Metadata::default();
-    add_text_transport_header(&mut metadata, header_name, "baz");
+    let metadata = context.with_text(&["baz"]);
     let query = "signals | where not(matches(transport_header_string_value(\"foo\"), \"^b.*r$\"))";
     let result = execute_pipeline(
         query,
@@ -1274,11 +1243,9 @@ async fn test_filter_by_transport_header_matches_regex() {
 #[tokio::test]
 async fn test_filter_by_transport_header_null_comparison() {
     let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
-        node_bindings: Arc::new(node_bindings_for_transport_header(
-            header_name,
-            ContextEntryTake::All,
-        )),
+        node_bindings: context.node_bindings(),
         signal_context: SignalContext::Single(SignalKind::Logs),
         ..Default::default()
     };
@@ -1288,8 +1255,7 @@ async fn test_filter_by_transport_header_null_comparison() {
         "signals | where null == transport_header_string_value(\"foo\")",
     ] {
         // header present with a scalar value -- value is not null, so predicate is false
-        let mut metadata = Metadata::default();
-        add_text_transport_header(&mut metadata, header_name, "bar");
+        let metadata = context.with_text(&["bar"]);
         let result = execute_pipeline(
             query,
             pipeline_options.clone(),
@@ -1304,15 +1270,13 @@ async fn test_filter_by_transport_header_null_comparison() {
             query,
             pipeline_options.clone(),
             create_multi_row_log_batch(3),
-            Metadata::default(),
+            context.without_header(),
         )
         .await;
         assert_eq!(result.num_items(), 3, "query: {query}");
 
         // duplicate headers -- value is null (not a scalar), so predicate is true
-        let mut metadata = Metadata::default();
-        add_text_transport_header(&mut metadata, header_name, "bar");
-        add_text_transport_header(&mut metadata, header_name, "baz");
+        let metadata = context.with_text(&["bar", "baz"]);
         let result = execute_pipeline(
             query,
             pipeline_options.clone(),

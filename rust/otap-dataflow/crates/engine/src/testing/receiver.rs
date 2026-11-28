@@ -260,6 +260,17 @@ pub fn with_arrival_binding<PData>(
     handler
 }
 
+/// Installs compiled bindings on a hand-built receiver wrapper, as the
+/// pipeline build does.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_node_bindings<PData>(
+    receiver: ReceiverWrapper<PData>,
+    bindings: std::sync::Arc<crate::pdata_context::NodeBindings>,
+) -> ReceiverWrapper<PData> {
+    receiver.with_node_bindings(Some(bindings))
+}
+
 impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
     fn default() -> Self {
         Self::new()
