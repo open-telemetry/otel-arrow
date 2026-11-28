@@ -22,7 +22,7 @@
 //! last-known-good generation is retained.
 //!
 //! The caller supplies an explicitly enabled polling interval; `None` disables
-//! the loop. For gRPC, legacy TLS `reload_interval` values do not enable polling.
+//! the loop. Legacy TLS `reload_interval` values do not enable polling.
 //! Overlapping attempts are coalesced so generation numbers and notifications
 //! cannot regress.
 
@@ -131,14 +131,11 @@ impl ClientTlsProvider {
     /// HTTP leaves scheme selection and `insecure_skip_verify` to reqwest.
     /// An explicit TLS block is captured even with `insecure: true`, since
     /// HTTPS endpoints still use its CA and mTLS settings.
-    pub async fn new_http(config: Option<&TlsClientConfig>) -> Result<Option<Self>, io::Error> {
-        Self::new_for_transport(
-            config,
-            "",
-            ClientTlsTransport::Http,
-            config.and_then(|c| c.config.reload_interval),
-        )
-        .await
+    pub async fn new_http(
+        config: Option<&TlsClientConfig>,
+        reload_interval: Option<Duration>,
+    ) -> Result<Option<Self>, io::Error> {
+        Self::new_for_transport(config, "", ClientTlsTransport::Http, reload_interval).await
     }
 
     async fn new_for_transport(
@@ -328,7 +325,7 @@ mod tests {
         config.ca_file = None;
         config.insecure = Some(true);
         config.insecure_skip_verify = Some(true);
-        let provider = ClientTlsProvider::new_http(Some(&config))
+        let provider = ClientTlsProvider::new_http(Some(&config), None)
             .await
             .unwrap()
             .unwrap();
@@ -347,30 +344,35 @@ mod tests {
         );
     }
 
-    /// Scenario: HTTP has no explicit TLS block or has a configured reload
-    /// interval that is zero or explicitly disabled.
-    /// Guarantees: absent TLS needs no provider, zero is rejected, and null
-    /// retains the static generation without starting periodic reload.
+    /// Scenario: HTTP receives an explicit polling interval independently of legacy TLS settings.
+    /// Guarantees: zero polling is rejected, while disabled polling accepts legacy zero and null.
     #[tokio::test]
     async fn http_provider_validates_reload_interval() {
         crate::crypto::ensure_crypto_provider();
-        assert!(ClientTlsProvider::new_http(None).await.unwrap().is_none());
+        assert!(
+            ClientTlsProvider::new_http(None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let mut config = TlsClientConfig::default();
         config.config.reload_interval = Some(Duration::ZERO);
         assert_eq!(
-            ClientTlsProvider::new_http(Some(&config))
+            ClientTlsProvider::new_http(Some(&config), Some(Duration::ZERO))
                 .await
                 .err()
                 .unwrap()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
-        config.config.reload_interval = None;
-        let provider = ClientTlsProvider::new_http(Some(&config))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(provider.reload_interval(), None);
+        for legacy in [Some(Duration::ZERO), None, Some(Duration::from_secs(1))] {
+            config.config.reload_interval = legacy;
+            let provider = ClientTlsProvider::new_http(Some(&config), None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(provider.reload_interval(), None);
+        }
     }
 
     /// Writes a CA, client cert, and client key into `dir` and returns a

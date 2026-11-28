@@ -363,10 +363,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        let provider = crate::client_tls_reload::ClientTlsProvider::new_http(settings.tls.as_ref())
-            .await
-            .unwrap()
-            .unwrap();
+        let provider =
+            crate::client_tls_reload::ClientTlsProvider::new_http(settings.tls.as_ref(), None)
+                .await
+                .unwrap()
+                .unwrap();
         for name in ["ca.crt", "client.crt", "client.key"] {
             std::fs::remove_file(dir.path().join(name)).unwrap();
         }

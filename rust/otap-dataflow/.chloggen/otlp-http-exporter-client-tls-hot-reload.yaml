@@ -8,7 +8,7 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "Hot-reload file-backed client TLS material in the OTLP HTTP exporter without restarting the collector."
+note: "Opt into file-backed client TLS hot reload in the OTLP HTTP exporter without restarting the collector."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [4160, 4165]
@@ -19,4 +19,4 @@ issues: [4160, 4165]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  HTTP TLS files are checked every reload_interval (default 5m). Failed reloads or client rebuilds retain working clients and retry. In-flight exports finish on their original clients. Set reload_interval: null to disable. Rotate related standalone files atomically.
+  Enable http.tls.reload.mode: poll on HTTPS targets (interval defaults to 5m). Omitted reload or mode: disabled preserves startup-only loading. Invalid files/build failures retain current clients and retry; backend rejection does not roll back. Separate-file updates are not atomic.

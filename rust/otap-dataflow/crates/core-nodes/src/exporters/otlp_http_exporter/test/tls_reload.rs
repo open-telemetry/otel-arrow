@@ -17,8 +17,29 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+use tracing_subscriber::prelude::*;
 
 const POOL_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
+struct ReloadEvents {
+    installed: watch::Sender<u64>,
+    failed: watch::Sender<u64>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReloadEvents {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let counter = match event.metadata().name() {
+            "otlp.exporter.http.tls_generation_installed" => &self.installed,
+            "tls.client_reload.failed" => &self.failed,
+            _ => return,
+        };
+        counter.send_modify(|count| *count += 1);
+    }
+}
 
 pub(super) struct RunningExporter {
     pdata: mpsc::Sender<OtapPdata>,
@@ -115,7 +136,7 @@ impl TlsFixture {
             ..Default::default()
         };
         let provider = Rc::new(
-            ClientTlsProvider::new_http(settings.tls.as_ref())
+            ClientTlsProvider::new_http(settings.tls.as_ref(), Some(Duration::from_millis(10)))
                 .await
                 .expect("load material")
                 .expect("TLS provider"),
@@ -158,27 +179,48 @@ impl TlsFixture {
     }
 }
 
-/// Scenario: installing one HTTP TLS generation fails repeatedly and is retried
-/// after the builder error is removed, without another material publication.
+/// Scenario: native roots disappear and are restored while the same TLS generation is retried.
 /// Guarantees: failure preserves the active pool and round-robin position,
-/// retries back off at 5/10/20/40/60 seconds, and success clears pending state.
+/// retries back off at 5/10/20/40/60 seconds, and unchanged settings recover without publication.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_installation_retries_without_another_publication() {
-    let fixture = TlsFixture::new().await;
+    if std::env::var_os("OTEL_HTTP_NATIVE_ROOT_RETRY_CHILD").is_none() {
+        let roots = TempDir::new().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exporters::otlp_http_exporter::test::tls_reload::failed_installation_retries_without_another_publication", "--nocapture"])
+            .env("OTEL_HTTP_NATIVE_ROOT_RETRY_CHILD", "1")
+            .env("SSL_CERT_FILE", roots.path().join("roots.pem"))
+            .env("SSL_CERT_DIR", roots.path())
+            .status().unwrap();
+        assert!(
+            status.success(),
+            "isolated native-root recovery test failed"
+        );
+        return;
+    }
+    let mut fixture = TlsFixture::new().await;
+    let roots = std::env::var_os("SSL_CERT_FILE").unwrap();
+    std::fs::write(&roots, &fixture.ca.cert_pem).unwrap();
+    let tls = fixture.settings.tls.as_mut().unwrap();
+    tls.ca_file = None;
+    tls.include_system_ca_certs_pool = Some(true);
+    fixture.provider = Rc::new(
+        ClientTlsProvider::new_http(Some(tls), Some(Duration::from_millis(10)))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let mut pool = fixture.pool().await;
     drop(pool.get_client());
     let generation = fixture.rotate("client-1").await;
     let updates = fixture.provider.subscribe();
     let mut installation = TlsPoolInstallation::new();
+    std::fs::write(&roots, "").unwrap();
     for seconds in [5, 10, 20, 40, 60, 60] {
         let before = tokio::time::Instant::now();
         installation
-            .install(
-                &fixture.failing_settings(),
-                POOL_SIZE,
-                generation.clone(),
-                &mut pool,
-            )
+            .install(&fixture.settings, POOL_SIZE, generation.clone(), &mut pool)
             .await;
         let after = tokio::time::Instant::now();
         let delay = Duration::from_secs(seconds);
@@ -197,6 +239,7 @@ async fn failed_installation_retries_without_another_publication() {
                 .is_none()
         );
     }
+    std::fs::write(&roots, &fixture.ca.cert_pem).unwrap();
     installation
         .install(&fixture.settings, POOL_SIZE, generation.clone(), &mut pool)
         .await;
@@ -287,6 +330,78 @@ async fn shutdown_and_replacement_release_reload_and_retry_state() {
                 .await
                 .expect("replacement releases provider");
             }
+        })
+        .await;
+}
+
+/// Scenario: a pool build is held while a newer generation arrives, then another held build is cancelled.
+/// Guarantees: only one job runs, obsolete results never replace the active pool, and cancellation releases the job.
+#[tokio::test]
+async fn pending_pool_builds_are_superseded_and_cancelled_without_blocking_progress() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = TlsFixture::new().await;
+            let mut pool = fixture.pool().await;
+            let first = fixture.rotate("client-1").await;
+            let (release, held) = oneshot::channel();
+            let clients = fixture.pool().await.pool;
+            let handle = tokio::task::spawn_local(async move {
+                held.await.unwrap();
+                Ok(clients)
+            });
+            let cancel = CancellationToken::new();
+            let mut installation = TlsPoolInstallation::new();
+            installation.queue(first.clone());
+            installation.building = Some((
+                first.clone(),
+                HttpClientPoolBuild {
+                    handle,
+                    cancel: cancel.clone(),
+                    generation: first.number(),
+                },
+            ));
+            let newer = fixture.rotate("client-2").await;
+            installation.queue(newer.clone());
+            installation.start(&fixture.settings, POOL_SIZE);
+            assert_eq!(
+                installation.building.as_ref().unwrap().0.number(),
+                first.number()
+            );
+            assert!(!cancel.is_cancelled());
+            // Active clients remain usable while the replacement is held.
+            drop(pool.get_client());
+            release.send(()).unwrap();
+            let result = (&mut installation.building.as_mut().unwrap().1).await;
+            installation.complete(result, &mut pool);
+            assert_eq!(pool.generation, 0);
+            assert_eq!(
+                installation.pending.as_ref().unwrap().number(),
+                newer.number()
+            );
+            installation
+                .install(&fixture.settings, POOL_SIZE, newer, &mut pool)
+                .await;
+            assert_eq!(pool.generation, 2);
+
+            let (released, observed) = oneshot::channel::<()>();
+            let cancel = CancellationToken::new();
+            let handle = tokio::task::spawn_local(async move {
+                let _released = released;
+                std::future::pending::<Result<Vec<Client>, HttpClientError>>().await
+            });
+            let build = HttpClientPoolBuild {
+                handle,
+                cancel: cancel.clone(),
+                generation: 3,
+            };
+            drop(build);
+            assert!(cancel.is_cancelled());
+            assert!(
+                timeout(Duration::from_secs(5), observed)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
         })
         .await;
 }
@@ -488,14 +603,14 @@ async fn replacement_does_not_reuse_retired_tls_sessions_or_connections() {
     server.stop().await;
 }
 
-/// Scenario: the running HTTP exporter rotates both CA and client identity
+/// Scenario: the running HTTP exporter rotates its client identity
 /// while an older export is held in flight, using an overridden logs endpoint.
 /// Guarantees: new requests use the new identity without restart, compression
 /// and sensitive headers survive rotation, and old success/new failure still
 /// route Ack/Nack with their original payloads before clean shutdown.
 #[test]
 fn exporter_rotates_mtls_with_an_inflight_request() {
-    run_exporter_rotation(|_| {}, write_material);
+    run_exporter_rotation(|_| {}, write_material, false);
 }
 
 /// Scenario: Kubernetes replaces a projected Secret's ..data symlink while the
@@ -523,10 +638,14 @@ fn exporter_rotates_projected_mtls_with_an_inflight_request() {
         symlink("..gen1", path.join("..next")).unwrap();
         std::fs::rename(path.join("..next"), path.join("..data")).unwrap();
     }
-    run_exporter_rotation(setup, rotate);
+    run_exporter_rotation(setup, rotate, true);
 }
 
-fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)) {
+fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str), rotate_ca: bool) {
+    let (installed, mut installations) = watch::channel(0);
+    let (failed, _) = watch::channel(0);
+    let subscriber = tracing_subscriber::registry().with(ReloadEvents { installed, failed });
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     let runtime = Runtime::new().unwrap();
     let mut fixture = runtime.block_on(TlsFixture::new());
     setup(fixture.dir.path());
@@ -543,6 +662,7 @@ fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)
         .insert("x-route".into(), "test-route".into());
     let config = Config {
         http: fixture.settings.clone(),
+        tls_reload_interval: Some(Duration::from_millis(10)),
         logs_endpoint: Some(format!("{}/custom/logs", server.endpoint)),
         max_in_flight: 2,
         ..default_test_config("http://127.0.0.1:1".into())
@@ -567,38 +687,16 @@ fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)
         running.send(old_pdata).await;
         let old = server.request().await;
         let ca = generate_ca("rotated HTTP CA");
-        rotate(fixture.dir.path(), &ca, "client-1");
-        let _ = server.config.send_replace(server_config(&ca));
-        let new = timeout(Duration::from_secs(10), async {
-            loop {
-                running.send(new_pdata.clone()).await;
-                let request = tokio::select! {
-                    request = server.request() => Some(request),
-                    completed = running.completions.recv() => {
-                        let PipelineCompletionMsg::DeliverNack { nack } = completed.unwrap() else {
-                            panic!("only the retrying export can complete before rotation");
-                        };
-                        assert!(!nack.permanent);
-                        None
-                    }
-                };
-                let Some(request) = request else {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
-                };
-                if request.identity != old.identity {
-                    break request;
-                }
-                request.response.send(StatusCode::OK).unwrap();
-                assert!(matches!(
-                    running.completions.recv().await.unwrap(),
-                    PipelineCompletionMsg::DeliverAck { .. }
-                ));
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("new identity installed");
+        let rotation_ca = if rotate_ca { &ca } else { &fixture.ca };
+        rotate(fixture.dir.path(), rotation_ca, "client-1");
+        let _ = server.config.send_replace(server_config(rotation_ca));
+        timeout(Duration::from_secs(10), installations.changed())
+            .await
+            .expect("TLS installation deadline")
+            .unwrap();
+        running.send(new_pdata).await;
+        let new = server.request().await;
+        assert_ne!(new.identity, old.identity);
         for request in [&old, &new] {
             assert_eq!(request.path, "/custom/logs");
             assert_eq!(request.headers[header::AUTHORIZATION], "Bearer test-token");
@@ -613,6 +711,7 @@ fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)
                 .unwrap();
             assert_eq!(decoded, body);
         }
+
         old.response.send(StatusCode::OK).unwrap();
         let ack = timeout(Duration::from_secs(5), running.completions.recv())
             .await
@@ -636,6 +735,190 @@ fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)
         assert_eq!(
             otel_arrow_dfe_otap::testing::next_nack(nack).unwrap().0,
             456
+        );
+        running.stop().await;
+        server.stop().await;
+    }));
+}
+
+fn fixture_config(
+    fixture: &TlsFixture,
+    endpoint: &str,
+    policy: Option<serde_json::Value>,
+) -> Config {
+    let mut input = serde_json::json!({
+        "endpoint": endpoint,
+        "client_pool_size": 2,
+        "http": {
+            "headers": {"connection": "close"},
+            "tls": {
+                "ca_file": fixture.dir.path().join("ca.crt"),
+                "cert_file": fixture.dir.path().join("client.crt"),
+                "key_file": fixture.dir.path().join("client.key"),
+                "include_system_ca_certs_pool": false,
+            },
+        },
+    });
+    if let Some(policy) = policy {
+        input["http"]["tls"]["reload"] = policy;
+    }
+    serde_json::from_value(input).unwrap()
+}
+
+fn subscribed_logs() -> OtapPdata {
+    let (logs, _, _) = gen_batches_for_each_signal_type();
+    OtapPdata::new_default(
+        OtlpProtoBytes::ExportLogsRequest(Bytes::from(logs.encode_to_vec())).into(),
+    )
+    .test_subscribe_to(
+        Interests::ACKS | Interests::NACKS,
+        TestCallData::default().into(),
+        1,
+    )
+}
+
+async fn delivered_identity(running: &mut RunningExporter, server: &mut TestServer) -> Vec<u8> {
+    running.send(subscribed_logs()).await;
+    let request = server.request().await;
+    let (logs, _, _) = gen_batches_for_each_signal_type();
+    assert_eq!(request.body.as_ref(), logs.encode_to_vec());
+    request.response.send(StatusCode::OK).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), running.completions.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PipelineCompletionMsg::DeliverAck { .. }
+    ));
+    request.identity
+}
+
+async fn rejected_identity(running: &mut RunningExporter) {
+    running.send(subscribed_logs()).await;
+    let completed = timeout(Duration::from_secs(5), running.completions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PipelineCompletionMsg::DeliverNack { nack } = completed else {
+        panic!("retired identity must be rejected on a fresh connection")
+    };
+    assert!(!nack.permanent);
+}
+
+/// Scenario: polling is omitted, disabled, or supplied only through legacy intervals during a trust cutover.
+/// Guarantees: fresh connections still use the old identity and fail until exporter restart loads the new files.
+#[test]
+fn startup_only_policies_do_not_rotate_and_restart_loads_current_material() {
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        for (policy, legacy) in [
+            (None, None),
+            (Some(serde_json::json!({"mode": "disabled"})), None),
+            (None, Some(None)),
+            (None, Some(Some(Duration::ZERO))),
+            (None, Some(Some(Duration::from_millis(10)))),
+        ] {
+            let fixture = TlsFixture::new().await;
+            let mut server = TestServer::start(&fixture.ca).await;
+            let (pipeline, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
+            let endpoint = server.endpoint.clone();
+            let config = || {
+                let mut config = fixture_config(&fixture, &endpoint, policy.clone());
+                if let Some(interval) = legacy {
+                    config.http.tls.as_mut().unwrap().config.reload_interval = interval;
+                }
+                config
+            };
+            let initial = config();
+            assert_eq!(initial.tls_reload_interval, None);
+            let mut running = RunningExporter::start(initial, &pipeline);
+            let old = delivered_identity(&mut running, &mut server).await;
+            let ca = generate_ca("new startup-only CA");
+            write_material(fixture.dir.path(), &ca, "new-client");
+            let _ = server.config.send_replace(server_config(&ca));
+            rejected_identity(&mut running).await;
+            running.stop().await;
+            let mut running = RunningExporter::start(config(), &pipeline);
+            let new = delivered_identity(&mut running, &mut server).await;
+            assert_ne!(old, new);
+            running.stop().await;
+            server.stop().await;
+        }
+    }));
+}
+
+/// Scenario: a live exporter rejects a mismatched identity, then is replaced with new paths and polling modes.
+/// Guarantees: last-known-good delivery survives invalid material, corrected identities rotate, and replacements own independent TLS state.
+#[test]
+fn replacement_changes_paths_and_policy_without_accepting_stale_updates() {
+    let (installed, mut installations) = watch::channel(0);
+    let (failed, mut failures) = watch::channel(0);
+    let subscriber = tracing_subscriber::registry().with(ReloadEvents { installed, failed });
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let fixture = TlsFixture::new().await;
+        let mut server = TestServer::start(&fixture.ca).await;
+        let (pipeline, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
+        let poll = || Some(serde_json::json!({"mode": "poll", "interval": "10ms"}));
+        let mut running = RunningExporter::start(
+            fixture_config(&fixture, &server.endpoint, poll()),
+            &pipeline,
+        );
+        let old = delivered_identity(&mut running, &mut server).await;
+        let client =
+            fixture
+                .ca
+                .issue_leaf("corrected-client", None, Some(ExtendedKeyUsage::ClientAuth));
+        std::fs::write(fixture.dir.path().join("client.crt"), &client.cert_pem).unwrap();
+        timeout(Duration::from_secs(5), failures.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered_identity(&mut running, &mut server).await, old);
+        std::fs::write(fixture.dir.path().join("client.key"), &client.key_pem).unwrap();
+        timeout(Duration::from_secs(5), installations.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let corrected = delivered_identity(&mut running, &mut server).await;
+        assert_ne!(corrected, old);
+        running.stop().await;
+
+        let replacement = TlsFixture::new().await;
+        let _ = server.config.send_replace(server_config(&replacement.ca));
+        let disabled = Some(serde_json::json!({"mode": "disabled"}));
+        let mut running = RunningExporter::start(
+            fixture_config(&replacement, &server.endpoint, disabled),
+            &pipeline,
+        );
+        let replacement_identity = delivered_identity(&mut running, &mut server).await;
+        write_material(fixture.dir.path(), &fixture.ca, "stale-path-client");
+        assert_eq!(
+            delivered_identity(&mut running, &mut server).await,
+            replacement_identity
+        );
+        let new_ca = generate_ca("replacement CA");
+        write_material(replacement.dir.path(), &new_ca, "replacement-client");
+        let _ = server.config.send_replace(server_config(&new_ca));
+        rejected_identity(&mut running).await;
+        running.stop().await;
+
+        let mut running = RunningExporter::start(
+            fixture_config(&replacement, &server.endpoint, poll()),
+            &pipeline,
+        );
+        let new_identity = delivered_identity(&mut running, &mut server).await;
+        assert_ne!(replacement_identity, new_identity);
+        let client = new_ca.issue_leaf("polled-client", None, Some(ExtendedKeyUsage::ClientAuth));
+        client.write_to_dir(replacement.dir.path(), "client");
+        timeout(Duration::from_secs(5), installations.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            delivered_identity(&mut running, &mut server).await,
+            new_identity
         );
         running.stop().await;
         server.stop().await;

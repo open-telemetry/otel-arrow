@@ -59,6 +59,7 @@ use otel_arrow_dfe_telemetry::diagnostics::DiagnosticErrorKind;
 use prost::Message as _;
 use reqwest::{Client, Response};
 use secrecy::ExposeSecret;
+use tokio_util::sync::CancellationToken;
 
 use self::config::Config;
 use self::diagnostics::{NotificationOperation, emit_notification, emit_preparation};
@@ -266,6 +267,7 @@ struct CompletedExport {
 
 struct TlsPoolInstallation {
     pending: Option<Arc<ClientTlsGeneration>>,
+    building: Option<(Arc<ClientTlsGeneration>, HttpClientPoolBuild)>,
     retry_at: tokio::time::Instant,
     retry_delay: Duration,
 }
@@ -274,18 +276,13 @@ impl TlsPoolInstallation {
     fn new() -> Self {
         Self {
             pending: None,
+            building: None,
             retry_at: tokio::time::Instant::now(),
             retry_delay: TLS_INSTALL_RETRY_MIN,
         }
     }
 
-    async fn install(
-        &mut self,
-        settings: &HttpClientSettings,
-        pool_size: NonZeroUsize,
-        generation: Arc<ClientTlsGeneration>,
-        pool: &mut HttpClientPool,
-    ) {
+    fn queue(&mut self, generation: Arc<ClientTlsGeneration>) {
         if self
             .pending
             .as_ref()
@@ -293,7 +290,40 @@ impl TlsPoolInstallation {
         {
             self.retry_delay = TLS_INSTALL_RETRY_MIN;
         }
-        match HttpClientPool::try_new(settings, pool_size, Some(generation.clone())).await {
+        self.pending = Some(generation);
+        self.retry_at = tokio::time::Instant::now();
+    }
+
+    fn start(&mut self, settings: &HttpClientSettings, pool_size: NonZeroUsize) {
+        if self.building.is_some() {
+            return;
+        }
+        let generation = self
+            .pending
+            .as_ref()
+            .expect("pending TLS installation")
+            .clone();
+        match HttpClientPool::start_tls_build(settings, pool_size, generation.clone()) {
+            Ok(build) => self.building = Some((generation, build)),
+            Err(error) => self.failed(generation, error),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        result: Result<HttpClientPool, HttpClientError>,
+        pool: &mut HttpClientPool,
+    ) {
+        let (generation, _build) = self.building.take().expect("completed TLS build");
+        // A newer publication supersedes this job, but never starts a second job concurrently.
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.number() != generation.number())
+        {
+            return;
+        }
+        match result {
             Ok(replacement) => {
                 *pool = replacement;
                 self.pending = None;
@@ -303,20 +333,45 @@ impl TlsPoolInstallation {
                     generation = generation.number()
                 );
             }
-            Err(error) => {
-                otel_warn!(
-                    "otlp.exporter.http.tls_generation_install_failed",
-                    generation = generation.number(),
-                    error = %error,
-                    message = "keeping current HTTP client pool and scheduling retry"
-                );
-                self.pending = Some(generation);
-                self.retry_at = tokio::time::Instant::now() + self.retry_delay;
-                self.retry_delay = self
-                    .retry_delay
-                    .saturating_mul(2)
-                    .min(TLS_INSTALL_RETRY_MAX);
-            }
+            Err(error) => self.failed(generation, error),
+        }
+    }
+
+    fn failed(&mut self, generation: Arc<ClientTlsGeneration>, error: HttpClientError) {
+        otel_warn!(
+            "otlp.exporter.http.tls_generation_install_failed",
+            generation = generation.number(),
+            error = %error,
+            message = "keeping current HTTP client pool and scheduling retry"
+        );
+        self.pending = Some(generation);
+        self.retry_at = tokio::time::Instant::now() + self.retry_delay;
+        self.retry_delay = self
+            .retry_delay
+            .saturating_mul(2)
+            .min(TLS_INSTALL_RETRY_MAX);
+    }
+
+    #[cfg(test)]
+    async fn install(
+        &mut self,
+        settings: &HttpClientSettings,
+        pool_size: NonZeroUsize,
+        generation: Arc<ClientTlsGeneration>,
+        pool: &mut HttpClientPool,
+    ) {
+        // Tests retry an existing candidate without resetting its backoff.
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.number() != generation.number())
+        {
+            self.queue(generation);
+        }
+        self.start(settings, pool_size);
+        if let Some((_, build)) = self.building.as_mut() {
+            let result = build.await;
+            self.complete(result, pool);
         }
     }
 }
@@ -355,15 +410,18 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
         );
 
         let max_in_flight = self.config.max_in_flight.max(1);
-        let tls_provider = ClientTlsProvider::new_http(self.config.http.tls.as_ref())
-            .await
-            .map_err(|error| EngineError::ExporterError {
-                exporter: effect_handler.exporter_id(),
-                kind: ExporterErrorKind::Configuration,
-                error: "unable to initialize client TLS reload provider".into(),
-                source_detail: error.to_string(),
-            })?
-            .map(Rc::new);
+        let tls_provider = ClientTlsProvider::new_http(
+            self.config.http.tls.as_ref(),
+            self.config.tls_reload_interval,
+        )
+        .await
+        .map_err(|error| EngineError::ExporterError {
+            exporter: effect_handler.exporter_id(),
+            kind: ExporterErrorKind::Configuration,
+            error: format!("unable to initialize client TLS: {error}"),
+            source_detail: otel_arrow_dfe_engine::error::format_error_sources(&error),
+        })?
+        .map(Rc::new);
         let initial_tls_generation = tls_provider.as_ref().map(|provider| provider.current());
         let mut client_pool = HttpClientPool::try_new(
             &self.config.http,
@@ -377,9 +435,9 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
             error: "unable to initialize HTTP client pool".into(),
             source_detail: error.to_string(),
         })?;
-        let reload_enabled = tls_provider.as_ref().is_some_and(|provider| {
-            provider.is_file_backed() && provider.reload_interval().is_some()
-        });
+        let tls_provider = tls_provider
+            .filter(|provider| provider.is_file_backed() && provider.reload_interval().is_some());
+        let reload_enabled = tls_provider.is_some();
         let mut tls_updates =
             reload_enabled.then(|| tls_provider.as_ref().expect("reload provider").subscribe());
         let mut tls_reload_task = reload_enabled.then(|| {
@@ -476,17 +534,8 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                 .expect("TLS updates require a provider")
                                 .current();
                             if generation.number() > client_pool.generation {
-                                tls_installation
-                                    .install(
-                                        &self.config.http,
-                                        self.config.client_pool_size,
-                                        generation,
-                                        &mut client_pool,
-                                    )
-                                    .await;
-                                if tls_installation.pending.is_some() {
-                                    tls_install_retry.as_mut().reset(tls_installation.retry_at);
-                                }
+                                tls_installation.queue(generation);
+                                tls_install_retry.as_mut().reset(tls_installation.retry_at);
                             }
                         }
                         Err(_) => {
@@ -500,22 +549,21 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     continue;
                 }
 
-                () = &mut tls_install_retry, if tls_installation.pending.is_some() => {
-                    let generation = tls_installation.pending
-                        .as_ref()
-                        .expect("retry requires a pending generation")
-                        .clone();
-                    tls_installation
-                        .install(
-                            &self.config.http,
-                            self.config.client_pool_size,
-                            generation,
-                            &mut client_pool,
-                        )
-                        .await;
-                    if tls_installation.pending.is_some() {
-                        tls_install_retry.as_mut().reset(tls_installation.retry_at);
+                result = async {
+                    match tls_installation.building.as_mut() {
+                        Some((_, build)) => build.await,
+                        None => std::future::pending().await,
                     }
+                }, if tls_installation.building.is_some() => {
+                    tls_installation.complete(result, &mut client_pool);
+                    tls_install_retry.as_mut().reset(tls_installation.retry_at);
+                    continue;
+                }
+
+                () = &mut tls_install_retry,
+                    if tls_installation.pending.is_some() && tls_installation.building.is_none() => {
+                    tls_installation.start(&self.config.http, self.config.client_pool_size);
+                    tls_install_retry.as_mut().reset(tls_installation.retry_at);
                     continue;
                 }
 
@@ -1309,6 +1357,42 @@ struct HttpClientPool {
     pool: Vec<Client>,
 }
 
+struct HttpClientPoolBuild {
+    handle: tokio::task::JoinHandle<Result<Vec<Client>, HttpClientError>>,
+    cancel: CancellationToken,
+    generation: u64,
+}
+
+impl Future for HttpClientPoolBuild {
+    type Output = Result<HttpClientPool, HttpClientError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Self::Output> {
+        match std::pin::Pin::new(&mut self.handle).poll(cx) {
+            Poll::Ready(result) => {
+                Poll::Ready(result.map_err(HttpClientError::from).and_then(|pool| {
+                    pool.map(|pool| HttpClientPool {
+                        generation: self.generation,
+                        next_client: 0,
+                        pool,
+                    })
+                }))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for HttpClientPoolBuild {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Abort queued work; an already-running native call finishes, then observes cancellation.
+        self.handle.abort();
+    }
+}
+
 impl HttpClientPool {
     /// Builds the user-configured static request headers, marking every value
     /// sensitive so it is redacted in any `HeaderMap` `Debug` output and
@@ -1349,6 +1433,29 @@ impl HttpClientPool {
         pool_size: NonZeroUsize,
         generation: Option<Arc<ClientTlsGeneration>>,
     ) -> Result<Self, HttpClientError> {
+        if let Some(generation) = generation {
+            return Self::start_tls_build(client_settings, pool_size, generation)?.await;
+        }
+        let default_headers = Self::default_headers(client_settings)?;
+        let pool_size: usize = pool_size.into();
+        let mut pool = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            pool.push(
+                client_settings
+                    .client_builder()
+                    .await?
+                    .default_headers(default_headers.clone())
+                    .build()?,
+            );
+        }
+        Ok(Self {
+            generation: 0,
+            pool,
+            next_client: 0,
+        })
+    }
+
+    fn default_headers(client_settings: &HttpClientSettings) -> Result<HeaderMap, HttpClientError> {
         // Build the user-configured static headers first (pre-sized for the two
         // protocol headers added below) so the protocol headers always win on
         // any (already validated against) collision.
@@ -1364,18 +1471,34 @@ impl HttpClientPool {
             HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
         );
 
+        Ok(default_headers)
+    }
+
+    fn start_tls_build(
+        client_settings: &HttpClientSettings,
+        pool_size: NonZeroUsize,
+        generation: Arc<ClientTlsGeneration>,
+    ) -> Result<HttpClientPoolBuild, HttpClientError> {
+        let default_headers = Self::default_headers(client_settings)?;
         let pool_size: usize = pool_size.into();
-        let generation_number = generation
-            .as_ref()
-            .map_or(0, |generation| generation.number());
-        let pool = if let Some(generation) = generation {
-            let client_settings = client_settings.clone();
-            // reqwest's platform verifier may read the native trust store.
-            // Keep that blocking I/O off the pipeline core, with only one
-            // bounded pool-construction job active per exporter.
+        let generation_number = generation.number();
+        let client_settings = client_settings.clone();
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        // reqwest's platform verifier may read the native trust store.
+        // Keep that blocking I/O off the pipeline core, with only one
+        // bounded pool-construction job active per exporter.
+        let handle =
             tokio::task::spawn_blocking(move || -> Result<Vec<Client>, HttpClientError> {
                 let mut pool = Vec::with_capacity(pool_size);
                 for _ in 0..pool_size {
+                    if stopped.is_cancelled() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "TLS pool build cancelled",
+                        )
+                        .into());
+                    }
                     pool.push(
                         client_settings
                             .client_builder_with_tls_material(generation.material())?
@@ -1384,26 +1507,11 @@ impl HttpClientPool {
                     );
                 }
                 Ok(pool)
-            })
-            .await??
-        } else {
-            let mut pool = Vec::with_capacity(pool_size);
-            for _ in 0..pool_size {
-                pool.push(
-                    client_settings
-                        .client_builder()
-                        .await?
-                        .default_headers(default_headers.clone())
-                        .build()?,
-                );
-            }
-            pool
-        };
-
-        Ok(Self {
+            });
+        Ok(HttpClientPoolBuild {
+            handle,
+            cancel,
             generation: generation_number,
-            pool,
-            next_client: 0,
         })
     }
 
@@ -2739,6 +2847,7 @@ mod test {
     fn default_test_config(endpoint: String) -> Config {
         Config {
             http: HttpClientSettings::default(),
+            tls_reload_interval: None,
             endpoint,
             client_pool_size: NonZeroUsize::try_from(2).unwrap(),
             max_response_body_length: 1024,
