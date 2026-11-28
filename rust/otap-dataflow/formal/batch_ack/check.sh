@@ -2,8 +2,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Runs the batch_ack model checks. Requires quint (npm i -g
-# @informalsystems/quint) and Java 17+ for the TLC backend.
+# Runs the batch_ack model checks. Setup: docs/formal-models.md.
 #
 # Usage: ./check.sh [--large]
 #   --large  also run random simulation on the large and wide bounds

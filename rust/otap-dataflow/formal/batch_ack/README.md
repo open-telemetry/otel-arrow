@@ -15,16 +15,11 @@ decisions; this file explains how to run the checks.
 | `batch_ack_test.qnt` | Short deterministic `run` scenarios, suitable for CI |
 | `check.sh` | Runs every check below and fails on an unexpected result |
 
-## Requirements
-
-- Quint 0.33 or later: `npm i -g @informalsystems/quint`. The first run
-  downloads the Rust evaluator and Apalache into `~/.quint`. Tested with
-  Quint 0.33.1 and Apalache 0.62.4.
-- Java 17 or later for `quint verify`. TLC (`--backend=tlc`) is the
-  exhaustive backend; Apalache does not accept this model (see
-  [Results](#results)).
-
 ## Running
+
+Setup is in [Formal models](../../docs/formal-models.md). TLC
+(`--backend=tlc`) is the exhaustive backend for this model; Apalache does
+not accept it (see [Results](#results)).
 
 ```sh
 ./check.sh            # scenarios, TLC on the small bounds, toggles, coverage
@@ -39,9 +34,6 @@ quint verify mc.qnt --main=small --invariant=all_invariants --backend=tlc
 quint run mc.qnt --main=cov --invariant=all_invariants --max-samples=5000 \
   --max-steps=25 --witnesses w_tail_retained w_batch_error
 ```
-
-To re-run a simulation on another seed, space the seeds further apart than
-`--max-samples`; nearby seeds explore almost the same traces.
 
 ## Model in one paragraph
 
