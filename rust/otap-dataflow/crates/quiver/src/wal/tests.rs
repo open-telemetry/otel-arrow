@@ -772,12 +772,12 @@ async fn wal_writer_reloads_rotated_files_on_restart() {
     );
 }
 
-// Scenario: The process crashes after quiver.wal is rotated to wal.1 but before the new
-// active file's header is written, leaving an empty quiver.wal. After restart, the
-// rotated file is purged by a cursor advance and a smaller entry is appended.
-// Guarantees: WAL positions continue from the end of the rotated history, so the
-// post-restart entry's position is not behind the persisted cursor and its cursor
-// update is accepted.
+/// Scenario: The process crashes after quiver.wal is rotated to wal.1 but before the new
+/// active file's header is written, leaving an empty quiver.wal. After restart, the
+/// rotated file is purged by a cursor advance and a smaller entry is appended.
+/// Guarantees: WAL positions continue from the end of the rotated history, so the
+/// post-restart entry's position is not behind the persisted cursor and its cursor
+/// update is accepted.
 #[tokio::test]
 async fn wal_writer_positions_continue_after_crash_mid_rotation() {
     let (_dir, wal_path) = temp_wal("rotation_crash_positions.wal");
@@ -834,10 +834,10 @@ async fn wal_writer_positions_continue_after_crash_mid_rotation() {
         .expect("cursor for post-restart entry");
 }
 
-// Scenario: After a crash mid-rotation, the rotated file is purged by a cursor advance.
-// A second crash then leaves no rotated files and an empty active WAL.
-// Guarantees: On restart the WAL positions continue from the persisted cursor, so a
-// new entry's position is not behind the cursor and its cursor update is accepted.
+/// Scenario: After a crash mid-rotation, the rotated file is purged by a cursor advance.
+/// A second crash then leaves no rotated files and an empty active WAL.
+/// Guarantees: On restart the WAL positions continue from the persisted cursor, so a
+/// new entry's position is not behind the cursor and its cursor update is accepted.
 #[tokio::test]
 async fn wal_writer_positions_continue_after_all_rotated_files_purged() {
     let (_dir, wal_path) = temp_wal("rotation_all_purged_positions.wal");
@@ -893,11 +893,11 @@ async fn wal_writer_positions_continue_after_all_rotated_files_purged() {
         .expect("cursor for post-restart entry");
 }
 
-// Scenario: An earlier version crashed during rotation and restarted positions at 0, so
-// the next rotated file's header records a start of 0 while the previous rotated file
-// already covers the same range. The first bundle is committed and its file is purged.
-// Guarantees: On restart the second rotated file continues from the end of the first, so
-// the cursor does not purge it and its bundle is still replayable after the cursor.
+/// Scenario: An earlier version crashed during rotation and restarted positions at 0, so
+/// the next rotated file's header records a start of 0 while the previous rotated file
+/// already covers the same range. The first bundle is committed and its file is purged.
+/// Guarantees: On restart the second rotated file continues from the end of the first, so
+/// the cursor does not purge it and its bundle is still replayable after the cursor.
 #[tokio::test]
 async fn legacy_rotated_files_with_zero_start_keep_later_bundle_replayable() {
     let (_dir, wal_path) = temp_wal("legacy_rotated_chain.wal");
@@ -965,10 +965,10 @@ async fn legacy_rotated_files_with_zero_start_keep_later_bundle_replayable() {
     );
 }
 
-// Scenario: An earlier version purged the last rotated file after a cursor advance and
-// left the active file as only a header whose start is 0.
-// Guarantees: On restart the active file starts at the persisted cursor, so a bundle
-// appended after restart gets positions past the cursor and is replayable from it.
+/// Scenario: An earlier version purged the last rotated file after a cursor advance and
+/// left the active file as only a header whose start is 0.
+/// Guarantees: On restart the active file starts at the persisted cursor, so a bundle
+/// appended after restart gets positions past the cursor and is replayable from it.
 #[tokio::test]
 async fn legacy_header_only_active_file_keeps_appends_after_cursor_replayable() {
     let (_dir, wal_path) = temp_wal("legacy_header_only.wal");
