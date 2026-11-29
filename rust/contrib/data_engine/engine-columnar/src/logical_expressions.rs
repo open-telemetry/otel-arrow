@@ -286,13 +286,43 @@ where
     let (left_single, left_dictionary) = match left {
         ResolvedScalarValue::Single(s) => (Some(s), None),
         ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
-        _ => unreachable!(),
+        ResolvedScalarValue::Table(_) => {
+            #[cfg(debug_assertions)]
+            todo!("Table on left side of comparison operation is not currently supported");
+
+            #[cfg(not(debug_assertions))]
+            {
+                diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    || {
+                        "Table on left side of comparison operation is not currently supported"
+                            .into()
+                    },
+                );
+                return ResolvedLogicalValue::Single(false);
+            }
+        }
     };
 
     let (right_single, right_dictionary) = match right {
         ResolvedScalarValue::Single(s) => (Some(s), None),
         ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
-        _ => unreachable!(),
+        ResolvedScalarValue::Table(_) => {
+            #[cfg(debug_assertions)]
+            todo!("Table on right side of comparison operation is not currently supported");
+
+            #[cfg(not(debug_assertions))]
+            {
+                diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    || {
+                        "Table on right side of comparison operation is not currently supported"
+                            .into()
+                    },
+                );
+                return ResolvedLogicalValue::Single(false);
+            }
+        }
     };
 
     let (data_type, compare_result) = if let Some(left) = left_single {
