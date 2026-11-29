@@ -21,6 +21,28 @@ pub(super) struct CpuTimes {
     pub(super) wait: f64,
     pub(super) interrupt: f64,
     pub(super) steal: f64,
+    /// Raw hardware interrupt time (`irq`).
+    pub(super) irq: f64,
+    /// Raw software interrupt time (`softirq`).
+    pub(super) softirq: f64,
+    /// Raw guest time, already included in the raw `user` column.
+    pub(super) guest: f64,
+    /// Raw guest nice time, already included in the raw `nice` column.
+    pub(super) guest_nice: f64,
+}
+
+impl CpuTimes {
+    /// Returns the time split used by the Collector hostmetricsreceiver:
+    /// `user` and `nice` keep guest time, `interrupt` is hardware interrupts
+    /// only and `softirq` is separate.
+    pub(super) fn collector_view(self) -> Self {
+        Self {
+            user: self.user + self.guest,
+            nice: self.nice + self.guest_nice,
+            interrupt: self.irq,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -56,6 +78,7 @@ pub(super) struct MemoryStats {
     pub(super) shared: u64,
     pub(super) slab_reclaimable: u64,
     pub(super) slab_unreclaimable: u64,
+    pub(super) dirty: u64,
     pub(super) hugepages: HugepageStats,
 }
 
@@ -110,6 +133,28 @@ pub(super) struct ProcessMetrics {
     pub(super) write_bytes: Option<u64>,
     pub(super) threads: u64,
     pub(super) uptime_seconds: f64,
+    pub(super) collector: Option<Box<ProcessCollectorData>>,
+}
+
+/// Extra per-process data collected for
+/// `processes.mode: summary_and_per_process_resource`.
+#[derive(Clone, Default)]
+pub(super) struct ProcessCollectorData {
+    pub(super) executable_path: String,
+    pub(super) command_line: String,
+    pub(super) owner: Option<String>,
+    pub(super) cgroup: Option<String>,
+    pub(super) wait_cpu_seconds: f64,
+    pub(super) wait_cpu_utilization: Option<f64>,
+    pub(super) minor_faults: u64,
+    pub(super) major_faults: u64,
+    pub(super) read_ops: Option<u64>,
+    pub(super) write_ops: Option<u64>,
+    pub(super) open_file_descriptors: Option<u64>,
+    pub(super) signals_pending: Option<u64>,
+    pub(super) voluntary_switches: Option<u64>,
+    pub(super) involuntary_switches: Option<u64>,
+    pub(super) memory_ratio: Option<f64>,
 }
 
 impl ProcessMetrics {
@@ -134,6 +179,10 @@ pub(super) struct ProcessStat {
 pub(super) struct ProcessIo {
     pub(super) read_bytes: u64,
     pub(super) write_bytes: u64,
+    pub(super) read_chars: u64,
+    pub(super) write_chars: u64,
+    pub(super) read_ops: u64,
+    pub(super) write_ops: u64,
 }
 
 #[derive(Default)]
@@ -149,6 +198,8 @@ pub(super) struct DiskStats {
     pub(super) read_time_seconds: f64,
     pub(super) write_time_seconds: f64,
     pub(super) io_time_seconds: f64,
+    pub(super) in_progress: Option<u64>,
+    pub(super) weighted_io_time_seconds: Option<f64>,
 }
 
 #[derive(Default)]
@@ -161,6 +212,8 @@ pub(super) struct FilesystemStats {
     pub(super) free: u64,
     pub(super) reserved: u64,
     pub(super) limit_bytes: Option<u64>,
+    pub(super) inodes_used: Option<u64>,
+    pub(super) inodes_free: Option<u64>,
 }
 
 /// Dedicated worker thread for `statvfs` calls.
@@ -190,6 +243,8 @@ pub(super) struct FilesystemStat {
     pub(super) total_bytes: u64,
     pub(super) free_bytes: u64,
     pub(super) available_bytes: u64,
+    pub(super) inodes_total: u64,
+    pub(super) inodes_free: u64,
 }
 
 impl FilesystemStatWorker {
@@ -244,6 +299,8 @@ fn statvfs_bytes(path: &Path) -> io::Result<FilesystemStat> {
         total_bytes: stat.blocks().saturating_mul(block_size),
         free_bytes: stat.blocks_free().saturating_mul(block_size),
         available_bytes: stat.blocks_available().saturating_mul(block_size),
+        inodes_total: stat.files(),
+        inodes_free: stat.files_free(),
     })
 }
 
@@ -299,7 +356,24 @@ pub(super) fn parse_cpu_total(input: &str, clk_tck: f64) -> Option<CpuTimes> {
         wait: ticks_to_seconds(fields[4], clk_tck),
         interrupt: ticks_to_seconds(fields[5].saturating_add(fields[6]), clk_tck),
         steal: ticks_to_seconds(fields[7], clk_tck),
+        irq: ticks_to_seconds(fields[5], clk_tck),
+        softirq: ticks_to_seconds(fields[6], clk_tck),
+        guest: ticks_to_seconds(fields[8], clk_tck),
+        guest_nice: ticks_to_seconds(fields[9], clk_tck),
     })
+}
+
+/// Parses the per-logical-CPU `cpuN` rows of `/proc/stat`.
+pub(super) fn parse_stat_per_cpu(input: &str, clk_tck: f64) -> Vec<(u32, CpuTimes)> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("cpu")?;
+            let (index, fields) = rest.split_once(' ')?;
+            let index = index.parse::<u32>().ok()?;
+            Some((index, parse_cpu_total(fields, clk_tck)?))
+        })
+        .collect()
 }
 
 pub(super) fn cpu_utilization(previous: CpuTimes, current: CpuTimes) -> Option<CpuTimes> {
@@ -319,6 +393,32 @@ pub(super) fn cpu_utilization(previous: CpuTimes, current: CpuTimes) -> Option<C
         wait: wait / total,
         interrupt: interrupt / total,
         steal: steal / total,
+        ..CpuTimes::default()
+    })
+}
+
+/// State time delta divided by the total delta across the eight Collector
+/// states, computed on [`CpuTimes::collector_view`] values.
+pub(super) fn collector_cpu_utilization(previous: CpuTimes, current: CpuTimes) -> Option<CpuTimes> {
+    let user = counter_delta(previous.user, current.user)?;
+    let nice = counter_delta(previous.nice, current.nice)?;
+    let system = counter_delta(previous.system, current.system)?;
+    let idle = counter_delta(previous.idle, current.idle)?;
+    let wait = counter_delta(previous.wait, current.wait)?;
+    let interrupt = counter_delta(previous.interrupt, current.interrupt)?;
+    let softirq = counter_delta(previous.softirq, current.softirq)?;
+    let steal = counter_delta(previous.steal, current.steal)?;
+    let total = user + nice + system + idle + wait + interrupt + softirq + steal;
+    (total > 0.0).then(|| CpuTimes {
+        user: user / total,
+        nice: nice / total,
+        system: system / total,
+        idle: idle / total,
+        wait: wait / total,
+        interrupt: interrupt / total,
+        softirq: softirq / total,
+        steal: steal / total,
+        ..CpuTimes::default()
     })
 }
 
@@ -380,6 +480,7 @@ pub(super) fn parse_meminfo(input: &str) -> Option<MemoryStats> {
     let mut shared = 0;
     let mut slab_reclaimable = 0;
     let mut slab_unreclaimable = 0;
+    let mut dirty = 0;
     let mut hugepages = HugepageStats::default();
 
     for line in input.lines() {
@@ -398,6 +499,7 @@ pub(super) fn parse_meminfo(input: &str) -> Option<MemoryStats> {
             "Shmem" => shared = value,
             "SReclaimable" => slab_reclaimable = value,
             "SUnreclaim" => slab_unreclaimable = value,
+            "Dirty" => dirty = value,
             "HugePages_Total" => hugepages.total = raw_value,
             "HugePages_Free" => hugepages.free = raw_value,
             "HugePages_Rsvd" => hugepages.reserved = raw_value,
@@ -424,6 +526,7 @@ pub(super) fn parse_meminfo(input: &str) -> Option<MemoryStats> {
         shared,
         slab_reclaimable,
         slab_unreclaimable,
+        dirty,
         hugepages,
     })
 }
@@ -560,6 +663,10 @@ pub(super) fn parse_process_io(input: &str) -> ProcessIo {
         match key.trim_end_matches(':') {
             "read_bytes" => io.read_bytes = value,
             "write_bytes" => io.write_bytes = value,
+            "rchar" => io.read_chars = value,
+            "wchar" => io.write_chars = value,
+            "syscr" => io.read_ops = value,
+            "syscw" => io.write_ops = value,
             _ => {}
         }
     }
@@ -606,10 +713,11 @@ pub(super) fn parse_diskstats(
         let Some(write_ms) = fields.next() else {
             continue;
         };
-        let _in_progress = fields.next();
+        let in_progress = fields.next();
         let Some(io_ms) = fields.next() else {
             continue;
         };
+        let weighted_io_ms = fields.next();
         disks.push(DiskStats {
             name: name.to_owned(),
             limit_bytes: None,
@@ -622,6 +730,8 @@ pub(super) fn parse_diskstats(
             read_time_seconds: millis_to_seconds(parse_u64(read_ms)),
             write_time_seconds: millis_to_seconds(parse_u64(write_ms)),
             io_time_seconds: millis_to_seconds(parse_u64(io_ms)),
+            in_progress: in_progress.map(parse_u64),
+            weighted_io_time_seconds: weighted_io_ms.map(|ms| millis_to_seconds(parse_u64(ms))),
         });
     }
     disks
@@ -841,6 +951,333 @@ pub(super) fn parse_netdev(
         });
     }
     interfaces
+}
+
+/// TCP connection counts by state, indexed like [`TcpStateCounts::NAMES`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct TcpStateCounts(pub(super) [u64; 11]);
+
+impl TcpStateCounts {
+    /// State names in `/proc/net/tcp` state-code order (`01` to `0B`), using
+    /// the registered `network.connection.state` values.
+    pub(super) const NAMES: [&'static str; 11] = [
+        "established",
+        "syn_sent",
+        "syn_recv",
+        "fin_wait_1",
+        "fin_wait_2",
+        "time_wait",
+        "closed",
+        "close_wait",
+        "last_ack",
+        "listen",
+        "closing",
+    ];
+}
+
+/// Counts the sockets of one `/proc/net/tcp` or `/proc/net/tcp6` table by
+/// state. Rows with the same local address, remote address and state count
+/// once, as gopsutil de-duplicates connections.
+pub(super) fn parse_tcp_states(input: &str, counts: &mut TcpStateCounts) {
+    let mut seen = HashSet::new();
+    for line in input.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let (Some(_slot), Some(local), Some(remote), Some(state)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // gopsutil requires at least ten columns per row.
+        if fields.count() < 6 {
+            continue;
+        }
+        let Ok(code) = u8::from_str_radix(state, 16) else {
+            continue;
+        };
+        let Some(index) = usize::from(code).checked_sub(1) else {
+            continue;
+        };
+        if index >= counts.0.len() || !seen.insert((local, remote, code)) {
+            continue;
+        }
+        counts.0[index] += 1;
+    }
+}
+
+/// Parses the first integer of a single-value procfs file.
+pub(super) fn parse_single_int(input: &str) -> Option<u64> {
+    input.split_whitespace().next()?.parse().ok()
+}
+
+/// Process counts by status, indexed like [`PROCESS_STATUS_NAMES`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct ProcessStateCounts {
+    pub(super) counts: [u64; 13],
+    pub(super) total: u64,
+}
+
+/// Process status names. `unknown` and the registered `process.state` values
+/// (`running`, `sleeping`, `stopped`, `defunct`) are shared with the
+/// Collector; the others are Collector-compatible additions.
+pub(super) const PROCESS_STATUS_NAMES: [&str; 13] = [
+    "blocked", "daemon", "detached", "idle", "locked", "orphan", "paging", "running", "sleeping",
+    "stopped", "system", "unknown", "defunct",
+];
+const STATUS_BLOCKED: usize = 0;
+const STATUS_RUNNING: usize = 7;
+const STATUS_UNKNOWN: usize = 11;
+
+fn process_status_index(state: u8) -> usize {
+    match state {
+        b'D' | b'U' => STATUS_BLOCKED,
+        b'A' => 1,
+        b'E' => 2,
+        b'I' => 3,
+        b'L' => 4,
+        b'O' => 5,
+        b'W' => 6,
+        b'R' => STATUS_RUNNING,
+        b'S' => 8,
+        b'T' | b't' => 9,
+        b'Y' => 10,
+        b'Z' => 12,
+        _ => STATUS_UNKNOWN,
+    }
+}
+
+impl ProcessStateCounts {
+    /// Records the state character of one process.
+    pub(super) fn record(&mut self, state: u8) {
+        self.counts[process_status_index(state)] += 1;
+    }
+
+    /// Applies the Collector rules: `running` and `blocked` come from
+    /// `/proc/stat`, and processes missing from the per-process pass are
+    /// reported as `unknown`. Statuses without processes are not reported,
+    /// except `running` and `blocked`.
+    pub(super) fn effective(self, running: u64, blocked: u64) -> [Option<u64>; 13] {
+        let mut counts = self.counts;
+        counts[STATUS_BLOCKED] = blocked;
+        counts[STATUS_RUNNING] = running;
+        let known: u64 = counts.iter().sum();
+        let mut reported = counts.map(|count| (count > 0).then_some(count));
+        reported[STATUS_BLOCKED] = Some(blocked);
+        reported[STATUS_RUNNING] = Some(running);
+        if self.total > known {
+            reported[STATUS_UNKNOWN] = Some(self.total - known);
+        }
+        reported
+    }
+}
+
+/// Fields of `/proc/<pid>/stat` needed only for the Collector-style
+/// per-process mode.
+pub(super) struct ProcessStatExtra {
+    pub(super) state: u8,
+    pub(super) minor_faults: u64,
+    pub(super) major_faults: u64,
+    pub(super) wait_ticks: u64,
+}
+
+pub(super) fn parse_process_stat_extra(input: &str) -> ProcessStatExtra {
+    let mut extra = ProcessStatExtra {
+        state: b'?',
+        minor_faults: 0,
+        major_faults: 0,
+        wait_ticks: 0,
+    };
+    let Some(close) = input.rfind(')') else {
+        return extra;
+    };
+    for (index, field) in input[close + 1..].split_whitespace().enumerate() {
+        match index {
+            0 => extra.state = field.bytes().next().unwrap_or(b'?'),
+            7 => extra.minor_faults = parse_u64(field),
+            9 => extra.major_faults = parse_u64(field),
+            39 => {
+                extra.wait_ticks = parse_u64(field);
+                break;
+            }
+            _ => {}
+        }
+    }
+    extra
+}
+
+/// Fields of `/proc/<pid>/status` used by the Collector-style per-process mode.
+#[derive(Default)]
+pub(super) struct ProcessStatus {
+    pub(super) uid: Option<u32>,
+    pub(super) voluntary_switches: Option<u64>,
+    pub(super) involuntary_switches: Option<u64>,
+    /// Numeric value of the `ShdPnd` signal mask, which is what gopsutil
+    /// reports as the pending-signal usage.
+    pub(super) shared_pending_mask: Option<u64>,
+}
+
+pub(super) fn parse_process_status(input: &str) -> ProcessStatus {
+    let mut status = ProcessStatus::default();
+    for line in input.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "Uid" => {
+                status.uid = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|uid| uid.parse().ok())
+            }
+            "voluntary_ctxt_switches" => status.voluntary_switches = value.parse().ok(),
+            "nonvoluntary_ctxt_switches" => status.involuntary_switches = value.parse().ok(),
+            "ShdPnd" => {
+                let digits = &value[value.len().saturating_sub(16)..];
+                status.shared_pending_mask = u64::from_str_radix(digits, 16).ok();
+            }
+            _ => {}
+        }
+    }
+    status
+}
+
+/// Collector command and command line from raw `/proc/<pid>/cmdline` bytes:
+/// the first argument and all arguments joined by spaces. Kernel threads have
+/// an empty command line and report two empty strings.
+pub(super) fn collector_command(cmdline: &[u8]) -> (String, String) {
+    let trimmed_len = cmdline
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let arguments: Vec<String> = cmdline[..trimmed_len]
+        .split(|byte| *byte == 0)
+        .map(|argument| String::from_utf8_lossy(argument).into_owned())
+        .collect();
+    (
+        arguments.first().cloned().unwrap_or_default(),
+        arguments.join(" "),
+    )
+}
+
+/// Collector executable name: the kernel command name, extended with the
+/// `argv[0]` base name when the command name is truncated at 15 bytes.
+pub(super) fn collector_process_name(comm: &str, argv0: Option<&str>) -> String {
+    if comm.len() >= 15
+        && let Some(argv0) = argv0
+    {
+        let base = Path::new(argv0)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(argv0);
+        if base.starts_with(comm) {
+            return base.to_owned();
+        }
+    }
+    comm.to_owned()
+}
+
+/// Block-device filesystem types from `/proc/filesystems`: every entry that
+/// is not marked `nodev`, plus `zfs`.
+pub(super) fn parse_block_filesystem_types(input: &str) -> Vec<String> {
+    input
+        .lines()
+        .filter_map(|line| {
+            if !line.starts_with("nodev") {
+                return Some(line.trim().to_owned());
+            }
+            let mut parts = line.split('\t');
+            let (_, Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+                return None;
+            };
+            (name == "zfs").then(|| name.to_owned())
+        })
+        .collect()
+}
+
+pub(super) struct CollectorMount {
+    pub(super) device: String,
+    pub(super) mountpoint: String,
+    pub(super) fs_type: String,
+    pub(super) mode: &'static str,
+    pub(super) block_id: String,
+}
+
+fn collector_mount_mode(mount_options: &[&str], super_options: &[&str]) -> &'static str {
+    if mount_options.contains(&"ro") || super_options.contains(&"ro") {
+        "ro"
+    } else if mount_options.contains(&"rw") {
+        "rw"
+    } else {
+        "unknown"
+    }
+}
+
+/// Selects mounts the way gopsutil `disk.Partitions(all)` does. With
+/// `all == false` only block-device filesystems are kept and bind mounts are
+/// dropped.
+pub(super) fn parse_mountinfo_collector(
+    input: &str,
+    all: bool,
+    block_filesystems: &[String],
+) -> Vec<CollectorMount> {
+    let mut mounts = Vec::new();
+    let mut seen_devices: Vec<(String, String)> = Vec::new();
+    for line in input.lines() {
+        let Some(separator) = line.find(" - ") else {
+            continue;
+        };
+        let pre_fields: Vec<&str> = line[..separator].split_whitespace().collect();
+        let post_fields: Vec<&str> = line[separator + 3..].split_whitespace().collect();
+        if pre_fields.len() < 5 || post_fields.len() < 2 {
+            continue;
+        }
+        let (block_id, root, mountpoint) = (pre_fields[2], pre_fields[3], pre_fields[4]);
+        let mount_options: Vec<&str> = pre_fields
+            .get(5)
+            .map_or(Vec::new(), |opts| opts.split(',').collect());
+        let (fs_type, source) = (post_fields[0], post_fields[1]);
+        let super_options: Vec<&str> = post_fields
+            .get(2)
+            .map_or(Vec::new(), |opts| opts.split(',').collect());
+        if !all
+            && !block_filesystems
+                .iter()
+                .any(|candidate| candidate == fs_type)
+        {
+            continue;
+        }
+        let mut device = if source.starts_with('/') || root == "/" {
+            source.to_owned()
+        } else {
+            root.to_owned()
+        };
+        let previous = seen_devices
+            .iter()
+            .find(|(id, _)| id == block_id)
+            .map(|(_, device)| device.clone());
+        if let Some(first_device) = &previous {
+            device.clone_from(first_device);
+        }
+        let is_subvolume = super_options
+            .iter()
+            .find_map(|option| option.strip_prefix("subvol="))
+            .is_some_and(|subvolume| root == subvolume);
+        let is_bind = source.starts_with('/') && root != "/" && !is_subvolume;
+        if previous.is_none() {
+            seen_devices.push((block_id.to_owned(), device.clone()));
+        }
+        if !all && is_bind {
+            continue;
+        }
+        mounts.push(CollectorMount {
+            device,
+            mountpoint: unescape_mountinfo(mountpoint),
+            fs_type: fs_type.to_owned(),
+            mode: collector_mount_mode(&mount_options, &super_options),
+            block_id: block_id.to_owned(),
+        });
+    }
+    mounts
 }
 
 pub(super) fn filter_allows(

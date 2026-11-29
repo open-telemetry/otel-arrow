@@ -18,6 +18,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 
 #[cfg(target_os = "linux")]
 use crate::receivers::host_metrics_receiver::procfs::HostResource;
+use crate::receivers::host_metrics_receiver::selection::MetricSet;
 use crate::receivers::host_metrics_receiver::semconv;
 
 const SCOPE_NAME: &[u8] = b"otel-arrow-dfe-core-nodes/host-metrics";
@@ -26,8 +27,10 @@ const SCOPE_VERSION: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
 // AggregationTemporality::Cumulative = 2 (OTLP proto enum value).
 const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 2;
 
+/// Handle to an opened metric. `None` means the metric is not selected, so
+/// its data points are dropped.
 #[derive(Clone, Copy)]
-pub(crate) struct MetricHandle(u16);
+pub(crate) struct MetricHandle(Option<u16>);
 
 /// Wraps the per-datapoint attribute builder and hides the dp_id from callers.
 pub(crate) struct DpAttrWriter<'a> {
@@ -54,13 +57,20 @@ impl DpAttrWriter<'_> {
 /// Wraps the resource attribute builder and hides the resource_id from callers.
 pub(crate) struct ResourceAttrWriter<'a> {
     attrs: &'a mut StrKeysAttributesRecordBatchBuilder<u16>,
+    resource_id: u16,
 }
 
 impl ResourceAttrWriter<'_> {
-    fn str(&mut self, key: &'static str, value: &str) {
-        self.attrs.append_parent_id(&0u16);
+    pub(crate) fn str(&mut self, key: &'static str, value: &str) {
+        self.attrs.append_parent_id(&self.resource_id);
         self.attrs.append_key(key);
         self.attrs.any_values_builder.append_str(value.as_bytes());
+    }
+
+    pub(crate) fn int(&mut self, key: &'static str, value: i64) {
+        self.attrs.append_parent_id(&self.resource_id);
+        self.attrs.append_key(key);
+        self.attrs.any_values_builder.append_int(value);
     }
 }
 
@@ -77,6 +87,11 @@ pub(crate) struct HostMetricsArrowBuilder {
     curr_metric_id: u16,
     curr_dp_id: u32,
     resource_appended: bool,
+    selection: Option<MetricSet>,
+    // Resource id of every metric row, in row order.
+    metric_resources: Vec<u16>,
+    curr_resource: u16,
+    resource_count: u16,
 }
 
 impl HostMetricsArrowBuilder {
@@ -89,7 +104,38 @@ impl HostMetricsArrowBuilder {
             curr_metric_id: 0,
             curr_dp_id: 0,
             resource_appended: false,
+            selection: None,
+            metric_resources: Vec::new(),
+            curr_resource: 0,
+            resource_count: 1,
         }
+    }
+
+    /// Drops every metric that is not part of `selection`.
+    pub(crate) fn with_selection(mut self, selection: Option<MetricSet>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    /// Returns true when `count` more metrics fit in the batch.
+    pub(crate) fn has_metric_capacity(&self, count: usize) -> bool {
+        usize::from(u16::MAX - self.curr_metric_id) >= count
+    }
+
+    /// Starts a new Resource whose metrics follow, as one per-process
+    /// Resource. Returns `None` when the batch cannot hold another Resource.
+    pub(crate) fn begin_resource<F>(&mut self, attrs: F) -> Option<()>
+    where
+        F: FnOnce(&mut ResourceAttrWriter<'_>),
+    {
+        let resource_id = self.resource_count;
+        self.resource_count = self.resource_count.checked_add(1)?;
+        self.curr_resource = resource_id;
+        attrs(&mut ResourceAttrWriter {
+            attrs: &mut self.resource_attrs,
+            resource_id,
+        });
+        Some(())
     }
 
     /// Append resource attributes (host.id, host.name, host.arch, os.type).
@@ -100,6 +146,7 @@ impl HostMetricsArrowBuilder {
         self.resource_appended = true;
         let mut w = ResourceAttrWriter {
             attrs: &mut self.resource_attrs,
+            resource_id: 0,
         };
         w.str(semconv::attr::OS_TYPE, "linux");
         if let Some(id) = &resource.host_id {
@@ -147,7 +194,14 @@ impl HostMetricsArrowBuilder {
         metric_type: MetricType,
         is_monotonic: bool,
     ) -> MetricHandle {
+        if self
+            .selection
+            .is_some_and(|selection| !selection.contains(name))
+        {
+            return MetricHandle(None);
+        }
         let id = self.curr_metric_id;
+        self.metric_resources.push(self.curr_resource);
         self.metrics.append_id(id);
         self.metrics.append_metric_type(metric_type as u8);
         self.metrics.append_name(name.as_bytes());
@@ -168,7 +222,7 @@ impl HostMetricsArrowBuilder {
             .curr_metric_id
             .checked_add(1)
             .expect("metric_id overflow: more than u16::MAX metrics in one batch");
-        MetricHandle(id)
+        MetricHandle(Some(id))
     }
 
     // -- Datapoint appenders -------------------------------------------------
@@ -210,9 +264,12 @@ impl HostMetricsArrowBuilder {
     ) where
         F: FnOnce(&mut DpAttrWriter<'_>),
     {
+        let Some(metric_id) = metric.0 else {
+            return;
+        };
         let dp_id = self.curr_dp_id;
         self.ndp.append_id(dp_id);
-        self.ndp.append_parent_id(metric.0);
+        self.ndp.append_parent_id(metric_id);
         self.ndp
             .append_start_time_unix_nano(start.map(|v| v as i64));
         self.ndp.append_time_unix_nano(now as i64);
@@ -267,9 +324,12 @@ impl HostMetricsArrowBuilder {
     ) where
         F: FnOnce(&mut DpAttrWriter<'_>),
     {
+        let Some(metric_id) = metric.0 else {
+            return;
+        };
         let dp_id = self.curr_dp_id;
         self.ndp.append_id(dp_id);
-        self.ndp.append_parent_id(metric.0);
+        self.ndp.append_parent_id(metric_id);
         self.ndp
             .append_start_time_unix_nano(start.map(|v| v as i64));
         self.ndp.append_time_unix_nano(now as i64);
@@ -292,8 +352,10 @@ impl HostMetricsArrowBuilder {
     /// Finalize all builders and produce an `OtapArrowRecords::Metrics` batch.
     pub(crate) fn finish(mut self) -> Result<OtapArrowRecords, ArrowError> {
         let n = self.metrics.len();
-        // Resource: single entry with id=0 repeated for every metric row.
-        self.metrics.resource.append_id_n(0, n);
+        // Resource: id 0 is the host Resource; per-process Resources follow.
+        for resource_id in &self.metric_resources {
+            self.metrics.resource.append_id_n(*resource_id, 1);
+        }
         self.metrics
             .resource
             .append_schema_url_n(Some(semconv::SCHEMA_URL), n);

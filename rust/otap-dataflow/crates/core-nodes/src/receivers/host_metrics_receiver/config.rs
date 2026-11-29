@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+pub use super::selection::MetricsSelectionConfig;
+use super::selection::{self, MetricFamily, MetricSet};
+use super::semconv::metric;
+
 fn default_collection_interval() -> Duration {
     Duration::from_secs(10)
 }
@@ -39,6 +43,16 @@ pub struct Config {
     /// Metric family configuration.
     #[serde(default)]
     pub families: FamiliesConfig,
+
+    /// Exact metric selection. Without it the family defaults apply.
+    #[serde(default)]
+    pub metrics: MetricsSelectionConfig,
+
+    /// Allow several receivers to collect the same host root in one process.
+    /// Every receiver scrapes independently, so overlapping metric
+    /// selections produce duplicate series.
+    #[serde(default)]
+    pub allow_multiple_instances: bool,
 }
 
 impl Default for Config {
@@ -49,6 +63,8 @@ impl Default for Config {
             root_path: None,
             host_view: HostViewConfig::default(),
             families: FamiliesConfig::default(),
+            metrics: MetricsSelectionConfig::default(),
+            allow_multiple_instances: false,
         }
     }
 }
@@ -133,10 +149,14 @@ pub struct CpuFamilyConfig {
     /// Family collection interval. Defaults to top-level `collection_interval`.
     #[serde(default, with = "humantime_serde::option")]
     pub interval: Option<Duration>,
-    /// Emit per-logical-CPU time series. Not supported in v1.
+    /// Emit per-logical-CPU time series instead of the host aggregate.
     pub per_cpu: bool,
     /// Emit aggregate CPU utilization derived from CPU time deltas.
     pub utilization: bool,
+    /// Report CPU time with Collector hostmetricsreceiver state semantics:
+    /// `user` and `nice` keep guest time, `interrupt` excludes softirq and a
+    /// separate `softirq` state is added.
+    pub collector_compat: bool,
 }
 
 impl Default for CpuFamilyConfig {
@@ -146,6 +166,7 @@ impl Default for CpuFamilyConfig {
             interval: None,
             per_cpu: false,
             utilization: false,
+            collector_compat: false,
         }
     }
 }
@@ -185,6 +206,10 @@ pub struct MemoryFamilyConfig {
     pub shared: bool,
     /// Enable Linux hugepage metrics.
     pub hugepages: bool,
+    /// Report memory states with Collector hostmetricsreceiver semantics:
+    /// `slab_reclaimable` and `slab_unreclaimable` states are added to usage
+    /// and utilization, and `cached` includes reclaimable slab.
+    pub collector_compat: bool,
 }
 
 impl Default for MemoryFamilyConfig {
@@ -195,6 +220,7 @@ impl Default for MemoryFamilyConfig {
             limit: false,
             shared: false,
             hugepages: false,
+            collector_compat: false,
         }
     }
 }
@@ -255,6 +281,11 @@ pub struct FilesystemFamilyConfig {
     pub include_mount_points: Option<MountPointFilterConfig>,
     /// Mount point exclude filter.
     pub exclude_mount_points: Option<MountPointFilterConfig>,
+    /// Select mounts and values like the Collector hostmetricsreceiver:
+    /// block-device filesystems only, no bind mounts, resolved device names,
+    /// the Collector read-only rule, and utilization as used / (used + free)
+    /// without a `state` attribute.
+    pub collector_compat: bool,
 }
 
 impl Default for FilesystemFamilyConfig {
@@ -271,6 +302,7 @@ impl Default for FilesystemFamilyConfig {
             exclude_fs_types: None,
             include_mount_points: None,
             exclude_mount_points: None,
+            collector_compat: false,
         }
     }
 }
@@ -326,7 +358,7 @@ pub struct NetworkFamilyConfig {
     pub include: Option<InterfaceFilterConfig>,
     /// Interface exclude filter.
     pub exclude: Option<InterfaceFilterConfig>,
-    /// Connection count is not supported in v1.
+    /// Emit `system.network.connection.count` for TCP connections.
     pub include_connection_count: bool,
 }
 
@@ -355,6 +387,9 @@ pub struct ProcessesFamilyConfig {
     pub mode: ProcessMode,
     /// Per-process collection controls.
     pub process: PerProcessConfig,
+    /// Count processes by every status like the Collector hostmetricsreceiver
+    /// instead of only the registered `running` summary.
+    pub status_breakdown: bool,
 }
 
 impl Default for ProcessesFamilyConfig {
@@ -364,6 +399,7 @@ impl Default for ProcessesFamilyConfig {
             interval: None,
             mode: ProcessMode::Summary,
             process: PerProcessConfig::default(),
+            status_breakdown: false,
         }
     }
 }
@@ -376,10 +412,15 @@ pub struct PerProcessConfig {
     pub include: Option<ProcessFilterConfig>,
     /// Per-process exclude filter.
     pub exclude: Option<ProcessFilterConfig>,
-    /// Maximum number of per-process series emitted per scrape.
+    /// Maximum number of per-process series emitted per scrape. `0` means
+    /// unlimited and is accepted only with
+    /// `mode: summary_and_per_process_resource`.
     pub max_processes: usize,
-    /// Per-process attribute controls.
+    /// Per-process attribute controls for `summary_and_per_process`.
     pub labels: ProcessLabelsConfig,
+    /// Resource attribute controls for `summary_and_per_process_resource`.
+    /// Defaults match the Collector hostmetricsreceiver.
+    pub resource_labels: ProcessResourceLabelsConfig,
     /// Per-process metric controls.
     pub metrics: ProcessMetricsConfig,
 }
@@ -391,6 +432,7 @@ impl Default for PerProcessConfig {
             exclude: None,
             max_processes: 100,
             labels: ProcessLabelsConfig::default(),
+            resource_labels: ProcessResourceLabelsConfig::default(),
             metrics: ProcessMetricsConfig::default(),
         }
     }
@@ -416,6 +458,9 @@ pub enum ProcessMode {
     Summary,
     /// Aggregate summary plus per-process metrics.
     SummaryAndPerProcess,
+    /// Aggregate summary plus per-process metrics with the process identity
+    /// on one Resource per process, as the Collector hostmetricsreceiver does.
+    SummaryAndPerProcessResource,
 }
 
 /// Process name filter.
@@ -464,6 +509,59 @@ impl Default for ProcessLabelsConfig {
             parent_pid: true,
         }
     }
+}
+
+impl ProcessResourceLabelsConfig {
+    pub(crate) fn labels(self) -> ProcessLabelsConfig {
+        ProcessLabelsConfig {
+            pid: self.pid,
+            command: self.command,
+            executable_name: self.executable_name,
+            executable_path: self.executable_path,
+            command_line: self.command_line,
+            owner: self.owner,
+            cgroup: self.cgroup,
+            parent_pid: self.parent_pid,
+        }
+    }
+}
+
+impl Default for ProcessResourceLabelsConfig {
+    fn default() -> Self {
+        Self {
+            pid: true,
+            command: true,
+            executable_name: true,
+            executable_path: true,
+            command_line: true,
+            owner: true,
+            cgroup: false,
+            parent_pid: true,
+        }
+    }
+}
+
+/// Per-process Resource attribute controls. Defaults match the Collector
+/// hostmetricsreceiver process scraper.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessResourceLabelsConfig {
+    /// Emit process.pid.
+    pub pid: bool,
+    /// Emit process.command.
+    pub command: bool,
+    /// Emit process.executable.name.
+    pub executable_name: bool,
+    /// Emit process.executable.path.
+    pub executable_path: bool,
+    /// Emit process.command_line.
+    pub command_line: bool,
+    /// Emit process.owner.
+    pub owner: bool,
+    /// Emit process.linux.cgroup.
+    pub cgroup: bool,
+    /// Emit process.parent_pid.
+    pub parent_pid: bool,
 }
 
 /// Per-process metric controls.
@@ -541,9 +639,14 @@ pub(super) struct RuntimeConfig {
     pub(super) validation: HostViewValidationMode,
     pub(super) initial_delay: Duration,
     pub(super) cpu_utilization: bool,
+    pub(super) cpu_per_cpu: bool,
+    pub(super) cpu_collector_compat: bool,
     pub(super) memory_limit: bool,
     pub(super) memory_shared: bool,
     pub(super) memory_hugepages: bool,
+    pub(super) memory_collector_compat: bool,
+    pub(super) selection: MetricSet,
+    pub(super) allow_multiple_instances: bool,
     pub(super) families: RuntimeFamilies,
 }
 
@@ -588,6 +691,7 @@ pub(super) struct RuntimeFilesystemFamily {
     pub(super) exclude_fs_types: Option<CompiledFilter>,
     pub(super) include_mount_points: Option<CompiledFilter>,
     pub(super) exclude_mount_points: Option<CompiledFilter>,
+    pub(super) collector_compat: bool,
 }
 
 #[derive(Clone)]
@@ -603,6 +707,8 @@ pub(super) struct RuntimeProcessFamily {
     pub(super) enabled: bool,
     pub(super) interval: Duration,
     pub(super) per_process: bool,
+    pub(super) resource: bool,
+    pub(super) status_breakdown: bool,
     pub(super) include: Option<CompiledFilter>,
     pub(super) exclude: Option<CompiledFilter>,
     pub(super) max_processes: usize,
@@ -690,26 +796,16 @@ pub(super) fn validate_config(config: &Config) -> Result<(), otel_arrow_dfe_conf
             error: "collection_interval must be greater than zero".to_owned(),
         });
     }
-    if config.families.enabled_count() == 0 {
+    if config.families.enabled_count() == 0 && config.metrics.enable.is_empty() {
         return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
             error: "at least one host metrics family must be enabled".to_owned(),
-        });
-    }
-    if config.families.network.include_connection_count {
-        return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-            error: "network include_connection_count is not supported in v1".to_owned(),
-        });
-    }
-    if config.families.cpu.per_cpu {
-        return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-            error: "cpu per_cpu is not supported in v1".to_owned(),
         });
     }
     if config.families.processes.mode == ProcessMode::SummaryAndPerProcess
         && config.families.processes.process.max_processes == 0
     {
         return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-            error: "processes.process.max_processes must be greater than zero when processes.mode=summary_and_per_process".to_owned(),
+            error: "processes.process.max_processes must be greater than zero when processes.mode=summary_and_per_process; 0 (unlimited) requires processes.mode=summary_and_per_process_resource".to_owned(),
         });
     }
     let process_labels = &config.families.processes.process.labels;
@@ -735,7 +831,7 @@ pub(super) fn validate_config(config: &Config) -> Result<(), otel_arrow_dfe_conf
         if !unsupported_labels.is_empty() {
             return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                 error: format!(
-                    "process labels are not supported yet: {}",
+                    "process labels are not supported as data point attributes: {}; use processes.mode=summary_and_per_process_resource with processes.process.resource_labels",
                     unsupported_labels.join(", ")
                 ),
             });
@@ -825,6 +921,11 @@ impl TryFrom<Config> for RuntimeConfig {
 
     fn try_from(config: Config) -> Result<Self, Self::Error> {
         validate_config(&config)?;
+        let selection = selection::resolve(&config)?;
+        let per_process = config.families.processes.mode != ProcessMode::Summary
+            && selection.has_family(MetricFamily::Process);
+        let process_resource = per_process
+            && config.families.processes.mode == ProcessMode::SummaryAndPerProcessResource;
         let root_path = normalized_root_path(Some(effective_root_path(&config)?))?;
         let disk_include = config
             .families
@@ -919,31 +1020,54 @@ impl TryFrom<Config> for RuntimeConfig {
             root_path,
             validation: config.host_view.validation,
             initial_delay: config.initial_delay,
-            cpu_utilization: config.families.cpu.utilization,
-            memory_limit: config.families.memory.limit,
-            memory_shared: config.families.memory.shared,
-            memory_hugepages: config.families.memory.hugepages,
+            cpu_utilization: selection.contains(metric::CPU_UTILIZATION),
+            cpu_per_cpu: config.families.cpu.per_cpu,
+            cpu_collector_compat: config.families.cpu.collector_compat,
+            memory_limit: selection.contains(metric::MEMORY_LIMIT),
+            memory_shared: selection.contains(metric::MEMORY_LINUX_SHARED),
+            memory_hugepages: [
+                metric::MEMORY_LINUX_HUGEPAGES_LIMIT,
+                metric::MEMORY_LINUX_HUGEPAGES_PAGE_SIZE,
+                metric::MEMORY_LINUX_HUGEPAGES_RESERVED,
+                metric::MEMORY_LINUX_HUGEPAGES_SURPLUS,
+                metric::MEMORY_LINUX_HUGEPAGES_USAGE,
+                metric::MEMORY_LINUX_HUGEPAGES_UTILIZATION,
+            ]
+            .iter()
+            .any(|name| selection.contains(name)),
+            memory_collector_compat: config.families.memory.collector_compat,
+            selection,
+            allow_multiple_instances: config.allow_multiple_instances,
             families: RuntimeFamilies {
-                cpu: RuntimeFamily::new_cpu(&config.families.cpu, config.collection_interval),
-                memory: RuntimeFamily::new_memory(
-                    &config.families.memory,
-                    config.collection_interval,
-                ),
-                paging: RuntimeFamily::new(&config.families.paging, config.collection_interval),
-                system: RuntimeFamily::new(&config.families.system, config.collection_interval),
+                cpu: RuntimeFamily {
+                    enabled: selection.has_family(MetricFamily::Cpu),
+                    ..RuntimeFamily::new_cpu(&config.families.cpu, config.collection_interval)
+                },
+                memory: RuntimeFamily {
+                    enabled: selection.has_family(MetricFamily::Memory),
+                    ..RuntimeFamily::new_memory(&config.families.memory, config.collection_interval)
+                },
+                paging: RuntimeFamily {
+                    enabled: selection.has_family(MetricFamily::Paging),
+                    ..RuntimeFamily::new(&config.families.paging, config.collection_interval)
+                },
+                system: RuntimeFamily {
+                    enabled: selection.has_family(MetricFamily::System),
+                    ..RuntimeFamily::new(&config.families.system, config.collection_interval)
+                },
                 disk: RuntimeDiskFamily {
-                    enabled: config.families.disk.enabled,
+                    enabled: selection.has_family(MetricFamily::Disk),
                     interval: config
                         .families
                         .disk
                         .interval
                         .unwrap_or(config.collection_interval),
-                    limit: config.families.disk.limit,
+                    limit: selection.contains(metric::DISK_LIMIT),
                     include: disk_include,
                     exclude: disk_exclude,
                 },
                 filesystem: RuntimeFilesystemFamily {
-                    enabled: config.families.filesystem.enabled,
+                    enabled: selection.has_family(MetricFamily::Filesystem),
                     interval: config
                         .families
                         .filesystem
@@ -957,16 +1081,17 @@ impl TryFrom<Config> for RuntimeConfig {
                         .families
                         .filesystem
                         .include_remote_filesystems,
-                    limit: config.families.filesystem.limit,
+                    limit: selection.contains(metric::FILESYSTEM_LIMIT),
                     include_devices: filesystem_include_devices,
                     exclude_devices: filesystem_exclude_devices,
                     include_fs_types: filesystem_include_fs_types,
                     exclude_fs_types: filesystem_exclude_fs_types,
                     include_mount_points: filesystem_include_mount_points,
                     exclude_mount_points: filesystem_exclude_mount_points,
+                    collector_compat: config.families.filesystem.collector_compat,
                 },
                 network: RuntimeNetworkFamily {
-                    enabled: config.families.network.enabled,
+                    enabled: selection.has_family(MetricFamily::Network),
                     interval: config
                         .families
                         .network
@@ -976,21 +1101,40 @@ impl TryFrom<Config> for RuntimeConfig {
                     exclude: network_exclude,
                 },
                 processes: RuntimeProcessFamily {
-                    enabled: config.families.processes.enabled,
+                    enabled: selection.has_family(MetricFamily::Processes) || per_process,
                     interval: config
                         .families
                         .processes
                         .interval
                         .unwrap_or(config.collection_interval),
-                    per_process: config.families.processes.mode
-                        == ProcessMode::SummaryAndPerProcess,
+                    per_process,
+                    resource: process_resource,
+                    status_breakdown: config.families.processes.status_breakdown,
                     include: process_include,
                     exclude: process_exclude,
-                    max_processes: config.families.processes.process.max_processes,
-                    labels: config.families.processes.process.labels,
-                    metrics: config.families.processes.process.metrics,
+                    max_processes: match config.families.processes.process.max_processes {
+                        0 => usize::MAX,
+                        limit => limit,
+                    },
+                    labels: if process_resource {
+                        config.families.processes.process.resource_labels.labels()
+                    } else {
+                        config.families.processes.process.labels
+                    },
+                    metrics: ProcessMetricsConfig {
+                        cpu_time: selection.contains(metric::PROCESS_CPU_TIME),
+                        cpu_utilization: selection.contains(metric::PROCESS_CPU_UTILIZATION),
+                        memory_usage: selection.contains(metric::PROCESS_MEMORY_USAGE),
+                        memory_virtual: selection.contains(metric::PROCESS_MEMORY_VIRTUAL),
+                        disk_io: selection.contains(metric::PROCESS_DISK_IO),
+                        threads: selection.contains(metric::PROCESS_THREADS),
+                        uptime: selection.contains(metric::PROCESS_UPTIME),
+                    },
                 },
-                load: RuntimeFamily::new_load(&config.families.load, config.collection_interval),
+                load: RuntimeFamily {
+                    enabled: selection.has_family(MetricFamily::Load),
+                    ..RuntimeFamily::new_load(&config.families.load, config.collection_interval)
+                },
             },
         })
     }

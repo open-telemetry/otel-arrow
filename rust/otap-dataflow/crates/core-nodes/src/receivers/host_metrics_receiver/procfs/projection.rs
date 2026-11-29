@@ -3,14 +3,15 @@
 
 use crate::receivers::host_metrics_receiver::ProcessMetricsConfig;
 use crate::receivers::host_metrics_receiver::otap_builder::HostMetricsArrowBuilder;
+use crate::receivers::host_metrics_receiver::selection::MetricSet;
 use crate::receivers::host_metrics_receiver::semconv::{attr, metric};
 use std::collections::{HashMap, HashSet};
 
 use super::COUNTER_KEY_SEPARATOR;
 use super::readings::{
     CpuInfo, CpuTimes, DiskStats, FilesystemStats, HugepageStats, LoadAverage, MemoryStats,
-    NetworkStats, PagingStats, ProcessMetrics, ProcessStats, SwapStats, frequency_hz_i64,
-    saturating_i64,
+    NetworkStats, PROCESS_STATUS_NAMES, PagingStats, ProcessMetrics, ProcessStats, SwapStats,
+    TcpStateCounts, frequency_hz_i64, saturating_i64,
 };
 
 /// Result of one host metrics scrape.
@@ -19,6 +20,11 @@ pub(crate) struct HostScrape {
     pub snapshot: HostSnapshot,
     /// Number of source read errors skipped because other families succeeded.
     pub partial_errors: u64,
+    /// Number of per-process reads skipped because the process exited,
+    /// access was denied or the batch limit was reached.
+    pub skipped_process_reads: u64,
+    /// Number of optional kernel sources that were absent and skipped.
+    pub skipped_optional_sources: u64,
 }
 
 /// One host metrics snapshot.
@@ -45,12 +51,26 @@ pub(crate) struct HostSnapshot {
     pub(super) filesystems: Vec<FilesystemStats>,
     pub(super) networks: Vec<NetworkStats>,
     pub(super) resource: HostResource,
+    /// Selected metrics. `None` emits everything the snapshot holds and no
+    /// opt-in measurement.
+    pub(super) selection: Option<MetricSet>,
+    pub(super) cpu_collector_compat: bool,
+    pub(super) memory_collector_compat: bool,
+    pub(super) filesystem_collector_compat: bool,
+    pub(super) per_cpu: Vec<(u32, CpuTimes)>,
+    pub(super) per_cpu_utilization: Vec<(u32, CpuTimes)>,
+    pub(super) page_size_bytes: Option<u64>,
+    pub(super) tcp_connections: Option<TcpStateCounts>,
+    pub(super) conntrack: Option<(u64, u64)>,
+    pub(super) process_states: Option<[Option<u64>; 13]>,
+    pub(super) process_resource: bool,
 }
 
 impl HostSnapshot {
     pub(super) fn has_metrics(&self) -> bool {
         self.cpu.is_some()
             || self.cpu_utilization.is_some()
+            || !self.per_cpu.is_empty()
             || self.cpuinfo.logical_count != 0
             || self.cpuinfo.physical_count != 0
             || !self.cpuinfo.frequencies_hz.is_empty()
@@ -64,13 +84,21 @@ impl HostSnapshot {
             || !self.disks.is_empty()
             || !self.filesystems.is_empty()
             || !self.networks.is_empty()
+            || self.tcp_connections.is_some()
+            || self.conntrack.is_some()
+    }
+
+    /// Returns true when an opt-in measurement is selected.
+    fn wants(&self, name: &str) -> bool {
+        self.selection
+            .is_some_and(|selection| selection.contains(name))
     }
 
     /// Converts a snapshot directly into an OTAP Arrow metrics batch.
     pub fn into_otap_records(
         self,
     ) -> Result<otel_arrow_dfe_pdata::otap::OtapArrowRecords, arrow::error::ArrowError> {
-        let mut b = HostMetricsArrowBuilder::new();
+        let mut b = HostMetricsArrowBuilder::new().with_selection(self.selection);
         b.append_resource(&self.resource);
         project_snapshot(&self, &mut b);
         b.finish()
@@ -90,34 +118,45 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
     let cs = &snap.counter_starts;
 
     // -- CPU ------------------------------------------------------------------
-    if let Some(cpu) = snap.cpu {
+    let cpu_collector = snap.cpu_collector_compat;
+    if !snap.per_cpu.is_empty() {
         let m = b.begin_counter_f64(metric::CPU_TIME, "s");
-        for (mode, value) in [
-            ("user", cpu.user),
-            ("nice", cpu.nice),
-            ("system", cpu.system),
-            ("idle", cpu.idle),
-            ("iowait", cpu.wait),
-            ("interrupt", cpu.interrupt),
-            ("steal", cpu.steal),
-        ] {
-            b.append_f64_sum_dp(m, cs.get(metric::CPU_TIME, mode, start), now, value, |w| {
+        for (index, cpu) in &snap.per_cpu {
+            let (modes, count) = cpu_modes(cpu, cpu_collector);
+            for (mode, value) in &modes[..count] {
+                b.append_f64_sum_dp(m, start, now, *value, |w| {
+                    w.int(attr::CPU_LOGICAL_NUMBER, i64::from(*index));
+                    w.str(attr::CPU_MODE, mode);
+                });
+            }
+        }
+    } else if let Some(cpu) = snap.cpu {
+        let m = b.begin_counter_f64(metric::CPU_TIME, "s");
+        let (modes, count) = cpu_modes(&cpu, cpu_collector);
+        for (mode, value) in &modes[..count] {
+            b.append_f64_sum_dp(m, cs.get(metric::CPU_TIME, mode, start), now, *value, |w| {
                 w.str(attr::CPU_MODE, mode);
             });
         }
     }
-    if let Some(cpu) = snap.cpu_utilization {
+    if !snap.per_cpu_utilization.is_empty() {
         let m = b.begin_gauge_f64(metric::CPU_UTILIZATION, "1");
-        for (mode, value) in [
-            ("user", cpu.user),
-            ("nice", cpu.nice),
-            ("system", cpu.system),
-            ("idle", cpu.idle),
-            ("iowait", cpu.wait),
-            ("interrupt", cpu.interrupt),
-            ("steal", cpu.steal),
-        ] {
-            b.append_f64_gauge_dp(m, now, value, |w| {
+        for (index, cpu) in &snap.per_cpu_utilization {
+            let (modes, count) = cpu_mode_values(cpu, cpu_collector);
+            for (mode, value) in &modes[..count] {
+                b.append_f64_gauge_dp(m, now, *value, |w| {
+                    w.int(attr::CPU_LOGICAL_NUMBER, i64::from(*index));
+                    w.str(attr::CPU_MODE, mode);
+                });
+            }
+        }
+    } else if snap.per_cpu.is_empty()
+        && let Some(cpu) = snap.cpu_utilization
+    {
+        let m = b.begin_gauge_f64(metric::CPU_UTILIZATION, "1");
+        let (modes, count) = cpu_mode_values(&cpu, cpu_collector);
+        for (mode, value) in &modes[..count] {
+            b.append_f64_gauge_dp(m, now, *value, |w| {
                 w.str(attr::CPU_MODE, mode);
             });
         }
@@ -162,27 +201,34 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
 
     // -- Memory ---------------------------------------------------------------
     if let Some(memory) = snap.memory {
-        let m = b.begin_updown_i64(metric::MEMORY_USAGE, "By");
-        for (state, value) in [
+        let memory_collector = snap.memory_collector_compat;
+        // The Collector reports reclaimable slab inside `cached` and as its
+        // own state, next to the unreclaimable slab state.
+        let cached = if memory_collector {
+            memory.cached.saturating_add(memory.slab_reclaimable)
+        } else {
+            memory.cached
+        };
+        let states = [
             ("used", memory.used),
             ("free", memory.free),
-            ("cached", memory.cached),
+            ("cached", cached),
             ("buffers", memory.buffered),
-        ] {
-            b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
+            ("slab_reclaimable", memory.slab_reclaimable),
+            ("slab_unreclaimable", memory.slab_unreclaimable),
+        ];
+        let state_count = if memory_collector { 6 } else { 4 };
+        let m = b.begin_updown_i64(metric::MEMORY_USAGE, "By");
+        for (state, value) in &states[..state_count] {
+            b.append_i64_sum_dp(m, start, now, saturating_i64(*value), |w| {
                 w.str(attr::SYSTEM_MEMORY_STATE, state);
             });
         }
         if memory.total > 0 {
             let m = b.begin_gauge_f64(metric::MEMORY_UTILIZATION, "1");
             let total = memory.total as f64;
-            for (state, value) in [
-                ("used", memory.used),
-                ("free", memory.free),
-                ("cached", memory.cached),
-                ("buffers", memory.buffered),
-            ] {
-                b.append_f64_gauge_dp(m, now, value as f64 / total, |w| {
+            for (state, value) in &states[..state_count] {
+                b.append_f64_gauge_dp(m, now, *value as f64 / total, |w| {
                     w.str(attr::SYSTEM_MEMORY_STATE, state);
                 });
             }
@@ -190,6 +236,14 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
         if memory.has_available {
             let m = b.begin_updown_i64(metric::MEMORY_LINUX_AVAILABLE, "By");
             b.append_i64_sum_dp(m, start, now, saturating_i64(memory.available), |_| {});
+        }
+        if snap.wants(metric::MEMORY_LINUX_DIRTY) {
+            let m = b.begin_updown_i64(metric::MEMORY_LINUX_DIRTY, "By");
+            b.append_i64_sum_dp(m, start, now, saturating_i64(memory.dirty), |_| {});
+        }
+        if let Some(page_size) = snap.page_size_bytes {
+            let m = b.begin_gauge_i64(metric::MEMORY_PAGE_SIZE, "By");
+            b.append_i64_gauge_dp(m, now, saturating_i64(page_size), |_| {});
         }
         let m = b.begin_updown_i64(metric::MEMORY_LINUX_SLAB_USAGE, "By");
         for (state, value) in [
@@ -289,9 +343,19 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
     // -- Processes ------------------------------------------------------------
     if let Some(processes) = snap.processes {
         let m = b.begin_updown_i64(metric::PROCESS_COUNT, "{process}");
-        b.append_i64_sum_dp(m, start, now, saturating_i64(processes.running), |w| {
-            w.str(attr::PROCESS_STATE, "running");
-        });
+        if let Some(states) = &snap.process_states {
+            for (name, count) in PROCESS_STATUS_NAMES.iter().zip(states) {
+                if let Some(count) = count {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(*count), |w| {
+                        w.str(attr::PROCESS_STATE, name);
+                    });
+                }
+            }
+        } else {
+            b.append_i64_sum_dp(m, start, now, saturating_i64(processes.running), |w| {
+                w.str(attr::PROCESS_STATE, "running");
+            });
+        }
         // /proc/stat procs_blocked has no registered process.state value.
         // Do not map it to sleeping; Linux blocked tasks are not the same state.
         let m = b.begin_counter_i64(metric::PROCESS_CREATED, "{process}");
@@ -303,7 +367,7 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
             |_| {},
         );
     }
-    if !snap.per_processes.is_empty() {
+    if !snap.per_processes.is_empty() && !snap.process_resource {
         project_per_process_metrics(snap, b);
     }
 
@@ -395,6 +459,26 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
                 );
             }
         }
+        if snap.wants(metric::DISK_PENDING_OPERATIONS) {
+            let m = b.begin_updown_i64(metric::DISK_PENDING_OPERATIONS, "{operations}");
+            for disk in &snap.disks {
+                if let Some(in_progress) = disk.in_progress {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(in_progress), |w| {
+                        w.str(attr::SYSTEM_DEVICE, &disk.name);
+                    });
+                }
+            }
+        }
+        if snap.wants(metric::DISK_WEIGHTED_IO_TIME) {
+            let m = b.begin_counter_f64(metric::DISK_WEIGHTED_IO_TIME, "s");
+            for disk in &snap.disks {
+                if let Some(weighted) = disk.weighted_io_time_seconds {
+                    b.append_f64_sum_dp(m, start, now, weighted, |w| {
+                        w.str(attr::SYSTEM_DEVICE, &disk.name);
+                    });
+                }
+            }
+        }
     }
 
     // -- Filesystem -----------------------------------------------------------
@@ -416,7 +500,21 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
             }
         }
     }
-    if snap
+    if snap.filesystem_collector_compat {
+        // The Collector reports used / (used + free) with no state.
+        let m = b.begin_gauge_f64(metric::FILESYSTEM_UTILIZATION, "1");
+        for fs in &snap.filesystems {
+            let capacity = fs.used.saturating_add(fs.free);
+            if capacity > 0 {
+                b.append_f64_gauge_dp(m, now, fs.used as f64 / capacity as f64, |w| {
+                    w.str(attr::SYSTEM_DEVICE, &fs.device);
+                    w.str(attr::SYSTEM_FILESYSTEM_TYPE, &fs.fs_type);
+                    w.str(attr::SYSTEM_FILESYSTEM_MODE, fs.mode);
+                    w.str(attr::SYSTEM_FILESYSTEM_MOUNTPOINT, &fs.mountpoint);
+                });
+            }
+        }
+    } else if snap
         .filesystems
         .iter()
         .any(|fs| fs.used.saturating_add(fs.free).saturating_add(fs.reserved) > 0)
@@ -432,6 +530,22 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
                     ("reserved", fs.reserved),
                 ] {
                     b.append_f64_gauge_dp(m, now, value as f64 / total_f, |w| {
+                        w.str(attr::SYSTEM_DEVICE, &fs.device);
+                        w.str(attr::SYSTEM_FILESYSTEM_STATE, state);
+                        w.str(attr::SYSTEM_FILESYSTEM_TYPE, &fs.fs_type);
+                        w.str(attr::SYSTEM_FILESYSTEM_MODE, fs.mode);
+                        w.str(attr::SYSTEM_FILESYSTEM_MOUNTPOINT, &fs.mountpoint);
+                    });
+                }
+            }
+        }
+    }
+    if snap.wants(metric::FILESYSTEM_INODES_USAGE) {
+        let m = b.begin_updown_i64(metric::FILESYSTEM_INODES_USAGE, "{inodes}");
+        for fs in &snap.filesystems {
+            for (state, value) in [("used", fs.inodes_used), ("free", fs.inodes_free)] {
+                if let Some(value) = value {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
                         w.str(attr::SYSTEM_DEVICE, &fs.device);
                         w.str(attr::SYSTEM_FILESYSTEM_STATE, state);
                         w.str(attr::SYSTEM_FILESYSTEM_TYPE, &fs.fs_type);
@@ -522,6 +636,62 @@ pub(super) fn project_snapshot(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
             }
         }
     }
+    if let Some(counts) = &snap.tcp_connections {
+        let m = b.begin_updown_i64(metric::NETWORK_CONNECTION_COUNT, "{connection}");
+        for (state, count) in TcpStateCounts::NAMES.iter().zip(counts.0) {
+            b.append_i64_sum_dp(m, start, now, saturating_i64(count), |w| {
+                w.str(attr::NETWORK_TRANSPORT, "tcp");
+                w.str(attr::NETWORK_CONNECTION_STATE, state);
+            });
+        }
+    }
+    if let Some((count, max)) = snap.conntrack {
+        for (name, value) in [
+            (metric::NETWORK_CONNTRACK_COUNT, count),
+            (metric::NETWORK_CONNTRACK_MAX, max),
+        ] {
+            if snap.wants(name) {
+                let m = b.begin_updown_i64(name, "{entries}");
+                b.append_i64_sum_dp(m, start, now, saturating_i64(value), |_| {});
+            }
+        }
+    }
+    // Per-process Resources come last so every host metric keeps resource 0.
+    if snap.process_resource {
+        project_process_resources(snap, b);
+    }
+}
+
+/// Aggregate CPU time modes in `cpu.mode` order. The first value is the mode
+/// name, the second the time in seconds, and the count says how many entries
+/// are used.
+type CpuModes = ([(&'static str, f64); 8], usize);
+
+/// Modes of a raw CPU time reading, converted to the Collector split when
+/// `collector` is set.
+fn cpu_modes(cpu: &CpuTimes, collector: bool) -> CpuModes {
+    if collector {
+        cpu_mode_values(&cpu.collector_view(), true)
+    } else {
+        cpu_mode_values(cpu, false)
+    }
+}
+
+/// Modes of values that already use the chosen split (times or utilization).
+fn cpu_mode_values(cpu: &CpuTimes, collector: bool) -> CpuModes {
+    (
+        [
+            ("user", cpu.user),
+            ("nice", cpu.nice),
+            ("system", cpu.system),
+            ("idle", cpu.idle),
+            ("iowait", cpu.wait),
+            ("interrupt", cpu.interrupt),
+            ("steal", cpu.steal),
+            ("softirq", cpu.softirq),
+        ],
+        if collector { 8 } else { 7 },
+    )
 }
 
 fn project_per_process_metrics(snap: &HostSnapshot, b: &mut HostMetricsArrowBuilder) {
@@ -664,6 +834,194 @@ fn project_per_process_metrics(snap: &HostSnapshot, b: &mut HostMetricsArrowBuil
         let m = b.begin_gauge_f64(metric::PROCESS_UPTIME, "s");
         for process in processes {
             append_process_f64_gauge(b, m, now, process.uptime_seconds, process, |_| {});
+        }
+    }
+}
+
+/// Projects each process as its own Resource, as the Collector does: the
+/// identity attributes live on the Resource, the metrics carry only their own
+/// attributes, and cumulative series start at the process create time.
+fn project_process_resources(snap: &HostSnapshot, b: &mut HostMetricsArrowBuilder) {
+    let now = snap.now_unix_nano;
+    let flags = &snap.process_metrics;
+    let memory_utilization = snap.wants(metric::PROCESS_MEMORY_UTILIZATION);
+    let disk_operations = snap.wants(metric::PROCESS_DISK_OPERATIONS);
+    let open_file_descriptors = snap.wants(metric::PROCESS_OPEN_FILE_DESCRIPTORS);
+    let signals_pending = snap.wants(metric::PROCESS_SIGNALS_PENDING);
+    let paging_faults = snap.wants(metric::PROCESS_PAGING_FAULTS);
+    let context_switches = snap.wants(metric::PROCESS_CONTEXT_SWITCHES);
+    let metric_rows = [
+        flags.cpu_time,
+        flags.cpu_utilization,
+        flags.memory_usage,
+        flags.memory_virtual,
+        flags.disk_io,
+        flags.threads,
+        flags.uptime,
+        memory_utilization,
+        disk_operations,
+        open_file_descriptors,
+        signals_pending,
+        paging_faults,
+        context_switches,
+    ]
+    .iter()
+    .filter(|selected| **selected)
+    .count();
+
+    for process in &snap.per_processes {
+        let Some(data) = process.collector.as_deref() else {
+            continue;
+        };
+        if !b.has_metric_capacity(metric_rows) {
+            break;
+        }
+        let labels = process.labels;
+        let began = b.begin_resource(|w| {
+            if labels.pid {
+                w.int(attr::PROCESS_PID, i64::from(process.key.pid));
+            }
+            if labels.parent_pid {
+                w.int(attr::PROCESS_PARENT_PID, i64::from(process.parent_pid));
+            }
+            if labels.executable_name {
+                w.str(attr::PROCESS_EXECUTABLE_NAME, &process.executable_name);
+            }
+            if labels.executable_path {
+                w.str(attr::PROCESS_EXECUTABLE_PATH, &data.executable_path);
+            }
+            if labels.command {
+                w.str(attr::PROCESS_COMMAND, &process.command);
+            }
+            if labels.command_line {
+                w.str(attr::PROCESS_COMMAND_LINE, &data.command_line);
+            }
+            if labels.owner
+                && let Some(owner) = &data.owner
+            {
+                w.str(attr::PROCESS_OWNER, owner);
+            }
+            if labels.cgroup
+                && let Some(cgroup) = &data.cgroup
+            {
+                w.str(attr::PROCESS_LINUX_CGROUP, cgroup);
+            }
+        });
+        if began.is_none() {
+            break;
+        }
+        let start = process.key.start_time_unix_nano;
+
+        if flags.cpu_time {
+            let m = b.begin_counter_f64(metric::PROCESS_CPU_TIME, "s");
+            for (mode, value) in [
+                ("user", process.user_cpu_seconds),
+                ("system", process.system_cpu_seconds),
+                ("wait", data.wait_cpu_seconds),
+            ] {
+                b.append_f64_sum_dp(m, start, now, value, |w| w.str(attr::CPU_MODE, mode));
+            }
+        }
+        if flags.cpu_utilization
+            && (process.user_cpu_utilization.is_some()
+                || process.system_cpu_utilization.is_some()
+                || data.wait_cpu_utilization.is_some())
+        {
+            let m = b.begin_gauge_f64(metric::PROCESS_CPU_UTILIZATION, "1");
+            for (mode, value) in [
+                ("user", process.user_cpu_utilization),
+                ("system", process.system_cpu_utilization),
+                ("wait", data.wait_cpu_utilization),
+            ] {
+                if let Some(value) = value {
+                    b.append_f64_gauge_dp(m, now, value, |w| w.str(attr::CPU_MODE, mode));
+                }
+            }
+        }
+        if flags.memory_usage {
+            let m = b.begin_updown_i64(metric::PROCESS_MEMORY_USAGE, "By");
+            b.append_i64_sum_dp(
+                m,
+                start,
+                now,
+                saturating_i64(process.memory_usage_bytes),
+                |_| {},
+            );
+        }
+        if flags.memory_virtual {
+            let m = b.begin_updown_i64(metric::PROCESS_MEMORY_VIRTUAL, "By");
+            b.append_i64_sum_dp(
+                m,
+                start,
+                now,
+                saturating_i64(process.memory_virtual_bytes),
+                |_| {},
+            );
+        }
+        if memory_utilization && let Some(ratio) = data.memory_ratio {
+            let m = b.begin_gauge_f64(metric::PROCESS_MEMORY_UTILIZATION, "1");
+            b.append_f64_gauge_dp(m, now, ratio, |_| {});
+        }
+        if flags.disk_io && (process.read_bytes.is_some() || process.write_bytes.is_some()) {
+            let m = b.begin_counter_i64(metric::PROCESS_DISK_IO, "By");
+            for (direction, value) in [("read", process.read_bytes), ("write", process.write_bytes)]
+            {
+                if let Some(value) = value {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
+                        w.str(attr::DISK_IO_DIRECTION, direction);
+                    });
+                }
+            }
+        }
+        if disk_operations && (data.read_ops.is_some() || data.write_ops.is_some()) {
+            let m = b.begin_counter_i64(metric::PROCESS_DISK_OPERATIONS, "{operations}");
+            for (direction, value) in [("read", data.read_ops), ("write", data.write_ops)] {
+                if let Some(value) = value {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
+                        w.str(attr::DISK_IO_DIRECTION, direction);
+                    });
+                }
+            }
+        }
+        if flags.threads {
+            let m = b.begin_updown_i64(metric::PROCESS_THREADS, "{thread}");
+            b.append_i64_sum_dp(m, start, now, saturating_i64(process.threads), |_| {});
+        }
+        if open_file_descriptors && let Some(count) = data.open_file_descriptors {
+            let m = b.begin_updown_i64(metric::PROCESS_OPEN_FILE_DESCRIPTORS, "{file_descriptor}");
+            b.append_i64_sum_dp(m, start, now, saturating_i64(count), |_| {});
+        }
+        if signals_pending && let Some(count) = data.signals_pending {
+            let m = b.begin_updown_i64(metric::PROCESS_SIGNALS_PENDING, "{signals}");
+            b.append_i64_sum_dp(m, start, now, saturating_i64(count), |_| {});
+        }
+        if paging_faults {
+            let m = b.begin_counter_i64(metric::PROCESS_PAGING_FAULTS, "{fault}");
+            for (fault_type, value) in [("major", data.major_faults), ("minor", data.minor_faults)]
+            {
+                b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
+                    w.str(attr::SYSTEM_PAGING_FAULT_TYPE, fault_type);
+                });
+            }
+        }
+        if context_switches
+            && (data.voluntary_switches.is_some() || data.involuntary_switches.is_some())
+        {
+            let m = b.begin_counter_i64(metric::PROCESS_CONTEXT_SWITCHES, "{context_switch}");
+            for (switch_type, value) in [
+                ("voluntary", data.voluntary_switches),
+                ("involuntary", data.involuntary_switches),
+            ] {
+                if let Some(value) = value {
+                    b.append_i64_sum_dp(m, start, now, saturating_i64(value), |w| {
+                        w.str(attr::PROCESS_CONTEXT_SWITCH_TYPE, switch_type);
+                    });
+                }
+            }
+        }
+        if flags.uptime {
+            let m = b.begin_gauge_f64(metric::PROCESS_UPTIME, "s");
+            b.append_f64_gauge_dp(m, now, process.uptime_seconds, |_| {});
         }
     }
 }
