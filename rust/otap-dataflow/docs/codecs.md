@@ -128,12 +128,12 @@ codecs:
       configuration: syslog_from_json
 ```
 
-For `{"events":[{"message":"..."}]}`, this emits one log per event.
-Selectors are compiled at startup and support
-nested dot-separated ASCII alphanumeric/underscore field names and `[*]`
-array iteration. Unsupported syntax fails startup. `message_path` is relative to each
-selected record and must select exactly one string; array iteration belongs in
-`records_path`, not `message_path`.
+For `{"events":[{"message":"..."}]}`, this emits one log per event. Selectors
+are compiled at startup and support nested dot-separated ASCII
+alphanumeric/underscore field names and `[*]` array iteration. Unsupported
+syntax fails startup. `message_path` is relative to each selected record and
+must select exactly one string; array iteration belongs in `records_path`, not
+`message_path`.
 
 | Document shape | `records_path` | `message_path` |
 | --- | --- | --- |
@@ -174,12 +174,13 @@ finalization remain synchronous, so step budgets are not latency guarantees.
 
 Kafka captures one receipt instant in the encoded envelope, preserving its
 observation timestamp and deriving the local receipt year from that same instant
-for RFC 3164 messages, including syslog-wrapped CEF. Deferred decoding and clones
-retain both values rather than resampling the clock. Other receivers admitting yearless JSON messages must
-also supply this decode context; missing receipt years fail decoding. Observed
-timestamps are sampled once at decoding only when no receipt timestamp is supplied.
-Topic publication materializes selected records before crossing pipeline
-boundaries, so a subscriber's different selectors cannot reinterpret the document.
+for RFC 3164 messages, including syslog-wrapped CEF. Deferred decoding and
+clones retain both values rather than resampling the clock. Other receivers
+admitting yearless JSON messages must also supply this decode context; missing
+receipt years fail decoding. Observed timestamps are sampled once at decoding
+only when no receipt timestamp is supplied. Topic publication materializes
+selected records before crossing pipeline boundaries, so a subscriber's
+different selectors cannot reinterpret the document.
 
 ### Scope and inheritance
 
