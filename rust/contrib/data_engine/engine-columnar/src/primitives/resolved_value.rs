@@ -195,7 +195,9 @@ impl Display for ResolvedLogicalValue {
 impl From<ResolvedLogicalValue> for ResolvedScalarValue<'_, '_> {
     fn from(value: ResolvedLogicalValue) -> Self {
         match value {
-            ResolvedLogicalValue::Single(Some(s)) => ResolvedScalarValue::Single(ValueOrRef::Boolean(s)),
+            ResolvedLogicalValue::Single(Some(s)) => {
+                ResolvedScalarValue::Single(ValueOrRef::Boolean(s))
+            }
             ResolvedLogicalValue::Single(None) => ResolvedScalarValue::Single(ValueOrRef::Null),
             ResolvedLogicalValue::Array { data_type, values } => {
                 ResolvedScalarValue::Dictionary(Dictionary::new_boolean(data_type, values))

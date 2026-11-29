@@ -538,13 +538,15 @@ mod tests {
     fn source_expression(name: &str) -> ScalarExpression {
         ScalarExpression::Source(SourceScalarExpression::new(
             QueryLocation::new_fake(),
-            ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
-                StaticScalarExpression::String(StringScalarExpression::new(
-                    QueryLocation::new_fake(),
-                    name,
-                )),
-            )]),
+            ValueAccessor::new_with_selectors(vec![string_literal(name)]),
         ))
+    }
+
+    fn string_literal(value: &str) -> ScalarExpression {
+        ScalarExpression::Static(StaticScalarExpression::String(StringScalarExpression::new(
+            QueryLocation::new_fake(),
+            value,
+        )))
     }
 
     fn logical_source_expression(name: &str) -> LogicalExpression {
@@ -590,6 +592,280 @@ mod tests {
                 "row {row} validity",
             );
         }
+    }
+
+    /// Scenario: Tables occur on either or both sides of equality, opposite scalar nulls or nullable dictionaries.
+    /// Guarantees: Unsupported tables return null without panicking or comparing as null values, and emit one warning attributed to the comparison.
+    #[test]
+    fn logical_table_comparisons_return_null_with_diagnostics() {
+        for (left_table, right_table, other_dictionary) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let operand = |is_table, name| {
+                if is_table {
+                    ScalarExpression::Source(SourceScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        ValueAccessor::new_with_selectors(vec![]),
+                    ))
+                } else if other_dictionary {
+                    source_expression(name)
+                } else {
+                    ordering_literal(None)
+                }
+            };
+            let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                QueryLocation::new_fake(),
+                operand(left_table, "left"),
+                operand(right_table, "right"),
+                false,
+            ));
+            let records = TestRecords::new().with_values(HashMap::from([
+                (
+                    "left".into(),
+                    Dictionary::new_null(DictionaryKeyType::Int8, 3),
+                ),
+                (
+                    "right".into(),
+                    Dictionary::new_null(DictionaryKeyType::UInt8, 3),
+                ),
+            ]));
+            let diagnostics = RefCell::new(vec![]);
+            let pipeline = PipelineExpression::default();
+            let context = ExecutionContext::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                Some(records),
+            );
+            let result = execute_logical_expression(&context, &expression);
+            assert_logical_rows(result.into(), &[None; 3]);
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(
+                diagnostics[0].get_diagnostic_level(),
+                ColumnarEngineDiagnosticLevel::Warn,
+            );
+            assert_eq!(
+                diagnostics[0].get_message(),
+                if left_table {
+                    "Table on left side of comparison operation is not currently supported"
+                } else {
+                    "Table on right side of comparison operation is not currently supported"
+                },
+            );
+            let LogicalExpression::EqualTo(comparison) = &expression else {
+                panic!("expected equality comparison");
+            };
+            assert!(std::ptr::addr_eq(
+                diagnostics[0].get_expression(),
+                comparison as &dyn Expression,
+            ));
+        }
+    }
+
+    /// Scenario: Equality, contains, and regex matching mix scalar and row-dependent dictionaries with repeated value-index pairs.
+    /// Guarantees: All four operand representations preserve argument orientation, case sensitivity, row order, and pair-cache results without warnings.
+    #[test]
+    fn logical_string_comparisons_match_operand_representations() {
+        enum Operator {
+            EqualTo(bool),
+            Contains(bool),
+            Matches,
+        }
+
+        for (operator, left_value, right_value, expected) in [
+            (Operator::EqualTo(false), "Alpha", "alpha", false),
+            (Operator::EqualTo(true), "Alpha", "alpha", true),
+            (Operator::Contains(false), "AlphaBeta", "beta", false),
+            (Operator::Contains(true), "AlphaBeta", "beta", true),
+            (Operator::Matches, "AlphaBeta", "^Alpha", true),
+            (Operator::Matches, "AlphaBeta", "^alpha", false),
+        ] {
+            for (left_dictionary, right_dictionary) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let left = if left_dictionary {
+                    source_expression("left")
+                } else {
+                    string_literal(left_value)
+                };
+                let right = if right_dictionary {
+                    source_expression("right")
+                } else {
+                    string_literal(right_value)
+                };
+                let expression =
+                    match &operator {
+                        Operator::EqualTo(case_insensitive) => {
+                            LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                                QueryLocation::new_fake(),
+                                left,
+                                right,
+                                *case_insensitive,
+                            ))
+                        }
+                        Operator::Contains(case_insensitive) => {
+                            LogicalExpression::Contains(ContainsLogicalExpression::new(
+                                QueryLocation::new_fake(),
+                                left,
+                                right,
+                                *case_insensitive,
+                            ))
+                        }
+                        Operator::Matches => LogicalExpression::Matches(
+                            MatchesLogicalExpression::new(QueryLocation::new_fake(), left, right),
+                        ),
+                    };
+                let records = TestRecords::new().with_values(HashMap::from([
+                    (
+                        "left".into(),
+                        Dictionary::new(
+                            Int8Array::from(vec![0, 1, 0]).into(),
+                            DictionaryValueArray::from(&StringArray::from(vec![
+                                left_value,
+                                "unrelated",
+                            ])),
+                        )
+                        .expect("valid left dictionary"),
+                    ),
+                    (
+                        "right".into(),
+                        Dictionary::new(
+                            UInt8Array::from(vec![0, 1, 0]).into(),
+                            DictionaryValueArray::from(&StringArray::from(vec![
+                                right_value,
+                                "unrelated",
+                            ])),
+                        )
+                        .expect("valid right dictionary"),
+                    ),
+                ]));
+                let expected = match (left_dictionary, right_dictionary) {
+                    (false, false) => [Some(expected); 3],
+                    (true, true) => [Some(expected), Some(true), Some(expected)],
+                    _ => [Some(expected), Some(false), Some(expected)],
+                };
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(records),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &expected);
+                assert!(
+                    diagnostics.borrow().is_empty(),
+                    "{:?}",
+                    diagnostics.borrow()
+                );
+            }
+        }
+    }
+
+    /// Scenario: Scalar or dictionary haystacks and patterns repeatedly reference one invalid regex pattern.
+    /// Guarantees: Regex failures produce valid false rows and one parse warning attributed to the matches expression across every operand representation.
+    #[test]
+    fn logical_matches_preserves_invalid_pattern_diagnostics() {
+        for (left_dictionary, right_dictionary) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let left = if left_dictionary {
+                source_expression("left")
+            } else {
+                string_literal("Alpha")
+            };
+            let right = if right_dictionary {
+                source_expression("right")
+            } else {
+                string_literal("[")
+            };
+            let expression = LogicalExpression::Matches(MatchesLogicalExpression::new(
+                QueryLocation::new_fake(),
+                left,
+                right,
+            ));
+            let records = TestRecords::new().with_values(HashMap::from([
+                (
+                    "left".into(),
+                    Dictionary::new(
+                        Int8Array::from(vec![0; 3]).into(),
+                        DictionaryValueArray::from(&StringArray::from(vec!["Alpha"])),
+                    )
+                    .expect("valid left dictionary"),
+                ),
+                (
+                    "right".into(),
+                    Dictionary::new(
+                        UInt8Array::from(vec![0; 3]).into(),
+                        DictionaryValueArray::from(&StringArray::from(vec!["["])),
+                    )
+                    .expect("valid right dictionary"),
+                ),
+            ]));
+            let diagnostics = RefCell::new(vec![]);
+            let pipeline = PipelineExpression::default();
+            let context = ExecutionContext::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                Some(records),
+            );
+            let result = execute_logical_expression(&context, &expression);
+            assert_logical_rows(result.into(), &[Some(false); 3]);
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(
+                diagnostics[0].get_diagnostic_level(),
+                ColumnarEngineDiagnosticLevel::Warn,
+            );
+            assert!(
+                diagnostics[0]
+                    .get_message()
+                    .starts_with("Failed to parse Regex from pattern:"),
+                "{:?}",
+                diagnostics[0].get_message(),
+            );
+            let LogicalExpression::Matches(matches) = &expression else {
+                panic!("expected matches expression");
+            };
+            assert!(std::ptr::addr_eq(
+                diagnostics[0].get_expression(),
+                matches as &dyn Expression,
+            ));
+        }
+    }
+
+    /// Scenario: NOT evaluates a sliced Boolean dictionary containing null, false, and true rows.
+    /// Guarantees: Negation preserves row alignment, null validity, and the dictionary key type while flipping non-null values.
+    #[test]
+    fn logical_not_preserves_sliced_nullable_rows() {
+        let values =
+            BooleanArray::from(vec![Some(false), None, Some(false), Some(true)]).slice(1, 3);
+        let records = TestRecords::new().with_values(HashMap::from([(
+            "flag".into(),
+            Dictionary::new_boolean(DictionaryKeyType::UInt8, values),
+        )]));
+        let expression = LogicalExpression::Not(NotLogicalExpression::new(
+            QueryLocation::new_fake(),
+            logical_source_expression("flag"),
+        ));
+        run_scalar_expression_test(
+            records,
+            ScalarExpression::Logical(expression.into()),
+            |result| {
+                let ResolvedScalarValue::Dictionary(dictionary) = &result else {
+                    panic!("expected Boolean dictionary");
+                };
+                assert_eq!(dictionary.keys().data_type(), DictionaryKeyType::UInt8);
+                assert_logical_rows(result, &[None, Some(true), Some(false)]);
+            },
+        );
     }
 
     /// Scenario: Overflowing UInt64 and timestamp entries on either operand participate in several distinct and repeated comparison pairs.
