@@ -23,10 +23,11 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             inner_value.map_into(
                 |single| {
                     match single.to_value() {
-                        Value::Boolean(b) => ResolvedLogicalValue::Single(b.get_value()),
+                        Value::Null => ResolvedLogicalValue::Single(None),
+                        Value::Boolean(b) => ResolvedLogicalValue::Single(Some(b.get_value())),
                         v => {
                             if let Some(b) = v.convert_to_bool() {
-                                ResolvedLogicalValue::Single(b)
+                                ResolvedLogicalValue::Single(Some(b))
                             } else {
                                 execution_context.add_diagnostic_if_enabled(
                                     ColumnarEngineDiagnosticLevel::Warn,
@@ -37,7 +38,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                                             v.get_value_type()
                                         ),
                                     );
-                                ResolvedLogicalValue::Single(false)
+                                ResolvedLogicalValue::Single(None)
                             }
                         }
                     }
@@ -88,7 +89,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                         ||
                             "Table type returned by scalar expression could not be converted to bool".into(),
                         );
-                    ResolvedLogicalValue::Single(false)
+                    ResolvedLogicalValue::Single(None)
                 }
             )
         }
@@ -154,7 +155,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
         ),
         LogicalExpression::Not(n) => {
             match execute_logical_expression(execution_context, n.get_inner_expression()) {
-                ResolvedLogicalValue::Single(s) => ResolvedLogicalValue::Single(!s),
+                ResolvedLogicalValue::Single(s) => ResolvedLogicalValue::Single(s.map(|v| !v)),
                 ResolvedLogicalValue::Array { data_type, values } => ResolvedLogicalValue::Array {
                     data_type,
                     values: arrow::compute::not(&values).unwrap(),
@@ -163,29 +164,30 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
         }
         LogicalExpression::And(a) => execute_logical_expression(execution_context, a.get_left())
             .map_into(
-                |left_single| {
-                    if !left_single {
-                        ResolvedLogicalValue::Single(false)
-                    } else {
-                        execute_logical_expression(execution_context, a.get_right())
+                |left_single| match left_single {
+                    Some(false) => ResolvedLogicalValue::Single(Some(false)),
+                    Some(true) => execute_logical_expression(execution_context, a.get_right()),
+                    None => {
+                        and_with_null(execute_logical_expression(execution_context, a.get_right()))
                     }
                 },
                 |data_type, left_array| {
                     if left_array.false_count() == left_array.len() {
-                        ResolvedLogicalValue::Single(false)
+                        ResolvedLogicalValue::Single(Some(false))
                     } else {
                         execute_logical_expression(execution_context, a.get_right())
                             .map_into_with_state(
                                 left_array,
-                                |left_array, right_single| {
-                                    if !right_single {
-                                        ResolvedLogicalValue::Single(false)
-                                    } else {
-                                        ResolvedLogicalValue::Array {
-                                            data_type,
-                                            values: left_array,
-                                        }
-                                    }
+                                |left_array, right_single| match right_single {
+                                    Some(false) => ResolvedLogicalValue::Single(Some(false)),
+                                    Some(true) => ResolvedLogicalValue::Array {
+                                        data_type,
+                                        values: left_array,
+                                    },
+                                    None => and_with_null(ResolvedLogicalValue::Array {
+                                        data_type,
+                                        values: left_array,
+                                    }),
                                 },
                                 |left_array, data_type, right_array| ResolvedLogicalValue::Array {
                                     data_type,
@@ -198,29 +200,30 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             ),
         LogicalExpression::Or(o) => execute_logical_expression(execution_context, o.get_left())
             .map_into(
-                |left_single| {
-                    if left_single {
-                        ResolvedLogicalValue::Single(true)
-                    } else {
-                        execute_logical_expression(execution_context, o.get_right())
+                |left_single| match left_single {
+                    Some(true) => ResolvedLogicalValue::Single(Some(true)),
+                    Some(false) => execute_logical_expression(execution_context, o.get_right()),
+                    None => {
+                        or_with_null(execute_logical_expression(execution_context, o.get_right()))
                     }
                 },
                 |data_type, left_array| {
                     if left_array.true_count() == left_array.len() {
-                        ResolvedLogicalValue::Single(true)
+                        ResolvedLogicalValue::Single(Some(true))
                     } else {
                         execute_logical_expression(execution_context, o.get_right())
                             .map_into_with_state(
                                 left_array,
-                                |left_array, right_single| {
-                                    if right_single {
-                                        ResolvedLogicalValue::Single(true)
-                                    } else {
-                                        ResolvedLogicalValue::Array {
-                                            data_type,
-                                            values: left_array,
-                                        }
-                                    }
+                                |left_array, right_single| match right_single {
+                                    Some(true) => ResolvedLogicalValue::Single(Some(true)),
+                                    Some(false) => ResolvedLogicalValue::Array {
+                                        data_type,
+                                        values: left_array,
+                                    },
+                                    None => or_with_null(ResolvedLogicalValue::Array {
+                                        data_type,
+                                        values: left_array,
+                                    }),
                                 },
                                 |left_array, data_type, right_array| ResolvedLogicalValue::Array {
                                     data_type,
@@ -274,6 +277,36 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
     value
 }
 
+fn and_with_null(value: ResolvedLogicalValue) -> ResolvedLogicalValue {
+    match value {
+        ResolvedLogicalValue::Single(value) => {
+            ResolvedLogicalValue::Single(value.filter(|value| !*value))
+        }
+        ResolvedLogicalValue::Array { data_type, values } => {
+            let nulls = BooleanArray::new_null(values.len());
+            ResolvedLogicalValue::Array {
+                data_type,
+                values: arrow::compute::and_kleene(&values, &nulls).expect("and operation failed"),
+            }
+        }
+    }
+}
+
+fn or_with_null(value: ResolvedLogicalValue) -> ResolvedLogicalValue {
+    match value {
+        ResolvedLogicalValue::Single(value) => {
+            ResolvedLogicalValue::Single(value.filter(|value| *value))
+        }
+        ResolvedLogicalValue::Array { data_type, values } => {
+            let nulls = BooleanArray::new_null(values.len());
+            ResolvedLogicalValue::Array {
+                data_type,
+                values: arrow::compute::or_kleene(&values, &nulls).expect("or operation failed"),
+            }
+        }
+    }
+}
+
 fn compare<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     left: ResolvedScalarValue<'a, '_>,
@@ -287,20 +320,11 @@ where
         ResolvedScalarValue::Single(s) => (Some(s), None),
         ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
         ResolvedScalarValue::Table(_) => {
-            #[cfg(debug_assertions)]
-            todo!("Table on left side of comparison operation is not currently supported");
-
-            #[cfg(not(debug_assertions))]
-            {
-                diagnostic_receiver.add_diagnostic_if_enabled(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    || {
-                        "Table on left side of comparison operation is not currently supported"
-                            .into()
-                    },
-                );
-                return ResolvedLogicalValue::Single(false);
-            }
+            diagnostic_receiver
+                .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+                    "Table on left side of comparison operation is not currently supported".into()
+                });
+            return ResolvedLogicalValue::Single(None);
         }
     };
 
@@ -308,26 +332,20 @@ where
         ResolvedScalarValue::Single(s) => (Some(s), None),
         ResolvedScalarValue::Dictionary(d) => (None, Some(d)),
         ResolvedScalarValue::Table(_) => {
-            #[cfg(debug_assertions)]
-            todo!("Table on right side of comparison operation is not currently supported");
-
-            #[cfg(not(debug_assertions))]
-            {
-                diagnostic_receiver.add_diagnostic_if_enabled(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    || {
-                        "Table on right side of comparison operation is not currently supported"
-                            .into()
-                    },
-                );
-                return ResolvedLogicalValue::Single(false);
-            }
+            diagnostic_receiver
+                .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+                    "Table on right side of comparison operation is not currently supported".into()
+                });
+            return ResolvedLogicalValue::Single(None);
         }
     };
 
     let (data_type, compare_result) = if let Some(left) = left_single {
         if let Some(right) = right_single {
-            return ResolvedLogicalValue::Single(compare(&left.to_value(), &right.to_value()));
+            return ResolvedLogicalValue::Single(Some(compare(
+                &left.to_value(),
+                &right.to_value(),
+            )));
         }
 
         let data_type = right_dictionary
@@ -487,14 +505,14 @@ fn convert_to_resolved(
     boolean_array_or_value: BooleanArrayOrValue,
 ) -> ResolvedLogicalValue {
     match boolean_array_or_value {
-        BooleanArrayOrValue::Value(v) => ResolvedLogicalValue::Single(v),
+        BooleanArrayOrValue::Value(v) => ResolvedLogicalValue::Single(Some(v)),
         BooleanArrayOrValue::Array(a) => {
             let true_count = a.true_count();
             let len = a.len();
             if true_count == len {
-                ResolvedLogicalValue::Single(true)
+                ResolvedLogicalValue::Single(Some(true))
             } else if true_count == 0 && a.null_count() == 0 {
-                ResolvedLogicalValue::Single(false)
+                ResolvedLogicalValue::Single(Some(false))
             } else {
                 ResolvedLogicalValue::Array {
                     data_type,
@@ -542,6 +560,15 @@ mod tests {
             None => {
                 StaticScalarExpression::Null(NullScalarExpression::new(QueryLocation::new_fake()))
             }
+        })
+    }
+
+    fn logical_boolean_literal(value: Option<bool>) -> LogicalExpression {
+        LogicalExpression::Scalar(match value {
+            Some(value) => ScalarExpression::Static(StaticScalarExpression::Boolean(
+                BooleanScalarExpression::new(QueryLocation::new_fake(), value),
+            )),
+            None => ordering_literal(None),
         })
     }
 
@@ -934,20 +961,182 @@ mod tests {
         }
     }
 
-    /// Scenario: False or true scalar operands appear on either side of a nullable Boolean column.
-    /// Guarantees: Scalar broadcasting agrees with Kleene array logic: dominating operands produce valid constants and other operands preserve nulls.
+    /// Scenario: All nine false/true/null scalar pairs are evaluated with AND and OR.
+    /// Guarantees: Both operators follow Kleene truth tables in either operand order, and ordinary nulls emit no conversion warnings.
+    #[test]
+    fn logical_and_or_scalars_follow_kleene_truth_tables() {
+        for (left, right, expected_and, expected_or) in [
+            (Some(false), Some(false), Some(false), Some(false)),
+            (Some(false), Some(true), Some(false), Some(true)),
+            (Some(false), None, Some(false), None),
+            (Some(true), Some(false), Some(false), Some(true)),
+            (Some(true), Some(true), Some(true), Some(true)),
+            (Some(true), None, None, Some(true)),
+            (None, Some(false), Some(false), None),
+            (None, Some(true), None, Some(true)),
+            (None, None, None, None),
+        ] {
+            for (is_and, expected) in [(true, expected_and), (false, expected_or)] {
+                let expression = if is_and {
+                    LogicalExpression::And(AndLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        logical_boolean_literal(left),
+                        logical_boolean_literal(right),
+                    ))
+                } else {
+                    LogicalExpression::Or(OrLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        logical_boolean_literal(left),
+                        logical_boolean_literal(right),
+                    ))
+                };
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(TestRecords::new()),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &[expected; 3]);
+                assert!(
+                    diagnostics.borrow().is_empty(),
+                    "{:?}",
+                    diagnostics.borrow()
+                );
+            }
+        }
+    }
+
+    /// Scenario: Null literals and unconvertible strings are evaluated directly and through NOT.
+    /// Guarantees: Both produce null results, genuine nulls remain quiet, and invalid strings retain one warning attributed to the scalar operand.
+    #[test]
+    fn logical_scalar_nulls_preserve_conversion_diagnostics() {
+        for is_null in [true, false] {
+            for is_not in [true, false] {
+                let scalar = if is_null {
+                    ordering_literal(None)
+                } else {
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), "invalid"),
+                    ))
+                };
+                let operand = LogicalExpression::Scalar(scalar);
+                let expression = if is_not {
+                    LogicalExpression::Not(NotLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        operand,
+                    ))
+                } else {
+                    operand
+                };
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(TestRecords::new()),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &[None; 3]);
+                let diagnostics = diagnostics.borrow();
+                if is_null {
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                } else {
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn,
+                    );
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Value of 'String' type returned by scalar expression could not be converted to bool",
+                    );
+                    let operand = match &expression {
+                        LogicalExpression::Not(not) => not.get_inner_expression(),
+                        operand => operand,
+                    };
+                    let LogicalExpression::Scalar(scalar) = operand else {
+                        panic!("expected scalar operand");
+                    };
+                    assert!(std::ptr::addr_eq(
+                        diagnostics[0].get_expression(),
+                        scalar as &dyn Expression,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Scenario: A dominating false AND or true OR operand is a scalar or uniform Boolean column, with an invalid string on the right.
+    /// Guarantees: Dominating operands still short-circuit without evaluating or warning about the right operand.
+    #[test]
+    fn logical_and_or_preserve_dominating_short_circuits() {
+        for is_and in [true, false] {
+            for left_array in [true, false] {
+                let dominating = !is_and;
+                let left = if left_array {
+                    logical_source_expression("flag")
+                } else {
+                    logical_boolean_literal(Some(dominating))
+                };
+                let right = LogicalExpression::Scalar(ScalarExpression::Static(
+                    StaticScalarExpression::String(StringScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        "invalid",
+                    )),
+                ));
+                let expression = if is_and {
+                    LogicalExpression::And(AndLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        left,
+                        right,
+                    ))
+                } else {
+                    LogicalExpression::Or(OrLogicalExpression::new(
+                        QueryLocation::new_fake(),
+                        left,
+                        right,
+                    ))
+                };
+                let records = TestRecords::new().with_values(HashMap::from([(
+                    "flag".into(),
+                    Dictionary::new_boolean(
+                        DictionaryKeyType::Int8,
+                        BooleanArray::from(vec![dominating; 3]),
+                    ),
+                )]));
+                let diagnostics = RefCell::new(vec![]);
+                let pipeline = PipelineExpression::default();
+                let context = ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(records),
+                );
+                let result = execute_logical_expression(&context, &expression);
+                assert_logical_rows(result.into(), &[Some(dominating); 3]);
+                assert!(
+                    diagnostics.borrow().is_empty(),
+                    "{:?}",
+                    diagnostics.borrow()
+                );
+            }
+        }
+    }
+
+    /// Scenario: False, true, or null scalar operands appear on either side of a sliced nullable Boolean column.
+    /// Guarantees: Scalar broadcasting follows Kleene logic in both operand orders, preserves sliced row alignment, and propagates scalar nulls except for dominating row values.
     #[test]
     fn logical_and_or_broadcast_scalar_truth_values() {
-        let values = BooleanArray::from(vec![None, Some(false), Some(true)]);
+        let values =
+            BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]).slice(1, 3);
         for is_and in [true, false] {
-            for scalar in [false, true] {
+            for scalar in [Some(false), Some(true), None] {
                 for scalar_on_left in [true, false] {
-                    let scalar_expression = LogicalExpression::Scalar(ScalarExpression::Static(
-                        StaticScalarExpression::Boolean(BooleanScalarExpression::new(
-                            QueryLocation::new_fake(),
-                            scalar,
-                        )),
-                    ));
+                    let scalar_expression = logical_boolean_literal(scalar);
                     let column_expression = logical_source_expression("flag");
                     let (left, right) = if scalar_on_left {
                         (scalar_expression, column_expression)
@@ -968,8 +1157,10 @@ mod tests {
                         ))
                     };
                     let expected = match (is_and, scalar) {
-                        (true, false) => [Some(false); 3],
-                        (false, true) => [Some(true); 3],
+                        (true, Some(false)) => [Some(false); 3],
+                        (false, Some(true)) => [Some(true); 3],
+                        (true, None) => [None, Some(false), None],
+                        (false, None) => [None, None, Some(true)],
                         _ => [None, Some(false), Some(true)],
                     };
                     let records = TestRecords::new().with_values(HashMap::from([(
