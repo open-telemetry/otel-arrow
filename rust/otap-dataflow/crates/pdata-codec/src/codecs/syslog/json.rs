@@ -24,7 +24,7 @@ use super::{
 };
 
 /// Stable encoding identity for JSON-selected syslog and CEF messages.
-pub const SYSLOG_JSON_ENCODING: PdataEncoding = PdataEncoding::new("syslog-json");
+pub const SYSLOG_IN_JSON_ENCODING: PdataEncoding = PdataEncoding::new("syslog-in-json");
 /// Hard admission limit for one independently decodable JSON document.
 pub const MAX_JSON_INPUT_BYTES: usize = MAX_BATCH_BYTES;
 const MAX_DEPTH: usize = 32;
@@ -36,48 +36,21 @@ const MAX_SYNC_BYTES: usize = 16 * 1024;
 struct JsonError(&'static str);
 
 fn decode_error(reason: &'static str) -> CodecError {
-    CodecError::operation(
-        &SYSLOG_JSON_ENCODING,
-        CodecOperation::Decode,
-        JsonError(reason),
-    )
+    CodecError::invalid_input(JsonError(reason))
 }
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Options {
-    records: String,
-    record_decoder: RecordDecoder,
+    records_path: String,
+    message_path: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            records: "$".to_owned(),
-            record_decoder: RecordDecoder::default(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordDecoder {
-    #[serde(rename = "type")]
-    kind: DecoderKind,
-    from: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DecoderKind {
-    Syslog,
-}
-
-impl Default for RecordDecoder {
-    fn default() -> Self {
-        Self {
-            kind: DecoderKind::Syslog,
-            from: "$.message".to_owned(),
+            records_path: "$".to_owned(),
+            message_path: "$.message".to_owned(),
         }
     }
 }
@@ -85,6 +58,7 @@ impl Default for RecordDecoder {
 struct Plan {
     steps: Box<[SelectorStep]>,
     record_boundary: usize,
+    iterates_arrays: bool,
 }
 
 fn prepare(config: &CodecConfiguration) -> Result<Arc<dyn PreparedCodecFactory>, CodecError> {
@@ -92,14 +66,13 @@ fn prepare(config: &CodecConfiguration) -> Result<Arc<dyn PreparedCodecFactory>,
         config.options.clone().into_iter().collect(),
     ))
     .map_err(|_| CodecError::configuration("invalid json codec options"))?;
-    let records = CompiledSelector::compile(&options.records)
-        .map_err(|error| CodecError::configuration(format!("records: {error}")))?;
-    let from = CompiledSelector::compile(&options.record_decoder.from)
-        .map_err(|error| CodecError::configuration(format!("record_decoder.from: {error}")))?;
-    let DecoderKind::Syslog = options.record_decoder.kind;
+    let records = CompiledSelector::compile(&options.records_path)
+        .map_err(|error| CodecError::configuration(format!("records_path: {error}")))?;
+    let from = CompiledSelector::compile(&options.message_path)
+        .map_err(|error| CodecError::configuration(format!("message_path: {error}")))?;
     if from.steps().contains(&SelectorStep::Each) {
         return Err(CodecError::configuration(
-            "record_decoder.from must select one string, without array iteration",
+            "message_path must select one string, without array iteration",
         ));
     }
     if records.steps().len() + from.steps().len() > MAX_DEPTH {
@@ -115,6 +88,7 @@ fn prepare(config: &CodecConfiguration) -> Result<Arc<dyn PreparedCodecFactory>,
             .cloned()
             .collect(),
         record_boundary: records.steps().len(),
+        iterates_arrays: records.steps().contains(&SelectorStep::Each),
     });
     Ok(Arc::new(Factory(plan)))
 }
@@ -142,7 +116,7 @@ impl JsonDecoder {
     ) -> Result<JsonDecodeJob, CodecError> {
         if signal != SignalType::Logs {
             return Err(CodecError::Unsupported {
-                encoding: SYSLOG_JSON_ENCODING,
+                encoding: SYSLOG_IN_JSON_ENCODING,
                 operation: CodecOperation::Decode,
                 signal,
             });
@@ -150,9 +124,12 @@ impl JsonDecoder {
         if bytes.len() > MAX_JSON_INPUT_BYTES {
             return Err(decode_error("JSON input exceeds 2 MiB"));
         }
-        let observed_time = Utc::now()
-            .timestamp_nanos_opt()
-            .ok_or_else(|| decode_error("observed timestamp is out of range"))?;
+        let observed_time = match context.observed_time_unix_nano() {
+            Some(timestamp) => timestamp,
+            None => Utc::now()
+                .timestamp_nanos_opt()
+                .ok_or_else(|| decode_error("observed timestamp is out of range"))?,
+        };
         Ok(JsonDecodeJob {
             bytes: bytes.clone(),
             position: 0,
@@ -206,7 +183,7 @@ impl PdataDecoder for JsonDecoder {
         bytes: &Bytes,
         context: DecodeContext,
     ) -> Result<DecodeTask, CodecError> {
-        if bytes.len() <= MAX_SYNC_BYTES {
+        if !self.0.iterates_arrays && bytes.len() <= MAX_SYNC_BYTES {
             return self
                 .decode_with_context(signal, bytes, context)
                 .map(DecodeTask::Ready);
@@ -243,7 +220,7 @@ impl PdataDecodeJob for JsonDecodeJob {
                     .take()
                     .ok_or_else(|| decode_error("missing JSON builder"))?;
                 return builder.build().map(Some).map_err(|error| {
-                    CodecError::operation(&SYSLOG_JSON_ENCODING, CodecOperation::Decode, error)
+                    CodecError::operation(&SYSLOG_IN_JSON_ENCODING, CodecOperation::Decode, error)
                 });
             }
             if let Some(message) = self.traversal.advance(token)? {
@@ -257,9 +234,7 @@ impl PdataDecodeJob for JsonDecodeJob {
                     self.observed_time,
                     self.received_local_year,
                 )
-                .map_err(|error| {
-                    CodecError::operation(&SYSLOG_JSON_ENCODING, CodecOperation::Decode, error)
-                })?;
+                .map_err(CodecError::invalid_input)?;
                 records += 1;
             }
             tokens += 1;
@@ -519,12 +494,13 @@ fn next_token<'a>(bytes: &'a [u8], position: &mut usize) -> Result<Token<'a>, Co
     })
 }
 
-static METADATA: CodecMetadata = CodecMetadata::new(SYSLOG_JSON_ENCODING, &[SignalType::Logs]);
+static METADATA: CodecMetadata = CodecMetadata::new(SYSLOG_IN_JSON_ENCODING, &[SignalType::Logs]);
 
 fn create_decoder(_: DecodePolicy) -> Box<dyn PdataDecoder> {
     Box::new(JsonDecoder(Arc::new(Plan {
         steps: vec![SelectorStep::Field("message".to_owned())].into_boxed_slice(),
         record_boundary: 0,
+        iterates_arrays: false,
     })))
 }
 
@@ -568,7 +544,7 @@ mod tests {
     fn service(options: Value, validation: &str) -> Result<CodecService, CodecError> {
         let configuration: CodecsConfig = serde_json::from_value(json!({
             "bindings": {
-                "syslog-json": {
+                "syslog-in-json": {
                     "implementation": "otel.syslog_cef_json",
                     "decode": {"validation": validation},
                     "options": options
@@ -589,7 +565,7 @@ mod tests {
         });
         service
             .registry()
-            .resolve_decoder(&SYSLOG_JSON_ENCODING, SignalType::Logs)
+            .resolve_decoder(&SYSLOG_IN_JSON_ENCODING, SignalType::Logs)
             .unwrap()
             .admit(SignalType::Logs, bytes)
             .unwrap()
@@ -637,12 +613,13 @@ mod tests {
                 format!(r#"{{"mess\u0061ge":{}}}"#, json!(messages[0])),
                 &messages[..1],
             ),
-            (json!({"records": "$[*]"}), json!(objects).to_string(), &messages[..]),
-            (json!({"records": "$.groups[*].events[*]", "record_decoder": {"type": "syslog", "from": "$.payload.message"}}),
+            (json!({"records_path": "$[*]"}), json!(objects).to_string(), &messages[..]),
+            (json!({"records_path": "$.groups[*].events[*]", "message_path": "$.payload.message"}),
                 json!({"ignored": [null, true, false, -12.5e2, {"nested": []}], "groups": [{"events": [
                     {"payload": {"message": messages[0]}}, {"payload": {"message": messages[1]}}
                 ]}]}).to_string(), &messages[..]),
-            (json!({"records": "$[*]", "record_decoder": {"type": "syslog", "from": "$"}}),
+            (json!({"message_path": "$"}), json!(messages[0]).to_string(), &messages[..1]),
+            (json!({"records_path": "$[*]", "message_path": "$"}),
                 json!(messages).to_string(), &messages[..]),
         ] {
             let service = service(options, "strict").unwrap();
@@ -665,13 +642,13 @@ mod tests {
     fn invalid_options_fail_preparation() {
         for options in [
             json!({"unknown": true}),
-            json!({"records": 1}),
-            json!({"records": "$[0]"}),
-            json!({"record_decoder": {"type": "other", "from": "$.message"}}),
-            json!({"record_decoder": {"type": "syslog"}}),
-            json!({"record_decoder": {"type": "syslog", "from": "$.message", "unknown": true}}),
-            json!({"record_decoder": {"type": "syslog", "from": "$.messages[*]"}}),
-            json!({"records": format!("${}", ".x".repeat(32))}),
+            json!({"records": "$[*]"}),
+            json!({"record_decoder": {"type": "syslog", "from": "$.message"}}),
+            json!({"records_path": 1}),
+            json!({"records_path": "$[0]"}),
+            json!({"message_path": true}),
+            json!({"message_path": "$.messages[*]"}),
+            json!({"records_path": format!("${}", ".x".repeat(32))}),
         ] {
             assert!(service(options.clone(), "strict").is_err(), "{options}");
         }
@@ -730,12 +707,16 @@ mod tests {
             .concat(),
         );
         for validation in ["best_effort", "strict"] {
-            let service = service(json!({"records": "$[*]"}), validation).unwrap();
+            let service = service(json!({"records_path": "$[*]"}), validation).unwrap();
             for document in &documents {
                 let bytes = Bytes::copy_from_slice(document);
                 let error = payload(&service, bytes.clone(), Some(2020))
                     .try_into_otap(&service)
                     .unwrap_err();
+                assert!(matches!(
+                    error.error().operation_cause(),
+                    CodecError::InvalidInput { .. }
+                ));
                 let recovered = error.payload();
                 assert_eq!(recovered.encoded_bytes().unwrap().as_ptr(), bytes.as_ptr());
                 assert_eq!(recovered.encoded_bytes().unwrap(), &bytes);
@@ -760,7 +741,7 @@ mod tests {
     /// Guarantees: No selected field is silently ignored and empty selected arrays remain valid zero-log batches.
     #[test]
     fn selectors_enforce_container_types_and_empty_arrays() {
-        let service = service(json!({"records": "$.events[*]"}), "strict").unwrap();
+        let service = service(json!({"records_path": "$.events[*]"}), "strict").unwrap();
         for document in [
             json!({}).to_string(),
             json!({"events": {}}).to_string(),
@@ -818,7 +799,7 @@ mod tests {
             );
             assert_eq!(decode(&service, document).is_ok(), depth == MAX_DEPTH);
         }
-        let service = self::service(json!({"records": "$[*]"}), "strict").unwrap();
+        let service = self::service(json!({"records_path": "$[*]"}), "strict").unwrap();
         for count in [MAX_BATCH_ITEMS, MAX_BATCH_ITEMS + 1] {
             let document = format!("[{}]", vec![base.as_str(); count].join(","));
             match decode(&service, document) {
@@ -849,7 +830,7 @@ mod tests {
                 let original = payload(&service, document.clone(), Some(year));
                 let accepted = AcceptedEncodings::accept_encoded([service
                     .registry()
-                    .resolve(&SYSLOG_JSON_ENCODING)
+                    .resolve(&SYSLOG_IN_JSON_ENCODING)
                     .unwrap()]);
                 let PdataView::Encoded(encoded) = original.view(&service, &accepted).unwrap()
                 else {
@@ -903,7 +884,7 @@ mod tests {
     /// Guarantees: Progress is cooperative, output is atomic, cancellation preserves the input, and jobs cannot finish twice.
     #[test]
     fn cooperative_decoding_preserves_atomicity_and_cancellation() {
-        let service = service(json!({"records": "$[*]"}), "strict").unwrap();
+        let service = service(json!({"records_path": "$[*]"}), "strict").unwrap();
         let record = json!({"message": MESSAGE}).to_string();
         let bytes = Bytes::from(format!("[{}]", vec![record.as_str(); 513].join(",")));
         let original = payload(&service, bytes.clone(), Some(2024));
@@ -939,9 +920,12 @@ mod tests {
         assert_eq!(error.payload().encoded_bytes().unwrap(), &invalid);
 
         let factory =
-            prepare(&serde_json::from_value(json!({"options": {"records": "$[*]"}})).unwrap())
+            prepare(&serde_json::from_value(json!({"options": {"records_path": "$[*]"}})).unwrap())
                 .unwrap();
-        let codec = service.registry().resolve(&SYSLOG_JSON_ENCODING).unwrap();
+        let codec = service
+            .registry()
+            .resolve(&SYSLOG_IN_JSON_ENCODING)
+            .unwrap();
         let mut decoder = factory
             .create_decoder(codec, DecodePolicy::default())
             .unwrap();
@@ -949,7 +933,7 @@ mod tests {
             decoder
                 .start_decode(SignalType::Logs, &Bytes::from(format!("[{record}]")))
                 .unwrap(),
-            DecodeTask::Ready(_)
+            DecodeTask::Incremental(_)
         ));
         let DecodeTask::Incremental(mut job) =
             decoder.start_decode(SignalType::Logs, &bytes).unwrap()
@@ -969,6 +953,91 @@ mod tests {
         assert!(job.step(DecodeBudget::default()).is_err());
         for signal in [SignalType::Traces, SignalType::Metrics] {
             assert!(decoder.decode(signal, &bytes).is_err());
+        }
+    }
+
+    /// Scenario: A 9,217-byte array contains 1,024 short syslog strings selected with array iteration.
+    /// Guarantees: Even below the synchronous byte threshold, materialization yields and emits all records.
+    #[test]
+    fn small_array_decoding_yields_by_record_budget() {
+        let service = service(
+            json!({"records_path": "$[*]", "message_path": "$"}),
+            "strict",
+        )
+        .unwrap();
+        let bytes = Bytes::from(json!(vec!["<13>ok"; 1024]).to_string());
+        assert_eq!(bytes.len(), 9_217);
+        let yields = Cell::new(0);
+        let records = futures::executor::block_on(
+            payload(&service, bytes, Some(2024)).try_into_otap_cooperative(&service, || {
+                yields.set(yields.get() + 1);
+                ready(())
+            }),
+        )
+        .unwrap();
+        assert!(
+            yields.get() >= 8,
+            "array iteration must respect the 128-record budget"
+        );
+        assert_eq!(logs(records).len(), 1024);
+    }
+
+    /// Scenario: A fixed receipt instant accompanies synchronous and incremental JSON through clones, views, and failure recovery.
+    /// Guarantees: Every decoded log retains the exact original observation timestamp rather than the decoding clock.
+    #[test]
+    fn receipt_timestamp_survives_deferred_decoding() {
+        const OBSERVED_TIME: i64 = 1_577_934_123_456_789_012;
+        let context = DecodeContext::with_receipt(OBSERVED_TIME, 2020).unwrap();
+        for (options, document) in [
+            (json!({}), json!({"message": MESSAGE})),
+            (
+                json!({"records_path": "$[*]"}),
+                json!(vec![json!({"message": MESSAGE}); 129]),
+            ),
+        ] {
+            let service = service(options, "strict").unwrap();
+            let admit = |bytes| {
+                PdataPayload::from(
+                    service
+                        .registry()
+                        .resolve(&SYSLOG_IN_JSON_ENCODING)
+                        .unwrap()
+                        .admit(SignalType::Logs, bytes)
+                        .unwrap()
+                        .with_decode_context(context),
+                )
+            };
+            let original = admit(Bytes::from(document.to_string()));
+            assert_eq!(original.encoded_view().unwrap().decode_context(), context);
+            let PdataView::Native(viewed) = original
+                .view(&service, &AcceptedEncodings::native())
+                .unwrap()
+            else {
+                panic!("native view must materialize");
+            };
+            let first_clone = original.clone().try_into_otap(&service).unwrap();
+            let second_clone = futures::executor::block_on(
+                original
+                    .clone()
+                    .try_into_otap_cooperative(&service, || ready(())),
+            )
+            .unwrap();
+            for records in [viewed.into_owned(), first_clone, second_clone] {
+                assert!(
+                    logs(records)
+                        .iter()
+                        .all(|record| record.observed_time_unix_nano == OBSERVED_TIME as u64)
+                );
+            }
+            let invalid = admit(Bytes::from(format!("{document} trailing")));
+            let error = futures::executor::block_on(
+                invalid.try_into_otap_cooperative(&service, || ready(())),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.payload().encoded_view().unwrap().decode_context(),
+                context
+            );
         }
     }
 }

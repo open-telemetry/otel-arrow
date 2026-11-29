@@ -19,7 +19,7 @@ pub use codec::{
     MAX_BATCH_BYTES, MAX_BATCH_ITEMS, SyslogBatch, SyslogBatchBuilder, SyslogFramingError,
     receipt_local_year, resolve_syslog,
 };
-pub use json::{MAX_JSON_INPUT_BYTES, SYSLOG_JSON_ENCODING};
+pub use json::{MAX_JSON_INPUT_BYTES, SYSLOG_IN_JSON_ENCODING};
 
 /// Maximum size of one syslog or CEF message in an encoded batch.
 pub const MAX_MESSAGE_SIZE: usize = 16 * 1024;

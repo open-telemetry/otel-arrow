@@ -8,7 +8,7 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "Decode syslog and CEF messages selected from JSON objects or arrays with Kafka logs encoding: json."
+note: "Decode syslog and CEF messages selected from JSON objects or arrays with Kafka logs encoding: syslog_in_json."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [4635]
@@ -19,4 +19,4 @@ issues: [4635]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Bind syslog-json to otel.syslog_cef_json and configure selectors for nested or root arrays; single message objects work by default. The registered codec controls JSON interpretation and preserves delivery ownership and the RFC 3164 receipt year.
+  Bind syslog-in-json to otel.syslog_cef_json and configure records_path and message_path for nested or root arrays; single message objects work by default. Selected logs preserve Kafka delivery ownership and the original receipt timestamp and local year.

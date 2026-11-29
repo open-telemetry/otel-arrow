@@ -23,7 +23,7 @@ is the common processing representation, not a registered byte encoding.
 | --- | --- | --- | --- | --- |
 | `otlp-bytes` | Logs, metrics, traces | Yes | Yes | Encoded bytes |
 | `syslog-batch` | Logs | Yes | Yes | Framed message items |
-| `syslog-json` | Logs | Yes, selected syslog/CEF strings | No | OTAP fallback |
+| `syslog-in-json` | Logs | Yes, selected syslog/CEF strings | No | OTAP fallback |
 
 The syslog/CEF receiver creates independently decodable framed batches. This
 internal representation is not raw syslog TCP/UDP framing. A syslog batch can
@@ -108,12 +108,12 @@ opaque forwarding.
 
 ### JSON-selected syslog records
 
-The `otel.syslog_cef_json` implementation of the `syslog-json` encoding extracts
+The `otel.syslog_cef_json` implementation of the `syslog-in-json` encoding extracts
 strings from a JSON document and uses the existing syslog/CEF parser and Arrow
 mapping. It does not interpret JSON as OTLP JSON or put the whole document in a
 log body. Other JSON representations can use separate codec identities.
 
-Configure a named selection and bind it to the pipeline's `syslog-json` encoding:
+Configure a named selection and bind it to the pipeline's `syslog-in-json` encoding:
 
 ```yaml
 codecs:
@@ -121,40 +121,41 @@ codecs:
     syslog_from_json:
       implementation: otel.syslog_cef_json
       options:
-        records: "$.events[*]"
-        record_decoder:
-          type: syslog
-          from: "$.message"
+        records_path: "$.events[*]"
+        message_path: "$.message"
   bindings:
-    syslog-json:
+    syslog-in-json:
       configuration: syslog_from_json
 ```
 
 For `{"events":[{"message":"..."}]}`, this emits one log per event.
 Selectors are compiled at startup and support
 nested dot-separated ASCII alphanumeric/underscore field names and `[*]`
-array iteration. Unsupported syntax fails startup. `from` is relative to each
+array iteration. Unsupported syntax fails startup. `message_path` is relative to each
 selected record and must select exactly one string; array iteration belongs in
-`records`, not `from`.
+`records_path`, not `message_path`.
 
-| Document shape | `records` | `record_decoder.from` |
+| Document shape | `records_path` | `message_path` |
 | --- | --- | --- |
 | `{"events":[{"message":"..."}]}` | `$.events[*]` | `$.message` |
 | `[{"message":"..."},{"message":"..."}]` | `$[*]` | `$.message` |
 | `{"message":"..."}` | `$` (default) | `$.message` (default) |
+| `["...","..."]` | `$[*]` | `$` |
 
 Omitting all `otel.syslog_cef_json` options uses the single-object defaults.
-When specifying `record_decoder`, supply both `type: syslog` and `from`.
+Both options default independently, so either can be specified on its own.
 
-Kafka accepts `logs.encoding: json` or a `MessageFormat: json` header. This
-transport format currently resolves the pipeline's `syslog-json` codec binding;
+Kafka accepts `logs.encoding: syslog_in_json` or a
+`MessageFormat: syslog_in_json` header. This
+transport format resolves the pipeline's `syslog-in-json` codec binding;
 the registered implementation and its options define the JSON payload shape
 and interpretation, not the Kafka transport. With `otel.syslog_cef_json`,
 Kafka retains owned JSON bytes until a consumer requests native records.
 All logs derived from one document retain the same Kafka offset's delivery
 ownership. Matching `resource_attrs_from_headers` rules explicitly request
 materialization in the receiver so attributes can be applied to every derived
-log.
+log. A generic `MessageFormat: json` header is unrecognized and retains the
+topic's configured default; plaintext JSON is not automatically detected.
 
 Decoding validates the complete JSON document in both validation modes,
 including unselected values. Missing or duplicate selected fields, wrong
@@ -166,15 +167,19 @@ materialization; a JSON document is not counted as one log.
 Hard limits are 2 MiB per document, 8,192 selected records, 32 container levels,
 and 16 KiB per decoded JSON string or scalar token, including unselected fields.
 Escaped string tokens may occupy at most 98,306 encoded bytes. Selectors are
-limited to 1,024 bytes each and 32 combined steps. Larger documents use
+limited to 1,024 bytes each and 32 combined steps. Larger documents and every
+array-iteration selector, including small arrays, use
 cooperative traversal and syslog parsing; one bounded token and Arrow
 finalization remain synchronous, so step budgets are not latency guarantees.
 
-Kafka captures the local receipt year in the encoded envelope for RFC 3164
-messages, including syslog-wrapped CEF. Deferred decoding does not infer a new
-year from its own clock. Other receivers admitting yearless JSON messages must
+Kafka captures one receipt instant in the encoded envelope, preserving its
+observation timestamp and deriving the local receipt year from that same instant
+for RFC 3164 messages, including syslog-wrapped CEF. Deferred decoding and clones
+retain both values rather than resampling the clock. Other receivers admitting yearless JSON messages must
 also supply this decode context; missing receipt years fail decoding. Observed
-timestamps for JSON-derived logs are sampled once when decoding starts.
+timestamps are sampled once at decoding only when no receipt timestamp is supplied.
+Topic publication materializes selected records before crossing pipeline
+boundaries, so a subscriber's different selectors cannot reinterpret the document.
 
 ### Scope and inheritance
 

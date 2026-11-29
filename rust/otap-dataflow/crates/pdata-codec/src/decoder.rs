@@ -18,18 +18,17 @@ use otel_arrow_dfe_pdata::OtapArrowRecords;
 
 use crate::CodecError;
 
-/// Receipt metadata needed to interpret deferred, yearless timestamps.
-///
-/// The sentinel keeps this context within the encoded envelope's existing
-/// alignment padding. It is not a valid calendar year.
+/// Receipt metadata needed to preserve observation time and yearless timestamps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeContext {
+    observed_time_unix_nano: i64,
     received_local_year: i32,
 }
 
 impl Default for DecodeContext {
     fn default() -> Self {
         Self {
+            observed_time_unix_nano: i64::MIN,
             received_local_year: i32::MIN,
         }
     }
@@ -42,8 +41,32 @@ impl DecodeContext {
             return Err(CodecError::configuration("invalid receipt year"));
         }
         Ok(Self {
+            observed_time_unix_nano: i64::MIN,
             received_local_year: year,
         })
+    }
+
+    /// Retains the observation timestamp and local year from the same receipt instant.
+    pub fn with_receipt(
+        observed_time_unix_nano: i64,
+        received_local_year: i32,
+    ) -> Result<Self, CodecError> {
+        if observed_time_unix_nano < 0 {
+            return Err(CodecError::configuration("invalid receipt timestamp"));
+        }
+        let mut context = Self::with_received_local_year(received_local_year)?;
+        context.observed_time_unix_nano = observed_time_unix_nano;
+        Ok(context)
+    }
+
+    /// Returns the observation timestamp captured at receipt, when supplied.
+    #[must_use]
+    pub const fn observed_time_unix_nano(self) -> Option<i64> {
+        if self.observed_time_unix_nano == i64::MIN {
+            None
+        } else {
+            Some(self.observed_time_unix_nano)
+        }
     }
 
     /// Returns the local year captured at receipt, when supplied by the receiver.

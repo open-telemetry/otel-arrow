@@ -12,8 +12,9 @@ use otel_arrow_dfe_config::SignalType;
 /// Guarantees: Logs accept JSON and traces or metrics reject it before the receiver starts.
 #[test]
 fn validate_json_encoding_is_logs_only() {
-    let json_signal =
-        || SignalConfig::new(vec!["json-topic".to_string()]).with_encoding(MessageFormat::Json);
+    let json_signal = || {
+        SignalConfig::new(vec!["json-topic".to_string()]).with_encoding(MessageFormat::SyslogInJson)
+    };
     assert!(
         KafkaReceiverConfig::try_from(
             KafkaReceiverConfigBuilder::new("b", "g", "c").with_logs(json_signal())

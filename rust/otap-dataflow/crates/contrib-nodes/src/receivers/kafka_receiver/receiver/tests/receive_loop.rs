@@ -5,6 +5,137 @@
 
 use super::*;
 
+/// Scenario: Kafka documents with and without a matching resource header cross a topic boundary with different subscriber selectors.
+/// Guarantees: Both deliveries retain the publisher's two selected events; only the header-bearing delivery gains a resource attribute.
+#[tokio::test(flavor = "local")]
+async fn test_kafka_receiver_json_selection_survives_topic_boundary() {
+    use otel_arrow_dfe_config::{TopicName, codecs::CodecsConfig, node::NodeUserConfig};
+    use otel_arrow_dfe_core_nodes::exporters::topic_exporter::{
+        TOPIC_EXPORTER, TOPIC_EXPORTER_URN,
+    };
+    use otel_arrow_dfe_engine::{
+        config::ExporterConfig,
+        control::{
+            Controllable, NodeControlMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
+        },
+        local::message::LocalReceiver,
+        message::Receiver as PDataReceiver,
+        node::NodeWithPDataReceiver,
+        runtime_services::PipelineRuntimeServices,
+        testing::{create_not_send_channel, exporter::create_test_pipeline_context, test_node},
+        topic::{
+            RecvItem, SubscriberOptions, SubscriptionMode, TopicBroadcastAckMode,
+            TopicBroadcastOnLagPolicy, TopicBroker, TopicOptions, TopicSet,
+        },
+    };
+    use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+
+    const TOPIC: &str = "test-json-topic-selection";
+    with_cluster(KafkaTestCluster::builder().topic(TOPIC), |cluster| async move {
+        let services = |records_path| {
+            let config: CodecsConfig = serde_json::from_value(serde_json::json!({
+                "bindings": {"syslog-in-json": {
+                    "implementation": "otel.syslog_cef_json",
+                    "options": {"records_path": records_path}
+                }}
+            })).unwrap();
+            PipelineRuntimeServices::new(CodecsConfig::resolve([&config])).unwrap()
+        };
+        let publisher_services = services("$.events[*]");
+        let subscriber_services = services("$");
+        let cfg = KafkaReceiverConfig::try_from(
+            KafkaReceiverConfigBuilder::new(cluster.bootstrap_servers(), "json-topic-group", "json-topic-client")
+                .with_logs(SignalConfig::new(vec![TOPIC.to_owned()]).with_encoding(MessageFormat::SyslogInJson))
+                .with_auto_offset_reset(AutoOffsetReset::Earliest)
+                .with_commit(CommitConfig { mode: ConfigCommitMode::Auto, interval_ms: None })
+                .with_resource_attrs_from_headers(HashMap::from([(
+                    "x-source".to_owned(),
+                    HeaderExtraction { key: "source".to_owned(), value_type: AttributeValueType::String },
+                )])),
+        ).unwrap();
+        let mut receiver = KafkaReceiverHarness::start_with_services(
+            cfg, receiver_context(create_test_pipeline_context(), None), publisher_services.clone(),
+        );
+        let broker = TopicBroker::<OtapPdata>::new();
+        let topic_name = TopicName::parse("selected-events").unwrap();
+        let handle = broker.create_in_memory_topic(topic_name.clone(), TopicOptions::Mixed {
+            balanced_capacity: 8,
+            broadcast_capacity: 8,
+            on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+            ack_mode: TopicBroadcastAckMode::First,
+        }).unwrap();
+        let mut subscriber = handle.subscribe(
+            SubscriptionMode::Balanced { group: "selected-workers".into() },
+            SubscriberOptions::default(),
+        ).unwrap();
+        let topic_set = TopicSet::new("json-publisher");
+        _ = topic_set.insert(topic_name, handle);
+        let mut exporter_context = create_test_pipeline_context();
+        exporter_context.set_topic_set(topic_set);
+        let node = test_node("topic_exporter");
+        let mut user_config = NodeUserConfig::new_exporter_config(TOPIC_EXPORTER_URN);
+        user_config.config = serde_json::json!({"topic": "selected-events", "queue_on_full": "block"});
+        let mut exporter = (TOPIC_EXPORTER.create)(
+            exporter_context, node.clone(), Arc::new(user_config), &ExporterConfig::new("topic_exporter"),
+            &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+        ).unwrap();
+        let (input_tx, input_rx) = create_not_send_channel::<OtapPdata>(8);
+        exporter.set_pdata_receiver(node, PDataReceiver::Local(LocalReceiver::mpsc(input_rx))).unwrap();
+        let control = exporter.control_sender();
+        let (runtime_tx, _runtime_rx) = runtime_ctrl_msg_channel::<OtapPdata>(32);
+        let (completion_tx, _completion_rx) = pipeline_completion_msg_channel::<OtapPdata>(32);
+        let (_metrics_rx, metrics) = MetricsReporter::create_new_and_receiver(64);
+        let task = tokio::task::spawn_local(async move {
+            exporter.start(runtime_tx, completion_tx, metrics, Interests::empty(), publisher_services).await
+        });
+        let input = br#"{
+            "message":"<14>1 2026-11-04T12:00:00Z host app - - - summary",
+            "events":[
+                {"message":"<14>1 2026-11-04T12:00:01Z host app - - - first"},
+                {"message":"<14>1 2026-11-04T12:00:02Z host app - - - second"}
+            ]
+        }"#;
+        let producer = cluster.producer().build();
+        for has_header in [false, true] {
+            let record = SendRecord::new(TOPIC, input).partition(0);
+            let record = if has_header { record.header("x-source", b"source-a") } else { record };
+            producer.send_full(record).await.unwrap();
+            let ingress = receiver.recv_pdata().await;
+            assert_eq!(ingress.payload_ref().otap_ref().is_some(), has_header);
+            input_tx.send(ingress).unwrap();
+            let RecvItem::Message(envelope) = tokio::time::timeout(Duration::from_secs(30), subscriber.recv())
+                .await.expect("selected events must reach the topic subscriber").unwrap()
+            else { panic!("expected topic delivery"); };
+            assert!(envelope.payload.payload_ref().otap_ref().is_some(),
+                "selection must be finalized by the publisher, not reinterpreted by the subscriber");
+            let records = envelope.payload.payload_ref().clone()
+                .try_into_otap_cooperative(subscriber_services.codecs(), tokio::task::yield_now).await.unwrap();
+            let mut decoded = OtapPdata::new_default(records.into());
+            let proto = take_otlp_proto(&mut decoded);
+            let request = ExportLogsServiceRequest::decode(proto.as_bytes()).unwrap();
+            let logs: Vec<_> = request.resource_logs.iter().flat_map(|resource| &resource.scope_logs)
+                .flat_map(|scope| &scope.log_records).collect();
+            let messages: Vec<_> = logs.iter().map(|record| {
+                let value = record.attributes.iter().find(|attr| attr.key == "syslog.message").unwrap()
+                    .value.as_ref().unwrap().value.as_ref().unwrap();
+                let any_value::Value::StringValue(message) = value else { panic!("expected string message"); };
+                message.as_str()
+            }).collect();
+            assert_eq!(messages, ["first", "second"]);
+            assert_eq!(request.resource_logs.iter().filter_map(|resource| resource.resource.as_ref())
+                .flat_map(|resource| &resource.attributes).any(|attr|
+                    attr.key == "source" && matches!(attr.value.as_ref().and_then(|v| v.value.as_ref()),
+                        Some(any_value::Value::StringValue(value)) if value == "source-a")), has_header);
+        }
+        shutdown_receiver(receiver).await;
+        control.send(NodeControlMsg::Shutdown {
+            deadline: Instant::now() + Duration::from_secs(30),
+            reason: "test shutdown".to_owned(),
+        }).await.unwrap();
+        assert!(task.await.unwrap().is_ok(), "topic exporter must stop cleanly");
+    }).await;
+}
+
 /// Scenario: One manually committed Kafka message contains multiple JSON-selected syslog records.
 /// Guarantees: Configured array selection produces one ordered batch and its single acknowledgement advances exactly one offset.
 #[tokio::test(flavor = "local")]
@@ -20,9 +151,9 @@ async fn test_kafka_receiver_json_array_is_one_delivery() {
             let declaration: CodecsConfig = serde_json::from_value(serde_json::json!({
                 "configurations": {"json_logs": {
                     "implementation": "otel.syslog_cef_json",
-                    "options": {"records": "$.events[*]"}
+                    "options": {"records_path": "$.events[*]"}
                 }},
-                "bindings": {"syslog-json": {"configuration": "json_logs"}}
+                "bindings": {"syslog-in-json": {"configuration": "json_logs"}}
             }))
             .unwrap();
             let codecs = CodecServiceBuilder::from_global_registry()
@@ -44,7 +175,7 @@ async fn test_kafka_receiver_json_array_is_one_delivery() {
                 KafkaReceiverConfigBuilder::new(cluster.bootstrap_servers(), GROUP, "json-client")
                     .with_logs(
                         SignalConfig::new(vec![TOPIC.to_owned()])
-                            .with_encoding(MessageFormat::Json),
+                            .with_encoding(MessageFormat::SyslogInJson),
                     )
                     .with_auto_offset_reset(AutoOffsetReset::Earliest)
                     .with_isolation_level(IsolationLevel::ReadUncommitted)
@@ -114,8 +245,8 @@ async fn test_kafka_receiver_json_array_is_one_delivery() {
     .await;
 }
 
-/// Scenario: Identical JSON documents arrive with and without a JSON header on a plaintext topic.
-/// Guarantees: Only explicit JSON uses lazy syslog decoding; plaintext keeps the complete original body.
+/// Scenario: Identical documents arrive on a plaintext topic with a specialized header, a generic json header, or no header.
+/// Guarantees: Only syslog_in_json enables lazy syslog decoding; generic json and absent headers retain plaintext bodies.
 #[tokio::test(flavor = "local")]
 async fn test_kafka_receiver_json_header_preserves_plaintext_default() {
     const TOPIC: &str = "test-logs-json-override";
@@ -128,10 +259,18 @@ async fn test_kafka_receiver_json_header_preserves_plaintext_default() {
                 .send_full(
                     SendRecord::new(TOPIC, input)
                         .partition(0)
-                        .header("MessageFormat", b"json"),
+                        .header("MessageFormat", b"syslog_in_json"),
                 )
                 .await
                 .expect("send JSON override");
+            producer
+                .send_full(
+                    SendRecord::new(TOPIC, input)
+                        .partition(0)
+                        .header("MessageFormat", b"json"),
+                )
+                .await
+                .expect("send generic JSON header");
             producer
                 .send_full(SendRecord::new(TOPIC, input).partition(0))
                 .await
@@ -154,16 +293,21 @@ async fn test_kafka_receiver_json_header_preserves_plaintext_default() {
             )
             .unwrap();
             let mut receiver = KafkaReceiverHarness::start(&cluster, cfg);
-            for expected_json in [true, false] {
+            for expected_json in [true, false, false] {
                 let mut pdata = receiver.recv_pdata().await;
+                let receipt_time = pdata
+                    .payload_ref()
+                    .encoded_view()
+                    .and_then(|view| view.decode_context().observed_time_unix_nano());
                 if expected_json {
                     let view = pdata
                         .payload_ref()
                         .encoded_view()
                         .expect("JSON stays encoded at ingress");
-                    assert_eq!(view.encoding(), &SYSLOG_JSON_ENCODING);
+                    assert_eq!(view.encoding(), &SYSLOG_IN_JSON_ENCODING);
                     assert_eq!(view.bytes(), input);
                     assert!(view.decode_context().received_local_year().is_some());
+                    assert!(view.decode_context().observed_time_unix_nano().is_some());
                     assert_eq!(pdata.payload_ref().known_item_count(), None);
                 } else {
                     assert!(
@@ -176,6 +320,10 @@ async fn test_kafka_receiver_json_header_preserves_plaintext_default() {
                 let records = &request.resource_logs[0].scope_logs[0].log_records;
                 assert_eq!(records.len(), 1);
                 let value = if expected_json {
+                    assert_eq!(
+                        records[0].observed_time_unix_nano,
+                        receipt_time.unwrap() as u64
+                    );
                     records[0]
                         .attributes
                         .iter()
@@ -223,7 +371,8 @@ async fn test_kafka_receiver_json_default_with_resource_headers() {
                     "json-client",
                 )
                 .with_logs(
-                    SignalConfig::new(vec![TOPIC.to_owned()]).with_encoding(MessageFormat::Json),
+                    SignalConfig::new(vec![TOPIC.to_owned()])
+                        .with_encoding(MessageFormat::SyslogInJson),
                 )
                 .with_auto_offset_reset(AutoOffsetReset::Earliest)
                 .with_commit(CommitConfig {

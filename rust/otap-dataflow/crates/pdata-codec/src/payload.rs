@@ -94,8 +94,8 @@ impl PdataFormat {
 /// A one-word cache that distinguishes unknown from a known zero.
 ///
 /// On the current 64-bit target, `Option<usize>` occupies 16 bytes instead of 8.
-/// Using a sentinel for both measurement caches keeps `PdataPayload` at 64 bytes
-/// rather than 80, reducing per-message storage in queues. `usize::MAX` is reserved
+/// Using a sentinel for both measurement caches saves 16 bytes per queued payload.
+/// `usize::MAX` is reserved
 /// for unknown and cannot be cached as a measurement; zero remains a valid value.
 #[derive(Clone, Copy, Debug)]
 struct CachedMeasurement(usize);
@@ -791,13 +791,13 @@ mod tests {
     }
 
     /// Scenario: Encoded and native storage is built on a 64-bit target.
-    /// Guarantees: Inline encoded storage keeps the runtime payload at 64 bytes.
+    /// Guarantees: Receipt metadata remains inline without per-message allocation in an 80-byte payload.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn payload_layout_is_stable() {
-        assert_eq!(size_of::<EncodedPdata>(), 48);
-        assert_eq!(size_of::<PayloadStorage>(), 48);
-        assert_eq!(size_of::<PdataPayload>(), 64);
+        assert_eq!(size_of::<EncodedPdata>(), 64);
+        assert_eq!(size_of::<PayloadStorage>(), 64);
+        assert_eq!(size_of::<PdataPayload>(), 80);
     }
 
     /// Scenario: Native records are converted into the native capability.

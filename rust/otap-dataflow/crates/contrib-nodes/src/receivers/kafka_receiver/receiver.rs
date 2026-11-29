@@ -42,7 +42,7 @@ use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{Interests, ProducerEffectHandlerExtension, ReceiverFactory};
 use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataEffectHandlerExtension};
-use otel_arrow_dfe_pdata_codec::builtins::syslog::{MAX_JSON_INPUT_BYTES, SYSLOG_JSON_ENCODING};
+use otel_arrow_dfe_pdata_codec::builtins::syslog::{MAX_JSON_INPUT_BYTES, SYSLOG_IN_JSON_ENCODING};
 use otel_arrow_dfe_pdata_codec::{DecodeContext, ResolvedCodec};
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, ReceiverRejectionErrorType};
 use rdkafka::Message as _;
@@ -248,7 +248,7 @@ impl KafkaReceiver {
             .map_err(|error| ConfigError::InvalidUserConfig {
                 error: error.to_string(),
             })?
-            .resolve_decoder(&SYSLOG_JSON_ENCODING, SignalType::Logs)
+            .resolve_decoder(&SYSLOG_IN_JSON_ENCODING, SignalType::Logs)
             .map_err(|error| ConfigError::InvalidUserConfig {
                 error: error.to_string(),
             })?;
@@ -458,8 +458,9 @@ impl KafkaReceiver {
                     self.config.message_format_header(),
                     self.config.encoding_for(signal),
                 );
-                let result = if message_format == MessageFormat::Json {
-                    self.process_json(signal, &kafka_message, data, effect_handler).await
+                let result = if message_format == MessageFormat::SyslogInJson {
+                    let received_at = Local::now();
+                    self.process_json(signal, &kafka_message, data, received_at, effect_handler).await
                 } else {
                     SignalDecoder::decode_signal_with_extractions(
                         signal,
@@ -490,6 +491,7 @@ impl KafkaReceiver {
         signal: SignalType,
         kafka_message: &BorrowedMessage<'_>,
         data: &[u8],
+        received_at: chrono::DateTime<Local>,
         effect_handler: &local::EffectHandler<OtapPdata>,
     ) -> Result<OtapPdata, EngineError> {
         if data.len() > MAX_JSON_INPUT_BYTES {
@@ -501,7 +503,13 @@ impl KafkaReceiver {
             |error: otel_arrow_dfe_pdata_codec::CodecError| EngineError::PdataConversionError {
                 error: error.to_string(),
             };
-        let context = DecodeContext::with_received_local_year(Local::now().year())
+        let observed_time =
+            received_at
+                .timestamp_nanos_opt()
+                .ok_or_else(|| EngineError::PdataConversionError {
+                    error: "receipt timestamp is out of range".to_owned(),
+                })?;
+        let context = DecodeContext::with_receipt(observed_time, received_at.year())
             .map_err(to_conversion_error)?;
         let encoded = self
             .json_codec
@@ -513,7 +521,7 @@ impl KafkaReceiver {
             HeaderExtractions::otap(kafka_message, self.config.resource_attrs_from_headers());
         if extractions.has_any() {
             // Resource mutation explicitly requests materialization. Otherwise
-            // retain the document and its receipt year for downstream decoding.
+            // retain the document and its receipt metadata for downstream decoding.
             let records = effect_handler
                 .materialize_otap_payload(payload)
                 .await

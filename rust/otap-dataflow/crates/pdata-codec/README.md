@@ -45,7 +45,7 @@ service that lazily creates and reuses decoder, encoder, and batcher instances.
 Nodes access that service through effect handlers; stateless item counters do
 not require an instance.
 
-The `syslog-batch` and `syslog-json` codecs are available when the `syslog-cef`
+The `syslog-batch` and `syslog-in-json` codecs are available when the `syslog-cef`
 feature of `otel-arrow-dfe-pdata-codec` is enabled. The syslog/CEF receiver and
 Kafka enable this feature transitively; direct codec consumers do not need to
 link the receiver.
@@ -82,8 +82,9 @@ such as a dictionary shared across batches, is not a pdata encoding unless each
 payload contains everything needed to reconstruct that state.
 
 Receivers may attach `DecodeContext` through
-`EncodedPdata::with_decode_context`. It currently preserves the local receipt
-year for deferred yearless timestamps without growing the 64-byte payload.
+`EncodedPdata::with_decode_context`. `DecodeContext::with_receipt` preserves the
+observation timestamp and local year from one receipt instant. Both remain
+inline, without per-message allocation, in an 80-byte payload on 64-bit targets.
 Clones, failure recovery, native fallback views, and cooperative materialization
 retain this context. Implementations needing it override `decode_with_context`
 and `start_decode_with_context`; legacy decoders continue using their existing

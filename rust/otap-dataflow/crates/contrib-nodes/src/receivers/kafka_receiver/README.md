@@ -132,7 +132,7 @@ Each signal can specify its own encoding format via the `encoding` field:
 | `otap_proto` | OTAP Arrow protobuf encoding. |
 | `plaintext` | One UTF-8 text payload per Kafka record. The complete payload becomes the string body of one OpenTelemetry log record (logs only). |
 | `syslog` | One RFC 3164 or RFC 5424 message per Kafka record (logs only). CEF in the message body is decoded using the Syslog/CEF receiver mapping. |
-| `json` | A JSON document interpreted by a registered codec (logs only). Payload shape and decoding are controlled by the implementation and options selected through the pipeline's `syslog-json` binding. |
+| `syslog_in_json` | JSON-wrapped syslog/CEF strings (logs only). Payload shape and decoding are controlled by the implementation and options selected through the pipeline's `syslog-in-json` binding. |
 
 Encoding can differ per signal:
 
@@ -146,19 +146,19 @@ config:
     encoding: otap_proto
 ```
 
-Individual Kafka messages can override the per-signal encoding via the `message_format_header` header (defaults to `"MessageFormat"`). The receiver checks each incoming message for a header matching the configured key. If the header is present and its value is `otlp`, `otap`, `plaintext`, `syslog`, or `json`, that encoding is used instead of the per-signal default. Plaintext, Syslog, and JSON overrides are valid only for log topics. If the header is absent or unrecognized, the per-signal encoding is used as a fallback.
+Individual Kafka messages can override the per-signal encoding via the `message_format_header` header (defaults to `"MessageFormat"`). The receiver checks each incoming message for a header matching the configured key. If the header is present and its value is `otlp`, `otap`, `plaintext`, `syslog`, or `syslog_in_json`, that encoding is used instead of the per-signal default. Plaintext, Syslog, and syslog-in-JSON overrides are valid only for log topics. If the header is absent or unrecognized (including generic `json`), the per-signal encoding is used as a fallback.
 
 ##### JSON payloads and registered codecs
 
 ```yaml
 logs:
-  topics: ["syslog-json"]
-  encoding: json
+  topics: ["syslog-events"]
+  encoding: syslog_in_json
 ```
 
-Kafka's `json` wire format currently resolves the pipeline's `syslog-json`
+Kafka's `syslog_in_json` wire format resolves the pipeline's `syslog-in-json`
 codec binding. The registered implementation and its options control the JSON
-payload shape and interpretation; Kafka itself does not require syslog content.
+payload shape and interpretation.
 The bundled `otel.syslog_cef_json` implementation extracts syslog/CEF strings.
 With its default options, each Kafka value is a single object such as:
 
@@ -166,15 +166,20 @@ With its default options, each Kafka value is a single object such as:
 {"message":"<34>Oct 11 22:14:15 mymachine su: 'su root' failed for user john"}
 ```
 
-For a root array, configure the `syslog-json` binding with `records: "$[*]"`;
-for an envelope containing an events array, use `records: "$.events[*]"`. See the
+For a root array, configure the `syslog-in-json` binding with `records_path: "$[*]"`;
+for an envelope containing an events array, use `records_path: "$.events[*]"`.
+`message_path` defaults independently to `$.message`; use `$` for arrays of strings.
+See the
 [JSON codec configuration](../../../../../docs/codecs.md#json-selected-syslog-records)
 for named bindings, nested selectors, limits, and error behavior.
 
-The receiver retains encoded JSON and the local receipt year for deferred
+The receiver retains encoded JSON, the exact observed timestamp, and the local year
+from the same receipt instant for deferred
 RFC 3164 decoding. Derived logs share one Kafka offset and completion context.
 Header-to-resource extraction materializes the document when a rule matches;
 transport-header capture alone does not force decoding.
+Array iteration always uses cooperative decoding, even for small documents.
+Topic publication preserves the publisher's selected records across pipelines.
 
 ##### Transforming plaintext JSON with KQL
 
