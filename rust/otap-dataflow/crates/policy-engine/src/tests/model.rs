@@ -236,6 +236,22 @@ fn test_regex_redaction_and_capture_templates() {
         apply_regex_redaction(&re_user_caps, "user=alice", "${+1},${}").unwrap(),
         Some("${+1},${}".into())
     );
+    assert_eq!(
+        apply_regex_redaction(&re_user_caps, "user=alice", "${foo$1}").unwrap(),
+        Some("${fooalice}".into())
+    );
+    // Repeated unclosed `${` references (with and without a trailing `}`) must parse in linear time
+    // and preserve literal fallback across multiple matches.
+    let many_unclosed = "${".repeat(2000);
+    assert_eq!(
+        apply_regex_redaction(&re_user_caps, "user=alice user=bob", &many_unclosed).unwrap(),
+        Some(format!("{many_unclosed} {many_unclosed}"))
+    );
+    let many_unclosed_with_brace = format!("{many_unclosed}}}");
+    assert_eq!(
+        apply_regex_redaction(&re_user_caps, "user=alice", &many_unclosed_with_brace).unwrap(),
+        Some(many_unclosed_with_brace)
+    );
 
     // Without (?m), `$` must NOT match before a trailing newline; with (?m), it matches line end.
     let re_end = compile_redact_regex(r"^ERROR$", false).unwrap();

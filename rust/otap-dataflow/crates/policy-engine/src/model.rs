@@ -1646,6 +1646,7 @@ pub(crate) fn apply_regex_redaction_with_limit(
     };
     let mut searcher = Searcher::new(Input::new(haystack));
     let mut out: Option<String> = None;
+    let mut tokens: Option<Vec<RedactionToken<'_>>> = None;
     let mut last_end = 0;
 
     while let Some(m0) = searcher.advance(|input| {
@@ -1654,15 +1655,10 @@ pub(crate) fn apply_regex_redaction_with_limit(
     }) {
         let dst =
             out.get_or_insert_with(|| String::with_capacity(haystack.len().min(max_output_bytes)));
+        let parsed_tokens = tokens
+            .get_or_insert_with(|| parse_redaction_template(replacement_template, group_info));
         push_bounded(dst, &haystack[last_end..m0.start()], max_output_bytes)?;
-        expand_capture_template(
-            replacement_template,
-            haystack,
-            caps,
-            group_info,
-            dst,
-            max_output_bytes,
-        )?;
+        expand_redaction_tokens(parsed_tokens, haystack, caps, dst, max_output_bytes)?;
         last_end = m0.end();
     }
 
@@ -1682,78 +1678,105 @@ pub(crate) fn apply_regex_redaction(
     apply_regex_redaction_with_caps(re, haystack, replacement_template, None)
 }
 
-fn expand_capture_template(
-    template: &str,
-    haystack: &str,
-    caps: &regex_automata::util::captures::Captures,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactionToken<'a> {
+    Literal(&'a str),
+    Group(usize),
+}
+
+/// Tokenizes an RE2 / Rust replacement template once in a single linear forward pass, resolving
+/// numbered (`$0`..`$99`, `${0}`..`${99}`) and named (`${name}`) references against `group_info`
+/// while preserving literal fallback for malformed or unclosed `${` references.
+fn parse_redaction_template<'a>(
+    template: &'a str,
     group_info: &regex_automata::util::captures::GroupInfo,
-    dst: &mut String,
-    max_output_bytes: usize,
-) -> Result<(), PolicyError> {
+) -> Vec<RedactionToken<'a>> {
     let bytes = template.as_bytes();
-    let mut i = 0;
+    let mut tokens = Vec::new();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+
     while i < bytes.len() {
-        if bytes[i] != b'$' {
-            let next_dollar = memchr::memchr(b'$', &bytes[i..])
-                .map(|off| i + off)
-                .unwrap_or(bytes.len());
-            push_bounded(dst, &template[i..next_dollar], max_output_bytes)?;
-            i = next_dollar;
-            continue;
-        }
-        if i + 1 >= bytes.len() {
-            push_bounded(dst, "$", max_output_bytes)?;
+        let Some(off) = memchr::memchr(b'$', &bytes[i..]) else {
+            break;
+        };
+        let dollar = i + off;
+        if dollar + 1 >= bytes.len() {
             break;
         }
-        match bytes[i + 1] {
+        match bytes[dollar + 1] {
             b'$' => {
-                push_bounded(dst, "$", max_output_bytes)?;
-                i += 2;
+                tokens.push(RedactionToken::Literal(&template[lit_start..=dollar]));
+                i = dollar + 2;
+                lit_start = i;
             }
             b'{' => {
-                if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 2..]) {
-                    let close = i + 2 + close_rel;
-                    let key = &template[i + 2..close];
-                    let is_valid_key = !key.is_empty()
-                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                    if is_valid_key {
-                        if key.bytes().all(|b| b.is_ascii_digit()) {
-                            if let Ok(idx) = key.parse::<usize>()
-                                && let Some(span) = caps.get_group(idx)
-                            {
-                                push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
-                            }
-                        } else if let Some(idx) = group_info.to_index(PatternID::ZERO, key)
-                            && let Some(span) = caps.get_group(idx)
-                        {
-                            push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
-                        }
-                        i = close + 1;
-                    } else {
-                        push_bounded(dst, "$", max_output_bytes)?;
-                        i += 1;
+                let mut j = dollar + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > dollar + 2 && j < bytes.len() && bytes[j] == b'}' {
+                    if dollar > lit_start {
+                        tokens.push(RedactionToken::Literal(&template[lit_start..dollar]));
                     }
+                    let key = &template[dollar + 2..j];
+                    if key.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(idx) = key.parse::<usize>() {
+                            tokens.push(RedactionToken::Group(idx));
+                        }
+                    } else if let Some(idx) = group_info.to_index(PatternID::ZERO, key) {
+                        tokens.push(RedactionToken::Group(idx));
+                    }
+                    i = j + 1;
+                    lit_start = i;
                 } else {
-                    push_bounded(dst, "$", max_output_bytes)?;
-                    i += 1;
+                    // Every byte in `dollar + 2..j` is ASCII alphanumeric or `_` (contains no `$`),
+                    // so keep `[lit_start..j]` in the active literal span and advance directly to `j`.
+                    i = j;
                 }
             }
             b'0'..=b'9' => {
-                let d1 = (bytes[i + 1] - b'0') as usize;
-                let (idx, consumed) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                    let d2 = (bytes[i + 2] - b'0') as usize;
-                    (d1 * 10 + d2, 3)
-                } else {
-                    (d1, 2)
-                };
+                if dollar > lit_start {
+                    tokens.push(RedactionToken::Literal(&template[lit_start..dollar]));
+                }
+                let d1 = (bytes[dollar + 1] - b'0') as usize;
+                let (idx, consumed) =
+                    if dollar + 2 < bytes.len() && bytes[dollar + 2].is_ascii_digit() {
+                        let d2 = (bytes[dollar + 2] - b'0') as usize;
+                        (d1 * 10 + d2, 3)
+                    } else {
+                        (d1, 2)
+                    };
+                tokens.push(RedactionToken::Group(idx));
+                i = dollar + consumed;
+                lit_start = i;
+            }
+            _ => {
+                i = dollar + 1;
+            }
+        }
+    }
+
+    if lit_start < bytes.len() {
+        tokens.push(RedactionToken::Literal(&template[lit_start..]));
+    }
+    tokens
+}
+
+fn expand_redaction_tokens(
+    tokens: &[RedactionToken<'_>],
+    haystack: &str,
+    caps: &regex_automata::util::captures::Captures,
+    dst: &mut String,
+    max_output_bytes: usize,
+) -> Result<(), PolicyError> {
+    for &token in tokens {
+        match token {
+            RedactionToken::Literal(lit) => push_bounded(dst, lit, max_output_bytes)?,
+            RedactionToken::Group(idx) => {
                 if let Some(span) = caps.get_group(idx) {
                     push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
                 }
-                i += consumed;
-            }
-            _ => {
-                push_bounded(dst, "$", max_output_bytes)?;
-                i += 1;
             }
         }
     }
