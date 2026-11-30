@@ -10,9 +10,11 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - otap.flow
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.flow
       metric_set: flow.compute

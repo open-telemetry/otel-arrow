@@ -12,13 +12,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_parser
 - name: processor.log_parser.operations
   brief: Matching input messages whose local parsing operation terminated.
@@ -32,13 +33,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_parser
 - name: processor.log_parser.records
   brief: Preserved malformed records and committed observed-time fallbacks.
@@ -52,11 +54,12 @@ metrics:
   - ref: reason
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_parser

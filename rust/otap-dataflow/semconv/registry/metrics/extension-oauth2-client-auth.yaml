@@ -7,11 +7,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       metric_set: extension.oauth2_client_auth
       availability: feature = "oauth2-client-auth"
 - name: extension.oauth2_client_auth.auth.success.latency
@@ -21,11 +23,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       metric_set: extension.oauth2_client_auth
       availability: feature = "oauth2-client-auth"
 - name: extension.oauth2_client_auth.auth.successes
@@ -35,11 +39,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       metric_set: extension.oauth2_client_auth
       availability: feature = "oauth2-client-auth"
 - name: extension.oauth2_client_auth.auth.token.publish
@@ -49,10 +55,12 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       metric_set: extension.oauth2_client_auth
       availability: feature = "oauth2-client-auth"

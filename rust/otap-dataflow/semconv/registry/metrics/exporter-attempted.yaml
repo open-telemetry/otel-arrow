@@ -12,15 +12,16 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-    - otap.node.topic
-    - otap.node.custom.topic
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      - otap.node.topic
+      - otap.node.custom.topic
       metric_set: exporter.attempted
 - name: exporter.attempted.items
   brief: Number of signal items handled across export attempts.
@@ -34,15 +35,16 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-    - otap.node.topic
-    - otap.node.custom.topic
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      - otap.node.topic
+      - otap.node.custom.topic
       metric_set: exporter.attempted
 - name: exporter.attempted.messages
   brief: Number of node-local delivery attempts. Retries represented as shared attempts count again. This
@@ -57,15 +59,16 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-    - otap.node.topic
-    - otap.node.custom.topic
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      - otap.node.topic
+      - otap.node.custom.topic
       metric_set: exporter.attempted
 - name: exporter.attempted.payload.size
   brief: Encoded application payload size produced or submitted across export attempts.
@@ -79,13 +82,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-    - otap.node.topic
-    - otap.node.custom.topic
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      - otap.node.topic
+      - otap.node.custom.topic
       metric_set: exporter.attempted

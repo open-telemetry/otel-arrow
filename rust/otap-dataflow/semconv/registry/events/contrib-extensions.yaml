@@ -8,9 +8,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - microsoft.extension.azure_identity_auth
@@ -30,9 +32,11 @@ events:
   - ref: stage
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -50,9 +54,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.flat_file_api_key_auth
@@ -70,9 +76,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.flat_file_sasl_auth
@@ -90,9 +98,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.flat_file_user_pass_auth
@@ -110,9 +120,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.gcp_auth
@@ -130,9 +142,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -147,9 +161,11 @@ events:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -167,9 +183,11 @@ events:
   - ref: timeout
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -189,9 +207,11 @@ events:
   - ref: subject
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -209,9 +229,11 @@ events:
   - ref: confirmed
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -231,9 +253,11 @@ events:
   - ref: subject
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -251,9 +275,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -268,9 +294,11 @@ events:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -288,9 +316,11 @@ events:
   - ref: subject
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -308,9 +338,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -325,9 +357,11 @@ events:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -345,9 +379,11 @@ events:
   - ref: timeout
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -365,9 +401,11 @@ events:
   - ref: detail
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-extensions
@@ -385,9 +423,11 @@ events:
   - ref: token_url
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.oauth2_client_auth
@@ -405,9 +445,11 @@ events:
   - ref: error
     requirement_level: required
   entity_associations:
-  - otap.extension
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.extension
       wire:
         scope_names:
         - otel.extension.oauth2_client_auth

@@ -10,11 +10,13 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - otap.flow
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.flow
       metric_set: flow.output
 - name: flow.output.messages
   brief: Number of PData messages leaving the flow range.
@@ -26,11 +28,13 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - otap.flow
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.flow
       metric_set: flow.output
 - name: flow.output.size
   brief: Logical payload bytes leaving the flow range.
@@ -42,9 +46,11 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - otap.flow
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.flow
       metric_set: flow.output

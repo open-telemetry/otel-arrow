@@ -7,13 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.cancellations
   brief: Active database operations cancelled by a control message.
@@ -22,13 +23,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.checkpoint.cleanup.failures
   brief: Stale checkpoint revisions that could not be removed.
@@ -37,13 +39,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.encoded.bytes.sent
   brief: Encoded OTLP bytes sent downstream.
@@ -52,13 +55,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.event.time.fallbacks
   brief: Records whose source event time cannot fit OTLP's timestamp range.
@@ -67,13 +71,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.query.failures
   brief: Query-page attempts that failed, including operation setup.
@@ -82,13 +87,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.reconnects
   brief: Reconnect operations started after transient database failures.
@@ -97,13 +103,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.rejection.paused
   brief: One while polling is paused by permanent rejection, otherwise zero.
@@ -112,13 +119,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.replays
   brief: Replay schedules created after a NACK, not completed query attempts.
@@ -127,13 +135,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.rows.sent
   brief: Database rows sent downstream.
@@ -142,13 +151,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.stale.feedback
   brief: ACK/NACK feedback discarded as malformed, wrong-generation, stale, or duplicate.
@@ -157,11 +167,12 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.database

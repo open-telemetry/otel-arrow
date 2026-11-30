@@ -7,13 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.data.points.decoded
@@ -23,13 +24,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrape.duration.ns
@@ -39,13 +41,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.completed
@@ -55,13 +58,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.failed
@@ -71,13 +75,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.started
@@ -87,13 +92,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.send.failures
@@ -103,12 +109,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"

@@ -12,13 +12,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
       metric_set: node.input
 - name: node.input.messages
   brief: Input messages, grouped by `signal` and `outcome` datapoint attributes.
@@ -32,13 +33,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
       metric_set: node.input
 - name: node.input.size
   brief: Input logical payload size, grouped by `signal` and `outcome`.
@@ -52,11 +54,12 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
       metric_set: node.input

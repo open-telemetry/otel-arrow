@@ -10,13 +10,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_sampling
 - name: processor.log_sampling.filter.buffer.reclamation.failures
   brief: How many times we fail to reclaim the underlying filter buffer.
@@ -28,13 +29,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_sampling
 - name: processor.log_sampling.filtering.errors
   brief: Errors encountered while filtering OTAP batches.
@@ -46,11 +48,12 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.log_sampling

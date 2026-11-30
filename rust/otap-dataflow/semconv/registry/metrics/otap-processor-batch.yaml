@@ -7,13 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.dropped.conversion
   brief: Number of messages dropped due to conversion failures
@@ -22,13 +23,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.age.duration
   brief: Time from first pending input arrival to actual flush start
@@ -37,13 +39,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.output.batches
   brief: Number of output batches successfully handed downstream by each flush
@@ -52,13 +55,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.output.bytes
   brief: Final-representation bytes successfully handed downstream by each flush, when all output sizes
@@ -68,13 +72,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.pending.bytes
   brief: Number of bytes pending at flush time when byte size is known
@@ -83,13 +88,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.pending.requests
   brief: Number of input requests pending at flush time
@@ -98,13 +104,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.timer.lateness.duration
   brief: Delay between scheduled timer wakeup and actual timer flush start
@@ -113,13 +120,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flushes.size
   brief: Number of flushes triggered by size threshold (all signals)
@@ -128,13 +136,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flushes.timer
   brief: Number of flushes triggered by timer (all signals)
@@ -143,13 +152,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.nacked.inbound.slots
   brief: Number of requests nacked due to inbound slot exhaustion
@@ -158,13 +168,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.nacked.outbound.slots
   brief: Number of requests nacked due to inbound slot exhaustion
@@ -173,13 +184,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.passthrough.batches
   brief: Number of inputs forwarded as-is, without re-batching or completion tracking, because their size
@@ -189,13 +201,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch
 - name: otap.processor.batch.split.budget.fallbacks
   brief: Number of oversize resource entries emitted whole (best-effort) because splitting them would
@@ -205,11 +218,12 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: otap.processor.batch

@@ -12,14 +12,15 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
-    - otap.extension.channel
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
+      - otap.extension.channel
       metric_set: channel.sender
 - name: channel.sender.messages
   brief: Messages whose immediate channel send attempt terminated.
@@ -33,12 +34,13 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
-    - otap.extension.channel
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
+      - otap.extension.channel
       metric_set: channel.sender

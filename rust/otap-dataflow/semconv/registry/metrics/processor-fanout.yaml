@@ -7,13 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.max.inflight.config
   brief: Configured max_inflight value (0 means unlimited).
@@ -22,13 +23,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.throttle.episodes
   brief: Increments on transition from not-throttled to throttled.
@@ -37,13 +39,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.throttled
   brief: 1 when fanout is currently refusing new pdata via accept_pdata(), else 0.
@@ -52,13 +55,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.timed.out
   brief: Destination message attempts that timed out.
@@ -72,11 +76,12 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.fanout

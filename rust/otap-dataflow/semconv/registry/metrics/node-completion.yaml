@@ -13,13 +13,14 @@ metrics:
   - ref: signal
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.channel
-    - otap.node.channel.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
       metric_set: node.completion
       rust:
         instrument: HistogramNormal

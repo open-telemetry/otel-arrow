@@ -14,11 +14,12 @@ events:
   - ref: widened_key_type
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -39,11 +40,12 @@ events:
   - ref: total_values
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -74,11 +76,12 @@ events:
   - ref: set_permissions_supported
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -105,11 +108,12 @@ events:
   - ref: force_dropped_segments
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -134,11 +138,12 @@ events:
   - ref: pending_deletes_cleared
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -159,11 +164,12 @@ events:
   - ref: segment
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -195,11 +201,12 @@ events:
   - ref: segment
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -226,11 +233,12 @@ events:
   - ref: segment
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -253,11 +261,12 @@ events:
   - ref: segment
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -282,11 +291,12 @@ events:
   - ref: segment
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -314,11 +324,12 @@ events:
   - ref: segment_count
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -338,11 +349,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -359,11 +371,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -384,11 +397,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -409,11 +423,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -434,11 +449,12 @@ events:
   - ref: file
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -455,11 +471,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -476,11 +493,12 @@ events:
   - ref: subscriber_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -513,11 +531,12 @@ events:
   - ref: rotation_target_bytes
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -543,11 +562,12 @@ events:
   - ref: wal_end
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -568,11 +588,12 @@ events:
   - ref: remaining_rotated_files
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -593,11 +614,12 @@ events:
   - ref: reason
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -624,11 +646,12 @@ events:
   - ref: timestamp_nanos
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -651,11 +674,12 @@ events:
   - ref: slot_count
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -680,11 +704,12 @@ events:
   - ref: rotation_id
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -728,11 +753,12 @@ events:
   - ref: rotated_file_count
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -772,11 +798,12 @@ events:
   - ref: stopped_at_corruption
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -800,11 +827,12 @@ events:
   - ref: slot_count
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver
@@ -827,11 +855,12 @@ events:
   - ref: rotation_id
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-quiver

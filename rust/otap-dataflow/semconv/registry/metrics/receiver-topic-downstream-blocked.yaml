@@ -7,12 +7,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node.topic
-    - otap.node.custom.topic
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
       metric_set: receiver.topic.downstream.blocked
       availability: feature = "topic"

@@ -9,11 +9,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.cancel_timer.received
   brief: 'Count of `CancelTimer` control messages received by the runtime manager. Comparing this with
@@ -24,11 +26,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.collect_telemetry.sent
   brief: 'Count of `CollectTelemetry` control messages sent to nodes. This helps confirm telemetry timers
@@ -39,11 +43,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.downstream_shutdown.sent
   brief: 'Count of downstream `Shutdown` fan-out operations to non-receivers. This marks the handoff from
@@ -54,11 +60,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.drain.active
   brief: 'Whether the runtime is currently in graceful drain mode. This is the top-level liveness phase
@@ -69,11 +77,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.drain.pending_receivers
   brief: 'Number of receivers that still need to report `ReceiverDrained`. This shows whether shutdown
@@ -84,11 +94,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.drain.receiver_phase_duration_ns
   brief: 'Distribution of time spent waiting for receivers to finish draining. This isolates the receiver-gated
@@ -99,11 +111,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.drain.total_duration_ns
   brief: 'Distribution of total graceful shutdown duration for the runtime. This is the top-level latency
@@ -114,11 +128,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.drain_ingress.sent
   brief: 'Count of `DrainIngress` fan-out operations sent to receivers. This confirms that shutdown moved
@@ -129,11 +145,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.pending_sends.buffered
   brief: 'Number of node-control deliveries currently buffered for later retry. A sustained non-zero value
@@ -144,11 +162,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.receiver_drained.received
   brief: 'Count of `ReceiverDrained` notifications received from receivers. This shows actual receiver-side
@@ -159,11 +179,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.shutdown.deadline_forced
   brief: 'Count of shutdowns that reached the deadline before natural completion. Any non-zero value here
@@ -174,11 +196,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.shutdown.received
   brief: 'Count of `RuntimeControlMsg::Shutdown` requests accepted by this runtime. This marks the start
@@ -189,11 +213,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.start_telemetry_timer.received
   brief: 'Count of telemetry timer start requests received by the runtime manager. This shows how much
@@ -204,11 +230,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.start_timer.received
   brief: 'Count of `StartTimer` control messages received by the runtime manager. This helps quantify
@@ -219,11 +247,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.telemetry_timers.active
   brief: 'Number of telemetry collection timers currently registered. This distinguishes telemetry scheduling
@@ -234,11 +264,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.timer_tick.sent
   brief: 'Count of `TimerTick` control messages sent to nodes. This confirms that due timers are actually
@@ -249,11 +281,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control
 - name: pipeline.runtime_control.timers.active
   brief: 'Number of ordinary per-node timers currently registered. This is useful for understanding timer
@@ -264,9 +298,11 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: pipeline.runtime_control

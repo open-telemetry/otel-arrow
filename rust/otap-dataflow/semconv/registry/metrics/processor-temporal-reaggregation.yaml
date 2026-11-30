@@ -10,13 +10,14 @@ metrics:
   - ref: error.type
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.flushes
   brief: ''
@@ -30,13 +31,14 @@ metrics:
   - ref: reason
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.metrics
   brief: Number of input metric records containing metric data.
@@ -52,13 +54,14 @@ metrics:
   - ref: type
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.operations
   brief: ''
@@ -70,11 +73,12 @@ metrics:
   - ref: outcome
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: processor.temporal_reaggregation

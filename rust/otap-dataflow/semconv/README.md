@@ -59,9 +59,12 @@ Use a trigger script for events that need external traffic. For an event the
 scenario cannot drive, document the reason in its scenario entry's `exempt`
 field. The gate still checks any samples received for that event.
 
-Metrics and events use `entity_associations` to identify the entity carrying
-their scope attributes. When a signal can originate from several alternative
-scope types, the association uses `one_of`.
+Metrics and events use `entity_associations: [otap.engine]` for the engine
+resource, identified by `service.instance.id`. Weaver v0.28 checks these
+associations against OTLP resource attributes. The engine encodes node,
+channel, and pipeline identity on the OTLP instrumentation scope. The
+`otap_dataflow.scope_entities` annotation lists the possible scope entity
+types for each signal. When omitted, the scope entity defaults to the engine.
 
 The `otap_dataflow` annotations are project metadata. Weaver validates the
 standard v2 fields and references.

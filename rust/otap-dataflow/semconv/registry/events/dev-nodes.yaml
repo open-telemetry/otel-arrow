@@ -8,11 +8,12 @@ events:
   - ref: frequency_ms
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.perf
@@ -29,11 +30,12 @@ events:
   - ref: pending_batches
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -47,11 +49,12 @@ events:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -68,11 +71,12 @@ events:
   - ref: remaining
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -86,11 +90,12 @@ events:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -107,11 +112,12 @@ events:
   - ref: reason
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -130,11 +136,12 @@ events:
   - ref: remaining_items
     requirement_level: required
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator

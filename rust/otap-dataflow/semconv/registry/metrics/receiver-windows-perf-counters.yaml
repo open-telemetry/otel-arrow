@@ -7,13 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.batches.dropped
@@ -23,13 +24,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.counter.add.failures
@@ -39,13 +41,14 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.counter.failures
@@ -58,13 +61,14 @@ metrics:
   - ref: operation
     requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.scrape.overruns
@@ -74,12 +78,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")

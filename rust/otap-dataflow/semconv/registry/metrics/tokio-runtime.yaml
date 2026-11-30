@@ -8,11 +8,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       availability: tokio_unstable
 - name: tokio.runtime.blocking.thread.count
@@ -22,11 +24,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       availability: tokio_unstable
 - name: tokio.runtime.blocking.thread.idle.count
@@ -36,11 +40,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       availability: tokio_unstable
 - name: tokio.runtime.budget.forced.yield.count
@@ -51,11 +57,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -67,11 +75,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
 - name: tokio.runtime.io.driver.fd.deregistered.count
   brief: Total number of file descriptors deregistered from the runtime's I/O driver. This metric requires
@@ -81,11 +91,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -97,11 +109,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -113,11 +127,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -131,11 +147,13 @@ metrics:
   - ref: bucket.range.us
     requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -147,11 +165,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       availability: all (tokio_unstable , target_has_atomic = "64")
 - name: tokio.runtime.remote.schedule.count
@@ -163,11 +183,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -179,11 +201,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -195,11 +219,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
 - name: tokio.runtime.worker.busy.time
   brief: Total worker busy time, summed across all runtime workers, since runtime creation. With multiple
@@ -210,11 +236,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: double
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: target_has_atomic = "64"
@@ -226,11 +254,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
 - name: tokio.runtime.worker.local.queue.size
   brief: Current number of tasks pending in worker-local queues, summed across all workers.
@@ -239,11 +269,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       availability: tokio_unstable
 - name: tokio.runtime.worker.local.schedule.count
@@ -254,11 +286,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -271,11 +305,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -288,11 +324,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -305,11 +343,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: target_has_atomic = "64"
@@ -322,11 +362,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: target_has_atomic = "64"
@@ -338,11 +380,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -354,11 +398,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
@@ -370,11 +416,13 @@ metrics:
   stability: development
   requirement_level: recommended
   entity_associations:
-  - otap.pipeline
+  - otap.engine
   annotations:
     code_generation:
       metric_value_type: int
     otap_dataflow:
+      scope_entities:
+      - otap.pipeline
       metric_set: tokio.runtime
       recording: observed
       availability: all (tokio_unstable , target_has_atomic = "64")
