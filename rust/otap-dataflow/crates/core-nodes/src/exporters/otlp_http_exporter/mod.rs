@@ -294,7 +294,17 @@ impl TlsPoolInstallation {
         self.retry_at = tokio::time::Instant::now();
     }
 
+    #[cfg(test)]
     fn start(&mut self, settings: &HttpClientSettings, pool_size: NonZeroUsize) {
+        self.start_with(|generation| {
+            HttpClientPool::start_tls_build(settings, pool_size, generation)
+        });
+    }
+
+    fn start_with(
+        &mut self,
+        build: impl FnOnce(Arc<ClientTlsGeneration>) -> Result<HttpClientPoolBuild, HttpClientError>,
+    ) {
         if self.building.is_some() {
             return;
         }
@@ -303,10 +313,34 @@ impl TlsPoolInstallation {
             .as_ref()
             .expect("pending TLS installation")
             .clone();
-        match HttpClientPool::start_tls_build(settings, pool_size, generation.clone()) {
+        match build(generation.clone()) {
             Ok(build) => self.building = Some((generation, build)),
             Err(error) => self.failed(generation, error),
         }
+    }
+
+    fn poll_install(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        mut retry: std::pin::Pin<&mut tokio::time::Sleep>,
+        pool: &mut HttpClientPool,
+        build: impl FnOnce(Arc<ClientTlsGeneration>) -> Result<HttpClientPoolBuild, HttpClientError>,
+    ) -> Poll<()> {
+        if let Some((_, building)) = self.building.as_mut() {
+            if let Poll::Ready(result) = std::pin::Pin::new(building).poll(cx) {
+                self.complete(result, pool);
+                return Poll::Ready(());
+            }
+        } else if self.pending.is_some() {
+            if retry.deadline() != self.retry_at {
+                retry.as_mut().reset(self.retry_at);
+            }
+            if retry.poll(cx).is_ready() {
+                self.start_with(build);
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
     }
 
     fn complete(
@@ -535,7 +569,6 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                 .current();
                             if generation.number() > client_pool.generation {
                                 tls_installation.queue(generation);
-                                tls_install_retry.as_mut().reset(tls_installation.retry_at);
                             }
                         }
                         Err(_) => {
@@ -549,21 +582,16 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     continue;
                 }
 
-                result = async {
-                    match tls_installation.building.as_mut() {
-                        Some((_, build)) => build.await,
-                        None => std::future::pending().await,
-                    }
-                }, if tls_installation.building.is_some() => {
-                    tls_installation.complete(result, &mut client_pool);
-                    tls_install_retry.as_mut().reset(tls_installation.retry_at);
-                    continue;
-                }
-
-                () = &mut tls_install_retry,
-                    if tls_installation.pending.is_some() && tls_installation.building.is_none() => {
-                    tls_installation.start(&self.config.http, self.config.client_pool_size);
-                    tls_install_retry.as_mut().reset(tls_installation.retry_at);
+                () = poll_fn(|cx| tls_installation.poll_install(
+                    cx,
+                    tls_install_retry.as_mut(),
+                    &mut client_pool,
+                    |generation| HttpClientPool::start_tls_build(
+                        &self.config.http,
+                        self.config.client_pool_size,
+                        generation,
+                    ),
+                )) => {
                     continue;
                 }
 

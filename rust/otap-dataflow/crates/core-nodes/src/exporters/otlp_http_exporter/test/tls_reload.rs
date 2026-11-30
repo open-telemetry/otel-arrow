@@ -253,8 +253,8 @@ async fn failed_installation_retries_without_another_publication() {
 
 /// Scenario: a new TLS generation arrives while an older HTTP installation
 /// candidate is backed off, followed by many successful rotations.
-/// Guarantees: the latest candidate installs without waiting for the old
-/// deadline, only the configured number of clients is retained, and obsolete
+/// Guarantees: the latest candidate eventually installs, only the configured
+/// number of clients is retained, and obsolete
 /// snapshots are released instead of accumulating historical generations.
 #[tokio::test]
 async fn newer_generations_supersede_failed_candidates_and_remain_bounded() {
@@ -271,7 +271,6 @@ async fn newer_generations_supersede_failed_candidates_and_remain_bounded() {
             &mut pool,
         )
         .await;
-    let deadline = installation.retry_at;
     for index in 2..18 {
         let generation = fixture.rotate(&format!("client-{index}")).await;
         installation
@@ -281,10 +280,99 @@ async fn newer_generations_supersede_failed_candidates_and_remain_bounded() {
         assert_eq!(pool.pool.len(), POOL_SIZE.get());
         assert!(installation.pending.is_none());
         assert!(retired.upgrade().is_none());
-        if index == 2 {
-            assert!(tokio::time::Instant::now() < deadline);
-        }
     }
+}
+
+/// Scenario: a newer generation arrives before a failed installation's retry deadline.
+/// Guarantees: the production scheduler rearms before the old deadline, starts the newer build,
+/// and preserves the active pool until explicitly released build completion installs atomically.
+#[tokio::test]
+async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
+    use futures::FutureExt;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Complete certificate generation, filesystem I/O, and real client construction before pausing.
+            let fixture = TlsFixture::new().await;
+            let mut pool = fixture.pool().await;
+            let first = fixture.rotate("client-1").await;
+            let newer = fixture.rotate("client-2").await;
+            let clients = pool.pool.clone();
+            tokio::time::pause();
+
+            let mut installation = TlsPoolInstallation::new();
+            let retry = tokio::time::sleep_until(installation.retry_at);
+            tokio::pin!(retry);
+            installation.queue(first.clone());
+            poll_fn(|cx| {
+                installation.poll_install(cx, retry.as_mut(), &mut pool, |generation| {
+                    assert_eq!(generation.number(), first.number());
+                    Err(HttpClientError::InvalidConfig(
+                        "controlled build failure".into(),
+                    ))
+                })
+            })
+            .await;
+            let old_deadline = installation.retry_at;
+            assert_eq!(
+                old_deadline,
+                tokio::time::Instant::now() + TLS_INSTALL_RETRY_MIN
+            );
+            assert!(
+                poll_fn(
+                    |cx| installation.poll_install(cx, retry.as_mut(), &mut pool, |_| {
+                        panic!("failed generation must remain in backoff");
+                    })
+                )
+                .now_or_never()
+                .is_none()
+            );
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let (release, held) = oneshot::channel();
+            let mut build = Some(HttpClientPoolBuild {
+                handle: tokio::task::spawn_local(async move { Ok(held.await.unwrap()) }),
+                cancel: CancellationToken::new(),
+                generation: newer.number(),
+            });
+            installation.queue(newer.clone());
+            tokio::time::timeout_at(
+                old_deadline,
+                poll_fn(|cx| {
+                    installation.poll_install(cx, retry.as_mut(), &mut pool, |generation| {
+                        assert_eq!(generation.number(), newer.number());
+                        Ok(build.take().expect("only one replacement build"))
+                    })
+                }),
+            )
+            .await
+            .expect("new generation must wake scheduler before old retry");
+            assert!(tokio::time::Instant::now() < old_deadline);
+            assert!(build.is_none());
+            assert_eq!(pool.generation, 0);
+            assert!(
+                poll_fn(
+                    |cx| installation.poll_install(cx, retry.as_mut(), &mut pool, |_| {
+                        panic!("held build must not start a second job");
+                    })
+                )
+                .now_or_never()
+                .is_none()
+            );
+
+            release.send(clients).unwrap();
+            poll_fn(|cx| {
+                installation.poll_install(cx, retry.as_mut(), &mut pool, |_| {
+                    panic!("completion must not start another build");
+                })
+            })
+            .await;
+            assert_eq!(pool.generation, newer.number());
+            assert_eq!(pool.pool.len(), POOL_SIZE.get());
+            assert!(installation.pending.is_none());
+            assert!(installation.building.is_none());
+        })
+        .await;
 }
 
 /// Scenario: shutdown or exporter replacement interrupts reload work while an
