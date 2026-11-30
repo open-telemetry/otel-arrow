@@ -11,10 +11,12 @@ rust-version.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 semver.workspace = true
+quote.workspace = true
+serde_yaml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-syn = { workspace = true }
+syn = { workspace = true, features = ["visit"] }
 # `span-locations` gives us `Span::start().line` for informational file:line in
 # the inventory output (line is not part of the baseline diff).
 proc-macro2 = { workspace = true, features = ["span-locations"] }

@@ -95,6 +95,13 @@ The command validates the v2 registry and imported references. CI pins Weaver
 to v0.28.0, runs the static check with `--v2`, and live-checks telemetry emitted
 by an exercised engine scenario against the same registry.
 
+Run `cargo xtask semconv-check` to compare the registry and the Rust type
+mapping in `semconv-codegen/metric-sets.yaml` against production Rust
+declarations. The checker verifies resource and instrumentation scope
+associations separately. When the Rust syntax does not determine an attribute
+type, it preserves the compiler-audited registry type. Use
+`cargo xtask semconv-inventory` to inspect the source inventory as JSON.
+
 ## Updating the contract
 
 When a production telemetry declaration changes, update the corresponding v2
