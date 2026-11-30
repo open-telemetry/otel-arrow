@@ -1359,8 +1359,8 @@ fn permanent_nack_preserves_checkpoint_and_releases_lease() {
 /// Scenario: A pending page receives malformed, wrong-generation, and wrong-batch feedback,
 /// followed by a retryable NACK, an ACK, and a permanent rejection of the next page.
 /// Guarantees: Stale permanent NACKs cannot stop collection, rejected feedback counts exactly once,
-/// retryable NACKs replay the original cursor, only the ACKed page is checkpointed, and collection
-/// success is recorded before feedback without NACKs being counted as collection failures.
+/// retryable NACKs replay retained bytes without another collection, only the ACKed page is
+/// checkpointed, and collection success is recorded before feedback without NACKs counting as failures.
 #[test]
 fn stale_feedback_is_counted_and_retryable_nack_still_replays() {
     let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
@@ -1515,7 +1515,8 @@ fn stale_feedback_is_counted_and_retryable_nack_still_replays() {
                     "outcome",
                     "success"
                 ),
-                1
+                0,
+                "retained replay does not collect from the database again"
             );
             assert_eq!(
                 attributed_counter(

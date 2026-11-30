@@ -628,7 +628,7 @@ the last emitted row are unchanged.
 The controller retains one pristine encoded payload and its candidate cursor
 until a matching ACK is durably checkpointed. Initial delivery and retryable-NACK
 replays share the immutable byte allocation; they do not retain normalized rows
-or run another encoding pass. The `retained_bytes` gauge accounts for these
+or run another encoding pass. The `retained.bytes` gauge accounts for these
 serialized bytes (at most `max_batch_bytes` per source), not context overhead,
 encoder scratch, downstream copies, or a process RSS ceiling. Enforced Hard
 pressure gates replay sends as well as new fetches and releases encoder scratch,

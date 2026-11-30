@@ -18,4 +18,4 @@ issues: [4161]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Retryable NACKs retain at most max_batch_bytes per source, reported as retained_bytes. Hard memory pressure pauses replay without discarding data. Permanent-rejection policies are unchanged.
+subtext: Retryable NACKs retain at most max_batch_bytes per source, reported as retained.bytes in scope receiver.database. Hard memory pressure pauses replay without discarding data. Permanent-rejection policies are unchanged.

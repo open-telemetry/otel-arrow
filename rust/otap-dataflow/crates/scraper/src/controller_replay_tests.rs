@@ -48,7 +48,7 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
     );
     let fetched = Rc::new(RefCell::new(Vec::new()));
     let joined = Rc::new(Cell::new(false));
-    let pipeline = create_test_pipeline_context();
+    let (pipeline, _registry) = test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS);
     let admission = normal_admission();
     let receiver = DatabaseReceiver::new(
         BacklogAdapter {
@@ -121,20 +121,56 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                     ctx.send_control_msg(NodeControlMsg::Ack(stale_ack.clone()))
                         .await
                         .expect("stale ACK");
-                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                     ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                         metrics_reporter: reporter,
                     })
                     .await
                     .expect("feedback barrier");
-                    let snapshot = reports.recv_async().await.expect("feedback processed");
+                    let mut snapshots = Vec::new();
+                    while let Ok(snapshot) = reports.recv_async().await {
+                        snapshots.push(snapshot);
+                    }
+                    let snapshot = snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                        .expect("feedback processed");
                     assert_eq!(
-                        snapshot_counter(&snapshot, "retained.bytes"),
+                        snapshot_counter(snapshot, "retained.bytes"),
                         original.len() as u64
                     );
-                    assert_eq!(snapshot_counter(&snapshot, "nacks"), 1);
-                    assert_eq!(snapshot_counter(&snapshot, "stale.feedback"), 2);
-                    assert_eq!(snapshot_counter(&snapshot, "acks"), 0);
+                    assert_eq!(snapshot_counter(snapshot, "stale.feedback"), 2);
+                    assert_eq!(
+                        attributed_counter(
+                            &snapshots,
+                            "receiver.database.feedback",
+                            "responses",
+                            "outcome",
+                            "failure",
+                        ),
+                        1,
+                    );
+                    assert_eq!(
+                        attributed_counter(
+                            &snapshots,
+                            "receiver.database.feedback",
+                            "responses",
+                            "outcome",
+                            "success",
+                        ),
+                        0,
+                    );
+                    assert_eq!(
+                        attributed_counter(
+                            &snapshots,
+                            "receiver.pulled",
+                            "attempts",
+                            "outcome",
+                            "success",
+                        ),
+                        u64::from(attempt == 0),
+                        "replay is not another database collection",
+                    );
                     assert_eq!(&*queries.borrow(), &[0]);
                     if shutdown_in_backoff {
                         tokio::time::resume();
@@ -154,24 +190,31 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                         ctx.send_control_msg(pressure(1, MemoryPressureLevel::Normal))
                             .await
                             .expect("stale normal");
-                        let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                        let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                         ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                             metrics_reporter: reporter,
                         })
                         .await
                         .expect("pressure barrier");
-                        let _ = reports.recv_async().await.expect("pressure applied");
+                        while reports.recv_async().await.is_ok() {}
                         tokio::time::advance(Duration::from_millis(20)).await;
-                        let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                        let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                         ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                             metrics_reporter: reporter,
                         })
                         .await
                         .expect("paused barrier");
-                        let snapshot = reports.recv_async().await.expect("paused metrics");
-                        assert_eq!(snapshot_counter(&snapshot, "batches.sent"), 0);
+                        let mut snapshots = Vec::new();
+                        while let Ok(snapshot) = reports.recv_async().await {
+                            snapshots.push(snapshot);
+                        }
+                        let snapshot = snapshots
+                            .iter()
+                            .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                            .expect("paused metrics");
+                        assert_eq!(snapshot_counter(snapshot, "batches.sent"), 0);
                         assert_eq!(
-                            snapshot_counter(&snapshot, "retained.bytes"),
+                            snapshot_counter(snapshot, "retained.bytes"),
                             original.len() as u64
                         );
                         assert_eq!(&*queries.borrow(), &[0], "pressure must not re-query");
@@ -195,15 +238,31 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                 ctx.send_control_msg(NodeControlMsg::Ack(stale_ack))
                     .await
                     .expect("old ACK");
-                let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                 ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                     metrics_reporter: reporter,
                 })
                 .await
                 .expect("stale barrier");
-                let snapshot = reports.recv_async().await.expect("stale metrics");
-                assert_eq!(snapshot_counter(&snapshot, "acks"), 0);
-                assert_eq!(snapshot_counter(&snapshot, "stale.feedback"), 1);
+                let mut snapshots = Vec::new();
+                while let Ok(snapshot) = reports.recv_async().await {
+                    snapshots.push(snapshot);
+                }
+                let snapshot = snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                    .expect("stale metrics");
+                assert_eq!(snapshot_counter(snapshot, "stale.feedback"), 1);
+                assert_eq!(
+                    attributed_counter(
+                        &snapshots,
+                        "receiver.database.feedback",
+                        "responses",
+                        "outcome",
+                        "success",
+                    ),
+                    0,
+                );
                 tokio::time::resume();
                 let (_, ack) = next_ack(AckMsg::new(pdata)).expect("replay ACK");
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
@@ -237,7 +296,8 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
 
 /// Scenario: Repeated NACKs and stale ACKs interleave with enforced memory pressure.
 /// Guarantees: One encoded allocation and candidate survive, SQL runs once, attempts get
-/// fresh IDs, exponential delays apply, and only the final matching ACK commits.
+/// fresh IDs, replay does not add collection attempts, exponential delays apply,
+/// and only the final matching ACK commits.
 #[test]
 fn retained_replay_survives_repeated_nacks_stale_acks_and_pressure() {
     run_retained_replay(false);
