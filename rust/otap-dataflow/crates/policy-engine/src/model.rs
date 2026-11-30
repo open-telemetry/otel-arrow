@@ -6,6 +6,7 @@
 // Crate-internal helpers are exercised by unit tests until the evaluation engine is implemented.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use regex_automata::meta::{Config as MetaConfig, Regex as MetaRegex};
@@ -15,8 +16,8 @@ use regex_automata::{Input, PatternID};
 use regex_syntax::ast::{
     self, AssertionKind, Ast, ClassBracketed, ClassPerl, ClassPerlKind, ClassSet, ClassSetItem,
     ClassSetRange, ClassSetUnion, ClassUnicode, ClassUnicodeKind, Flag, Flags, FlagsItem,
-    FlagsItemKind, Group, GroupKind, HexLiteralKind, Literal, LiteralKind, Span,
-    SpecialLiteralKind,
+    FlagsItemKind, Group, GroupKind, HexLiteralKind, Literal, LiteralKind, RepetitionKind,
+    RepetitionRange, Span, SpecialLiteralKind,
 };
 use regex_syntax::hir::Hir;
 use regex_syntax::hir::translate::TranslatorBuilder;
@@ -26,6 +27,8 @@ use thiserror::Error;
 pub(crate) const MAX_REGEX_PATTERN_BYTES: usize = 4096;
 /// Maximum AST nesting depth accepted per policy pattern.
 pub(crate) const MAX_REGEX_NESTING: u32 = 64;
+/// Maximum RE2 counted repetition bound (both per operator and across nested repetitions).
+pub(crate) const MAX_RE2_REPEAT_COUNT: u32 = 1000;
 /// Maximum Thompson NFA size per compiled pattern (256 KiB).
 pub(crate) const MAX_REGEX_NFA_BYTES: usize = 256 * 1024;
 /// Maximum lazy-DFA hybrid cache capacity per compiled pattern (64 KiB).
@@ -545,6 +548,194 @@ impl Policy {
     }
 }
 
+/// Parses a non-negative decimal integer following RE2 `ParseInteger` (`re2/parse.cc`):
+/// no leading zeros on multi-digit numbers and rejects values once the running prefix reaches `10^8`.
+fn parse_re2_decimal_int(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    if first == b'0' && bytes.get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut n: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if n >= 100_000_000 {
+            return None;
+        }
+        n = n * 10 + u32::from(bytes[i] - b'0');
+        i += 1;
+    }
+    Some(i)
+}
+
+/// Matches RE2 `MaybeParseRepetition` (`{n}`, `{n,}`, `{n,m}` with no whitespace or leading zeros).
+fn match_re2_counted_repetition(bytes: &[u8]) -> Option<usize> {
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1;
+    i += parse_re2_decimal_int(&bytes[i..])?;
+    match bytes.get(i) {
+        Some(&b'}') => Some(i + 1),
+        Some(&b',') => {
+            i += 1;
+            if bytes.get(i) == Some(&b'}') {
+                return Some(i + 1);
+            }
+            i += parse_re2_decimal_int(&bytes[i..])?;
+            if bytes.get(i) == Some(&b'}') {
+                Some(i + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Matches a POSIX character class inside `[...]` (`[:name:]` or `[:^name:]`).
+fn match_posix_char_class(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 5 || bytes[0] != b'[' || bytes[1] != b':' {
+        return None;
+    }
+    let mut i = 2;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i > name_start && bytes.get(i) == Some(&b':') && bytes.get(i + 1) == Some(&b']') {
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
+/// Matches Rust-only braced word-boundary assertions (`\b{start}`, `\b{end}`, `\b{start-half}`,
+/// `\b{end-half}`) starting at `{`, so they remain rejected instead of being escaped as literal `{`.
+fn match_rust_special_word_boundary(bytes: &[u8]) -> Option<usize> {
+    for suffix in [
+        b"{start}".as_slice(),
+        b"{end}".as_slice(),
+        b"{start-half}".as_slice(),
+        b"{end-half}".as_slice(),
+    ] {
+        if bytes.starts_with(suffix) {
+            return Some(suffix.len());
+        }
+    }
+    None
+}
+
+/// Normalizes RE2 lexical forms that `regex-syntax` parses differently before invoking the AST parser.
+///
+/// Outside `[...]`, escapes `{` whenever it does not begin an exact RE2 counted repetition
+/// (`{n}`, `{n,}`, `{n,m}` with no whitespace or multi-digit leading zeros) so patterns like
+/// `^a{2, 3}$` match literally just as in RE2.
+fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
+    let bytes = pat.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+
+    while i < bytes.len() {
+        if in_class {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() {
+                    let next_len = pat[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
+                } else {
+                    i += 1;
+                }
+                class_first = false;
+                continue;
+            }
+            if bytes[i] == b'['
+                && bytes.get(i + 1) == Some(&b':')
+                && let Some(len) = match_posix_char_class(&bytes[i..])
+            {
+                i += len;
+                class_first = false;
+                continue;
+            }
+            if bytes[i] == b']' && !class_first {
+                in_class = false;
+                i += 1;
+                continue;
+            }
+            let ch_len = pat[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            class_first = false;
+            continue;
+        }
+
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    i += 1;
+                    continue;
+                }
+                let esc = bytes[i + 1];
+                if esc == b'b' {
+                    if let Some(len) = match_rust_special_word_boundary(&bytes[i + 2..]) {
+                        i += 2 + len;
+                    } else {
+                        i += 2;
+                    }
+                } else if matches!(esc, b'x' | b'p' | b'P' | b'u' | b'U')
+                    && bytes.get(i + 2) == Some(&b'{')
+                {
+                    if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 3..]) {
+                        i += 3 + close_rel + 1;
+                    } else {
+                        i += 3;
+                    }
+                } else {
+                    let next_len = pat[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
+                }
+            }
+            b'[' => {
+                in_class = true;
+                i += 1;
+                if bytes.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                class_first = true;
+            }
+            b'{' => {
+                if let Some(len) = match_re2_counted_repetition(&bytes[i..]) {
+                    i += len;
+                } else {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(pat.len() + 8));
+                    buf.push_str(&pat[last_copied..i]);
+                    buf.push_str(r"\{");
+                    i += 1;
+                    last_copied = i;
+                }
+            }
+            _ => {
+                let ch_len = pat[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&pat[last_copied..]);
+            Ok(Cow::Owned(buf))
+        }
+        None => Ok(Cow::Borrowed(pat)),
+    }
+}
+
 /// Parses, validates RE2-only syntax, and translates an RE2 pattern directly into a
 /// `regex_syntax::hir::Hir` (with ASCII-only `\d`/`\w`/`\s`/`\b`/`\B` and `multi_line(false)`)
 /// without printing or double-parsing the rewritten AST.
@@ -554,16 +745,17 @@ pub(crate) fn parse_re2_hir(pat: &str) -> Result<Hir, PolicyError> {
             "regex exceeds maximum length of {MAX_REGEX_PATTERN_BYTES} bytes"
         )));
     }
+    let normalized = normalize_re2_syntax(pat)?;
     let mut ast = ast::parse::ParserBuilder::new()
         .nest_limit(MAX_REGEX_NESTING)
         .build()
-        .parse(pat)
+        .parse(&normalized)
         .map_err(|e| PolicyError::Compile(format!("invalid regex '{pat}': {e}")))?;
-    rewrite_re2_ast(&mut ast)?;
+    rewrite_re2_ast(&mut ast, MAX_RE2_REPEAT_COUNT)?;
     TranslatorBuilder::new()
         .multi_line(false)
         .build()
-        .translate(pat, &ast)
+        .translate(&normalized, &ast)
         .map_err(|e| PolicyError::Compile(format!("invalid regex '{pat}': {e}")))
 }
 
@@ -1030,7 +1222,7 @@ fn rewrite_re2_class_item(item: &mut ClassSetItem) -> Result<(), PolicyError> {
     }
 }
 
-fn rewrite_re2_ast(ast: &mut Ast) -> Result<(), PolicyError> {
+fn rewrite_re2_ast(ast: &mut Ast, repeat_budget: u32) -> Result<(), PolicyError> {
     match ast {
         Ast::Flags(set_flags) => validate_re2_flags(&set_flags.flags),
         Ast::ClassPerl(perl) => {
@@ -1055,7 +1247,44 @@ fn rewrite_re2_ast(ast: &mut Ast) -> Result<(), PolicyError> {
             ))),
         },
         Ast::ClassBracketed(cb) => rewrite_re2_class_set(&mut cb.kind),
-        Ast::Repetition(rep) => rewrite_re2_ast(&mut rep.ast),
+        Ast::Repetition(rep) => {
+            if matches!(&*rep.ast, Ast::Repetition(_)) {
+                return Err(PolicyError::Compile(
+                    "unsupported non-RE2 stacked repetition operator".into(),
+                ));
+            }
+            let next_budget = match &rep.op.kind {
+                RepetitionKind::Range(range) => {
+                    let (min, max) = match *range {
+                        RepetitionRange::Exactly(n) => (n, Some(n)),
+                        RepetitionRange::AtLeast(n) => (n, None),
+                        RepetitionRange::Bounded(lo, hi) => (lo, Some(hi)),
+                    };
+                    if min > MAX_RE2_REPEAT_COUNT || max.is_some_and(|hi| hi > MAX_RE2_REPEAT_COUNT)
+                    {
+                        return Err(PolicyError::Compile(format!(
+                            "regex repetition count exceeds RE2 maximum of {MAX_RE2_REPEAT_COUNT}"
+                        )));
+                    }
+                    let factor = max.unwrap_or(min);
+                    if factor > 0 {
+                        let remaining = repeat_budget / factor;
+                        if remaining == 0 {
+                            return Err(PolicyError::Compile(format!(
+                                "nested regex repetition count exceeds RE2 maximum of {MAX_RE2_REPEAT_COUNT}"
+                            )));
+                        }
+                        remaining
+                    } else {
+                        repeat_budget
+                    }
+                }
+                RepetitionKind::ZeroOrOne
+                | RepetitionKind::ZeroOrMore
+                | RepetitionKind::OneOrMore => repeat_budget,
+            };
+            rewrite_re2_ast(&mut rep.ast, next_budget)
+        }
         Ast::Group(group) => {
             match &group.kind {
                 GroupKind::NonCapturing(flags) => validate_re2_flags(flags)?,
@@ -1074,17 +1303,17 @@ fn rewrite_re2_ast(ast: &mut Ast) -> Result<(), PolicyError> {
                 }
                 GroupKind::CaptureIndex(_) => {}
             }
-            rewrite_re2_ast(&mut group.ast)
+            rewrite_re2_ast(&mut group.ast, repeat_budget)
         }
         Ast::Alternation(alt) => {
             for sub in &mut alt.asts {
-                rewrite_re2_ast(sub)?;
+                rewrite_re2_ast(sub, repeat_budget)?;
             }
             Ok(())
         }
         Ast::Concat(concat) => {
             for sub in &mut concat.asts {
-                rewrite_re2_ast(sub)?;
+                rewrite_re2_ast(sub, repeat_budget)?;
             }
             Ok(())
         }

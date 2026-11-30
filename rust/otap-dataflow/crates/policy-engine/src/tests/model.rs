@@ -376,6 +376,9 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         r"[[a-z]0-9]",                  // nested bracketed class
         r"\<word\>",                    // non-RE2 word-boundary assertions
         r"\b{start}word",               // Rust-only braced word boundary
+        r"\b{end}word",                 // Rust-only braced word boundary
+        r"\b{start-half}word",          // Rust-only braced word boundary
+        r"\b{end-half}word",            // Rust-only braced word boundary
         r"\u0041",                      // non-RE2 \u escape
         r"\U00000041",                  // non-RE2 \U escape
         r"\u{41}",                      // non-RE2 \u{...} escape
@@ -405,6 +408,24 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         r"[\p{White_Space}]",           // non-RE2 binary property inside bracketed class
         r"(?P<a.b>foo)",                // non-RE2 capture name containing '.'
         r"(?<a[b]>foo)",                // non-RE2 capture name containing '['/']'
+        r"^a++$",                       // stacked repetition operator (possessive in PCRE)
+        r"a**",                         // stacked star repetition
+        r"a???",                        // stacked question mark after non-greedy ?
+        r"a+*",                         // stacked plus/star
+        r"a+?+",                        // stacked after non-greedy plus
+        r"a+??",                        // stacked after non-greedy plus
+        r"a{1,2}+",                     // stacked after counted repetition
+        r"a+{1,2}",                     // stacked counted repetition after plus
+        r"a{2}{3}",                     // stacked counted repetitions
+        r"a{1001}",                     // exceeds RE2 1000-count limit
+        r"a{0,1001}",                   // upper bound exceeds RE2 1000-count limit
+        r"a{1001,}",                    // lower bound exceeds RE2 1000-count limit
+        r"(a{100}){11}",                // nested count expansion 1100 > 1000
+        r"(a{32}){32}",                 // nested count expansion 1024 > 1000
+        r"((a{10}){10}){11}",           // 3-level nested expansion 1100 > 1000
+        r"(a{20,30}){40}",              // nested max expansion 1200 > 1000
+        r"(a{20,}){51}",                // nested unbounded min expansion 1020 > 1000
+        r"(a{1001}){0}",                // inner exceeds 1000 even under {0}
     ];
     for pat in disallowed {
         assert!(
@@ -425,6 +446,14 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         r"\pL+\p{Lu}+\p{Greek}+[\p{Latin}\p{Nd}]",
         r"\p{Any}\p{Common}\p{Inherited}\p{SignWriting}",
         r"(?P<user_1>foo)(?<user_2>bar)",
+        r"a??a+?a*?a{2,3}?",
+        r"(a+)+(?:b*)+",
+        r"a{1000}",
+        r"(a{100}){10}",
+        r"((a{10}){10}){10}",
+        r"(a{20}b{20}){50}",
+        r"(a{1000})+",
+        r"(a{500}){0}",
     ] {
         assert!(
             compile_matcher_regex(allowed).is_ok(),
@@ -435,6 +464,48 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
             "valid RE2 redact pattern must compile: {allowed}"
         );
     }
+
+    // RE2 treats malformed/spaced/leading-zero `{...}` outside `[...]` as literal `{`, never as
+    // a counted repetition.
+    for (pat, literal_match, non_match) in [
+        (r"^a{2, 3}$", "a{2, 3}", "aa"),
+        (r"^a{ 2,3}$", "a{ 2,3}", "aa"),
+        (r"^a{2 ,3}$", "a{2 ,3}", "aa"),
+        (r"^a{2,3 }$", "a{2,3 }", "aa"),
+        (r"^a{02}$", "a{02}", "aa"),
+        (r"^a{2,03}$", "a{2,03}", "aa"),
+        (r"^a{,2}$", "a{,2}", "aa"),
+        (r"^a{}$", "a{}", "a"),
+        (r"^[[:alpha:]]{2, 3}$", "z{2, 3}", "zz"),
+        (r"^[]]{2, 3}$", "]{2, 3}", "]]"),
+        (r"^[\]]{2, 3}$", "]{2, 3}", "]]"),
+        (r"^\p{Greek}{2, 3}$", "\u{03b1}{2, 3}", "\u{03b1}\u{03b1}"),
+        (r"^foo\b{2, 3}$", "foo{2, 3}", "foo"),
+        (r"^foo\b{02}$", "foo{02}", "foo"),
+        (r"^foo\b{id}$", "foo{id}", "foo"),
+    ] {
+        let (_, re) = compile_matcher_regex(pat).expect("compile literal brace pattern");
+        assert!(
+            re.is_match(literal_match),
+            "{pat} must match {literal_match:?}"
+        );
+        assert!(
+            !re.is_match(non_match),
+            "{pat} must not match {non_match:?}"
+        );
+        let re_redact = compile_redact_regex(pat, false).expect("compile redact literal brace");
+        assert_eq!(
+            apply_regex_redaction(&re_redact, literal_match, "X"),
+            Some("X".into())
+        );
+        assert_eq!(apply_regex_redaction(&re_redact, non_match, "X"), None);
+    }
+    // Quantifier after literal `{2, 3}` applies to `}` just as in RE2.
+    let (_, re_lit_brace_opt) =
+        compile_matcher_regex(r"^a{2, 3}?$").expect("compile literal brace with ?");
+    assert!(re_lit_brace_opt.is_match("a{2, 3}"));
+    assert!(re_lit_brace_opt.is_match("a{2, 3"));
+    assert!(!re_lit_brace_opt.is_match("aa"));
     let deep_valid = format!("{}ok{}", "(".repeat(60), ")".repeat(60));
     let (_, re) = compile_matcher_regex(&deep_valid).expect("depth 60 valid RE2");
     assert!(re.is_match("ok"));
@@ -450,6 +521,15 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
     assert!(compile_matcher_regex(&too_deep).is_err());
     assert!(compile_matcher_regex("a{1,100000}").is_err());
     assert!(compile_redact_regex("a{1,100000}", false).is_err());
+    // Falsifiable Thompson NFA size-limit test: passes RE2 length/depth/1000-repeat validation,
+    // but exceeds `MAX_REGEX_NFA_BYTES` during NFA construction.
+    let nfa_heavy = r"\p{L}{1000}";
+    assert!(
+        parse_re2_hir(nfa_heavy).is_ok(),
+        "NFA-limit test pattern must pass RE2 AST/HIR validation first"
+    );
+    assert!(compile_matcher_regex(nfa_heavy).is_err());
+    assert!(compile_redact_regex(nfa_heavy, false).is_err());
 
     // RE2 ASCII-only shorthands: \d, \w, \s (excluding \x0b), \D, \W, \S, \b, \B,
     // both standalone and inside bracketed character classes `[...]`.
