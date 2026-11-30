@@ -3,6 +3,12 @@
 {% set platform_label = ' (Windows)' if is_windows else '' %}
 {% set engine_image = 'df_engine_win:latest' if is_windows else 'df_engine:latest' %}
 {% set container_config_dir = 'C:/dataflow/config' if is_windows else '/home/nonroot/config' %}
+{# The idle observation window is observe_seconds plus a uniform random jitter
+   of up to observe_jitter_seconds, drawn again each time the template renders.
+   Jitter keeps the window from always lining up with periodic engine work
+   such as the 5 s metrics scrape. #}
+{% set observe_base_seconds = observe_seconds | default(15) %}
+{% set observe_jitter_ms = ((observe_jitter_seconds | default(0)) * 1000) | int %}
 name: Continuous - Idle State Performance{{platform_label}} - {{core_label}}
 components:
   df-engine:
@@ -82,7 +88,7 @@ tests:
       - name: Observe Idle State
         action:
           wait:
-            delay_seconds: 15
+            delay_seconds: {{ observe_base_seconds + (range(observe_jitter_ms + 1) | random) / 1000 }}
         hooks:
           run:
             pre:

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Aggregate repeated idle-memory measurements into summary statistics.
+Aggregate repeated idle-state measurements into summary statistics.
 
 Hosted CI runners are noisy, so a single datapoint is not trustworthy. This
 script consumes the benchmark JSON produced by N repeated runs of the same
 idle-state config and reports central-tendency and spread statistics
-(median, p95, mean, stddev, coefficient of variation).
+(median, p95, mean, stddev, coefficient of variation) for idle memory, along
+with the spread of idle CPU and the measured observation window.
 
-The coefficient of variation (CV = stddev / mean) is compared against a
-threshold to give a *non-gating* memory-stability signal: it reports whether
+The memory coefficient of variation (CV = stddev / mean) is compared against
+a threshold to give a *non-gating* memory-stability signal: it reports whether
 the memory measurements were stable enough to be meaningful, without failing
-the build. CPU stability is not analyzed.
+the build. Idle CPU CV is reported for context only and does not affect the
+verdict: an idle engine accrues only a few CPU-accounting ticks per window, so
+its CV mostly reflects counting noise.
 
 run_idle_state_variance.py calls `analyze` after collecting the repeated
 runs. The script can also be run on its own against an existing directory.
@@ -21,10 +24,12 @@ Usage:
 Where:
     <variance_dir>   Directory containing per-iteration subdirectories
                      (iter_01, iter_02, ...), each with a benchmark JSON file
-                     that includes an "idle_ram_mib_avg" entry.
+                     that includes an "idle_ram_mib_avg" entry. Optional
+                     "idle_cpu_percentage_avg" and "idle_test_duration"
+                     entries are summarized when present.
     [output_json]    Optional path to write the aggregated summary JSON.
-    [max_cv_percent] Optional CV threshold (percent) for the stability signal.
-                     Defaults to 15.0. This is informational only.
+    [max_cv_percent] Optional memory CV threshold (percent) for the stability
+                     signal. Defaults to 15.0. This is informational only.
     [expected_sample_count]
                      Optional exact number of valid iteration samples required.
 
@@ -43,7 +48,11 @@ from pathlib import Path
 from typing import Optional
 
 METRIC_NAME = "idle_ram_mib_avg"
+CPU_METRIC_NAME = "idle_cpu_percentage_avg"
+WINDOW_METRIC_NAME = "idle_test_duration"
 DEFAULT_MAX_CV_PERCENT = 15.0
+
+Stats = dict[str, Optional[float]]
 
 
 class VarianceAnalysisError(Exception):
@@ -52,18 +61,25 @@ class VarianceAnalysisError(Exception):
 
 @dataclass(frozen=True)
 class VarianceResult:
-    """Summary statistics and the memory-stability verdict for one analysis."""
+    """Summary statistics and the memory-stability verdict for one analysis.
 
-    stats: dict[str, float]
+    `cpu_stats` and `window_stats` are None when no iteration reported the
+    metric. CPU statistics are informational and never affect `stable`.
+    """
+
+    stats: Stats
     max_cv_percent: float
     stable: bool
+    cpu_samples: tuple[float, ...] = ()
+    cpu_stats: Optional[Stats] = None
+    window_stats: Optional[Stats] = None
 
     @property
     def report(self) -> str:
-        return format_report(self.stats, self.max_cv_percent, self.stable)
+        return _format_report(self)
 
 
-def extract_metric(json_file: Path, metric: str = METRIC_NAME) -> Optional[float]:
+def _extract_metric(json_file: Path, metric: str = METRIC_NAME) -> Optional[float]:
     """Extract a named metric value from a benchmark JSON file."""
     try:
         with open(json_file, "r", encoding="utf-8") as f:
@@ -78,10 +94,17 @@ def extract_metric(json_file: Path, metric: str = METRIC_NAME) -> Optional[float
     return None
 
 
-def collect_samples(variance_dir: Path) -> list[float]:
-    """Collect one idle memory sample per iteration subdirectory.
+def _collect_samples(
+    variance_dir: Path,
+    metric: str = METRIC_NAME,
+    unit: str = "MiB",
+    allow_zero: bool = False,
+) -> list[float]:
+    """Collect one `metric` sample per iteration subdirectory, in order.
 
-    Rejects non-finite or non-positive values as invalid measurements.
+    Rejects non-finite and negative values as invalid measurements, and zero
+    unless `allow_zero` is set (an idle engine can accrue no CPU time in a
+    window).
     """
     samples: list[float] = []
     iter_dirs = sorted(variance_dir.glob("iter_*"))
@@ -91,24 +114,24 @@ def collect_samples(variance_dir: Path) -> list[float]:
             print(f"Warning: no JSON found in {iter_dir}", file=sys.stderr)
             continue
         # Most recent file (filenames include timestamps).
-        value = extract_metric(json_files[-1])
+        value = _extract_metric(json_files[-1], metric)
         if value is None:
-            print(f"Warning: no {METRIC_NAME} in {json_files[-1]}", file=sys.stderr)
+            print(f"Warning: no {metric} in {json_files[-1]}", file=sys.stderr)
             continue
         float_value = float(value)
-        # Reject non-finite (NaN, inf) or non-positive values.
         if not math.isfinite(float_value):
-            print(f"Warning: non-finite {METRIC_NAME} in {iter_dir.name}: {float_value}", file=sys.stderr)
+            print(f"Warning: non-finite {metric} in {iter_dir.name}: {float_value}", file=sys.stderr)
             continue
-        if float_value <= 0.0:
-            print(f"Warning: non-positive {METRIC_NAME} in {iter_dir.name}: {float_value} MiB", file=sys.stderr)
+        if float_value < 0.0 or (float_value == 0.0 and not allow_zero):
+            kind = "negative" if allow_zero else "non-positive"
+            print(f"Warning: {kind} {metric} in {iter_dir.name}: {float_value} {unit}", file=sys.stderr)
             continue
         samples.append(float_value)
-        print(f"Found: {iter_dir.name} -> {float_value:.2f} MiB", file=sys.stderr)
+        print(f"Found: {iter_dir.name} {metric} -> {float_value:.3f} {unit}", file=sys.stderr)
     return samples
 
 
-def percentile(sorted_values: list[float], pct: float) -> float:
+def _percentile(sorted_values: list[float], pct: float) -> float:
     """Linear-interpolation percentile (pct in [0, 100])."""
     if not sorted_values:
         return 0.0
@@ -121,42 +144,71 @@ def percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * frac
 
 
-def summarize(samples: list[float]) -> dict[str, float]:
-    """Compute summary statistics for a list of samples."""
+def _summarize(samples: list[float]) -> Stats:
+    """Compute summary statistics for a non-empty list of samples.
+
+    `cv_percent` is None when the mean is zero, because CV is undefined there.
+    """
     ordered = sorted(samples)
     mean = statistics.fmean(ordered)
     stddev = statistics.stdev(ordered) if len(ordered) > 1 else 0.0
-    cv_percent = (stddev / mean * 100.0) if mean else 0.0
+    cv_percent = (stddev / mean * 100.0) if mean > 0 else None
     return {
         "count": len(ordered),
         "min": ordered[0],
         "max": ordered[-1],
         "mean": mean,
         "median": statistics.median(ordered),
-        "p95": percentile(ordered, 95.0),
+        "p95": _percentile(ordered, 95.0),
         "stddev": stddev,
         "cv_percent": cv_percent,
     }
 
 
-def format_report(stats: dict[str, float], max_cv_percent: float, stable: bool) -> str:
+def _format_report(result: VarianceResult) -> str:
     """Format a concise, CI-summary-friendly report."""
+    stats, max_cv_percent = result.stats, result.max_cv_percent
     lines = [
         "=" * 72,
-        "IDLE MEMORY VARIANCE ANALYSIS (repeated measurements)",
+        "IDLE STATE VARIANCE ANALYSIS (repeated measurements)",
         "=" * 72,
         "",
-        f"  Metric:            {METRIC_NAME}",
-        f"  Samples (N):       {int(stats['count'])}",
-        f"  Median:            {stats['median']:.2f} MiB",
-        f"  p95:               {stats['p95']:.2f} MiB",
-        f"  Mean:              {stats['mean']:.2f} MiB",
-        f"  Min / Max:         {stats['min']:.2f} / {stats['max']:.2f} MiB",
-        f"  Std dev:           {stats['stddev']:.2f} MiB",
-        f"  CV (stddev/mean):  {stats['cv_percent']:.2f}%  (threshold {max_cv_percent:.1f}%)",
+    ]
+    window = result.window_stats
+    if window is not None:
+        lines += [
+            f"  Observation window: {window['mean']:.1f} s mean "
+            f"({window['min']:.1f} - {window['max']:.1f} s)",
+            "",
+        ]
+    lines += [
+        f"  Memory ({METRIC_NAME}):",
+        f"    Samples (N):       {int(stats['count'])}",
+        f"    Median:            {stats['median']:.2f} MiB",
+        f"    p95:               {stats['p95']:.2f} MiB",
+        f"    Mean:              {stats['mean']:.2f} MiB",
+        f"    Min / Max:         {stats['min']:.2f} / {stats['max']:.2f} MiB",
+        f"    Std dev:           {stats['stddev']:.2f} MiB",
+        f"    CV (stddev/mean):  {stats['cv_percent']:.2f}%  (threshold {max_cv_percent:.1f}%)",
         "",
     ]
-    if stable:
+    cpu = result.cpu_stats
+    if cpu is None:
+        lines += [f"  CPU ({CPU_METRIC_NAME}): no samples", ""]
+    else:
+        cv = cpu["cv_percent"]
+        cv_text = "n/a (mean is 0)" if cv is None else f"{cv:.2f}%"
+        lines += [
+            f"  CPU ({CPU_METRIC_NAME}), informational only:",
+            f"    Samples (N):       {int(cpu['count'])}",
+            f"    Mean:              {cpu['mean']:.3f}%",
+            f"    Min / Max:         {cpu['min']:.3f} / {cpu['max']:.3f}%",
+            f"    Std dev:           {cpu['stddev']:.3f}%",
+            f"    CV (stddev/mean):  {cv_text}  (not used for the verdict)",
+            "    Per run:           " + ", ".join(f"{v:.3f}" for v in result.cpu_samples),
+            "",
+        ]
+    if result.stable:
         lines += [
             f"[MEMORY STABLE] CV {stats['cv_percent']:.2f}% <= {max_cv_percent:.1f}% : memory",
             "                measurements are consistent enough to be meaningful.",
@@ -170,9 +222,10 @@ def format_report(stats: dict[str, float], max_cv_percent: float, stable: bool) 
     return "\n".join(lines)
 
 
-def build_output(stats: dict[str, float], max_cv_percent: float, stable: bool) -> list[dict]:
+def _build_output(result: VarianceResult) -> list[dict]:
     """Build a benchmark-style JSON payload for artifact upload."""
-    return [
+    stats, max_cv_percent, stable = result.stats, result.max_cv_percent, result.stable
+    entries = [
         {"name": "idle_ram_mib_median", "value": round(stats["median"], 2), "unit": "MiB",
          "extra": f"Median idle memory over {int(stats['count'])} runs"},
         {"name": "idle_ram_mib_p95", "value": round(stats["p95"], 2), "unit": "MiB",
@@ -184,6 +237,27 @@ def build_output(stats: dict[str, float], max_cv_percent: float, stable: bool) -
         {"name": "idle_ram_mib_cv_percent", "value": round(stats["cv_percent"], 2), "unit": "%",
          "extra": f"Coefficient of variation; threshold={max_cv_percent}% stable={stable}"},
     ]
+    cpu = result.cpu_stats
+    if cpu is not None:
+        entries += [
+            {"name": "idle_cpu_percentage_mean", "value": round(cpu["mean"], 3), "unit": "%",
+             "extra": f"Mean idle CPU over {int(cpu['count'])} runs"},
+            {"name": "idle_cpu_percentage_stddev", "value": round(cpu["stddev"], 3), "unit": "%",
+             "extra": "Standard deviation of idle CPU"},
+        ]
+        # CV is undefined when every run reports 0% CPU.
+        if cpu["cv_percent"] is not None:
+            entries.append(
+                {"name": "idle_cpu_percentage_cv_percent", "value": round(cpu["cv_percent"], 2),
+                 "unit": "%", "extra": "Coefficient of variation; informational, not used for the verdict"}
+            )
+    window = result.window_stats
+    if window is not None:
+        entries.append(
+            {"name": "idle_test_duration_mean", "value": round(window["mean"], 2), "unit": "seconds",
+             "extra": "Mean measured observation window"}
+        )
+    return entries
 
 
 def analyze(
@@ -194,13 +268,14 @@ def analyze(
     """Analyze the iteration samples under `variance_dir`.
 
     Raises VarianceAnalysisError when the directory is missing, holds no
-    valid samples, or holds a different number of valid samples than
-    `expected_sample_count`. A noisy result is not an error.
+    valid memory samples, or holds a different number of valid memory samples
+    than `expected_sample_count`. A noisy result is not an error. CPU and
+    window samples are summarized when present but are never required.
     """
     if not variance_dir.exists():
         raise VarianceAnalysisError(f"variance directory not found: {variance_dir}")
 
-    samples = collect_samples(variance_dir)
+    samples = _collect_samples(variance_dir)
     if not samples:
         raise VarianceAnalysisError("no idle-state samples collected")
     if expected_sample_count is not None and len(samples) != expected_sample_count:
@@ -208,11 +283,16 @@ def analyze(
             f"expected {expected_sample_count} idle-state samples, collected {len(samples)}"
         )
 
-    stats = summarize(samples)
+    stats = _summarize(samples)
+    cpu_samples = _collect_samples(variance_dir, CPU_METRIC_NAME, "%", allow_zero=True)
+    window_samples = _collect_samples(variance_dir, WINDOW_METRIC_NAME, "s")
     return VarianceResult(
         stats=stats,
         max_cv_percent=max_cv_percent,
         stable=stats["cv_percent"] <= max_cv_percent,
+        cpu_samples=tuple(cpu_samples),
+        cpu_stats=_summarize(cpu_samples) if cpu_samples else None,
+        window_stats=_summarize(window_samples) if window_samples else None,
     )
 
 
@@ -220,7 +300,7 @@ def write_output(result: VarianceResult, output_json: Path) -> None:
     """Write the benchmark-style summary JSON for `result`."""
     output_json.parent.mkdir(parents=True, exist_ok=True)
     with open(output_json, "w", encoding="utf-8") as f:
-        json.dump(build_output(result.stats, result.max_cv_percent, result.stable), f, indent=2)
+        json.dump(_build_output(result), f, indent=2)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

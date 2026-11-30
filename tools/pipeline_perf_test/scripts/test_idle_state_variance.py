@@ -8,18 +8,36 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 import analyze_idle_state_variance as variance
 import run_idle_state_variance as runner
 
+try:
+    import jinja2
+    import yaml
+except ImportError:
+    jinja2 = yaml = None
+
 CONFIG = "test_suites/integration/continuous/idle-state-windows-docker.yaml"
+LINUX_CONFIG = "test_suites/integration/continuous/idle-state-docker.yaml"
 
 
-def write_sample(variance_dir: Path, index: int, value: float) -> None:
+def write_sample(
+    variance_dir: Path,
+    index: int,
+    value: float,
+    cpu: Optional[float] = None,
+    window: Optional[float] = None,
+) -> None:
     iter_dir = variance_dir / f"iter_{index:02d}"
     iter_dir.mkdir(parents=True)
     payload = [{"name": variance.METRIC_NAME, "value": value, "unit": "MiB"}]
+    if cpu is not None:
+        payload.append({"name": variance.CPU_METRIC_NAME, "value": cpu, "unit": "%"})
+    if window is not None:
+        payload.append({"name": variance.WINDOW_METRIC_NAME, "value": window, "unit": "seconds"})
     (iter_dir / "benchmark.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -55,7 +73,7 @@ class VarianceAnalysisTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
-        # collect_samples logs each sample to stderr; keep test output clean.
+        # Analysis logs each sample to stderr; keep test output clean.
         stderr = contextlib.redirect_stderr(io.StringIO())
         stderr.__enter__()
         self.addCleanup(stderr.__exit__, None, None, None)
@@ -96,6 +114,70 @@ class VarianceAnalysisTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("[MEMORY NOISY]", out.getvalue())
 
+    # Scenario: memory is stable while idle CPU swings between 0% and ~0.9%
+    # (the per-run values seen on Windows with a 15 s window).
+    # Guarantees: CPU stats are reported with zero-CPU runs counted and per-run
+    # values in iteration order, and a CPU CV far above the threshold does not
+    # change the memory-only stability verdict.
+    def test_cpu_variation_is_reported_without_affecting_the_verdict(self):
+        cpu_values = [0.445, 0.891, 0.446, 0.0, 0.0]
+        for i, cpu in enumerate(cpu_values, start=1):
+            write_sample(self.tmp, i, 100.0 + i * 0.1, cpu=cpu, window=60.0)
+
+        result = variance.analyze(self.tmp, max_cv_percent=15.0, expected_sample_count=5)
+
+        self.assertTrue(result.stable)
+        self.assertEqual(result.cpu_samples, tuple(cpu_values))
+        self.assertEqual(result.cpu_stats["count"], 5)
+        self.assertGreater(result.cpu_stats["cv_percent"], 15.0)
+        self.assertIn("[MEMORY STABLE]", result.report)
+        self.assertIn("CPU (idle_cpu_percentage_avg), informational only:", result.report)
+        self.assertIn("(not used for the verdict)", result.report)
+        self.assertIn("Per run:           0.445, 0.891, 0.446, 0.000, 0.000", result.report)
+
+    # Scenario: every run reports exactly 0% idle CPU.
+    # Guarantees: the CPU CV is reported as undefined rather than 0%, and the
+    # summary JSON keeps the CPU mean and stddev but omits the CV entry.
+    def test_all_zero_cpu_reports_undefined_cv(self):
+        for i in range(1, 4):
+            write_sample(self.tmp, i, 100.0, cpu=0.0)
+        output_json = self.tmp / "out" / "variance.json"
+
+        result = variance.analyze(self.tmp)
+        variance.write_output(result, output_json)
+
+        self.assertIsNone(result.cpu_stats["cv_percent"])
+        self.assertIn("CV (stddev/mean):  n/a (mean is 0)", result.report)
+        names = {e["name"] for e in json.loads(output_json.read_text(encoding="utf-8"))}
+        self.assertIn("idle_cpu_percentage_mean", names)
+        self.assertIn("idle_cpu_percentage_stddev", names)
+        self.assertNotIn("idle_cpu_percentage_cv_percent", names)
+
+    # Scenario: iterations report idle memory but no CPU or window metrics.
+    # Guarantees: the memory analysis still succeeds, and the report states
+    # that CPU has no samples instead of failing or inventing values.
+    def test_missing_cpu_and_window_do_not_fail_analysis(self):
+        for i, value in enumerate([100.0, 101.0], start=1):
+            write_sample(self.tmp, i, value)
+
+        result = variance.analyze(self.tmp, expected_sample_count=2)
+
+        self.assertIsNone(result.cpu_stats)
+        self.assertIsNone(result.window_stats)
+        self.assertIn("CPU (idle_cpu_percentage_avg): no samples", result.report)
+        self.assertNotIn("Observation window", result.report)
+
+    # Scenario: some iterations report negative, NaN, or infinite idle CPU.
+    # Guarantees: invalid CPU values are dropped while 0% CPU is kept, because
+    # an idle engine can accrue no CPU time in a window.
+    def test_invalid_cpu_samples_are_excluded_but_zero_is_kept(self):
+        for i, cpu in enumerate([0.0, -0.1, math.nan, math.inf, 0.5], start=1):
+            write_sample(self.tmp, i, 100.0, cpu=cpu)
+
+        result = variance.analyze(self.tmp)
+
+        self.assertEqual(result.cpu_samples, (0.0, 0.5))
+
     # Scenario: fewer valid samples are found than the run expected.
     # Guarantees: analysis raises and the CLI exits non-zero, so a partially
     # failed run cannot be reported as a meaningful result.
@@ -116,12 +198,14 @@ class VarianceAnalysisTests(unittest.TestCase):
         for i, value in enumerate(values, start=1):
             write_sample(self.tmp, i, value)
 
-        with contextlib.redirect_stderr(io.StringIO()):
-            samples = variance.collect_samples(self.tmp)
-            with self.assertRaises(variance.VarianceAnalysisError):
-                variance.analyze(self.tmp, expected_sample_count=len(values))
+        result = variance.analyze(self.tmp)
+        with self.assertRaises(variance.VarianceAnalysisError):
+            variance.analyze(self.tmp, expected_sample_count=len(values))
 
-        self.assertEqual(samples, [100.0, 102.0])
+        self.assertEqual(
+            (result.stats["count"], result.stats["min"], result.stats["max"]),
+            (2, 100.0, 102.0),
+        )
 
     # Scenario: the variance directory is missing, or exists with no samples.
     # Guarantees: both cases raise instead of producing an empty summary.
@@ -131,22 +215,31 @@ class VarianceAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(variance.VarianceAnalysisError, "no idle-state samples"):
             variance.analyze(self.tmp)
 
-    # Scenario: percentiles are computed for multi-value and single-value inputs.
-    # Guarantees: values between ranks are linearly interpolated, and a single
-    # sample is its own percentile.
-    def test_percentile_interpolates_between_ranks(self):
-        self.assertAlmostEqual(variance.percentile([1.0, 2.0, 3.0, 4.0, 5.0], 95.0), 4.8)
-        self.assertEqual(variance.percentile([10.0], 95.0), 10.0)
+    # Scenario: p95 is computed for an unordered five-sample run and a
+    # single-sample run.
+    # Guarantees: values between ranks are linearly interpolated after sorting,
+    # and a single sample is its own p95.
+    def test_p95_interpolates_between_ranks(self):
+        five, one = self.tmp / "five", self.tmp / "one"
+        for i, value in enumerate([3.0, 1.0, 5.0, 2.0, 4.0], start=1):
+            write_sample(five, i, value)
+        write_sample(one, 1, 10.0)
 
-    # Scenario: the CLI is given an output path for the summary JSON.
-    # Guarantees: the file contains the median, p95, mean, stddev, and CV entries
-    # with rounded values, matching the uploaded artifact format.
+        self.assertAlmostEqual(variance.analyze(five).stats["p95"], 4.8)
+        self.assertEqual(variance.analyze(one).stats["p95"], 10.0)
+
+    # Scenario: the CLI is given an output path for the summary JSON, and each
+    # run reports idle memory, idle CPU, and a jittered observation window.
+    # Guarantees: the file contains the memory median, p95, mean, stddev, and
+    # CV, the CPU mean, stddev, and CV, and the mean window, with rounded
+    # values matching the uploaded artifact format; the report shows the
+    # measured window range.
     def test_cli_writes_benchmark_style_summary(self):
-        for i, value in enumerate([100.0, 102.0], start=1):
-            write_sample(self.tmp, i, value)
+        write_sample(self.tmp, 1, 100.0, cpu=0.2, window=55.2)
+        write_sample(self.tmp, 2, 102.0, cpu=0.4, window=64.8)
         output_json = self.tmp / "out" / "variance.json"
 
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             exit_code = variance.main([str(self.tmp), str(output_json), "15", "2"])
 
         self.assertEqual(exit_code, 0)
@@ -154,15 +247,23 @@ class VarianceAnalysisTests(unittest.TestCase):
         self.assertEqual(
             sorted(entries),
             [
+                "idle_cpu_percentage_cv_percent",
+                "idle_cpu_percentage_mean",
+                "idle_cpu_percentage_stddev",
                 "idle_ram_mib_cv_percent",
                 "idle_ram_mib_mean",
                 "idle_ram_mib_median",
                 "idle_ram_mib_p95",
                 "idle_ram_mib_stddev",
+                "idle_test_duration_mean",
             ],
         )
         self.assertEqual(entries["idle_ram_mib_median"]["value"], 101.0)
         self.assertEqual(entries["idle_ram_mib_stddev"]["value"], 1.41)
+        self.assertEqual(entries["idle_cpu_percentage_mean"]["value"], 0.3)
+        self.assertEqual(entries["idle_cpu_percentage_cv_percent"]["value"], 47.14)
+        self.assertEqual(entries["idle_test_duration_mean"]["value"], 60.0)
+        self.assertIn("Observation window: 60.0 s mean (55.2 - 64.8 s)", out.getvalue())
 
 
 class RunIterationsTests(unittest.TestCase):
@@ -184,13 +285,17 @@ class RunIterationsTests(unittest.TestCase):
         orchestrator = FakeOrchestrator(self.results_dir, [999.0, 10.0, 20.0, 30.0])
 
         with contextlib.redirect_stdout(io.StringIO()):
-            runner.run_iterations(
+            runner._run_iterations(
                 CONFIG, self.results_dir, self.output_dir, 1, 3, orchestrator, self.tmp
             )
 
-        with contextlib.redirect_stderr(io.StringIO()):
-            samples = variance.collect_samples(self.output_dir)
-        self.assertEqual(samples, [10.0, 20.0, 30.0])
+        saved = {
+            iter_dir.name: json.loads(
+                next(iter_dir.glob("*.json")).read_text(encoding="utf-8")
+            )[0]["value"]
+            for iter_dir in sorted(self.output_dir.iterdir())
+        }
+        self.assertEqual(saved, {"iter_01": 10.0, "iter_02": 20.0, "iter_03": 30.0})
         self.assertEqual(len(orchestrator.calls), 4)
         for command, cwd in orchestrator.calls:
             self.assertEqual(command[1:], [runner.ORCHESTRATOR_SCRIPT, "--config", CONFIG])
@@ -206,7 +311,7 @@ class RunIterationsTests(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(runner.RunnerError, "Measured iteration 1 produced no"):
-                runner.run_iterations(
+                runner._run_iterations(
                     CONFIG, self.results_dir, self.output_dir, 0, 2, orchestrator, self.tmp
                 )
 
@@ -220,7 +325,7 @@ class RunIterationsTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 runner.RunnerError, "Warmup iteration 1 failed with exit code 2"
             ):
-                runner.run_iterations(
+                runner._run_iterations(
                     CONFIG, self.results_dir, self.output_dir, 1, 2, orchestrator, self.tmp
                 )
         self.assertEqual(len(orchestrator.calls), 1)
@@ -237,12 +342,12 @@ class RunnerMainTests(unittest.TestCase):
             "--config", CONFIG,
             "--results-dir", "results/bench",
             "--output-dir", "results/variance",
-            "--summary-title", "Windows idle memory variance (1 core)",
+            "--warmup-iterations", "1",
+            "--measured-iterations", "3",
+            "--max-cv-percent", "10",
+            "--summary-title", "Windows idle state variance (1 core)",
         ]
         self.env = {
-            "WARMUP_ITERATIONS": "1",
-            "MEASURED_ITERATIONS": "3",
-            "MAX_CV_PERCENT": "10",
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "GITHUB_SHA": "abc123",
         }
@@ -257,10 +362,11 @@ class RunnerMainTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return runner.main(self.args, self.env, orchestrator, self.tmp)
 
-    # Scenario: a full run with settings from environment variables succeeds.
+    # Scenario: a full run with iteration settings passed as flags succeeds.
     # Guarantees: relative paths resolve against the perf test directory, the
-    # output directory holds metadata, samples, and the variance summary, and
-    # the job summary gets both the metadata table and the variance report.
+    # flag values are recorded in the metadata, the output directory holds
+    # metadata, samples, and the variance summary, and the job summary gets
+    # both the metadata table and the variance report.
     def test_successful_run_writes_metadata_variance_and_summary(self):
         orchestrator = FakeOrchestrator(self.results_dir, [999.0, 100.0, 101.0, 99.0])
 
@@ -279,7 +385,7 @@ class RunnerMainTests(unittest.TestCase):
         summary = self.summary.read_text(encoding="utf-8")
         self.assertIn("### Runner metadata", summary)
         self.assertIn("| commit_sha | abc123 |", summary)
-        self.assertIn("### Windows idle memory variance (1 core) (N=3)", summary)
+        self.assertIn("### Windows idle state variance (1 core) (N=3)", summary)
         self.assertIn("[MEMORY STABLE]", summary)
 
     # Scenario: a measured run fails after metadata has been recorded.
@@ -310,48 +416,82 @@ class RunnerMainTests(unittest.TestCase):
 class ParseArgsTests(unittest.TestCase):
     REQUIRED = ["--config", CONFIG, "--results-dir", "r", "--output-dir", "o"]
 
-    # Scenario: iteration settings come from environment variables, and one is
-    # also passed as a flag.
-    # Guarantees: environment variables set the defaults and explicit flags
-    # override them.
-    def test_environment_sets_defaults_and_flags_override(self):
-        env = {"WARMUP_ITERATIONS": "2", "MEASURED_ITERATIONS": "7", "MAX_CV_PERCENT": "12.5"}
-
-        from_env = runner.parse_args(self.REQUIRED, env)
-        overridden = runner.parse_args(self.REQUIRED + ["--measured-iterations", "3"], env)
+    # Scenario: every iteration setting is passed as a flag.
+    # Guarantees: the flags set the warm-up count, measured count, and CV
+    # threshold, parsed to their numeric types.
+    def test_flags_set_iteration_settings(self):
+        args = runner._parse_args(
+            self.REQUIRED
+            + ["--warmup-iterations", "2", "--measured-iterations", "7", "--max-cv-percent", "12.5"]
+        )
 
         self.assertEqual(
-            (from_env.warmup_iterations, from_env.measured_iterations, from_env.max_cv_percent),
+            (args.warmup_iterations, args.measured_iterations, args.max_cv_percent),
             (2, 7, 12.5),
         )
-        self.assertEqual(overridden.measured_iterations, 3)
 
-    # Scenario: no iteration settings are provided by flags or environment.
+    # Scenario: no iteration settings are passed.
     # Guarantees: the defaults are one warm-up, five measured runs, and a 15% CV
-    # threshold, matching the workflow configuration.
-    def test_defaults_without_environment(self):
-        args = runner.parse_args(self.REQUIRED, {})
+    # threshold, with the same numeric types as parsed flag values.
+    def test_defaults_without_flags(self):
+        args = runner._parse_args(self.REQUIRED)
 
         self.assertEqual(
             (args.warmup_iterations, args.measured_iterations, args.max_cv_percent),
             (1, 5, 15.0),
         )
+        self.assertIsInstance(args.warmup_iterations, int)
+        self.assertIsInstance(args.measured_iterations, int)
+        self.assertIsInstance(args.max_cv_percent, float)
 
     # Scenario: settings that cannot produce a meaningful variance are supplied.
-    # Guarantees: fewer than two measured runs, negative warm-ups, and a
-    # non-positive CV threshold are rejected before any run starts.
+    # Guarantees: fewer than two measured runs, negative warm-ups, a
+    # non-positive CV threshold, and non-numeric values are rejected before any
+    # run starts.
     def test_invalid_settings_are_rejected(self):
         invalid = [
-            (self.REQUIRED, {"MEASURED_ITERATIONS": "1"}),
-            (self.REQUIRED + ["--warmup-iterations", "-1"], {}),
-            (self.REQUIRED + ["--max-cv-percent", "0"], {}),
-            (self.REQUIRED, {"MEASURED_ITERATIONS": "five"}),
+            ["--measured-iterations", "1"],
+            ["--warmup-iterations", "-1"],
+            ["--max-cv-percent", "0"],
+            ["--measured-iterations", "five"],
         ]
-        for argv, env in invalid:
-            with self.subTest(argv=argv, env=env):
+        for extra in invalid:
+            with self.subTest(args=extra):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit):
-                        runner.parse_args(argv, env)
+                        runner._parse_args(self.REQUIRED + extra)
+
+
+@unittest.skipUnless(jinja2 and yaml, "jinja2 and PyYAML are required to render suite templates")
+class ObservationWindowTemplateTests(unittest.TestCase):
+    def observe_delay(self, config: str) -> float:
+        """Render `config`'s template and return the idle observation delay."""
+        perf_test_dir = runner.PERF_TEST_DIR
+        reference = yaml.safe_load((perf_test_dir / config).read_text(encoding="utf-8"))
+        template = reference["from_template"]
+        source = (perf_test_dir / template["path"]).read_text(encoding="utf-8")
+        suite = yaml.safe_load(jinja2.Template(source).render(**template["variables"]))
+        steps = {step["name"]: step for step in suite["tests"][0]["steps"]}
+        return steps["Observe Idle State"]["action"]["wait"]["delay_seconds"]
+
+    # Scenario: the Windows idle suite is rendered with the jitter draw forced
+    # to its lowest and highest values.
+    # Guarantees: each Windows run observes for 55-65 s, so CPU is measured
+    # over a ~60 s window that does not always align with periodic work.
+    def test_windows_window_is_jittered_between_55_and_65_seconds(self):
+        with patch("random.choice", side_effect=lambda seq: seq[0]):
+            lowest = self.observe_delay(CONFIG)
+        with patch("random.choice", side_effect=lambda seq: seq[-1]):
+            highest = self.observe_delay(CONFIG)
+
+        self.assertEqual((lowest, highest), (55.0, 65.0))
+
+    # Scenario: the Linux idle suite, which sets no window variables, is
+    # rendered with the jitter draw forced to its highest value.
+    # Guarantees: Linux idle suites keep their fixed 15 s window.
+    def test_linux_window_stays_fixed_at_15_seconds(self):
+        with patch("random.choice", side_effect=lambda seq: seq[-1]):
+            self.assertEqual(self.observe_delay(LINUX_CONFIG), 15.0)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,10 @@
 # Idle State Performance Test (Windows) - Single Core
 # Measures baseline resource consumption with no active telemetry traffic on 1 core
 # Uses Windows Docker containers on GitHub Actions windows-latest runner
+#
+# Each run observes the idle engine for 55-65 s (60 s on average). Windows
+# charges CPU time in 15.625 ms ticks, so short windows make idle CPU mostly
+# tick noise; a randomized window also avoids aligning with periodic work.
 from_template:
   path: test_suites/integration/continuous/idle-state-template.yaml.j2
   variables:
@@ -10,3 +14,5 @@ from_template:
     allocated_cores: 1
     port: 8086
     result_subdir: "1core"
+    observe_seconds: 55
+    observe_jitter_seconds: 10
