@@ -678,7 +678,6 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                 self.prepare_output_info(effect_handler);
                 let processor_id = effect_handler.processor_id();
                 let flow_compute = pdata.take_flow_compute();
-                let input_items = effect_handler.is_flow_decision().then(|| pdata.num_items());
                 let (delivery, records) = match effect_handler.prepare_otap_work(pdata).await {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -706,6 +705,9 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                     pdata.complete_processor_without_output(effect_handler);
                     return effect_handler.notify_ack(AckMsg::new(pdata)).await;
                 }
+                let input_items = effect_handler
+                    .is_flow_decision()
+                    .then(|| records.num_items());
                 self.metrics.pdata.guest_process_calls.add(1);
                 let rows_in = records
                     .root_record_batch()

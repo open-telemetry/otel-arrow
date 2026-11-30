@@ -14,7 +14,7 @@ use std::sync::Arc;
 use arrow::array::{Array, RecordBatch, StringArray, UInt16Array};
 use arrow::datatypes::{DataType, Field, Schema};
 
-use otel_arrow_dfe_config::node::NodeUserConfig;
+use otel_arrow_dfe_config::{SignalType, node::NodeUserConfig};
 use otel_arrow_dfe_engine::context::ControllerContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
 use otel_arrow_dfe_engine::message::Message;
@@ -30,9 +30,25 @@ use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
 use otel_arrow_dfe_pdata::otap::Logs;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+use otel_arrow_dfe_pdata_codec::{
+    CodecMetadata, CodecRegistration, CodecRegistry, EncodedPdata, OtapPayload, PdataEncoding,
+};
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_wasm_host::WASM_PROCESSOR_URN;
+
+const UNCOUNTABLE_OTLP_ENCODING: PdataEncoding = PdataEncoding::new("wasm-host-test-otlp");
+static UNCOUNTABLE_OTLP_METADATA: CodecMetadata =
+    CodecMetadata::new(UNCOUNTABLE_OTLP_ENCODING, &[SignalType::Logs]);
+
+otel_arrow_dfe_pdata_codec::register_pdata_codec!(
+    UNCOUNTABLE_OTLP_CODEC,
+    CodecRegistration::new(&UNCOUNTABLE_OTLP_METADATA)
+        .with_implementation("wasm-host.test-otlp")
+        .with_default_for_encoding()
+        .with_decoder(|_| { Box::new(otel_arrow_dfe_pdata_codec::builtins::OtlpBestEffortDecoder) })
+        .with_item_counter(|_, _| None),
+);
 
 /// Compile one standalone guest plugin to a `wasm32-wasip3` component.
 fn build_guest_wasm(plugin_dir: &str, artifact: &str) -> PathBuf {
@@ -765,6 +781,44 @@ async fn wasm_runner_observable_telemetry() {
     }
 }
 
+/// Scenario: A valid encoded OTLP payload has no stateless item count, decodes to two logs, and the guest drops it.
+/// Guarantees: Flow dropped-item telemetry uses the decoded input count rather than the encoded counter's zero fallback.
+#[tokio::test]
+async fn wasm_runner_counts_drops_after_decoding_uncountable_payload() {
+    use otel_arrow_dfe_pdata::testing::round_trip::{otap_to_otlp, otlp_message_to_bytes};
+
+    let path = build_test_guest_wasm();
+    let (mut h, registry) = running_guest(&path, &[], true);
+    let input = logs_with_severities(&["ERROR", "INFO"]);
+    let records = input.payload_ref().otap_ref().unwrap();
+    let bytes = otlp_message_to_bytes(&otap_to_otlp(records))
+        .as_bytes()
+        .to_vec();
+    let codec_registry = CodecRegistry::global().expect("test codec registration is valid");
+    let encoded = EncodedPdata::new(
+        &codec_registry,
+        &UNCOUNTABLE_OTLP_ENCODING,
+        SignalType::Logs,
+        bytes.into(),
+    )
+    .expect("custom codec admits OTLP logs");
+    let payload = OtapPayload::from_encoded(encoded);
+    let mut count_probe = payload.clone();
+    assert_eq!(count_probe.num_items(), 0, "test codec has no item counter");
+
+    h.input
+        .send(OtapPdata::new(Context::default(), payload))
+        .unwrap();
+    assert!(futures::poll!(&mut h.runner).is_pending());
+    assert!(futures::poll!(&mut h.dispatcher).is_pending());
+
+    let metrics = finish_running(h, &registry).await;
+    assert_eq!(
+        counter(&metrics, "flow.dropped.items", &[("signal", "logs")]),
+        2
+    );
+}
+
 /// Scenario: A real guest clones encoded traces onto default, named, and repeated destinations, then one child fails.
 /// Guarantees: Fanout preserves order and metadata; one Nack returns the original encoded allocation.
 #[tokio::test]
@@ -777,8 +831,7 @@ async fn wasm_runner_traces_fanout_recovery() {
     let path = build_test_guest_wasm();
     let (mut h, registry) = running_guest(&path, &[None, Some("a"), None], false);
     let traces = traces_with_full_resource_and_scope();
-    let payload: otel_arrow_dfe_pdata_codec::OtapPayload =
-        otlp_message_to_bytes(&traces.clone().into()).into();
+    let payload: OtapPayload = otlp_message_to_bytes(&traces.clone().into()).into();
     let original = payload.encoded_bytes().unwrap().clone();
     let address = "127.0.0.1:4317".parse().unwrap();
     let mut input = OtapPdata::new(Context::default(), payload).with_peer_addr(address);
