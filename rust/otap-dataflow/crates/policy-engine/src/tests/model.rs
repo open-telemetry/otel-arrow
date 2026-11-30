@@ -426,6 +426,24 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         r"(a{20,30}){40}",              // nested max expansion 1200 > 1000
         r"(a{20,}){51}",                // nested unbounded min expansion 1020 > 1000
         r"(a{1001}){0}",                // inner exceeds 1000 even under {0}
+        r"[\Q]",                        // \Q is not recognized inside [...] in RE2
+        r"\E",                          // stray \E without \Q
+        r"\18",                         // single non-zero octal digit before non-octal '8'
+        r"[\1]",                        // single non-zero octal digit inside [...]
+        r"\x4\Q1\E",                    // \Q must not fuse with incomplete \x escape
+        r"\x{4\Q1\E}",                  // \Q must not fuse inside \x{...}
+        r"\p\QL\E",                     // \Q must not fuse with \p
+        r"\p{Gr\Qeek\E}",               // \Q must not fuse inside \p{...}
+        r"(?i\Qm\E)a",                  // \Q must not fuse inside flag group header
+        r"(?P\Q<a>\Efoo)",              // \Q must not fuse inside named capture header
+        r"(?P<a\Qb\E>foo)",             // \Q must not fuse inside capture name
+        r"(?\Qi\E)a",                   // \Q must not fuse with `(?` into `(?i)`
+        r"(?\Q:\Ea)",                   // \Q must not fuse with `(?` into `(?:`
+        r"(?\Q\E:a)",                   // empty \Q\E must not fuse `(?` and `:`
+        r"(?\QP<a>\Efoo)",              // \Q must not fuse with `(?` into `(?P<`
+        r"(\Q\E?i)a",                   // empty \Q\E must not fuse `(` and `?` into `(?`
+        r"a+\Q\E?",                     // empty \Q\E must not fuse quantifier with `?`
+        r"a{2,3}\Q\E?",                 // empty \Q\E must not fuse counted repetition with `?`
     ];
     for pat in disallowed {
         assert!(
@@ -506,6 +524,54 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
     assert!(re_lit_brace_opt.is_match("a{2, 3}"));
     assert!(re_lit_brace_opt.is_match("a{2, 3"));
     assert!(!re_lit_brace_opt.is_match("aa"));
+
+    // RE2 `\Q...\E` quoted literals and octal escapes (`\0`..`\777`, excluding single `\1`..`\7`),
+    // tested across both matcher and redaction compilation paths.
+    for (pat, expected_match, non_match) in [
+        (r"^\Qservice.name\E$", "service.name", "serviceXname"),
+        (r"^\Q(a+b)*[0]{2,3}\E$", "(a+b)*[0]{2,3}", "aab00"),
+        (r"^\Qunclosed.lit*$", "unclosed.lit*$", "unclosedXlit"),
+        (r"^\Qfoo\\E$", r"foo\", "foo"),
+        (r"^\Qfoo\E+$", "foooo", "foofoo"),
+        (r"^a\Q\Eb$", "ab", "a\\Q\\Eb"),
+        (r"^a\Q\E?$", "", "aa"),
+        (r"^(a+)\Q\E?$", "", "b"),
+        (r"^a+\Qfoo\E?$", "aafo", "a"),
+        (r"^(?i)\QService.Name\E$", "service.name", "serviceXname"),
+        (r"^\\Qfoo$", r"\Qfoo", "foo"),
+        (r"^\Q[\E{2, 3}$", "[{2, 3}", "[[["),
+        (r"^\141$", "a", "141"),
+        (r"^\1418$", "a8", "b"),
+        (r"^\0$", "\0", "0"),
+        (r"^\07$", "\x07", "7"),
+        (r"^\077$", "?", "77"),
+        (r"^\777$", "\u{01ff}", "777"),
+        (r"^[\141-\172]+$", "hello", "HELLO"),
+        (r"^[\0]$", "\0", "0"),
+        (r"^\Q\141\E$", r"\141", "a"),
+    ] {
+        let (_, re) = compile_matcher_regex(pat).expect("compile RE2 \\Q/octal matcher");
+        assert!(
+            re.is_match(expected_match),
+            "{pat} must match {expected_match:?}"
+        );
+        assert!(
+            !re.is_match(non_match),
+            "{pat} must not match {non_match:?}"
+        );
+        let re_redact = compile_redact_regex(pat, false).expect("compile RE2 \\Q/octal redact");
+        assert_eq!(
+            apply_regex_redaction(&re_redact, expected_match, "X"),
+            Some("X".into())
+        );
+        assert_eq!(apply_regex_redaction(&re_redact, non_match, "X"), None);
+    }
+    // Capture redaction with `\Q...\E` and octal escape `\141`.
+    let re_q_cap = compile_redact_regex(r"\Qservice.name=\E(\141+)", true).unwrap();
+    assert_eq!(
+        apply_regex_redaction(&re_q_cap, "service.name=aaa", "svc=$1"),
+        Some("svc=aaa".into())
+    );
     let deep_valid = format!("{}ok{}", "(".repeat(60), ")".repeat(60));
     let (_, re) = compile_matcher_regex(&deep_valid).expect("depth 60 valid RE2");
     assert!(re.is_match("ok"));

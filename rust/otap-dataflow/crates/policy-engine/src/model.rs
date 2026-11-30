@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 use regex_automata::meta::{Config as MetaConfig, Regex as MetaRegex};
 use regex_automata::nfa::thompson::WhichCaptures;
@@ -631,11 +632,51 @@ fn match_rust_special_word_boundary(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Normalizes RE2 lexical forms that `regex-syntax` parses differently before invoking the AST parser.
-///
-/// Outside `[...]`, escapes `{` whenever it does not begin an exact RE2 counted repetition
-/// (`{n}`, `{n,}`, `{n,m}` with no whitespace or multi-digit leading zeros) so patterns like
-/// `^a{2, 3}$` match literally just as in RE2.
+/// Parses an RE2 octal escape starting at `\` (`re2/parse.cc` `ParseEscape`):
+/// `\0` consumes 1..=3 octal digits; `\1`..`\7` requires at least 2 octal digits (2..=3 total)
+/// so single non-zero digits remain rejected as unsupported backreferences.
+fn parse_re2_octal_escape(bytes: &[u8]) -> Option<(u32, usize)> {
+    if bytes.first() != Some(&b'\\') {
+        return None;
+    }
+    let d1 = *bytes.get(1)?;
+    if !(b'0'..=b'7').contains(&d1) {
+        return None;
+    }
+    if d1 != b'0' && !bytes.get(2).is_some_and(|b| (b'0'..=b'7').contains(b)) {
+        return None;
+    }
+    let mut code = u32::from(d1 - b'0');
+    let mut consumed = 2;
+    if let Some(&d2 @ b'0'..=b'7') = bytes.get(2) {
+        code = code * 8 + u32::from(d2 - b'0');
+        consumed = 3;
+        if let Some(&d3 @ b'0'..=b'7') = bytes.get(3) {
+            code = code * 8 + u32::from(d3 - b'0');
+            consumed = 4;
+        }
+    }
+    Some((code, consumed))
+}
+
+/// Escapes all regex metacharacters in a literal slice from `\Q...\E`.
+fn push_escaped_re2_literal(buf: &mut String, literal: &str) {
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            buf.push('\\');
+        }
+        buf.push(ch);
+    }
+}
+
+/// Normalizes RE2 lexical forms that `regex-syntax` parses differently or rejects before AST parsing:
+/// - `\Q...\E` quoted literals outside `[...]` (literal up to first `\E` or end of pattern).
+/// - RE2 octal escapes (`\0`..`\777`, excluding single `\1`..`\7` backreferences) outside and inside `[...]`.
+/// - Non-RE2 `{` outside `[...]` (escaped to `\{` whenever it does not begin `{n}`, `{n,}`, or `{n,m}`
+///   with no whitespace or multi-digit leading zeros).
 fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
     let bytes = pat.as_bytes();
     let mut out: Option<String> = None;
@@ -643,11 +684,20 @@ fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
     let mut i = 0usize;
     let mut in_class = false;
     let mut class_first = false;
+    let mut prev_was_open_paren = false;
+    let mut prev_was_quantifier = false;
+    let mut empty_q_after_quantifier = false;
 
     while i < bytes.len() {
         if in_class {
             if bytes[i] == b'\\' {
-                if i + 1 < bytes.len() {
+                if let Some((code, len)) = parse_re2_octal_escape(&bytes[i..]) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(pat.len() + 8));
+                    buf.push_str(&pat[last_copied..i]);
+                    let _ = write!(buf, r"\x{{{code:x}}}");
+                    i += len;
+                    last_copied = i;
+                } else if i + 1 < bytes.len() {
                     let next_len = pat[i + 1..].chars().next().map_or(1, char::len_utf8);
                     i += 1 + next_len;
                 } else {
@@ -675,33 +725,214 @@ fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
             continue;
         }
 
+        if prev_was_open_paren && bytes[i] == b'?' {
+            return Err(PolicyError::Compile(format!(
+                "invalid regex '{pat}': missing repetition argument"
+            )));
+        }
+        if empty_q_after_quantifier && bytes[i] == b'?' {
+            return Err(PolicyError::Compile(format!(
+                "invalid regex '{pat}': unsupported non-RE2 stacked repetition operator"
+            )));
+        }
+
         match bytes[i] {
+            b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                prev_was_open_paren = false;
+                prev_was_quantifier = false;
+                empty_q_after_quantifier = false;
+                match bytes.get(i + 2) {
+                    Some(&b':') => i += 3,
+                    Some(&b'<') => {
+                        let start = i + 3;
+                        if let Some(end_rel) = memchr::memchr(b'>', &bytes[start..]) {
+                            if memchr::memchr(b'\\', &bytes[start..start + end_rel]).is_some() {
+                                return Err(PolicyError::Compile(format!(
+                                    "invalid regex '{pat}': invalid capture group header"
+                                )));
+                            }
+                            i = start + end_rel + 1;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    Some(&b'P') => {
+                        if bytes.get(i + 3) == Some(&b'<') {
+                            let start = i + 4;
+                            if let Some(end_rel) = memchr::memchr(b'>', &bytes[start..]) {
+                                if memchr::memchr(b'\\', &bytes[start..start + end_rel]).is_some() {
+                                    return Err(PolicyError::Compile(format!(
+                                        "invalid regex '{pat}': invalid capture group header"
+                                    )));
+                                }
+                                i = start + end_rel + 1;
+                            } else {
+                                i += 2;
+                            }
+                        } else {
+                            return Err(PolicyError::Compile(format!(
+                                "invalid regex '{pat}': invalid capture group header"
+                            )));
+                        }
+                    }
+                    Some(b) if b.is_ascii_alphabetic() || *b == b'-' => {
+                        let mut j = i + 2;
+                        while j < bytes.len()
+                            && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'-')
+                        {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'\\') {
+                            return Err(PolicyError::Compile(format!(
+                                "invalid regex '{pat}': invalid flag group header"
+                            )));
+                        }
+                        i = j;
+                    }
+                    Some(&b'\\') => {
+                        return Err(PolicyError::Compile(format!(
+                            "invalid regex '{pat}': invalid group header"
+                        )));
+                    }
+                    _ => i += 2,
+                }
+            }
+            b'(' => {
+                prev_was_open_paren = true;
+                prev_was_quantifier = false;
+                empty_q_after_quantifier = false;
+                i += 1;
+            }
             b'\\' => {
                 if i + 1 >= bytes.len() {
+                    prev_was_open_paren = false;
+                    prev_was_quantifier = false;
+                    empty_q_after_quantifier = false;
                     i += 1;
                     continue;
                 }
-                let esc = bytes[i + 1];
-                if esc == b'b' {
-                    if let Some(len) = match_rust_special_word_boundary(&bytes[i + 2..]) {
-                        i += 2 + len;
-                    } else {
-                        i += 2;
+                match bytes[i + 1] {
+                    b'Q' => {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(pat.len() + 8));
+                        buf.push_str(&pat[last_copied..i]);
+                        let lit_start = i + 2;
+                        let (lit_end, next_i) = match pat[lit_start..].find(r"\E") {
+                            Some(rel) => (lit_start + rel, lit_start + rel + 2),
+                            None => (bytes.len(), bytes.len()),
+                        };
+                        if lit_end > lit_start {
+                            push_escaped_re2_literal(buf, &pat[lit_start..lit_end]);
+                            prev_was_open_paren = false;
+                            prev_was_quantifier = false;
+                            empty_q_after_quantifier = false;
+                        } else {
+                            empty_q_after_quantifier |= prev_was_quantifier;
+                        }
+                        i = next_i;
+                        last_copied = i;
                     }
-                } else if matches!(esc, b'x' | b'p' | b'P' | b'u' | b'U')
-                    && bytes.get(i + 2) == Some(&b'{')
-                {
-                    if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 3..]) {
-                        i += 3 + close_rel + 1;
-                    } else {
-                        i += 3;
+                    b'0'..=b'7' => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        if let Some((code, len)) = parse_re2_octal_escape(&bytes[i..]) {
+                            let buf =
+                                out.get_or_insert_with(|| String::with_capacity(pat.len() + 8));
+                            buf.push_str(&pat[last_copied..i]);
+                            let _ = write!(buf, r"\x{{{code:x}}}");
+                            i += len;
+                            last_copied = i;
+                        } else {
+                            return Err(PolicyError::Compile(format!(
+                                "invalid regex '{pat}': unsupported non-RE2 backreference or invalid octal escape"
+                            )));
+                        }
                     }
-                } else {
-                    let next_len = pat[i + 1..].chars().next().map_or(1, char::len_utf8);
-                    i += 1 + next_len;
+                    b'x' => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        if bytes.get(i + 2) == Some(&b'{') {
+                            let mut j = i + 3;
+                            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                                j += 1;
+                            }
+                            if j > i + 3 && bytes.get(j) == Some(&b'}') {
+                                i = j + 1;
+                            } else {
+                                return Err(PolicyError::Compile(format!(
+                                    "invalid regex '{pat}': invalid hex escape"
+                                )));
+                            }
+                        } else if bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+                            && bytes.get(i + 3).is_some_and(u8::is_ascii_hexdigit)
+                        {
+                            i += 4;
+                        } else {
+                            return Err(PolicyError::Compile(format!(
+                                "invalid regex '{pat}': invalid hex escape"
+                            )));
+                        }
+                    }
+                    b'p' | b'P' => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        if bytes.get(i + 2) == Some(&b'{') {
+                            if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 3..]) {
+                                if memchr::memchr(b'\\', &bytes[i + 3..i + 3 + close_rel]).is_some()
+                                {
+                                    return Err(PolicyError::Compile(format!(
+                                        "invalid regex '{pat}': invalid Unicode class escape"
+                                    )));
+                                }
+                                i += 3 + close_rel + 1;
+                            } else {
+                                return Err(PolicyError::Compile(format!(
+                                    "invalid regex '{pat}': unclosed Unicode class escape"
+                                )));
+                            }
+                        } else if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                            i += 3;
+                        } else {
+                            return Err(PolicyError::Compile(format!(
+                                "invalid regex '{pat}': invalid Unicode class escape"
+                            )));
+                        }
+                    }
+                    b'b' => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        if let Some(len) = match_rust_special_word_boundary(&bytes[i + 2..]) {
+                            i += 2 + len;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'u' | b'U' if bytes.get(i + 2) == Some(&b'{') => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 3..]) {
+                            i += 3 + close_rel + 1;
+                        } else {
+                            i += 3;
+                        }
+                    }
+                    _ => {
+                        prev_was_open_paren = false;
+                        prev_was_quantifier = false;
+                        empty_q_after_quantifier = false;
+                        let next_len = pat[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        i += 1 + next_len;
+                    }
                 }
             }
             b'[' => {
+                prev_was_open_paren = false;
+                prev_was_quantifier = false;
+                empty_q_after_quantifier = false;
                 in_class = true;
                 i += 1;
                 if bytes.get(i) == Some(&b'^') {
@@ -709,10 +940,20 @@ fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
                 }
                 class_first = true;
             }
+            b'*' | b'+' | b'?' => {
+                prev_was_open_paren = false;
+                prev_was_quantifier = true;
+                empty_q_after_quantifier = false;
+                i += 1;
+            }
             b'{' => {
+                prev_was_open_paren = false;
+                empty_q_after_quantifier = false;
                 if let Some(len) = match_re2_counted_repetition(&bytes[i..]) {
+                    prev_was_quantifier = true;
                     i += len;
                 } else {
+                    prev_was_quantifier = false;
                     let buf = out.get_or_insert_with(|| String::with_capacity(pat.len() + 8));
                     buf.push_str(&pat[last_copied..i]);
                     buf.push_str(r"\{");
@@ -721,6 +962,9 @@ fn normalize_re2_syntax(pat: &str) -> Result<Cow<'_, str>, PolicyError> {
                 }
             }
             _ => {
+                prev_was_open_paren = false;
+                prev_was_quantifier = false;
+                empty_q_after_quantifier = false;
                 let ch_len = pat[i..].chars().next().map_or(1, char::len_utf8);
                 i += ch_len;
             }
