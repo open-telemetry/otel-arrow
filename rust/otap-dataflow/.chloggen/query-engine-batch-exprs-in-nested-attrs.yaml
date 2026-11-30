@@ -2,3 +2,7 @@ change_type: bug_fix
 component: query-engine
 note: Support batch metadata functions and signal type checks in nested attribute pipelines.
 issues: [4719]
+subtext: |
+  Null predicate results in nested attribute pipelines are now handled as they are for
+  records: an attribute whose comparison is null does not match, so it passes once inverted
+  with `not` (e.g. `not(value == "1")` keeps non-string attributes).

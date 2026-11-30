@@ -450,6 +450,25 @@ async fn test_metadata_access_function_result_used_in_or_expr() {
 /// without the transport header "foo" in the batch metadata, and return the attributes of the
 /// log record in the result, sorted by key.
 async fn execute_on_log_attrs(query: &str, with_header: bool) -> Vec<KeyValue> {
+    execute_on_given_log_attrs(
+        query,
+        vec![
+            KeyValue::new("a", AnyValue::new_string("1")),
+            KeyValue::new("b", AnyValue::new_string("2")),
+        ],
+        with_header,
+    )
+    .await
+}
+
+/// Execute the query on a log record having the given attributes, with or without the transport
+/// header "foo" in the batch metadata, and return the attributes of the log record in the
+/// result, sorted by key.
+async fn execute_on_given_log_attrs(
+    query: &str,
+    attributes: Vec<KeyValue>,
+    with_header: bool,
+) -> Vec<KeyValue> {
     let pipeline_options = PipelineOptions {
         node_bindings: Arc::new(node_bindings_for_transport_header("foo")),
         ..Default::default()
@@ -458,10 +477,7 @@ async fn execute_on_log_attrs(query: &str, with_header: bool) -> Vec<KeyValue> {
     if with_header {
         add_transport_header(&mut metadata, "foo", "bar");
     }
-    let input_batch = create_single_row_log_batch(vec![
-        KeyValue::new("a", AnyValue::new_string("1")),
-        KeyValue::new("b", AnyValue::new_string("2")),
-    ]);
+    let input_batch = create_single_row_log_batch(attributes);
 
     let result = execute_pipeline(query, pipeline_options, input_batch, metadata).await;
     let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
@@ -580,6 +596,64 @@ async fn test_filter_nested_attrs_by_signal_type() {
 
     let query = "signals | apply attributes { where key == \"a\" or is Span }";
     assert_eq!(execute_on_log_attrs(query, false).await, vec![attr_a]);
+}
+
+/// Scenario: "not" is applied to a predicate on the attribute key combined with a metadata
+/// access function using "and"/"or" in the filter of a nested attributes pipeline
+/// Guarantees: the combined predicate is inverted per attribute, with the metadata function's
+/// result applying to every attribute
+#[tokio::test]
+async fn test_filter_nested_attrs_by_negated_transport_header_and_key() {
+    let attr_a = KeyValue::new("a", AnyValue::new_string("1"));
+    let attr_b = KeyValue::new("b", AnyValue::new_string("2"));
+
+    let query =
+        "signals | apply attributes { where not(key == \"a\" and has_transport_header(\"foo\")) }";
+    assert_eq!(
+        execute_on_log_attrs(query, true).await,
+        vec![attr_b.clone()]
+    );
+    assert_eq!(
+        execute_on_log_attrs(query, false).await,
+        vec![attr_a, attr_b.clone()]
+    );
+
+    let query =
+        "signals | apply attributes { where not(key == \"a\" or has_transport_header(\"foo\")) }";
+    assert_eq!(execute_on_log_attrs(query, true).await, vec![]);
+    assert_eq!(execute_on_log_attrs(query, false).await, vec![attr_b]);
+}
+
+/// Scenario: a predicate whose result is null for some attributes (comparing the value of an int
+/// attribute to a string) is combined with a signal type check that is always true ("and is
+/// Log") or always false ("or is Span"), on its own and inverted with "not"
+/// Guarantees: combining the predicate with the signal type check does not change which
+/// attributes pass it. A null result does not match the predicate, so it passes once inverted.
+#[tokio::test]
+async fn test_filter_nested_attrs_null_result_combined_with_signal_type() {
+    let attr_a = KeyValue::new("a", AnyValue::new_string("1"));
+    let attr_n = KeyValue::new("n", AnyValue::new_int(5));
+    let attrs = vec![attr_a.clone(), attr_n.clone()];
+
+    for predicate in [
+        r#"value == "1""#,
+        r#"value == "1" and is Log"#,
+        r#"value == "1" or is Span"#,
+    ] {
+        let query = format!("signals | apply attributes {{ where {predicate} }}");
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs.clone(), false).await,
+            vec![attr_a.clone()],
+            "unexpected result for {query}"
+        );
+
+        let query = format!("signals | apply attributes {{ where not({predicate}) }}");
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs.clone(), false).await,
+            vec![attr_n.clone()],
+            "unexpected result for {query}"
+        );
+    }
 }
 
 /// Scenario: an earlier attribute filter removes a row before a mixed batch predicate runs.

@@ -222,14 +222,15 @@ impl ScopedExpr {
                 ..
             } => {
                 match projection.project_attrs_record_batch(attrs_record_batch, projection_opts)? {
-                    Some(projected_rb) => {
-                        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)
-                    }
-                    None => Ok(ColumnarValue::Scalar(if *missing_data_passes {
-                        ScalarValue::Boolean(Some(true))
-                    } else {
-                        ScalarValue::Null
-                    })),
+                    // Nulls are coerced the same way as in the `JoinAndEval` evaluation below, so
+                    // that combining a predicate with a batch predicate (e.g. `and is Log`), which
+                    // is planned as a `JoinAndEval`, does not change how its null results are
+                    // treated.
+                    Some(projected_rb) => Ok(coerce_nulls_for_predicate(
+                        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?,
+                        *missing_data_passes,
+                    )),
+                    None => Ok(attrs_missing_data_value(*missing_data_passes)),
                 }
             }
             Self::BitmapAnd(_, _) | Self::BitmapOr(_, _) => Err(Error::InvalidPipelineError {
@@ -299,7 +300,7 @@ fn join_and_eval_on_attrs_batch(
     )?;
 
     let Some(projected_rb) = projection.project_with_options(&joined_rb, projection_opts)? else {
-        return Ok(ColumnarValue::Scalar(ScalarValue::Null));
+        return Ok(attrs_missing_data_value(*missing_data_passes));
     };
 
     let result_vals = evaluate_projected_expr(
@@ -315,6 +316,17 @@ fn join_and_eval_on_attrs_batch(
         result_vals,
         *missing_data_passes,
     ))
+}
+
+/// The result of an expression evaluated on an attributes batch when the data it reads is
+/// absent: `true` if the expression was planned so that missing data passes (e.g. `is_null`),
+/// otherwise null.
+fn attrs_missing_data_value(missing_data_passes: bool) -> ColumnarValue {
+    ColumnarValue::Scalar(if missing_data_passes {
+        ScalarValue::Boolean(Some(true))
+    } else {
+        ScalarValue::Null
+    })
 }
 
 /// Invert the boolean result of a predicate evaluated on an attributes batch.
