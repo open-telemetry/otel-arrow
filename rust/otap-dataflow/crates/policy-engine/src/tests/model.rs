@@ -477,6 +477,65 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
     assert!(re_bracket_not_nd.is_match("a"));
     assert!(!re_bracket_not_nd.is_match("5"));
 
+    // RE2 `C` Unicode category is Cc | Cf | Co (for valid UTF-8) and excludes unassigned (`Cn`)
+    // code points such as U+0378 in both one-letter and braced forms, standalone and inside `[...]`.
+    let unassigned = "\u{0378}";
+    let other_samples = ["\x00", "\u{200b}", "\u{e000}"]; // Cc, Cf, Co
+    for pat in [
+        r"^\pC$",
+        r"^\p{C}$",
+        r"^\P{^C}$",
+        r"^[\pC]$",
+        r"^[\p{C}]$",
+        r"^[\P{^C}]$",
+        r"^[^\P{C}]$",
+    ] {
+        let (_, re_c) = compile_matcher_regex(pat).expect("compile RE2 C class");
+        assert!(
+            !re_c.is_match(unassigned),
+            "{pat} must not match unassigned U+0378"
+        );
+        assert!(!re_c.is_match("a"), "{pat} must not match ASCII letter");
+        for sample in other_samples {
+            assert!(re_c.is_match(sample), "{pat} must match {sample:?}");
+        }
+        let re_redact = compile_redact_regex(pat, false).expect("compile redact RE2 C class");
+        assert_eq!(apply_regex_redaction(&re_redact, unassigned, "X"), None);
+        assert_eq!(
+            apply_regex_redaction(&re_redact, "\u{200b}", "X"),
+            Some("X".into())
+        );
+    }
+    for pat in [
+        r"^\PC$",
+        r"^\P{C}$",
+        r"^\p{^C}$",
+        r"^[\PC]$",
+        r"^[\P{C}]$",
+        r"^[\p{^C}]$",
+        r"^[^\p{C}]$",
+    ] {
+        let (_, re_not_c) = compile_matcher_regex(pat).expect("compile negated RE2 C class");
+        assert!(
+            re_not_c.is_match(unassigned),
+            "{pat} must match unassigned U+0378"
+        );
+        assert!(re_not_c.is_match("a"), "{pat} must match ASCII letter");
+        for sample in other_samples {
+            assert!(
+                !re_not_c.is_match(sample),
+                "{pat} must not match {sample:?}"
+            );
+        }
+        let re_redact =
+            compile_redact_regex(pat, false).expect("compile redact negated RE2 C class");
+        assert_eq!(
+            apply_regex_redaction(&re_redact, unassigned, "X"),
+            Some("X".into())
+        );
+        assert_eq!(apply_regex_redaction(&re_redact, "\u{200b}", "X"), None);
+    }
+
     let (_, re_word) = compile_matcher_regex(r"^\w+$").expect("compile \\w");
     assert!(re_word.is_match("abc_123"));
     assert!(!re_word.is_match("caf\u{00e9}"));

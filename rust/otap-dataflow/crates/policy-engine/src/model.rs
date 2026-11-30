@@ -922,17 +922,46 @@ pub(crate) const RE2_UNICODE_GROUPS: &[&str] = &[
     "Zs",
 ];
 
-fn rewrite_re2_unicode_class(class: &mut ClassUnicode) -> Result<(), PolicyError> {
+fn re2_named_unicode(span: Span, name: &str) -> ClassSetItem {
+    ClassSetItem::Unicode(ClassUnicode {
+        span,
+        negated: false,
+        kind: ClassUnicodeKind::Named(name.to_owned()),
+    })
+}
+
+/// RE2's `C` Unicode category is `Cc | Cf | Cs | Co` (excluding unassigned `Cn`), whereas
+/// `regex-syntax` includes `Cn` in `C`. Because `Cs` surrogates cannot appear in valid UTF-8,
+/// rewriting `C` to `[\p{Cc}\p{Cf}\p{Co}]` (or negated `[^\p{Cc}\p{Cf}\p{Co}]`) matches RE2.
+fn re2_other_category_bracketed(span: Span, negated: bool) -> ClassBracketed {
+    ClassBracketed {
+        span,
+        negated,
+        kind: ClassSet::Item(ClassSetItem::Union(ClassSetUnion {
+            span,
+            items: vec![
+                re2_named_unicode(span, "Cc"),
+                re2_named_unicode(span, "Cf"),
+                re2_named_unicode(span, "Co"),
+            ],
+        })),
+    }
+}
+
+fn rewrite_re2_unicode_class(
+    class: &mut ClassUnicode,
+) -> Result<Option<ClassBracketed>, PolicyError> {
     match &mut class.kind {
-        ClassUnicodeKind::OneLetter(c) => {
-            if matches!(c, 'C' | 'L' | 'M' | 'N' | 'P' | 'S' | 'Z') {
-                Ok(())
-            } else {
-                Err(PolicyError::Compile(format!(
-                    "unsupported non-RE2 Unicode character class '\\p{c}'"
-                )))
-            }
-        }
+        ClassUnicodeKind::OneLetter(c) => match c {
+            'C' => Ok(Some(re2_other_category_bracketed(
+                class.span,
+                class.negated,
+            ))),
+            'L' | 'M' | 'N' | 'P' | 'S' | 'Z' => Ok(None),
+            _ => Err(PolicyError::Compile(format!(
+                "unsupported non-RE2 Unicode character class '\\p{c}'"
+            ))),
+        },
         ClassUnicodeKind::Named(name) => {
             // RE2 supports leading `^` negation inside braced Unicode classes (`\p{^Name}` == `\P{Name}`,
             // `\P{^Name}` == `\p{Name}`), which `regex-syntax` parses as a literal `"^Name"`.
@@ -941,11 +970,15 @@ fn rewrite_re2_unicode_class(class: &mut ClassUnicode) -> Result<(), PolicyError
                 None => (name.as_str(), false),
             };
             if RE2_UNICODE_GROUPS.binary_search(&lookup).is_ok() {
+                let negated = class.negated ^ flip_negated;
+                if lookup == "C" {
+                    return Ok(Some(re2_other_category_bracketed(class.span, negated)));
+                }
                 if flip_negated {
-                    class.negated = !class.negated;
+                    class.negated = negated;
                     *name = lookup.to_owned();
                 }
-                Ok(())
+                Ok(None)
             } else {
                 Err(PolicyError::Compile(format!(
                     "unsupported non-RE2 Unicode character class '\\p{{{name}}}'"
@@ -987,7 +1020,12 @@ fn rewrite_re2_class_item(item: &mut ClassSetItem) -> Result<(), PolicyError> {
             validate_re2_literal(&range.start)?;
             validate_re2_literal(&range.end)
         }
-        ClassSetItem::Unicode(u) => rewrite_re2_unicode_class(u),
+        ClassSetItem::Unicode(u) => {
+            if let Some(bracketed) = rewrite_re2_unicode_class(u)? {
+                *item = ClassSetItem::Bracketed(Box::new(bracketed));
+            }
+            Ok(())
+        }
         ClassSetItem::Empty(_) | ClassSetItem::Ascii(_) => Ok(()),
     }
 }
@@ -1051,7 +1089,12 @@ fn rewrite_re2_ast(ast: &mut Ast) -> Result<(), PolicyError> {
             Ok(())
         }
         Ast::Literal(lit) => validate_re2_literal(lit),
-        Ast::ClassUnicode(u) => rewrite_re2_unicode_class(u),
+        Ast::ClassUnicode(u) => {
+            if let Some(bracketed) = rewrite_re2_unicode_class(u)? {
+                *ast = Ast::class_bracketed(bracketed);
+            }
+            Ok(())
+        }
         Ast::Empty(_) | Ast::Dot(_) => Ok(()),
     }
 }
