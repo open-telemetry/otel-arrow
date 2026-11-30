@@ -85,6 +85,12 @@ consumers, defaults, and validation limits.
 
 ## Validation
 
+The [interactive entity type diagram](entity-signal-graph.svg) shows the
+registry, not a running topology. Solid arrows lead from parent scopes to
+enclosed scopes; dashed arrows lead from base scopes to variants. Open the SVG
+in a browser and select a type to see its events and metrics, grouped by metric
+set. Regenerate it with `cargo xtask semconv-graph`.
+
 Run the check from `rust/otap-dataflow`:
 
 ```bash
