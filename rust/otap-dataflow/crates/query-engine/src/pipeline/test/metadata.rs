@@ -656,6 +656,79 @@ async fn test_filter_nested_attrs_null_result_combined_with_signal_type() {
     }
 }
 
+/// Scenario: the same predicates as above on a batch whose attributes are all ints, so the
+/// string value column the predicate compares is absent from the attributes batch
+/// Guarantees: the absent data does not match the predicate, so no attribute passes it and all
+/// of them pass once inverted, including when combined with a signal type check by "or"
+#[tokio::test]
+async fn test_filter_nested_attrs_absent_column_combined_with_signal_type() {
+    let attrs = vec![KeyValue::new("n", AnyValue::new_int(5))];
+
+    for predicate in [
+        r#"value == "1""#,
+        r#"value == "1" and is Log"#,
+        r#"value == "1" or is Span"#,
+    ] {
+        let query = format!("signals | apply attributes {{ where {predicate} }}");
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs.clone(), false).await,
+            vec![],
+            "unexpected result for {query}"
+        );
+
+        let query = format!("signals | apply attributes {{ where not({predicate}) }}");
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs.clone(), false).await,
+            attrs,
+            "unexpected result for {query}"
+        );
+    }
+}
+
+/// Scenario: the value of attributes of different types is compared to the result of a metadata
+/// access function, with and without a bool attribute in the batch, on its own and inverted with
+/// "not"
+/// Guarantees: only bool attributes can be equal to the function's result. The comparison does
+/// not match the attributes of other types, so they pass once it is inverted.
+#[tokio::test]
+async fn test_filter_nested_attrs_value_compared_to_batch_expr() {
+    let attr_b = KeyValue::new("b", AnyValue::new_bool(false));
+    let attr_n = KeyValue::new("n", AnyValue::new_int(5));
+    let attr_s = KeyValue::new("s", AnyValue::new_string("x"));
+    let query = r#"signals | apply attributes { where value == has_transport_header("foo") }"#;
+    let negated_query =
+        r#"signals | apply attributes { where not(value == has_transport_header("foo")) }"#;
+
+    let attrs = vec![attr_b.clone(), attr_n.clone(), attr_s.clone()];
+    assert_eq!(
+        execute_on_given_log_attrs(query, attrs.clone(), false).await,
+        vec![attr_b.clone()]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(query, attrs.clone(), true).await,
+        vec![]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(negated_query, attrs.clone(), false).await,
+        vec![attr_n.clone(), attr_s.clone()]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(negated_query, attrs, true).await,
+        vec![attr_b, attr_n.clone(), attr_s.clone()]
+    );
+
+    // without a bool attribute, the bool value column is absent from the attributes batch
+    let attrs = vec![attr_n, attr_s];
+    assert_eq!(
+        execute_on_given_log_attrs(query, attrs.clone(), false).await,
+        vec![]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(negated_query, attrs.clone(), false).await,
+        attrs
+    );
+}
+
 /// Scenario: an earlier attribute filter removes a row before a mixed batch predicate runs.
 /// Guarantees: the later stage evaluates the current attributes without restoring removed rows.
 #[tokio::test]

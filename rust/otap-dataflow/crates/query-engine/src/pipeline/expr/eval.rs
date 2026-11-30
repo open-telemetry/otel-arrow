@@ -216,20 +216,29 @@ impl ScopedExpr {
                         physical_expr,
                         projection,
                         projection_opts,
+                        eval_anyval_as_struct,
                         missing_data_passes,
                         ..
                     },
                 ..
             } => {
                 match projection.project_attrs_record_batch(attrs_record_batch, projection_opts)? {
-                    // Nulls are coerced the same way as in the `JoinAndEval` evaluation below, so
-                    // that combining a predicate with a batch predicate (e.g. `and is Log`), which
-                    // is planned as a `JoinAndEval`, does not change how its null results are
-                    // treated.
-                    Some(projected_rb) => Ok(coerce_nulls_for_predicate(
-                        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?,
-                        *missing_data_passes,
-                    )),
+                    Some(projected_rb) => {
+                        let values =
+                            evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
+                        Ok(if *eval_anyval_as_struct {
+                            // The expression only reads a value (e.g. `value` in
+                            // `value == has_transport_header("foo")`), so it is not a predicate
+                            // and its nulls are kept for the expression consuming it.
+                            values
+                        } else {
+                            // Nulls are coerced the same way as in the `JoinAndEval` evaluation
+                            // below, so that combining a predicate with a batch predicate (e.g.
+                            // `and is Log`), which is planned as a `JoinAndEval`, does not change
+                            // how its null results are treated.
+                            coerce_nulls_for_predicate(values, *missing_data_passes)
+                        })
+                    }
                     None => Ok(attrs_missing_data_value(*missing_data_passes)),
                 }
             }
@@ -274,7 +283,18 @@ fn join_and_eval_on_attrs_batch(
     let mut fields = Vec::with_capacity(children.len());
     let mut columns = Vec::with_capacity(children.len());
     for (i, child) in children.iter_mut().enumerate() {
-        let values = child.evaluate_on_attrs_batch(attrs_record_batch, parent_batch, eval_ctx)?;
+        let mut values =
+            child.evaluate_on_attrs_batch(attrs_record_batch, parent_batch, eval_ctx)?;
+
+        // The data read by the child is absent from the attributes batch (see
+        // `attrs_missing_data_value`). As for records, absent data does not match: an `or`
+        // substitutes `false` for the child, and any other expression is null as a whole.
+        if matches!(values, ColumnarValue::Scalar(ScalarValue::Null)) {
+            match short_circuit.and_then(ShortCircuitStrategy::absent_child_default) {
+                Some(default) => values = default.values,
+                None => return Ok(attrs_missing_data_value(*missing_data_passes)),
+            }
+        }
 
         // Every row of the attributes batch has a result, so the result determines the outcome
         // the same way it would for a record-scoped value.
@@ -320,7 +340,7 @@ fn join_and_eval_on_attrs_batch(
 
 /// The result of an expression evaluated on an attributes batch when the data it reads is
 /// absent: `true` if the expression was planned so that missing data passes (e.g. `is_null`),
-/// otherwise null.
+/// otherwise an untyped null, which `join_and_eval_on_attrs_batch` treats as an absent child.
 fn attrs_missing_data_value(missing_data_passes: bool) -> ColumnarValue {
     ColumnarValue::Scalar(if missing_data_passes {
         ScalarValue::Boolean(Some(true))
