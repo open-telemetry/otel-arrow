@@ -1,0 +1,19 @@
+[package]
+name = "otel-arrow-dfe-telemetry-sdk"
+description = "Weaver-generated, type-safe telemetry client for OTAP Dataflow semantic conventions"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.semconv]
+source_inventory = false
+
+[dependencies]
+otel-arrow-dfe-telemetry.workspace = true

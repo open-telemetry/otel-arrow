@@ -69,6 +69,16 @@ jobs:
           python3 semconv-codegen/tests/test_entity_map.py
           cargo xtask semconv-graph "$RUNNER_TEMP/entity-signal-graph.svg"
           cmp semconv/entity-signal-graph.svg "$RUNNER_TEMP/entity-signal-graph.svg"
+      - name: Verify generated entity and metric SDK
+        working-directory: ./rust/otap-dataflow
+        run: |
+          weaver registry generate rust crates/telemetry-sdk/src/generated \
+            --v2 \
+            --registry semconv \
+            --templates semconv-codegen/templates \
+            --params semconv-codegen/metric-sets.yaml
+          cargo fmt --all
+          git diff --exit-code -- crates/telemetry-sdk/src/generated
       - name: Generate self-signed TLS cert
         run: |
           set -euo pipefail

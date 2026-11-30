@@ -163,6 +163,10 @@ canonical metric name. This does not create a second wire metric.
 
 ## Updating the contract
 
+The experimental [generated Rust SDK](../crates/telemetry-sdk/README.md)
+uses this registry and the metric-set catalog. Its checked-in templates,
+examples, and tests do not replace the engine's existing instrumentation.
+
 When a production telemetry declaration changes, update the corresponding v2
 definition in the same change. Run the Weaver registry check before submitting
 the change.

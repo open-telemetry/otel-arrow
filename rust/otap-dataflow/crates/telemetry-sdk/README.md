@@ -1,0 +1,58 @@
+# Weaver-generated telemetry SDK
+
+This experimental crate is a reviewable prototype of a type-safe OTAP Dataflow
+telemetry client generated from the project's semantic-convention v2 registry.
+It is intentionally not integrated into existing instrumentation yet.
+
+The generated surface covers all entity identity types and metric sets in the
+registry.
+
+## API shape
+
+Each entity definition produces an owned attribute set. Its constructor takes
+the complete scope, including required descriptions such as `node.type` and
+`node.urn`. Use `SemanticEntity::IDENTITY_KEYS` when only identifying keys
+are needed. Each metric set has a cache-aligned struct of concrete
+instruments and a static descriptor. For sets without datapoint attributes, the
+registration method accepts only the scope entity types allowed by the registry.
+The Rust compiler rejects invalid pairings. The generated `SemanticEntity`
+metadata distinguishes enclosing scopes (`ParentOf<Child>`) from specialized
+scope shapes (`ScopeVariantOf<Base>`); a variant does not imply ownership.
+
+Compared with the current procedural macros, generated entity values are
+materialized once in a fixed-size array. Attribute iteration does not allocate,
+does not use a thread-local scratch vector, and does not extend lifetimes with
+unsafe code. Metric recording remains direct struct-field access without a
+hash-map or string lookup.
+
+Sets that require registration-time or per-measurement attributes expose their
+instruments and descriptors, but not a plain registration method: registering
+them without those attributes would emit incomplete telemetry.
+
+## Generate
+
+Install Weaver v0.28.0, then run from `rust/otap-dataflow`:
+
+```bash
+weaver registry generate rust crates/telemetry-sdk/src/generated \
+  --v2 \
+  --registry semconv \
+  --templates semconv-codegen/templates \
+  --params semconv-codegen/metric-sets.yaml
+cargo fmt --all
+```
+
+The checked-in files below `src/generated/` are generated artifacts. Edit the
+registry, metric-set catalog, or templates instead of editing those files.
+
+## Example
+
+The `parquet_rows` example constructs a generated node entity, registers the
+generated Parquet exporter metric set, and records values through typed fields:
+
+```bash
+cargo run -p otel-arrow-dfe-telemetry-sdk --example parquet_rows
+```
+
+This crate depends only on the generic telemetry runtime and not on the
+component crates that currently declare metric sets.

@@ -1,0 +1,148 @@
+{%- macro rust_attribute_type(attribute) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+String
+{%- elif attribute.type == "int" -%}
+i64
+{%- elif attribute.type == "double" -%}
+f64
+{%- elif attribute.type == "boolean" -%}
+bool
+{%- else -%}
+AttributeValue
+{%- endif -%}
+{%- endmacro -%}
+
+{#-
+  Minijinja's `tojson` filter produces a correctly quoted string, but also
+  applies HTML-safe escapes that are not valid Rust Unicode escapes. Restore
+  the four ASCII characters affected by HTML-safe JSON serialization.
+-#}
+{%- macro rust_string(value) -%}
+{{- value | tojson
+    | replace("\\u0026", "&")
+    | replace("\\u0027", "'")
+    | replace("\\u003c", "<")
+    | replace("\\u003e", ">") -}}
+{%- endmacro -%}
+
+{# Imported OTel attributes do not carry the project-owned wire annotation. #}
+{%- macro attribute_wire_key(attribute) -%}
+{%- if attribute.annotations is defined
+    and attribute.annotations.otap_dataflow is defined
+    and attribute.annotations.otap_dataflow.wire is defined
+    and attribute.annotations.otap_dataflow.wire.attribute_key is defined -%}
+{{- attribute.annotations.otap_dataflow.wire.attribute_key -}}
+{%- else -%}
+{{- attribute.key -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro attribute_descriptor_type(attribute) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+AttributeValueType::String
+{%- elif attribute.type == "int" -%}
+AttributeValueType::Int
+{%- elif attribute.type == "double" -%}
+AttributeValueType::Double
+{%- elif attribute.type == "boolean" -%}
+AttributeValueType::Boolean
+{%- elif attribute.type == "map" -%}
+AttributeValueType::Map
+{%- else -%}
+AttributeValueType::Any
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro attribute_value(attribute, field_name) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+AttributeValue::String(identity.{{ field_name }})
+{%- elif attribute.type == "int" -%}
+AttributeValue::Int(identity.{{ field_name }})
+{%- elif attribute.type == "double" -%}
+AttributeValue::Double(identity.{{ field_name }})
+{%- elif attribute.type == "boolean" -%}
+AttributeValue::Boolean(identity.{{ field_name }})
+{%- else -%}
+identity.{{ field_name }}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro metric_short_name(metric, metric_set) -%}
+{{- metric.name | replace(metric_set ~ ".", "") -}}
+{%- endmacro -%}
+
+{%- macro metric_field_name(metric, metric_set) -%}
+{%- if metric.annotations.otap_dataflow.rust is defined and metric.annotations.otap_dataflow.rust.field is defined -%}
+{{- metric.annotations.otap_dataflow.rust.field -}}
+{%- else -%}
+{{- metric_short_name(metric, metric_set) | snake_case -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro metric_rust_value_type(metric) -%}
+{%- if metric.annotations.code_generation.metric_value_type == "int" -%}
+u64
+{%- else -%}
+f64
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro metric_instrument_type(metric) -%}
+{%- if metric.annotations.otap_dataflow.rust is defined and metric.annotations.otap_dataflow.rust.instrument is defined -%}
+otel_arrow_dfe_telemetry::instrument::{{ metric.annotations.otap_dataflow.rust.instrument }}
+{%- elif metric.instrument == "counter" -%}
+{%- if metric.annotations.otap_dataflow.recording == "observed" -%}
+otel_arrow_dfe_telemetry::instrument::ObserveCounter<{{ metric_rust_value_type(metric) }}>
+{%- else -%}
+otel_arrow_dfe_telemetry::instrument::Counter<{{ metric_rust_value_type(metric) }}>
+{%- endif -%}
+{%- elif metric.instrument == "updowncounter" -%}
+{%- if metric.annotations.otap_dataflow.recording == "additive" -%}
+otel_arrow_dfe_telemetry::instrument::UpDownCounter<{{ metric_rust_value_type(metric) }}>
+{%- else -%}
+otel_arrow_dfe_telemetry::instrument::ObserveUpDownCounter<{{ metric_rust_value_type(metric) }}>
+{%- endif -%}
+{%- elif metric.instrument == "gauge" -%}
+otel_arrow_dfe_telemetry::instrument::Gauge<{{ metric_rust_value_type(metric) }}>
+{%- else -%}
+otel_arrow_dfe_telemetry::instrument::Mmsc
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro descriptor_instrument(metric) -%}
+{%- if metric.annotations.otap_dataflow.rust is defined and metric.annotations.otap_dataflow.rust.instrument is defined -%}
+Instrument::ExponentialHistogram
+{%- elif metric.instrument == "counter" -%}
+Instrument::Counter
+{%- elif metric.instrument == "updowncounter" -%}
+Instrument::UpDownCounter
+{%- elif metric.instrument == "gauge" -%}
+Instrument::Gauge
+{%- else -%}
+Instrument::Mmsc
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro descriptor_temporality(metric) -%}
+{%- if metric.instrument == "counter" -%}
+{%- if metric.annotations.otap_dataflow.recording == "observed" -%}
+Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Cumulative)
+{%- else -%}
+Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta)
+{%- endif -%}
+{%- elif metric.instrument == "updowncounter" -%}
+Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Cumulative)
+{%- elif metric.instrument == "histogram" -%}
+Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta)
+{%- else -%}
+None
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro descriptor_value_type(metric) -%}
+{%- if metric.annotations.code_generation.metric_value_type == "int" -%}
+MetricValueType::U64
+{%- else -%}
+MetricValueType::F64
+{%- endif -%}
+{%- endmacro -%}
