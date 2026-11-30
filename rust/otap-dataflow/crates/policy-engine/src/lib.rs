@@ -3,8 +3,6 @@
 
 //! Pure-Rust columnar telemetry policy evaluation engine for OTAP / Arrow Dataflow (`open-telemetry/otel-arrow#4726`).
 
-#![forbid(unsafe_code)]
-
 pub mod model;
 
 #[cfg(test)]

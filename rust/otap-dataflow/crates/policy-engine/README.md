@@ -1,6 +1,6 @@
 # `otel-arrow-dfe-policy-engine`
 
-Pure-Rust, zero-`unsafe` columnar telemetry policy evaluation engine for OTAP
+Pure-Rust columnar telemetry policy evaluation engine for OTAP
 `OtapArrowRecords` log batches (tracked in [issue #4726][i4726] and
 [issue #4718][i4718]).
 
@@ -19,8 +19,8 @@ Pure-Rust, zero-`unsafe` columnar telemetry policy evaluation engine for OTAP
   nesting depth 64, 256 KiB NFA size, and 64 KiB hybrid DFA cache),
   non-exponential (`O(|P| * |T|)`, linear in text length for fixed pattern
   length) `glob` matching, and exact `i64`/`f64` numeric comparison.
-- Zero C/C++ build dependencies and zero `unsafe` code, relying only on crates
-  already present in `rust/otap-dataflow/Cargo.lock`.
+- Zero C/C++ build dependencies, relying only on crates already present in
+  `rust/otap-dataflow/Cargo.lock`.
 
 ## Not Yet Implemented & Limitations
 
