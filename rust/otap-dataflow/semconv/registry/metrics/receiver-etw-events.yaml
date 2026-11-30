@@ -1,0 +1,41 @@
+file_format: definition/2
+metrics:
+- name: receiver.etw.events.forwarded
+  brief: Events successfully forwarded downstream in batches.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.etw.events
+      availability: all (feature = "etw" , target_os = "windows")
+- name: receiver.etw.events.received
+  brief: Total events produced/received by the session before channel enqueue. This is the ingress denominator
+    and authoritative total.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.etw.events
+      availability: all (feature = "etw" , target_os = "windows")

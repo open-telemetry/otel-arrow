@@ -1,5 +1,9 @@
 file_format: definition/2
 attributes:
+- key: abandoned
+  type: int
+  stability: development
+  brief: The abandoned value recorded by OTAP Dataflow internal telemetry.
 - key: abandoned_writes
   type: int
   stability: development
@@ -15,23 +19,23 @@ attributes:
 - key: action
   type:
     members:
-    - id: renamed
-      value: "renamed"
-      stability: development
     - id: deleted
-      value: "deleted"
-      stability: development
-    - id: inserted
-      value: "inserted"
-      stability: development
-    - id: upserted
-      value: "upserted"
-      stability: development
-    - id: updated
-      value: "updated"
+      value: deleted
       stability: development
     - id: hashed
-      value: "hashed"
+      value: hashed
+      stability: development
+    - id: inserted
+      value: inserted
+      stability: development
+    - id: renamed
+      value: renamed
+      stability: development
+    - id: updated
+      value: updated
+      stability: development
+    - id: upserted
+      value: upserted
       stability: development
   stability: development
   brief: The action value recorded by OTAP Dataflow internal telemetry.
@@ -47,12 +51,34 @@ attributes:
   type: int
   stability: development
   brief: The added value recorded by OTAP Dataflow internal telemetry.
+- key: aggregable
+  type:
+    members:
+    - id: 'false'
+      value: 'false'
+      brief: The metric is not aggregable.
+      stability: development
+    - id: 'true'
+      value: 'true'
+      brief: The metric is aggregable.
+      stability: development
+  stability: development
+  brief: Whether the processor classified the metric as aggregable.
 - key: aggregate_bytes
   type: int
   stability: development
   brief: The aggregate_bytes value recorded by OTAP Dataflow internal telemetry.
 - key: attempt
-  type: int
+  type:
+    members:
+    - id: initial
+      value: initial
+      brief: The initial send attempt.
+      stability: development
+    - id: retry
+      value: retry
+      brief: A retry attempt after a previous rejection.
+      stability: development
   stability: development
   brief: The attempt value recorded by OTAP Dataflow internal telemetry.
 - key: attempts
@@ -75,6 +101,10 @@ attributes:
   type: string
   stability: development
   brief: The backoff value recorded by OTAP Dataflow internal telemetry.
+- key: backoff_millis
+  type: int
+  stability: development
+  brief: The backoff_millis value recorded by OTAP Dataflow internal telemetry.
 - key: backoff_ms
   type: int
   stability: development
@@ -119,6 +149,10 @@ attributes:
   type: int
   stability: development
   brief: The blocked_ms value recorded by OTAP Dataflow internal telemetry.
+- key: blocked_seconds
+  type: double
+  stability: development
+  brief: The blocked_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: blocking
   type: boolean
   stability: development
@@ -131,6 +165,10 @@ attributes:
   type: string
   stability: development
   brief: The brokers value recorded by OTAP Dataflow internal telemetry.
+- key: bucket.range.us
+  type: string
+  stability: development
+  brief: The bucket.range.us value recorded by OTAP Dataflow internal telemetry.
 - key: budget_cap
   type: int
   stability: development
@@ -139,6 +177,10 @@ attributes:
   type: int
   stability: development
   brief: The budget_ms value recorded by OTAP Dataflow internal telemetry.
+- key: bundle
+  type: int
+  stability: development
+  brief: The bundle value recorded by OTAP Dataflow internal telemetry.
 - key: bundle_index
   type: int
   stability: development
@@ -151,6 +193,10 @@ attributes:
   type: int
   stability: development
   brief: The bundles_processed value recorded by OTAP Dataflow internal telemetry.
+- key: bytes_received
+  type: int
+  stability: development
+  brief: The bytes_received value recorded by OTAP Dataflow internal telemetry.
 - key: bytes_written
   type: int
   stability: development
@@ -163,6 +209,14 @@ attributes:
   type: string
   stability: development
   brief: The ca_path value recorded by OTAP Dataflow internal telemetry.
+- key: cardinality_overflows
+  type: int
+  stability: development
+  brief: The cardinality_overflows value recorded by OTAP Dataflow internal telemetry.
+- key: category
+  type: string
+  stability: development
+  brief: The category value recorded by OTAP Dataflow internal telemetry.
 - key: cert
   type: string
   stability: development
@@ -186,17 +240,17 @@ attributes:
 - key: channel.impl
   type:
     members:
+    - id: flume
+      value: flume
+      brief: Flume's channel implementation.
+      stability: development
     - id: internal
-      value: "internal"
-      brief: "OTAP Dataflow's internal local channel implementation."
+      value: internal
+      brief: OTAP Dataflow's internal local channel implementation.
       stability: development
     - id: tokio
-      value: "tokio"
-      brief: "Tokio's channel implementation."
-      stability: development
-    - id: flume
-      value: "flume"
-      brief: "Flume's channel implementation."
+      value: tokio
+      brief: Tokio's channel implementation.
       stability: development
   stability: development
   brief: Channel implementation ("tokio", "flume", "internal").
@@ -229,16 +283,28 @@ attributes:
 - key: channel.type
   type:
     members:
-    - id: mpsc
-      value: "mpsc"
-      brief: "Multiple producers and a single consumer."
-      stability: development
     - id: mpmc
-      value: "mpmc"
-      brief: "Multiple producers and multiple consumers."
+      value: mpmc
+      brief: Multiple producers and multiple consumers.
+      stability: development
+    - id: mpsc
+      value: mpsc
+      brief: Multiple producers and a single consumer.
       stability: development
   stability: development
   brief: Channel type ("mpsc", "mpmc", "spsc", "spmc").
+- key: checkpoint_revision
+  type: int
+  stability: development
+  brief: The checkpoint_revision value recorded by OTAP Dataflow internal telemetry.
+- key: chunk_count
+  type: int
+  stability: development
+  brief: The chunk_count value recorded by OTAP Dataflow internal telemetry.
+- key: chunk_index
+  type: int
+  stability: development
+  brief: The chunk_index value recorded by OTAP Dataflow internal telemetry.
 - key: client_success_latency_avg_ms
   type: double
   stability: development
@@ -259,6 +325,10 @@ attributes:
   type: string
   stability: development
   brief: The code value recorded by OTAP Dataflow internal telemetry.
+- key: collection_interval_seconds
+  type: double
+  stability: development
+  brief: The collection_interval_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: columns
   type: int
   stability: development
@@ -295,10 +365,36 @@ attributes:
   type: int
   stability: development
   brief: The consecutive_failures value recorded by OTAP Dataflow internal telemetry.
+- key: console.stream
+  type:
+    members:
+    - id: stderr
+      value: stderr
+      brief: Process standard error.
+      stability: development
+    - id: stdout
+      value: stdout
+      brief: Process standard output.
+      stability: development
+  stability: development
+  brief: The stream the bucket describes.
 - key: context
   type: string
   stability: development
   brief: The context value recorded by OTAP Dataflow internal telemetry.
+- key: control
+  type:
+    members:
+    - id: ack
+      value: ack
+      brief: Downstream ACK.
+      stability: development
+    - id: nack
+      value: nack
+      brief: Downstream NACK.
+      stability: development
+  stability: development
+  brief: The type of downstream control.
 - key: core
   type: int
   stability: development
@@ -319,6 +415,10 @@ attributes:
   type: int
   stability: development
   brief: The count value recorded by OTAP Dataflow internal telemetry.
+- key: counter_index
+  type: int
+  stability: development
+  brief: The counter_index value recorded by OTAP Dataflow internal telemetry.
 - key: create_directories
   type: boolean
   stability: development
@@ -331,10 +431,6 @@ attributes:
   type: string
   stability: development
   brief: The current value recorded by OTAP Dataflow internal telemetry.
-- key: current_identity
-  type: int
-  stability: development
-  brief: The current_identity value recorded by OTAP Dataflow internal telemetry.
 - key: cursor
   type: string
   stability: development
@@ -351,6 +447,10 @@ attributes:
   type: string
   stability: development
   brief: The database value recorded by OTAP Dataflow internal telemetry.
+- key: db_system
+  type: string
+  stability: development
+  brief: The db_system value recorded by OTAP Dataflow internal telemetry.
 - key: dcr
   type: string
   stability: development
@@ -359,10 +459,18 @@ attributes:
   type: string
   stability: development
   brief: The deadline value recorded by OTAP Dataflow internal telemetry.
+- key: declared_length
+  type: int
+  stability: development
+  brief: The declared_length value recorded by OTAP Dataflow internal telemetry.
 - key: default_ms
   type: int
   stability: development
   brief: The default_ms value recorded by OTAP Dataflow internal telemetry.
+- key: deferred_rows
+  type: int
+  stability: development
+  brief: The deferred_rows value recorded by OTAP Dataflow internal telemetry.
 - key: definition
   type: string
   stability: development
@@ -383,6 +491,23 @@ attributes:
   type: int
   stability: development
   brief: The deleted_count value recorded by OTAP Dataflow internal telemetry.
+- key: delivery
+  type:
+    members:
+    - id: log_file
+      value: log_file
+      brief: Trace log file buffer loss.
+      stability: development
+    - id: real_time
+      value: real_time
+      brief: Real-time consumer delivery loss.
+      stability: development
+  stability: development
+  brief: Delivery mode where buffer loss occurred.
+- key: delivery_generation
+  type: int
+  stability: development
+  brief: The delivery_generation value recorded by OTAP Dataflow internal telemetry.
 - key: denominator
   type: int
   stability: development
@@ -407,6 +532,10 @@ attributes:
   type: string
   stability: development
   brief: The details value recorded by OTAP Dataflow internal telemetry.
+- key: diagnostic_kind
+  type: string
+  stability: development
+  brief: The diagnostic_kind value recorded by OTAP Dataflow internal telemetry.
 - key: dimension
   type:
     members:
@@ -423,14 +552,14 @@ attributes:
 - key: domain
   type:
     members:
-    - id: signal
-      value: "signal"
-      stability: development
     - id: resource
-      value: "resource"
+      value: resource
       stability: development
     - id: scope
-      value: "scope"
+      value: scope
+      stability: development
+    - id: signal
+      value: signal
       stability: development
   stability: development
   brief: The domain value recorded by OTAP Dataflow internal telemetry.
@@ -458,6 +587,10 @@ attributes:
   type: int
   stability: development
   brief: The elapsed_ms value recorded by OTAP Dataflow internal telemetry.
+- key: encoded_bytes
+  type: int
+  stability: development
+  brief: The encoded_bytes value recorded by OTAP Dataflow internal telemetry.
 - key: encoding
   type: string
   stability: development
@@ -474,6 +607,10 @@ attributes:
   type: int
   stability: development
   brief: The entry_count value recorded by OTAP Dataflow internal telemetry.
+- key: episode_seconds
+  type: double
+  stability: development
+  brief: The episode_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: error
   type: string
   stability: development
@@ -481,180 +618,259 @@ attributes:
 - key: error.type
   type:
     members:
+    - id: account_routing
+      value: account_routing
+      brief: The configured account group could not be resolved.
+      stability: development
     - id: authentication
-      value: "authentication"
-      brief: "Authentication credentials were absent, unusable, or rejected."
+      value: authentication
+      brief: Authentication credentials were absent, unusable, or rejected.
       stability: development
     - id: authorization
-      value: "authorization"
-      brief: "The destination denied the authenticated principal."
+      value: authorization
+      brief: The destination denied the authenticated principal.
+      stability: development
+    - id: authorization_unavailable
+      value: authorization_unavailable
+      brief: The authorizer could not reach a decision.
+      stability: development
+    - id: client
+      value: client
+      brief: Geneva rejected the upload with a non-throttling client error.
       stability: development
     - id: closed
-      value: "closed"
-      brief: "The receiving endpoint was closed."
+      value: closed
+      brief: The receiving endpoint was closed.
       stability: development
     - id: compression
-      value: "compression"
-      brief: "The request body could not be compressed."
+      value: compression
+      brief: The request body could not be compressed.
       stability: development
     - id: concurrency_limit
-      value: "concurrency_limit"
-      brief: "No configured admission or concurrency capacity is available."
+      value: concurrency_limit
+      brief: No configured admission or concurrency capacity is available.
+      stability: development
+    - id: context
+      value: context
+      brief: The pdata context did not meet the exporter's context requirements.
+      stability: development
+    - id: conversion
+      value: conversion
+      brief: OTAP data could not be converted to the OTLP representation.
+      stability: development
+    - id: conversion_error
+      value: conversion_error
+      brief: Internal error during format conversion (Arrow to OTLP)
+      stability: development
+    - id: corrupt_journal
+      value: corrupt_journal
+      brief: Corrupt journal.
       stability: development
     - id: encoding
-      value: "encoding"
-      brief: "An OTAP Arrow payload could not be encoded as OTLP protobuf."
+      value: encoding
+      brief: An OTAP Arrow payload could not be encoded as OTLP protobuf.
       stability: development
     - id: formatting
-      value: "formatting"
-      brief: "The selected output formatter could not encode the logs payload."
+      value: formatting
+      brief: The selected output formatter could not encode the payload.
       stability: development
     - id: full
-      value: "full"
-      brief: "The bounded channel had no capacity for a non-blocking send."
+      value: full
+      brief: The bounded channel had no capacity for a non-blocking send.
       stability: development
     - id: id_decode
-      value: "id_decode"
-      brief: "Transport-optimized identifiers could not be decoded."
+      value: id_decode
+      stability: development
+    - id: id_overflow
+      value: id_overflow
+      brief: The batch was too large even after a flush; ID counter would overflow.
       stability: development
     - id: inbound_capacity
-      value: "inbound_capacity"
-      brief: "No configured inbound request slot was available."
+      value: inbound_capacity
+      brief: No configured inbound request slot was available.
       stability: development
     - id: insufficient_replicas
-      value: "insufficient_replicas"
-      brief: "The broker could not meet the configured in-sync replica requirement."
+      value: insufficient_replicas
+      brief: The broker could not meet the configured in-sync replica requirement.
       stability: development
     - id: internal
-      value: "internal"
-      brief: "An internal stream-coordination channel failed."
+      value: internal
+      stability: development
+    - id: invalid_attribute_type
+      value: invalid_attribute_type
+      brief: The attribute value is not a string type
       stability: development
     - id: invalid_request
-      value: "invalid_request"
-      brief: "The request is malformed or otherwise invalid."
+      value: invalid_request
+      brief: The request is malformed or otherwise invalid.
       stability: development
     - id: invalid_topic
-      value: "invalid_topic"
-      brief: "A dynamic topic supplied by a transport header was invalid."
+      value: invalid_topic
+      brief: A dynamic topic supplied by a transport header was invalid.
+      stability: development
+    - id: io_failure
+      value: io_failure
+      brief: I/O failure.
       stability: development
     - id: memory_pressure
-      value: "memory_pressure"
-      brief: "The process is refusing ingress because memory pressure is active."
+      value: memory_pressure
+      brief: The process is refusing ingress because memory pressure is active.
       stability: development
     - id: message_too_large
-      value: "message_too_large"
-      brief: "The encoded Kafka record exceeded a client or broker size limit."
+      value: message_too_large
+      brief: The encoded Kafka record exceeded a client or broker size limit.
+      stability: development
+    - id: missing_attribute
+      value: missing_attribute
+      brief: The required attribute is missing from the resource
+      stability: development
+    - id: not_in_allowed_list
+      value: not_in_allowed_list
+      brief: The attribute value is not in the allowed list
       stability: development
     - id: offset
-      value: "offset"
-      brief: "The stored or requested consumer offset cannot be used."
+      value: offset
+      brief: The stored or requested consumer offset cannot be used.
       stability: development
     - id: otap_view_creation
-      value: "otap_view_creation"
-      brief: "An OTAP Arrow payload could not be exposed as a logs view."
+      value: otap_view_creation
+      brief: An OTAP Arrow payload could not be exposed as a signal view.
       stability: development
     - id: other
-      value: "other"
-      brief: "The delivery failure does not fit another bounded category."
+      value: other
+      brief: Other read failures.
       stability: development
     - id: otlp_view_creation
-      value: "otlp_view_creation"
-      brief: "An OTLP byte payload could not be exposed as a logs view."
+      value: otlp_view_creation
+      brief: An OTLP byte payload could not be exposed as a signal view.
       stability: development
     - id: outbound_capacity
-      value: "outbound_capacity"
-      brief: "No configured outbound request slot was available."
+      value: outbound_capacity
+      brief: No configured outbound request slot was available.
       stability: development
     - id: output_send
-      value: "output_send"
-      brief: "An immediate default or routed output send failed."
+      value: output_send
       stability: development
     - id: partial_rejection
-      value: "partial_rejection"
-      brief: "The destination accepted only part of the export request."
+      value: partial_rejection
+      brief: The destination accepted only part of the export request.
       stability: development
     - id: payload_conversion
-      value: "payload_conversion"
-      brief: "The incoming PData payload could not be converted to OTAP Arrow records."
+      value: payload_conversion
       stability: development
     - id: payload_too_large
-      value: "payload_too_large"
-      brief: "The encoded or decoded payload exceeds the configured size limit."
+      value: payload_too_large
+      brief: The encoded or decoded payload exceeds the configured size limit.
+      stability: development
+    - id: permission
+      value: permission
+      brief: Permission denied.
+      stability: development
+    - id: permission_denied
+      value: permission_denied
+      brief: The authenticated caller was not permitted to perform the request.
       stability: development
     - id: poll_exceeded
-      value: "poll_exceeded"
-      brief: "The consumer exceeded its configured maximum polling interval."
+      value: poll_exceeded
+      brief: The consumer exceeded its configured maximum polling interval.
+      stability: development
+    - id: protobuf_decoding
+      value: protobuf_decoding
+      brief: OTLP protobuf data could not be decoded.
       stability: development
     - id: query_execution
-      value: "query_execution"
-      brief: "The configured query pipeline failed while executing."
+      value: query_execution
+      brief: The configured query pipeline failed while executing.
       stability: development
     - id: queue_full
-      value: "queue_full"
-      brief: "The local librdkafka producer queue stayed full until the enqueue deadline."
+      value: queue_full
+      brief: The local librdkafka producer queue stayed full until the enqueue deadline.
       stability: development
     - id: rate_limit
-      value: "rate_limit"
-      brief: "The receiver-local rate limit refused the request."
+      value: rate_limit
+      brief: The receiver-local rate limit refused the request.
       stability: development
     - id: rejected
-      value: "rejected"
-      brief: "The destination permanently rejected the batch."
+      value: rejected
+      brief: The destination permanently rejected the batch.
       stability: development
     - id: response_decode
-      value: "response_decode"
-      brief: "The successful response body was not valid OTLP protobuf."
+      value: response_decode
+      brief: The successful response body was not valid OTLP protobuf.
       stability: development
     - id: response_too_large
-      value: "response_too_large"
-      brief: "The successful response exceeded the configured body-size limit."
+      value: response_too_large
+      brief: The successful response exceeded the configured body-size limit.
       stability: development
     - id: route_not_configured
-      value: "route_not_configured"
-      brief: "A query referenced an output route that is not configured."
+      value: route_not_configured
+      brief: A query referenced an output route that is not configured.
+      stability: development
+    - id: sanitization
+      value: sanitization
+      stability: development
+    - id: server
+      value: server
+      brief: Geneva failed the upload with a server error.
       stability: development
     - id: server_error
-      value: "server_error"
-      brief: "The destination reported a server-side failure."
+      value: server_error
+      brief: The destination reported a server-side failure.
       stability: development
     - id: shutdown
-      value: "shutdown"
-      brief: "The export was abandoned during exporter shutdown."
+      value: shutdown
+      brief: The export was abandoned during exporter shutdown.
+      stability: development
+    - id: stream_cardinality_exceeded
+      value: stream_cardinality_exceeded
+      brief: The batch was too large even after a flush; stream cardinality limit hit.
       stability: development
     - id: throttled
-      value: "throttled"
-      brief: "The destination refused the batch because capacity was exhausted."
+      value: throttled
+      brief: Geneva throttled the upload.
       stability: development
     - id: timeout
-      value: "timeout"
-      brief: "A consumer or broker request deadline expired."
+      value: timeout
+      brief: A consumer or broker request deadline expired.
       stability: development
     - id: transport
-      value: "transport"
-      brief: "Broker connectivity, name resolution, or network transport failed."
+      value: transport
+      brief: Broker connectivity, name resolution, or network transport failed.
+      stability: development
+    - id: transport_decoding
+      value: transport_decoding
+      brief: OTAP transport-optimized identifiers could not be decoded.
       stability: development
     - id: unavailable
-      value: "unavailable"
-      brief: "The destination or gateway was temporarily unavailable."
+      value: unavailable
+      brief: The destination or gateway was temporarily unavailable.
       stability: development
     - id: unconfigured_signal
-      value: "unconfigured_signal"
-      brief: "The incoming signal has no Kafka exporter configuration."
+      value: unconfigured_signal
+      brief: The incoming signal has no Kafka exporter configuration.
       stability: development
     - id: unknown_topic_or_partition
-      value: "unknown_topic_or_partition"
-      brief: "A subscribed topic or partition is unavailable."
+      value: unknown_topic_or_partition
+      brief: A subscribed topic or partition is unavailable.
       stability: development
     - id: unsupported_signal
-      value: "unsupported_signal"
-      brief: "The exporter received a signal that it cannot render."
+      value: unsupported_signal
+      brief: The exporter received a signal that Geneva does not support.
+      stability: development
+    - id: view_creation
+      value: view_creation
+      brief: A view could not be created over the input records.
       stability: development
     - id: write
-      value: "write"
-      brief: "The rendered output could not be written to stdout."
+      value: write
+      brief: The rendered output could not be written to stdout.
       stability: development
   stability: development
-  brief: Bounded Kafka export failure category.
+  brief: Class of error that caused the operation to fail.
+- key: error_counts
+  type: string
+  stability: development
+  brief: The error_counts value recorded by OTAP Dataflow internal telemetry.
 - key: error_kind
   type: string
   stability: development
@@ -663,6 +879,10 @@ attributes:
   type: string
   stability: development
   brief: The error_msg value recorded by OTAP Dataflow internal telemetry.
+- key: error_sample_age_seconds
+  type: double
+  stability: development
+  brief: The error_sample_age_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: error_type
   type: string
   stability: development
@@ -675,14 +895,27 @@ attributes:
   type: string
   stability: development
   brief: The event value recorded by OTAP Dataflow internal telemetry.
+- key: event.type
+  type:
+    members:
+    - id: disconnect
+      value: disconnect
+      brief: Subscription disconnected because of lag.
+      stability: development
+    - id: notification
+      value: notification
+      brief: Lag notification emitted.
+      stability: development
+  stability: development
+  brief: Type of the lag event.
+- key: event_id
+  type: int
+  stability: development
+  brief: The event_id value recorded by OTAP Dataflow internal telemetry.
 - key: event_name
   type: string
   stability: development
   brief: The event_name value recorded by OTAP Dataflow internal telemetry.
-- key: event_paths
-  type: string
-  stability: development
-  brief: The event_paths value recorded by OTAP Dataflow internal telemetry.
 - key: event_type
   type: string
   stability: development
@@ -727,6 +960,10 @@ attributes:
   type: string
   stability: development
   brief: The extension_type value recorded by OTAP Dataflow internal telemetry.
+- key: failed_attempts
+  type: int
+  stability: development
+  brief: The failed_attempts value recorded by OTAP Dataflow internal telemetry.
 - key: failed_batches
   type: int
   stability: development
@@ -735,22 +972,18 @@ attributes:
   type: int
   stability: development
   brief: The failed_generation value recorded by OTAP Dataflow internal telemetry.
-- key: failed_items
+- key: failed_offset
   type: int
   stability: development
-  brief: The failed_items value recorded by OTAP Dataflow internal telemetry.
-- key: failed_messages
-  type: int
-  stability: development
-  brief: The failed_messages value recorded by OTAP Dataflow internal telemetry.
+  brief: The failed_offset value recorded by OTAP Dataflow internal telemetry.
 - key: failure
   type:
     members:
-    - id: error
-      value: "error"
-      stability: development
     - id: backpressure
-      value: "backpressure"
+      value: backpressure
+      stability: development
+    - id: error
+      value: error
       stability: development
   stability: development
   brief: The failure value recorded by OTAP Dataflow internal telemetry.
@@ -758,6 +991,10 @@ attributes:
   type: string
   stability: development
   brief: The failure_reason value recorded by OTAP Dataflow internal telemetry.
+- key: failures
+  type: int
+  stability: development
+  brief: The failures value recorded by OTAP Dataflow internal telemetry.
 - key: field
   type: string
   stability: development
@@ -826,13 +1063,22 @@ attributes:
 - key: format
   type:
     members:
+    - id: csv
+      value: csv
+      stability: development
+    - id: json
+      value: json
+      stability: development
     - id: pretty
-      value: "pretty"
-      brief: "Human-readable hierarchical output intended for interactive inspection."
+      value: pretty
+      brief: Human-readable hierarchical output intended for interactive inspection.
       stability: development
     - id: record_json
-      value: "record_json"
-      brief: "One compact log record JSON object per line."
+      value: record_json
+      brief: One compact log record JSON object per line.
+      stability: development
+    - id: regex
+      value: regex
       stability: development
   stability: development
   brief: The format value recorded by OTAP Dataflow internal telemetry.
@@ -840,6 +1086,14 @@ attributes:
   type: string
   stability: development
   brief: The found value recorded by OTAP Dataflow internal telemetry.
+- key: frames_pending
+  type: int
+  stability: development
+  brief: The frames_pending value recorded by OTAP Dataflow internal telemetry.
+- key: framing
+  type: string
+  stability: development
+  brief: The framing value recorded by OTAP Dataflow internal telemetry.
 - key: frequency_ms
   type: int
   stability: development
@@ -848,6 +1102,10 @@ attributes:
   type: int
   stability: development
   brief: The from_generation value recorded by OTAP Dataflow internal telemetry.
+- key: generation
+  type: int
+  stability: development
+  brief: The generation value recorded by OTAP Dataflow internal telemetry.
 - key: grace_secs
   type: int
   stability: development
@@ -900,6 +1158,10 @@ attributes:
   type: string
   stability: development
   brief: The header_topic value recorded by OTAP Dataflow internal telemetry.
+- key: hint
+  type: string
+  stability: development
+  brief: The hint value recorded by OTAP Dataflow internal telemetry.
 - key: host
   type: string
   stability: development
@@ -920,6 +1182,10 @@ attributes:
   type: string
   stability: development
   brief: The interval value recorded by OTAP Dataflow internal telemetry.
+- key: interval_seconds
+  type: double
+  stability: development
+  brief: The interval_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: is_canceled
   type: boolean
   stability: development
@@ -936,6 +1202,10 @@ attributes:
   type: string
   stability: development
   brief: The journal_root_path value recorded by OTAP Dataflow internal telemetry.
+- key: json_mapping
+  type: string
+  stability: development
+  brief: The json_mapping value recorded by OTAP Dataflow internal telemetry.
 - key: key
   type: string
   stability: development
@@ -1023,6 +1293,10 @@ attributes:
   type: int
   stability: development
   brief: The max_concurrent value recorded by OTAP Dataflow internal telemetry.
+- key: max_concurrent_streams
+  type: int
+  stability: development
+  brief: The max_concurrent_streams value recorded by OTAP Dataflow internal telemetry.
 - key: max_frame_bytes
   type: int
   stability: development
@@ -1051,10 +1325,18 @@ attributes:
   type: int
   stability: development
   brief: The max_wal_size value recorded by OTAP Dataflow internal telemetry.
+- key: maximum
+  type: int
+  stability: development
+  brief: The maximum value recorded by OTAP Dataflow internal telemetry.
 - key: message_id
   type: int
   stability: development
   brief: The message_id value recorded by OTAP Dataflow internal telemetry.
+- key: metric
+  type: string
+  stability: development
+  brief: The metric value recorded by OTAP Dataflow internal telemetry.
 - key: metrics_endpoint
   type: string
   stability: development
@@ -1156,10 +1438,18 @@ attributes:
   type: int
   stability: development
   brief: The observed_pipelines value recorded by OTAP Dataflow internal telemetry.
+- key: offending_byte
+  type: int
+  stability: development
+  brief: The offending_byte value recorded by OTAP Dataflow internal telemetry.
 - key: offset
   type: int
   stability: development
   brief: The offset value recorded by OTAP Dataflow internal telemetry.
+- key: opcode
+  type: int
+  stability: development
+  brief: The opcode value recorded by OTAP Dataflow internal telemetry.
 - key: open_mode
   type: string
   stability: development
@@ -1167,29 +1457,65 @@ attributes:
 - key: operation
   type:
     members:
+    - id: closed
+      value: closed
+      brief: A file was closed.
+      stability: development
+    - id: collect
+      value: collect
+      brief: Collecting query sample failed.
+      stability: development
+    - id: created
+      value: created
+      brief: A file was created.
+      stability: development
     - id: delivery
-      value: "delivery"
-      brief: "Enqueue the encoded record and wait for its broker delivery result."
+      value: delivery
+      brief: Enqueue the encoded record and wait for its broker delivery result.
       stability: development
     - id: encoding
-      value: "encoding"
-      brief: "Convert pdata into the configured Kafka wire encoding."
+      value: encoding
+      brief: Convert pdata into the configured Kafka wire encoding.
+      stability: development
+    - id: flush_attempts
+      value: flush_attempts
+      brief: A flush attempt was made.
+      stability: development
+    - id: flush_failures
+      value: flush_failures
+      brief: A flush failed.
+      stability: development
+    - id: flush_scheduled_max_age
+      value: flush_scheduled_max_age
+      brief: A flush was scheduled because the max age threshold was reached.
+      stability: development
+    - id: flush_scheduled_max_rows
+      value: flush_scheduled_max_rows
+      brief: A flush was scheduled because the max rows threshold was reached.
+      stability: development
+    - id: flush_successes
+      value: flush_successes
+      brief: A flush completed successfully.
       stability: development
     - id: open
-      value: "open"
-      brief: "File acquisition, directory creation, open, or tail validation."
+      value: open
+      brief: File acquisition, directory creation, open, or tail validation.
+      stability: development
+    - id: read
+      value: read
+      brief: Reading counter raw or formatted value failed.
       stability: development
     - id: rollback
-      value: "rollback"
-      brief: "Failed-write rollback."
+      value: rollback
+      brief: Failed-write rollback.
       stability: development
     - id: sync
-      value: "sync"
-      brief: "Data synchronization."
+      value: sync
+      brief: Data synchronization.
       stability: development
     - id: write
-      value: "write"
-      brief: "Frame write or flush."
+      value: write
+      brief: Frame write or flush.
       stability: development
   stability: development
   brief: Timed exporter phase.
@@ -1209,25 +1535,37 @@ attributes:
   type:
     members:
     - id: acked
-      value: "acked"
+      value: acked
+      stability: development
+    - id: cancelled
+      value: cancelled
+      brief: Run was cancelled.
       stability: development
     - id: deferred
-      value: "deferred"
+      value: deferred
       stability: development
     - id: failure
-      value: "failure"
-      brief: "The component itself failed the operation."
+      value: failure
+      brief: The operation was attempted but did not complete successfully at the measured boundary.
+      stability: development
+    - id: late
+      value: late
+      brief: Run finished after the next tick.
+      stability: development
+    - id: on_time
+      value: on_time
+      brief: Run finished before the next tick.
       stability: development
     - id: permanently_rejected
-      value: "permanently_rejected"
+      value: permanently_rejected
       stability: development
     - id: refused
-      value: "refused"
-      brief: "A downstream component refused the operation."
+      value: refused
+      brief: The operation was explicitly not accepted because of validation, policy, admission, or capacity.
       stability: development
     - id: success
-      value: "success"
-      brief: "The component completed the operation successfully."
+      value: success
+      brief: The operation was accepted and completed at the measured boundary.
       stability: development
   stability: development
   brief: Terminal outcome of the phase.
@@ -1235,6 +1573,10 @@ attributes:
   type: int
   stability: development
   brief: The output_items value recorded by OTAP Dataflow internal telemetry.
+- key: ownership_generation
+  type: int
+  stability: development
+  brief: The ownership_generation value recorded by OTAP Dataflow internal telemetry.
 - key: partition
   type: int
   stability: development
@@ -1244,7 +1586,25 @@ attributes:
   stability: development
   brief: The partitions value recorded by OTAP Dataflow internal telemetry.
 - key: path
-  type: string
+  type:
+    members:
+    - id: fast_path
+      value: fast_path
+      brief: Specialized zero-copy transformation path for canonical OTAP log records.
+      stability: development
+    - id: generic_fallback
+      value: generic_fallback
+      brief: Generic transformation plan fallback for OTAP records that cannot use the fast path.
+      stability: development
+    - id: otlp_direct
+      value: otlp_direct
+      brief: Direct transformation path from raw serialized OTLP protobuf log requests into ClickHouse
+        columns.
+      stability: development
+    - id: otlp_legacy_fallback
+      value: otlp_legacy_fallback
+      brief: Legacy fallback transformation path used when direct raw OTLP log conversion fails.
+      stability: development
   stability: development
   brief: The path value recorded by OTAP Dataflow internal telemetry.
 - key: pattern
@@ -1327,14 +1687,22 @@ attributes:
   type: int
   stability: development
   brief: The pre_purge_usage_bytes value recorded by OTAP Dataflow internal telemetry.
-- key: prev_identity
+- key: prefix_bytes_received
   type: int
   stability: development
-  brief: The prev_identity value recorded by OTAP Dataflow internal telemetry.
+  brief: The prefix_bytes_received value recorded by OTAP Dataflow internal telemetry.
+- key: prefix_position
+  type: int
+  stability: development
+  brief: The prefix_position value recorded by OTAP Dataflow internal telemetry.
 - key: previous
   type: string
   stability: development
   brief: The previous value recorded by OTAP Dataflow internal telemetry.
+- key: processing_outcome
+  type: string
+  stability: development
+  brief: The processing_outcome value recorded by OTAP Dataflow internal telemetry.
 - key: projected_bytes
   type: int
   stability: development
@@ -1343,15 +1711,27 @@ attributes:
   type:
     members:
     - id: grpc
-      value: "grpc"
-      brief: "OTLP over gRPC."
+      value: grpc
+      brief: OTLP over gRPC.
       stability: development
     - id: http
-      value: "http"
-      brief: "OTLP over HTTP."
+      value: http
+      brief: OTLP over HTTP.
+      stability: development
+    - id: tcp
+      value: tcp
+      brief: Syslog over TCP.
+      stability: development
+    - id: udp
+      value: udp
+      brief: Syslog over UDP.
       stability: development
   stability: development
   brief: The protocol value recorded by OTAP Dataflow internal telemetry.
+- key: provider
+  type: string
+  stability: development
+  brief: The provider value recorded by OTAP Dataflow internal telemetry.
 - key: provider_count
   type: int
   stability: development
@@ -1399,107 +1779,181 @@ attributes:
 - key: reason
   type:
     members:
+    - id: body
+      value: body
+      stability: development
     - id: conversion_error
-      value: "conversion_error"
-      brief: "NACKed due to an internal conversion error."
+      value: conversion_error
+      brief: NACKed due to an internal conversion error.
       stability: development
     - id: deadline
-      value: "deadline"
-      brief: "The next retry would exceed the configured deadline."
+      value: deadline
+      brief: The next retry would exceed the configured deadline.
       stability: development
     - id: decode
-      value: "decode"
-      brief: "The payload could not be decoded using the configured signal encoding."
+      value: decode
+      brief: The payload could not be decoded using the configured signal encoding.
       stability: development
     - id: default_route_missing_key
-      value: "default_route_missing_key"
-      brief: "Routed to default because the routing key was missing."
+      value: default_route_missing_key
+      brief: Routed to default because the routing key was missing.
       stability: development
     - id: default_route_no_match
-      value: "default_route_no_match"
-      brief: "Routed to default because no configured route matched."
+      value: default_route_no_match
+      brief: Routed to default because no configured route matched.
       stability: development
     - id: default_route_unwired
-      value: "default_route_unwired"
-      brief: "Routed to default because named port was not connected."
+      value: default_route_unwired
+      brief: Routed to default because named port was not connected.
       stability: development
     - id: drop_oldest
-      value: "drop_oldest"
+      value: drop_oldest
       stability: development
     - id: empty_payload
-      value: "empty_payload"
-      brief: "The Kafka record contained no payload."
+      value: empty_payload
+      brief: The Kafka record contained no payload.
       stability: development
     - id: expired
-      value: "expired"
+      value: expired
+      stability: development
+    - id: extraction
+      value: extraction
+      stability: development
+    - id: forward_failed
+      value: forward_failed
+      brief: Dropped because building or forwarding the batch downstream failed.
+      stability: development
+    - id: id_overflow
+      value: id_overflow
+      brief: ID overflow caused an early flush before the timer.
       stability: development
     - id: internal
-      value: "internal"
-      brief: "An unexpected receiver-local condition rejected the message."
+      value: internal
+      brief: An unexpected receiver-local condition rejected the message.
       stability: development
     - id: invalid_state
-      value: "invalid_state"
-      brief: "Retry state in call data was absent or malformed."
+      value: invalid_state
+      brief: Retry state in call data was absent or malformed.
+      stability: development
+    - id: limit
+      value: limit
       stability: development
     - id: matched_route
-      value: "matched_route"
-      brief: "Routed to a matched route."
+      value: matched_route
+      brief: Routed to a matched route.
+      stability: development
+    - id: memory_pressure
+      value: memory_pressure
+      brief: Dropped because process-wide memory pressure requested ingress shedding.
       stability: development
     - id: missing_routing_key
-      value: "missing_routing_key"
-      brief: "NACKed because the routing key was missing and no default was set."
+      value: missing_routing_key
+      brief: NACKed because the routing key was missing and no default was set.
       stability: development
     - id: mixed_batch
-      value: "mixed_batch"
-      brief: "NACKed because the batch contained mixed destinations."
+      value: mixed_batch
+      brief: NACKed because the batch contained mixed destinations.
       stability: development
     - id: named_route
-      value: "named_route"
-      brief: "Routed to a named port."
+      value: named_route
+      brief: Routed to a named port.
       stability: development
     - id: no_available_route
-      value: "no_available_route"
-      brief: "Dropped because no matching named or default route exists."
+      value: no_available_route
+      brief: Dropped because no matching named or default route exists.
       stability: development
     - id: no_matching_route
-      value: "no_matching_route"
-      brief: "NACKed because no configured route matched and no default was set."
+      value: no_matching_route
+      brief: NACKed because no configured route matched and no default was set.
+      stability: development
+    - id: no_subscription
+      value: no_subscription
+      brief: Dropped because the sample did not match any configured subscription.
       stability: development
     - id: node_shutdown
-      value: "node_shutdown"
-      brief: "NACKed because the node was shutting down."
+      value: node_shutdown
+      brief: NACKed because the node was shutting down.
+      stability: development
+    - id: observed_fallback
+      value: observed_fallback
+      stability: development
+    - id: outcome_capacity
+      value: outcome_capacity
+      brief: The tracked-publish outcome capacity was exhausted.
       stability: development
     - id: payload_missing
-      value: "payload_missing"
-      brief: "Downstream did not return the payload required for a retry."
+      value: payload_missing
+      brief: Downstream did not return the payload required for a retry.
+      stability: development
+    - id: pending_overflow
+      value: pending_overflow
+      brief: Dropped before allocation because the adapter pending queue reached its configured event
+        or byte cap.
       stability: development
     - id: permanent_refusal
-      value: "permanent_refusal"
-      brief: "Downstream permanently refused the request."
+      value: permanent_refusal
+      brief: Downstream permanently refused the request.
+      stability: development
+    - id: queue_full
+      value: queue_full
+      brief: The topic queue was full and the configured policy dropped the publish.
       stability: development
     - id: retry_limit
-      value: "retry_limit"
-      brief: "The configured retry-count safety limit was reached."
+      value: retry_limit
+      brief: The configured retry-count safety limit was reached.
       stability: development
     - id: route_closed
-      value: "route_closed"
-      brief: "NACKed because the selected route was closed."
+      value: route_closed
+      brief: NACKed because the selected route was closed.
       stability: development
     - id: route_full
-      value: "route_full"
-      brief: "NACKed because the selected route was full."
+      value: route_full
+      brief: NACKed because the selected route was full.
+      stability: development
+    - id: scheduling_failure
+      value: scheduling_failure
+      brief: The processor-local scheduler could not accept the next retry.
+      stability: development
+    - id: send_error
+      value: send_error
+      brief: Dropped because a downstream channel send failed.
       stability: development
     - id: send_failure
-      value: "send_failure"
-      brief: "The processor could not send the PData message or convert the failure into a NACK."
+      value: send_failure
+      brief: The processor could not send the PData message or convert the failure into a NACK.
+      stability: development
+    - id: severity
+      value: severity
+      stability: development
+    - id: shutdown
+      value: shutdown
+      brief: Processor is shutting down; flush remaining data.
+      stability: development
+    - id: slow_worker
+      value: slow_worker
+      brief: Dropped because the consuming worker could not drain the internal channel fast enough.
+      stability: development
+    - id: stream_cardinality_exceeded
+      value: stream_cardinality_exceeded
+      brief: Stream cardinality limit caused an early flush before the timer.
+      stability: development
+    - id: timer
+      value: timer
+      brief: Regular collection-period timer fired.
+      stability: development
+    - id: timestamp
+      value: timestamp
       stability: development
     - id: topic_id_exhausted
-      value: "topic_id_exhausted"
-      brief: "The receiver exhausted the compact topic ID space used in acknowledgement routing."
+      value: topic_id_exhausted
+      brief: The receiver exhausted the compact topic ID space used in acknowledgement routing.
       stability: development
     - id: unknown_topic
-      value: "unknown_topic"
-      brief: "The Kafka topic did not map to a configured signal."
+      value: unknown_topic
+      brief: The Kafka topic did not map to a configured signal.
+      stability: development
+    - id: unsupported_body
+      value: unsupported_body
       stability: development
   stability: development
   brief: The reason value recorded by OTAP Dataflow internal telemetry.
@@ -1530,20 +1984,24 @@ attributes:
 - key: refusal
   type:
     members:
-    - id: would_throttle
-      value: "would_throttle"
-      brief: "Over limit, but enforcement was inactive so the request was still admitted."
+    - id: oversized
+      value: oversized
+      brief: Larger than total burst capacity; retrying cannot help.
       stability: development
     - id: throttle
-      value: "throttle"
-      brief: "Over limit and refused; the client may retry later."
+      value: throttle
+      brief: Over limit and refused; the client may retry later.
       stability: development
-    - id: oversized
-      value: "oversized"
-      brief: "Larger than total burst capacity; retrying cannot help."
+    - id: would_throttle
+      value: would_throttle
+      brief: Over limit, but enforcement was inactive so the request was still admitted.
       stability: development
   stability: development
   brief: Why the request was declined.
+- key: rejected_data_points
+  type: int
+  stability: development
+  brief: The rejected_data_points value recorded by OTAP Dataflow internal telemetry.
 - key: remaining
   type: int
   stability: development
@@ -1625,10 +2083,67 @@ attributes:
       stability: development
   stability: development
   brief: Result category for the recorded HTTP request attempt.
+- key: response_body_logging_enabled
+  type: boolean
+  stability: development
+  brief: The response_body_logging_enabled value recorded by OTAP Dataflow internal telemetry.
+- key: response_bytes
+  type: int
+  stability: development
+  brief: The response_bytes value recorded by OTAP Dataflow internal telemetry.
+- key: response_truncated
+  type: boolean
+  stability: development
+  brief: The response_truncated value recorded by OTAP Dataflow internal telemetry.
 - key: restart_count
   type: int
   stability: development
   brief: The restart_count value recorded by OTAP Dataflow internal telemetry.
+- key: result
+  type:
+    members:
+    - id: ack
+      value: ack
+      brief: Downstream processing acknowledged the publish.
+      stability: development
+    - id: ignored_propagation_disabled
+      value: ignored_propagation_disabled
+      brief: Control ignored because Ack/Nack propagation is disabled.
+      stability: development
+    - id: invalid_or_untracked_id
+      value: invalid_or_untracked_id
+      brief: Control carrying an id not tracked by the topic runtime.
+      stability: development
+    - id: missing_calldata
+      value: missing_calldata
+      brief: Control missing the bridged topic message id in calldata.
+      stability: development
+    - id: nack
+      value: nack
+      brief: Downstream processing negatively acknowledged the publish.
+      stability: development
+    - id: runtime_failure
+      value: runtime_failure
+      brief: Failed to bridge for some runtime reason other than an unknown id.
+      stability: development
+    - id: shutdown
+      value: shutdown
+      brief: Exporter shutdown interrupted the tracked publish.
+      stability: development
+    - id: success
+      value: success
+      brief: Control successfully bridged.
+      stability: development
+    - id: timeout
+      value: timeout
+      brief: The tracked publish exceeded its configured outcome timeout.
+      stability: development
+    - id: topic_closed
+      value: topic_closed
+      brief: The topic closed before the tracked publish resolved.
+      stability: development
+  stability: development
+  brief: Result of the bridge control.
 - key: retry_count
   type: int
   stability: development
@@ -1645,6 +2160,14 @@ attributes:
   type: boolean
   stability: development
   brief: The retryable value recorded by OTAP Dataflow internal telemetry.
+- key: revision
+  type: int
+  stability: development
+  brief: The revision value recorded by OTAP Dataflow internal telemetry.
+- key: rewind_offset
+  type: int
+  stability: development
+  brief: The rewind_offset value recorded by OTAP Dataflow internal telemetry.
 - key: role_instance
   type: string
   stability: development
@@ -1795,6 +2318,10 @@ attributes:
   type: string
   stability: development
   brief: The source value recorded by OTAP Dataflow internal telemetry.
+- key: source_detail
+  type: string
+  stability: development
+  brief: The source_detail value recorded by OTAP Dataflow internal telemetry.
 - key: source_id
   type: string
   stability: development
@@ -1803,6 +2330,10 @@ attributes:
   type: string
   stability: development
   brief: The spans value recorded by OTAP Dataflow internal telemetry.
+- key: stage
+  type: string
+  stability: development
+  brief: The stage value recorded by OTAP Dataflow internal telemetry.
 - key: state
   type: string
   stability: development
@@ -1851,18 +2382,18 @@ attributes:
   type: int
   stability: development
   brief: The subscriptions value recorded by OTAP Dataflow internal telemetry.
+- key: successful_attempts
+  type: int
+  stability: development
+  brief: The successful_attempts value recorded by OTAP Dataflow internal telemetry.
 - key: successful_batches
   type: int
   stability: development
   brief: The successful_batches value recorded by OTAP Dataflow internal telemetry.
-- key: successful_items
+- key: suppressed_diagnostics
   type: int
   stability: development
-  brief: The successful_items value recorded by OTAP Dataflow internal telemetry.
-- key: successful_messages
-  type: int
-  stability: development
-  brief: The successful_messages value recorded by OTAP Dataflow internal telemetry.
+  brief: The suppressed_diagnostics value recorded by OTAP Dataflow internal telemetry.
 - key: table
   type: string
   stability: development
@@ -1891,6 +2422,23 @@ attributes:
   type: int
   stability: development
   brief: The telemetry_metric_sets value recorded by OTAP Dataflow internal telemetry.
+- key: temporality
+  type:
+    members:
+    - id: cumulative
+      value: cumulative
+      brief: Cumulative aggregation temporality.
+      stability: development
+    - id: delta
+      value: delta
+      brief: Delta aggregation temporality.
+      stability: development
+    - id: unspecified
+      value: unspecified
+      brief: Unspecified or inapplicable aggregation temporality.
+      stability: development
+  stability: development
+  brief: Aggregation temporality, or unspecified when it does not apply.
 - key: timeout
   type: string
   stability: development
@@ -1899,6 +2447,10 @@ attributes:
   type: int
   stability: development
   brief: The timeout_ms value recorded by OTAP Dataflow internal telemetry.
+- key: timeout_seconds
+  type: double
+  stability: development
+  brief: The timeout_seconds value recorded by OTAP Dataflow internal telemetry.
 - key: timeout_secs
   type: int
   stability: development
@@ -1907,6 +2459,10 @@ attributes:
   type: int
   stability: development
   brief: The timestamp_nanos value recorded by OTAP Dataflow internal telemetry.
+- key: tls_reload_enabled
+  type: boolean
+  stability: development
+  brief: The tls_reload_enabled value recorded by OTAP Dataflow internal telemetry.
 - key: token_url
   type: string
   stability: development
@@ -1932,14 +2488,30 @@ attributes:
   type: string
   stability: development
   brief: The topology_mode value recorded by OTAP Dataflow internal telemetry.
+- key: total_error_counts
+  type: string
+  stability: development
+  brief: The total_error_counts value recorded by OTAP Dataflow internal telemetry.
 - key: total_errors
   type: int
   stability: development
   brief: The total_errors value recorded by OTAP Dataflow internal telemetry.
+- key: total_failed_attempts
+  type: int
+  stability: development
+  brief: The total_failed_attempts value recorded by OTAP Dataflow internal telemetry.
 - key: total_size_cap
   type: int
   stability: development
   brief: The total_size_cap value recorded by OTAP Dataflow internal telemetry.
+- key: total_successful_attempts
+  type: int
+  stability: development
+  brief: The total_successful_attempts value recorded by OTAP Dataflow internal telemetry.
+- key: total_suppressed_diagnostics
+  type: int
+  stability: development
+  brief: The total_suppressed_diagnostics value recorded by OTAP Dataflow internal telemetry.
 - key: total_values
   type: int
   stability: development
@@ -1956,12 +2528,64 @@ attributes:
   type: boolean
   stability: development
   brief: The tracked value recorded by OTAP Dataflow internal telemetry.
+- key: transition
+  type:
+    members:
+    - id: drain
+      value: drain
+      stability: development
+    - id: shutdown
+      value: shutdown
+      stability: development
+    - id: start
+      value: start
+      stability: development
+  stability: development
+  brief: The transition value recorded by OTAP Dataflow internal telemetry.
+- key: transition.type
+  type:
+    members:
+    - id: drain
+      value: drain
+      brief: Drained.
+      stability: development
+    - id: shutdown
+      value: shutdown
+      brief: Shut down.
+      stability: development
+    - id: start
+      value: start
+      brief: Started.
+      stability: development
+  stability: development
+  brief: Type of transition.
 - key: truncated
   type: boolean
   stability: development
   brief: The truncated value recorded by OTAP Dataflow internal telemetry.
 - key: type
-  type: string
+  type:
+    members:
+    - id: exp_histogram
+      value: exp_histogram
+      brief: Exponential histogram metric data.
+      stability: development
+    - id: gauge
+      value: gauge
+      brief: Gauge metric data.
+      stability: development
+    - id: histogram
+      value: histogram
+      brief: Histogram metric data.
+      stability: development
+    - id: sum
+      value: sum
+      brief: Sum metric data.
+      stability: development
+    - id: summary
+      value: summary
+      brief: Summary metric data.
+      stability: development
   stability: development
   brief: The type value recorded by OTAP Dataflow internal telemetry.
 - key: usage_bytes
@@ -1972,10 +2596,18 @@ attributes:
   type: string
   stability: development
   brief: The username value recorded by OTAP Dataflow internal telemetry.
+- key: value
+  type: int
+  stability: development
+  brief: The value value recorded by OTAP Dataflow internal telemetry.
 - key: variant
   type: string
   stability: development
   brief: The variant value recorded by OTAP Dataflow internal telemetry.
+- key: version
+  type: int
+  stability: development
+  brief: The version value recorded by OTAP Dataflow internal telemetry.
 - key: visible_cpu_count
   type: int
   stability: development
@@ -2000,10 +2632,6 @@ attributes:
   type: int
   stability: development
   brief: The wal_end value recorded by OTAP Dataflow internal telemetry.
-- key: watched_path
-  type: string
-  stability: development
-  brief: The watched_path value recorded by OTAP Dataflow internal telemetry.
 - key: watching_parent
   type: string
   stability: development

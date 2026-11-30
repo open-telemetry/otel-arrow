@@ -1,11 +1,193 @@
 file_format: definition/2
 events:
-- name: azure_monitor_exporter.auth.invalid_bearer_token
-  brief: Emitted by OTAP Dataflow as `azure_monitor_exporter.auth.invalid_bearer_token`.
+- name: azure_data_explorer_exporter.client.backoff
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.backoff`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  - ref: delay_ms
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.conflict
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.conflict`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: hint
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.http_failure
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.http_failure`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  - ref: endpoint
+    requirement_level: required
+  - ref: json_mapping
+    requirement_level: required
+  - ref: response_body_logging_enabled
+    requirement_level: required
+  - ref: response_bytes
+    requirement_level: required
+  - ref: response_truncated
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  - ref: table
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.network_error
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.network_error`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.rate_limited
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.rate_limited`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.response_detail
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.response_detail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: chunk_count
+    requirement_level: required
+  - ref: chunk_index
+    requirement_level: required
+  - ref: endpoint
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.client.server_error
+  brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.server_error`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_monitor_exporter.auth.invalid
+  brief: Emitted by OTAP Dataflow as `azure_monitor_exporter.auth.invalid`.
   stability: development
   requirement_level: recommended
   attributes:
   - ref: error
+    requirement_level: required
+  - ref: source
     requirement_level: required
   entity_associations:
   - one_of:
@@ -21,11 +203,14 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
-- name: azure_monitor_exporter.auth.token_stream_closed
-  brief: Emitted by OTAP Dataflow as `azure_monitor_exporter.auth.token_stream_closed`.
+        - feature = "azure-monitor"
+- name: azure_monitor_exporter.auth.stream_closed
+  brief: Emitted by OTAP Dataflow as `azure_monitor_exporter.auth.stream_closed`.
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: source
+    requirement_level: required
   entity_associations:
   - one_of:
     - otap.node
@@ -40,7 +225,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.client.error
   brief: The azure_monitor_exporter.client.error internal telemetry event occurred.
   stability: development
@@ -62,7 +247,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.export.failed
   brief: The azure_monitor_exporter.export.failed internal telemetry event occurred.
   stability: development
@@ -86,7 +271,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.export.periodic_flush
   brief: The azure_monitor_exporter.export.periodic_flush internal telemetry event occurred.
   stability: development
@@ -105,7 +290,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.export.retrying
   brief: The azure_monitor_exporter.export.retrying internal telemetry event occurred.
   stability: development
@@ -131,7 +316,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.export.success
   brief: The azure_monitor_exporter.export.success internal telemetry event occurred.
   stability: development
@@ -157,7 +342,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.exporter.shutdown
   brief: The azure_monitor_exporter.exporter.shutdown internal telemetry event occurred.
   stability: development
@@ -176,7 +361,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.heartbeat.send_failed
   brief: The azure_monitor_exporter.heartbeat.send_failed internal telemetry event occurred.
   stability: development
@@ -198,7 +383,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.heartbeat.sent
   brief: The azure_monitor_exporter.heartbeat.sent internal telemetry event occurred.
   stability: development
@@ -217,7 +402,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.message.batch_push_failed
   brief: The azure_monitor_exporter.message.batch_push_failed internal telemetry event occurred.
   stability: development
@@ -241,7 +426,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.message.log_entry_too_large
   brief: The azure_monitor_exporter.message.log_entry_too_large internal telemetry event occurred.
   stability: development
@@ -265,7 +450,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.message.no_valid_entries
   brief: The azure_monitor_exporter.message.no_valid_entries internal telemetry event occurred.
   stability: development
@@ -287,7 +472,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.message.unsupported_signal
   brief: The azure_monitor_exporter.message.unsupported_signal internal telemetry event occurred.
   stability: development
@@ -311,7 +496,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.metrics.collect
   brief: The azure_monitor_exporter.metrics.collect internal telemetry event occurred.
   stability: development
@@ -335,17 +520,9 @@ events:
     requirement_level: required
   - ref: failed_batches
     requirement_level: required
-  - ref: failed_items
-    requirement_level: required
-  - ref: failed_messages
-    requirement_level: required
   - ref: in_flight
     requirement_level: required
   - ref: successful_batches
-    requirement_level: required
-  - ref: successful_items
-    requirement_level: required
-  - ref: successful_messages
     requirement_level: required
   entity_associations:
   - one_of:
@@ -361,7 +538,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.shutdown.orphaned_message
   brief: The azure_monitor_exporter.shutdown.orphaned_message internal telemetry event occurred.
   stability: development
@@ -383,7 +560,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: azure_monitor_exporter.start
   brief: The azure_monitor_exporter.start internal telemetry event occurred.
   stability: development
@@ -411,7 +588,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs
         availability:
-        - feature = "azure-monitor-exporter"
+        - feature = "azure-monitor"
 - name: clickhouse.exporter.batch.written
   brief: The clickhouse.exporter.batch.written internal telemetry event occurred.
   stability: development
@@ -437,7 +614,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/writer.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.convert.error
   brief: The clickhouse.exporter.convert.error internal telemetry event occurred.
   stability: development
@@ -459,7 +636,31 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
+- name: clickhouse.exporter.decode.error
+  brief: Emitted by OTAP Dataflow as `clickhouse.exporter.decode.error`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal_type
+    requirement_level: required
+  - ref: source_detail
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.clickhouse
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
+        availability:
+        - feature = "clickhouse"
 - name: clickhouse.exporter.otlp.invalid_protobuf
   brief: Emitted by OTAP Dataflow as `clickhouse.exporter.otlp.invalid_protobuf`.
   stability: development
@@ -481,7 +682,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.otlp.transform.fallback
   brief: Emitted by OTAP Dataflow as `clickhouse.exporter.otlp.transform.fallback`.
   stability: development
@@ -503,7 +704,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.shutdown
   brief: The clickhouse.exporter.shutdown internal telemetry event occurred.
   stability: development
@@ -522,7 +723,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.shutdown.deadline_exceeded
   brief: Emitted by OTAP Dataflow as `clickhouse.exporter.shutdown.deadline_exceeded`.
   stability: development
@@ -544,7 +745,29 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
+- name: clickhouse.exporter.signal.unsupported
+  brief: Emitted by OTAP Dataflow as `clickhouse.exporter.signal.unsupported`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal_type
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.clickhouse
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
+        availability:
+        - feature = "clickhouse"
 - name: clickhouse.exporter.start
   brief: The clickhouse.exporter.start internal telemetry event occurred.
   stability: development
@@ -572,7 +795,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.tables.bound
   brief: The clickhouse.exporter.tables.bound internal telemetry event occurred.
   stability: development
@@ -596,7 +819,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/writer.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.transform.error
   brief: The clickhouse.exporter.transform.error internal telemetry event occurred.
   stability: development
@@ -620,7 +843,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: clickhouse.exporter.write.error
   brief: The clickhouse.exporter.write.error internal telemetry event occurred.
   stability: development
@@ -642,7 +865,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/clickhouse_exporter/mod.rs
         availability:
-        - feature = "clickhouse-exporter"
+        - feature = "clickhouse"
 - name: condense_attributes_processor.destination_key_replaced
   brief: The condense_attributes_processor.destination_key_replaced internal telemetry event occurred.
   stability: development
@@ -664,7 +887,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.failure
   brief: The condense_attributes_processor.failure internal telemetry event occurred.
   stability: development
@@ -688,7 +911,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.no_condensing_needed
   brief: The condense_attributes_processor.no_condensing_needed internal telemetry event occurred.
   stability: development
@@ -710,7 +933,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.no_log_attrs_payload
   brief: The condense_attributes_processor.no_log_attrs_payload internal telemetry event occurred.
   stability: development
@@ -729,7 +952,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.processing
   brief: The condense_attributes_processor.processing internal telemetry event occurred.
   stability: development
@@ -751,7 +974,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.ready
   brief: The condense_attributes_processor.ready internal telemetry event occurred.
   stability: development
@@ -770,7 +993,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.reconfigure_error
   brief: The condense_attributes_processor.reconfigure_error internal telemetry event occurred.
   stability: development
@@ -789,7 +1012,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.reconfigured
   brief: The condense_attributes_processor.reconfigured internal telemetry event occurred.
   stability: development
@@ -808,7 +1031,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: condense_attributes_processor.success
   brief: The condense_attributes_processor.success internal telemetry event occurred.
   stability: development
@@ -834,7 +1057,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/condense_attributes_processor/mod.rs
         availability:
-        - feature = "condense-attributes-processor"
+        - feature = "condense-attributes"
 - name: etw.event.channel_closed
   brief: The etw.event.channel_closed internal telemetry event occurred.
   stability: development
@@ -856,7 +1079,63 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
+- name: etw.event.container_metadata_invalid
+  brief: Emitted by OTAP Dataflow as `etw.event.container_metadata_invalid`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: event_id
+    requirement_level: required
+  - ref: provider
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.etw
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
+        availability:
+        - all (feature = "etw" , target_os = "windows")
+- name: etw.event.decode_failed
+  brief: Emitted by OTAP Dataflow as `etw.event.decode_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: event_id
+    requirement_level: required
+  - ref: opcode
+    requirement_level: required
+  - ref: provider
+    requirement_level: required
+  - ref: version
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.etw
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
+        availability:
+        - all (feature = "etw" , target_os = "windows")
 - name: etw.parse_until.failed
   brief: The etw.parse_until.failed internal telemetry event occurred.
   stability: development
@@ -880,7 +1159,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw.query_stats.failed
   brief: The etw.query_stats.failed internal telemetry event occurred.
   stability: development
@@ -906,7 +1185,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw.query_stats.recovered
   brief: The etw.query_stats.recovered internal telemetry event occurred.
   stability: development
@@ -930,7 +1209,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.forward_failed
   brief: The etw_receiver.forward_failed internal telemetry event occurred.
   stability: development
@@ -954,7 +1233,29 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
+- name: etw_receiver.provider_guid_name_lookup_failed
+  brief: Emitted by OTAP Dataflow as `etw_receiver.provider_guid_name_lookup_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.etw
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
+        availability:
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.provider_name_hashed
   brief: Emitted by OTAP Dataflow as `etw_receiver.provider_name_hashed`.
   stability: development
@@ -976,7 +1277,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.provider_name_hashed_after_enumeration_error
   brief: Emitted by OTAP Dataflow as `etw_receiver.provider_name_hashed_after_enumeration_error`.
   stability: development
@@ -1000,7 +1301,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.provider_name_resolved
   brief: Emitted by OTAP Dataflow as `etw_receiver.provider_name_resolved`.
   stability: development
@@ -1024,7 +1325,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/session.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.session_ended
   brief: The etw_receiver.session_ended internal telemetry event occurred.
   stability: development
@@ -1043,7 +1344,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.shutdown
   brief: The etw_receiver.shutdown internal telemetry event occurred.
   stability: development
@@ -1062,7 +1363,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: etw_receiver.start
   brief: The etw_receiver.start internal telemetry event occurred.
   stability: development
@@ -1090,7 +1391,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
-        - all (feature = "etw-receiver" , target_os = "windows")
+        - all (feature = "etw" , target_os = "windows")
 - name: geneva_exporter.agent_fed.credential_unavailable
   brief: Emitted by OTAP Dataflow as `geneva_exporter.agent_fed.credential_unavailable`.
   stability: development
@@ -1114,7 +1415,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/agent_fed_source.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.agent_fed.invalid_credential
   brief: Emitted by OTAP Dataflow as `geneva_exporter.agent_fed.invalid_credential`.
   stability: development
@@ -1138,7 +1439,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/agent_fed_source.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.convert
   brief: The geneva_exporter.convert internal telemetry event occurred.
   stability: development
@@ -1157,13 +1458,15 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.error
   brief: The geneva_exporter.error internal telemetry event occurred.
   stability: development
   requirement_level: recommended
   attributes:
   - ref: error
+    requirement_level: required
+  - ref: permanent
     requirement_level: required
   entity_associations:
   - one_of:
@@ -1179,7 +1482,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.obo.unmatched_event
   brief: Emitted by OTAP Dataflow as `geneva_exporter.obo.unmatched_event`.
   stability: development
@@ -1201,7 +1504,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.shutdown
   brief: The geneva_exporter.shutdown internal telemetry event occurred.
   stability: development
@@ -1220,7 +1523,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.skip
   brief: The geneva_exporter.skip internal telemetry event occurred.
   stability: development
@@ -1239,7 +1542,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.start
   brief: The geneva_exporter.start internal telemetry event occurred.
   stability: development
@@ -1271,7 +1574,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
 - name: geneva_exporter.upload
   brief: The geneva_exporter.upload internal telemetry event occurred.
   stability: development
@@ -1293,7 +1596,137 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:
-        - feature = "geneva-exporter"
+        - feature = "geneva"
+- name: geneva_metrics_exporter.auth.invalid
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.auth.invalid`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: source
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/metric_export_loop.rs
+        availability:
+        - feature = "geneva"
+- name: geneva_metrics_exporter.auth.stream_closed
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.auth.stream_closed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/metric_export_loop.rs
+        availability:
+        - feature = "geneva"
+- name: geneva_metrics_exporter.mapping.partial
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.mapping.partial`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: cardinality_overflows
+    requirement_level: required
+  - ref: rejected_data_points
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/metric_export_loop.rs
+        availability:
+        - feature = "geneva"
+- name: geneva_metrics_exporter.shutdown.deadline_exceeded
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.shutdown.deadline_exceeded`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/metric_export_loop.rs
+        availability:
+        - feature = "geneva"
+- name: geneva_metrics_exporter.telemetry.failed
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.telemetry.failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/metric_export_loop.rs
+        availability:
+        - feature = "geneva"
+- name: geneva_metrics_exporter.token_exchange.uncacheable
+  brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.token_exchange.uncacheable`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.geneva_metrics
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/publishing/token_exchange.rs
+        availability:
+        - feature = "geneva"
 - name: kafka.assignment.became_empty
   brief: Emitted by OTAP Dataflow as `kafka.assignment.became_empty`.
   stability: development
@@ -1310,9 +1743,9 @@ events:
         severity_levels:
         - info
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.assignment.became_non_empty
   brief: Emitted by OTAP Dataflow as `kafka.assignment.became_non_empty`.
   stability: development
@@ -1329,9 +1762,9 @@ events:
         severity_levels:
         - info
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.capture_policy.limits_exceeded
   brief: The kafka.capture_policy.limits_exceeded internal telemetry event occurred.
   stability: development
@@ -1351,9 +1784,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/transport_headers.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.commit.async_failed
   brief: The kafka.commit.async_failed internal telemetry event occurred.
   stability: development
@@ -1373,9 +1806,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.commit.failed
   brief: The kafka.commit.failed internal telemetry event occurred.
   stability: development
@@ -1396,8 +1829,9 @@ events:
         - error
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/offset_feedback.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.drain.commit_failed
   brief: The kafka.drain.commit_failed internal telemetry event occurred.
   stability: development
@@ -1419,7 +1853,31 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
+- name: kafka.exporter.context.failed
+  brief: Emitted by OTAP Dataflow as `kafka.exporter.context.failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: signal_type
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.kafka
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
+        availability:
+        - feature = "kafka"
 - name: kafka.exporter.encode.failed
   brief: The kafka.exporter.encode.failed internal telemetry event occurred.
   stability: development
@@ -1443,7 +1901,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.awaiting_poll_thread
   brief: The kafka.exporter.producer.awaiting_poll_thread internal telemetry event occurred.
   stability: development
@@ -1462,7 +1920,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.destroyed
   brief: The kafka.exporter.producer.destroyed internal telemetry event occurred.
   stability: development
@@ -1481,7 +1939,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.destroying
   brief: The kafka.exporter.producer.destroying internal telemetry event occurred.
   stability: development
@@ -1500,7 +1958,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.poll_stopped
   brief: The kafka.exporter.producer.poll_stopped internal telemetry event occurred.
   stability: development
@@ -1519,7 +1977,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.poll_thread_join_failed
   brief: The kafka.exporter.producer.poll_thread_join_failed internal telemetry event occurred.
   stability: development
@@ -1541,7 +1999,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.poll_thread_started
   brief: The kafka.exporter.producer.poll_thread_started internal telemetry event occurred.
   stability: development
@@ -1560,7 +2018,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.poll_thread_terminated
   brief: The kafka.exporter.producer.poll_thread_terminated internal telemetry event occurred.
   stability: development
@@ -1579,7 +2037,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer.stopping_poll
   brief: The kafka.exporter.producer.stopping_poll internal telemetry event occurred.
   stability: development
@@ -1598,7 +2056,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/producer.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.producer_config.overridden_key
   brief: The kafka.exporter.producer_config.overridden_key internal telemetry event occurred.
   stability: development
@@ -1620,7 +2078,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.reconfigure.flush_failed
   brief: Emitted by OTAP Dataflow as `kafka.exporter.reconfigure.flush_failed`.
   stability: development
@@ -1642,7 +2100,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.reconfigure_error
   brief: Emitted by OTAP Dataflow as `kafka.exporter.reconfigure_error`.
   stability: development
@@ -1660,11 +2118,11 @@ events:
         scope_names:
         - otel.exporter.kafka
         severity_levels:
-        - warn
+        - error
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.reconfigured
   brief: Emitted by OTAP Dataflow as `kafka.exporter.reconfigured`.
   stability: development
@@ -1686,7 +2144,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.send.failed
   brief: The kafka.exporter.send.failed internal telemetry event occurred.
   stability: development
@@ -1708,14 +2166,36 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-nodes
+        - otel-arrow-dfe-contrib-nodes
         - otel.exporter.kafka
         severity_levels:
         - warn
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
+- name: kafka.exporter.shutdown.deadline_exceeded
+  brief: Emitted by OTAP Dataflow as `kafka.exporter.shutdown.deadline_exceeded`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: abandoned
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.exporter.kafka
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
+        availability:
+        - feature = "kafka"
 - name: kafka.exporter.shutdown.flush_failed
   brief: The kafka.exporter.shutdown.flush_failed internal telemetry event occurred.
   stability: development
@@ -1737,7 +2217,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.signal.unconfigured
   brief: The kafka.exporter.signal.unconfigured internal telemetry event occurred.
   stability: development
@@ -1761,7 +2241,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/exporter.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.topic.disallowed_header
   brief: Emitted by OTAP Dataflow as `kafka.exporter.topic.disallowed_header`.
   stability: development
@@ -1783,7 +2263,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/error.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.exporter.topic.invalid_header
   brief: The kafka.exporter.topic.invalid_header internal telemetry event occurred.
   stability: development
@@ -1807,7 +2287,7 @@ events:
         sources:
         - crates/contrib-nodes/src/exporters/kafka_exporter/error.rs
         availability:
-        - feature = "kafka-exporter"
+        - feature = "kafka"
 - name: kafka.header.attribute.invalid_utf8
   brief: The kafka.header.attribute.invalid_utf8 internal telemetry event occurred.
   stability: development
@@ -1831,7 +2311,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/headers.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.header.attribute.parse_bool_failed
   brief: The kafka.header.attribute.parse_bool_failed internal telemetry event occurred.
   stability: development
@@ -1857,7 +2337,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/headers.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.header.attribute.parse_float_failed
   brief: The kafka.header.attribute.parse_float_failed internal telemetry event occurred.
   stability: development
@@ -1883,7 +2363,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/headers.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.header.attribute.parse_int_failed
   brief: The kafka.header.attribute.parse_int_failed internal telemetry event occurred.
   stability: development
@@ -1909,7 +2389,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/headers.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.lag.assignment_failed
   brief: Emitted by OTAP Dataflow as `kafka.lag.assignment_failed`.
   stability: development
@@ -1929,9 +2409,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/consumer.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.lag.committed_offsets_failed
   brief: Emitted by OTAP Dataflow as `kafka.lag.committed_offsets_failed`.
   stability: development
@@ -1951,9 +2431,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/consumer.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.lag.fetch_watermarks_failed
   brief: Emitted by OTAP Dataflow as `kafka.lag.fetch_watermarks_failed`.
   stability: development
@@ -1977,9 +2457,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/consumer.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.lag.refresh_incomplete
   brief: Emitted by OTAP Dataflow as `kafka.lag.refresh_incomplete`.
   stability: development
@@ -2004,8 +2484,9 @@ events:
         - warn
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/consumer.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.lag.refresh_task_failed
   brief: The kafka.lag.refresh_task_failed internal telemetry event occurred.
   stability: development
@@ -2027,7 +2508,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.message.decode_failed
   brief: The kafka.message.decode_failed internal telemetry event occurred.
   stability: development
@@ -2055,7 +2536,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.message.empty_payload
   brief: The kafka.message.empty_payload internal telemetry event occurred.
   stability: development
@@ -2083,7 +2564,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.message.unknown_topic
   brief: The kafka.message.unknown_topic internal telemetry event occurred.
   stability: development
@@ -2111,7 +2592,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.message.unmarshal_failed
   brief: The kafka.message.unmarshal_failed internal telemetry event occurred.
   stability: development
@@ -2141,7 +2622,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.partition_eof
   brief: The kafka.partition_eof internal telemetry event occurred.
   stability: development
@@ -2163,7 +2644,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.rebalance.assignment_query_failed
   brief: The kafka.rebalance.assignment_query_failed internal telemetry event occurred.
   stability: development
@@ -2183,11 +2664,11 @@ events:
         severity_levels:
         - warn
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
-- name: kafka.rebalance.commit_failed
-  brief: The kafka.rebalance.commit_failed internal telemetry event occurred.
+        - feature = "kafka"
+- name: kafka.rebalance.commit_enqueue_failed
+  brief: Emitted by OTAP Dataflow as `kafka.rebalance.commit_enqueue_failed`.
   stability: development
   requirement_level: recommended
   attributes:
@@ -2205,9 +2686,9 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.rebalance.error
   brief: The kafka.rebalance.error internal telemetry event occurred.
   stability: development
@@ -2227,9 +2708,9 @@ events:
         severity_levels:
         - warn
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/context.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.rebalance.partitions_assigned
   brief: Emitted by OTAP Dataflow as `kafka.rebalance.partitions_assigned`.
   stability: development
@@ -2255,9 +2736,9 @@ events:
         severity_levels:
         - info
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.rebalance.partitions_revoked
   brief: Emitted by OTAP Dataflow as `kafka.rebalance.partitions_revoked`.
   stability: development
@@ -2283,9 +2764,57 @@ events:
         severity_levels:
         - info
         sources:
-        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance.rs
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
+- name: kafka.rebalance.resume.fail
+  brief: Emitted by OTAP Dataflow as `kafka.rebalance.resume.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: phase
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.kafka
+        severity_levels:
+        - error
+        sources:
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
+        availability:
+        - feature = "kafka"
+- name: kafka.rebalance.resume.recovered
+  brief: Emitted by OTAP Dataflow as `kafka.rebalance.resume.recovered`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempts
+    requirement_level: required
+  - ref: partition
+    requirement_level: required
+  - ref: topic
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.kafka
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/receivers/kafka_receiver/rebalance/mod.rs
+        availability:
+        - feature = "kafka"
 - name: kafka.receiver.consumer_config.override
   brief: The kafka.receiver.consumer_config.override internal telemetry event occurred.
   stability: development
@@ -2307,7 +2836,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.receiver.drain_ingress
   brief: The kafka.receiver.drain_ingress internal telemetry event occurred.
   stability: development
@@ -2326,7 +2855,95 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
+- name: kafka.retry.fail
+  brief: Emitted by OTAP Dataflow as `kafka.retry.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: offset
+    requirement_level: required
+  - ref: operation
+    requirement_level: required
+  - ref: partition
+    requirement_level: required
+  - ref: topic
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.kafka
+        severity_levels:
+        - error
+        sources:
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/replay.rs
+        availability:
+        - feature = "kafka"
+- name: kafka.retry.schedule
+  brief: Emitted by OTAP Dataflow as `kafka.retry.schedule`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: delivery_generation
+    requirement_level: required
+  - ref: failed_offset
+    requirement_level: required
+  - ref: partition
+    requirement_level: required
+  - ref: rewind_offset
+    requirement_level: required
+  - ref: topic
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.kafka
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/replay.rs
+        availability:
+        - feature = "kafka"
+- name: kafka.retry.start
+  brief: Emitted by OTAP Dataflow as `kafka.retry.start`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: delivery_generation
+    requirement_level: required
+  - ref: failed_offset
+    requirement_level: required
+  - ref: offset
+    requirement_level: required
+  - ref: partition
+    requirement_level: required
+  - ref: topic
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.kafka
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/receivers/kafka_receiver/receiver/replay.rs
+        availability:
+        - feature = "kafka"
 - name: kafka.shutdown.commit_failed
   brief: The kafka.shutdown.commit_failed internal telemetry event occurred.
   stability: development
@@ -2348,7 +2965,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.topic_id.exhausted
   brief: The kafka.topic_id.exhausted internal telemetry event occurred.
   stability: development
@@ -2374,7 +2991,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: kafka.transport_error
   brief: The kafka.transport_error internal telemetry event occurred.
   stability: development
@@ -2396,7 +3013,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
-        - feature = "kafka-receiver"
+        - feature = "kafka"
 - name: recordset_kql_processor.failure
   brief: The recordset_kql_processor.failure internal telemetry event occurred.
   stability: development
@@ -2418,7 +3035,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.processing_logs
   brief: The recordset_kql_processor.processing_logs internal telemetry event occurred.
   stability: development
@@ -2440,7 +3057,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.query_output
   brief: The recordset_kql_processor.query_output internal telemetry event occurred.
   stability: development
@@ -2464,7 +3081,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.ready
   brief: The recordset_kql_processor.ready internal telemetry event occurred.
   stability: development
@@ -2483,7 +3100,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.reconfigure_error
   brief: The recordset_kql_processor.reconfigure_error internal telemetry event occurred.
   stability: development
@@ -2503,7 +3120,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.reconfigured
   brief: The recordset_kql_processor.reconfigured internal telemetry event occurred.
   stability: development
@@ -2522,7 +3139,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: recordset_kql_processor.success
   brief: The recordset_kql_processor.success internal telemetry event occurred.
   stability: development
@@ -2548,7 +3165,7 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
-        - feature = "recordset-kql-processor"
+        - feature = "recordset-kql"
 - name: resource_validator_processor.validation.fail
   brief: The resource_validator_processor.validation.fail internal telemetry event occurred.
   stability: development
@@ -2570,7 +3187,45 @@ events:
         sources:
         - crates/contrib-nodes/src/processors/resource_validator_processor/mod.rs
         availability:
-        - feature = "resource-validator-processor"
+        - feature = "resource-validator"
+- name: sql_server.certificate_verification_disabled
+  brief: Emitted by OTAP Dataflow as `sql_server.certificate_verification_disabled`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/sql_server_receiver/mod.rs
+        availability:
+        - feature = "sql-server"
+- name: sql_server.tls_not_required
+  brief: Emitted by OTAP Dataflow as `sql_server.tls_not_required`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/sql_server_receiver/mod.rs
+        availability:
+        - feature = "sql-server"
 - name: user_events_receiver.session_opened
   brief: The user_events_receiver.session_opened internal telemetry event occurred.
   stability: development
@@ -2594,7 +3249,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/user_events_receiver/mod.rs
         availability:
-        - all (feature = "user_events-receiver" , target_os = "linux")
+        - all (feature = "user-events" , target_os = "linux")
 - name: user_events_receiver.start
   brief: The user_events_receiver.start internal telemetry event occurred.
   stability: development
@@ -2618,7 +3273,7 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/user_events_receiver/mod.rs
         availability:
-        - all (feature = "user_events-receiver" , target_os = "linux")
+        - all (feature = "user-events" , target_os = "linux")
 - name: user_events_receiver.tracepoint_pending
   brief: The user_events_receiver.tracepoint_pending internal telemetry event occurred.
   stability: development
@@ -2642,4 +3297,218 @@ events:
         sources:
         - crates/contrib-nodes/src/receivers/user_events_receiver/mod.rs
         availability:
-        - all (feature = "user_events-receiver" , target_os = "linux")
+        - all (feature = "user-events" , target_os = "linux")
+- name: windows_perf_counters_receiver.batch.dropped
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.batch.dropped`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: node
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.collect.fail
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.collect.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: counter_index
+    requirement_level: required
+  - ref: metric
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: path
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.counter_add.fail
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.counter_add.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: counter_index
+    requirement_level: required
+  - ref: metric
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: path
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.counter_read.fail
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.counter_read.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: counter_index
+    requirement_level: required
+  - ref: metric
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: path
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.recreate_query.fail
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.recreate_query.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: counter_index
+    requirement_level: required
+  - ref: metric
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: path
+    requirement_level: required
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.scrape.overrun
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.scrape.overrun`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: collection_interval_seconds
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: timeout_seconds
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.shutdown.timeout
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.shutdown.timeout`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: node
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")
+- name: windows_perf_counters_receiver.terminal_metrics.fail
+  brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.terminal_metrics.fail`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.receiver.windows_perf_counters
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_perf_counters_receiver/runtime/mod.rs
+        availability:
+        - all (feature = "windows-perf-counters" , target_os = "windows")

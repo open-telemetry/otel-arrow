@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: receiver.topic.bridge.controls
+  brief: Number of bridge controls.
+  instrument: counter
+  unit: '{control}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: control
+    requirement_level: recommended
+  - ref: result
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.topic.bridge
+      availability: feature = "topic"

@@ -27,6 +27,7 @@ details plus custom node config guidance, see:
 - Processor behavior taxonomy: [docs/processors.md](processors.md).
 - Runnable configuration examples: [configs/README.md](../configs/README.md).
 - Transport header policies: [docs/transport-headers.md](transport-headers.md).
+- Codec configuration and validation boundaries: [docs/codecs.md](codecs.md).
 - Memory limiter policy: [docs/memory-limiter-phase1.md](memory-limiter-phase1.md).
 - Admin live pipeline reconfiguration:
   [docs/admin/live-reconfiguration.md](admin/live-reconfiguration.md).
@@ -160,6 +161,7 @@ At startup, the engine runtime accepts a single root configuration file format
 
 - `version`: required schema version (`otel_dataflow/v1`)
 - `policies`: optional top-level defaults
+- `codecs`: optional codec bindings and named configurations inherited by pipelines
 - `topics`: optional top-level topic declarations
 - `engine`: optional engine-wide settings
 - `groups`: pipeline groups map
@@ -173,10 +175,19 @@ argument accepts a URI that selects the config source:
 | `env:MY_VAR` | Read the full config from an environment variable |
 | `yaml:<content>` | Read inline YAML; `::` expands nested key paths |
 | `http://host/path` | Read via unauthenticated HTTP GET with retry |
+| `https://host/path` | Read via verified, unauthenticated HTTPS GET with retry |
 | `/path/to/config.yaml` | Bare path, same as `file:` |
 
 If `--config` is omitted, the engine falls back to `config.yaml` in
 the current working directory.
+
+HTTP and HTTPS share content-type detection, a 30-second request timeout, and
+exponential retry backoff. HTTPS verifies server certificates and hostnames and
+rejects plaintext redirects and URL credentials. Remote bodies default to a 5 MiB
+limit. Startup retries indefinitely, while `--validate-and-exit` defaults to one
+attempt; both limits have CLI overrides. See
+[Configuration Location](configuration.md#configuration-location)
+for examples, retry diagnostics, and URL-redaction details.
 
 Standalone pipeline files are not a startup root format.
 
@@ -250,6 +261,7 @@ A **pipeline group** is a logical container for related pipelines.
 
 - It scopes a set of pipelines under one group id.
 - It can define group-level `policies` applied to pipelines in that group.
+- It can define codec bindings and named configurations inherited by that group.
 - It can define group-local `topics` that override top-level topics with the
   same local name for pipelines in that group.
 - It is the intermediate level between root defaults and
@@ -306,6 +318,7 @@ At pipeline level:
 
 - `type`: pipeline data type, defaulting to `otap`
 - `policies` (optional)
+- `codecs` (optional inherited codec settings)
 - `nodes`: map of node id -> node declaration
 - `extensions`: optional map of extension id -> extension declaration
 - `connections`: explicit graph wiring
@@ -343,13 +356,23 @@ Important behavior:
 
 `engine` is the home for engine-wide settings:
 
+- `state_dir`
 - `topics`
 - `http_admin`
 - `telemetry`
+- `runtime`
 - `observed_state`
 - `observability`
 - `controller/extensions`
 - `custom`
+
+### Engine State Directory
+
+`engine.state_dir` is an optional explicit absolute path, provisioned before
+pipelines start on Linux. It has no default and cannot be added, removed, or
+changed during live reconfiguration. Existing journald and scraper checkpoints
+are not automatically migrated. See [Engine state directory](state-directory.md)
+for permission, durability, platform, and consumer-adoption requirements.
 
 ### Engine Topic Settings
 
@@ -362,11 +385,66 @@ Engine-wide topic runtime defaults are declared at `engine.topics`.
 
 Per-topic `topics.*.impl_selection` overrides this engine-wide default when set.
 
+### Advanced Tokio Runtime Settings
+
+`engine.runtime.tokio` configures the Tokio runtime of **every pipeline
+instance** when the engine starts. Changing these settings requires an engine
+restart. Leave this block unset to use Tokio's scheduler defaults with task
+poll timing disabled.
+
+| Setting | Meaning and tradeoff |
+| --- | --- |
+| `event_interval` | How often a busy scheduler checks timers and I/O, in scheduler ticks (roughly one task poll), **not milliseconds**. Smaller values check more often; larger values can reduce polling overhead but delay readiness. This is not a latency guarantee. |
+| `max_io_events_per_tick` | Maximum number of I/O readiness events returned by one driver poll, not pipeline records or requests. Larger batches can drain bursts faster; smaller ones return control to runnable tasks sooner. Applies to all polls unless a separate busy limit is set. |
+| `max_io_events_per_busy_tick` | Overrides the batch size only for nonblocking driver polls. "Busy" means the poll does not wait, not that CPU utilization crossed a threshold. A smaller batch can improve task responsiveness at the cost of more driver polls. If omitted, the regular limit applies. |
+| `task_poll_time_histogram` | Diagnostic switch, off by default. Measures time spent inside each task poll, not I/O wait, time waiting to be scheduled, or pipeline latency. Timing adds two clock reads per task poll. Use temporarily to investigate long-running polls. |
+
+`event_interval` must be positive. The two I/O limits each accept `1` through
+`4096`, inclusive: each pipeline reserves one event buffer and, when a separate
+busy limit is configured, a second buffer.
+
+Enabling task poll timing requires a binary built with
+`RUSTFLAGS="--cfg tokio_unstable"`; startup and `--validate-and-exit` reject it
+on other builds. The effective `policies.telemetry.tokio_metrics` setting
+controls **reporting**, not timing: turning reporting off does not remove the
+measurement overhead. See [self-observability](self-observability.md) for the
+exported bucket ranges.
+
+Example experiment, **not a recommended default**: compare this setting against
+an omitted block under the same load and CPU placement. Measure both throughput
+and tail latency before keeping the override.
+
+```yaml
+engine:
+  runtime:
+    tokio:
+      event_interval: 127
+```
+
 ### Engine Telemetry
 
 Internal telemetry settings are declared at `engine.telemetry`. The
 `reporting_interval` controls the metric-set snapshot cadence and supplies the
 internal telemetry receiver's default registry drain and export interval.
+`metrics_sampling_interval` (minimum `100ms`, default `5s`) controls how often
+the engine samples process metrics and console output counters. Use `20s` to
+sample three times per minute. CPU utilization is averaged over the sampling
+window. This startup setting does not change pipeline reporting, metrics
+export, or memory limiter checks.
+`metric_unregister_grace_period` (default `0s`) keeps the metric sets of
+components that shut down visible to metric readers, such as the admin metrics
+endpoint, for that long, so a scraper can observe their final values.
+`process_metrics` (default `true`) enables the process-wide `engine` metric
+set (memory, CPU utilization, and memory limiter state); set it to `false` to
+skip sampling and reporting those metrics. Console output metrics are reported
+regardless. This switch is separate from the `policies.telemetry` controls
+(`pipeline_metrics`, `tokio_metrics`, `runtime_metrics`; see
+[Policy Hierarchy](#policy-hierarchy)), which scope pipeline and runtime
+metrics and can be set per group or pipeline; `process_metrics` covers the
+whole process and is only configurable here. The engine reads it at startup,
+so changing it requires a restart. Disabling it only stops reporting: the
+memory limiter configured in `policies.resources.memory_limiter` still samples
+memory and enforces its limits.
 
 The internal telemetry receiver's `signals` field defaults to `[logs,
 metrics]`. A custom receiver may select either `[logs]` or `[metrics]`; logs
@@ -490,10 +568,30 @@ engine:
       token_endpoint: "https://auth.example.com/token"
 ```
 
+## Codec Configuration
+
+The optional `codecs` section defines `bindings` keyed by encoding and reusable
+named `configurations`. Omitted bindings use discovered distribution defaults;
+this is not an allowlist. A binding contains inline settings or a configuration
+reference, never both. Exactly one configuration applies per encoding per pipeline.
+
+Map entries inherit from pipeline, group, then root, with whole-entry replacement
+rather than deep option merging. Observability inherits its own declaration and
+root only. Empty sections inherit; an empty binding resets that encoding to its
+distribution default. Named definitions require an implementation ID. Missing
+names, incompatible implementations, and invalid options fail startup.
+
+`codecs.bindings.otlp-bytes.decode.validation` selects `best_effort` or `strict`
+for OTLP decoding; built-in defaults remain best effort. Strict decoding does not
+validate pass-through or borrowed encoded views. Selected settings participate
+in redeployment equality, independent of their scope or reference names. See the
+[codec guide](codecs.md) for examples and extension boundaries.
+
 ## Policy Hierarchy
 
 Policies include channel capacity, health, runtime telemetry, resources
-controls, runtime recovery, and transport headers:
+controls, runtime recovery, transport headers, and authorized identity claim
+capture:
 
 ```yaml
 policies:
@@ -543,10 +641,35 @@ policies:
       default:
         selector:
           type: all_captured
+  authorized_identity:
+    - claim: sub
+      store_as: customer_id
+    - claim: groups
+      store_as: access_groups
 ```
 
 For full transport header policy documentation, see
 [transport-headers.md](transport-headers.md).
+
+`authorized_identity` selects verified authorization claims for storage in
+pdata context. It can be configured at top-level, group, or pipeline policy
+scope. The nearest configured scope replaces the complete broader policy list;
+entries are not merged across scopes. An empty list at a narrower scope
+disables inherited identity capture.
+
+Only OTLP HTTP and gRPC receivers currently produce authorized identity
+entries, and only when the receiver binds a `bearer_token_authorizer`
+capability. Configuring the policy on another receiver, or on an OTLP receiver
+without an authorizer, captures no entries. Missing claims are omitted without
+rejecting the request. Single- and multi-valued claims retain their original
+cardinality.
+
+Authorized identity entries remain distinct from transport headers. The
+current policy does not propagate claims as outbound headers or provide
+routing, predicates, composites, required-entry enforcement, or generic
+context consumers. See the
+[OTLP receiver documentation](../crates/core-nodes/src/receivers/otlp_receiver/README.md)
+for the supported authorization path.
 
 Resolution order:
 
@@ -573,6 +696,7 @@ Defaults at top-level:
 - `runtime_recovery.startup_timeout = 30s`
 - `runtime_recovery.reset_after = 60s`
 - `transport_headers = not set` (opt-in; no headers captured or propagated)
+- `authorized_identity = not set` (opt-in; no verified claims captured)
 
 ### Core Allocation
 
@@ -612,11 +736,14 @@ core_allocation:
       end: 5
 ```
 
-| Type | Required fields | Placement and reservation semantics |
-| --- | --- | --- |
-| `all_cores` | Neither `count` nor `set` | Uses every process-visible core and does not reserve cores from other pipelines. |
-| `core_count` | `count` in YAML | Selects the requested number of unreserved process-visible cores and reserves them against other `core_count` allocations. Explicit `core_set` cores are also excluded. |
-| `core_set` | Non-empty `set` | Uses the exact inclusive ranges. Explicit sets may overlap one another and reserve their cores against `core_count` allocations. |
+- `all_cores`: requires neither `count` nor `set`. Uses every process-visible
+  core and does not reserve cores from other pipelines.
+- `core_count`: requires `count` in YAML. Selects the requested number of
+  unreserved process-visible cores and reserves them against other `core_count`
+  allocations. Explicit `core_set` cores are also excluded.
+- `core_set`: requires a non-empty `set`. Uses the exact inclusive ranges.
+  Explicit sets may overlap one another and reserve their cores against
+  `core_count` allocations.
 
 `core_count` uses strict exhaustion behavior. A positive count fails if there
 are too few unreserved visible cores, and a count greater than the number of
@@ -707,6 +834,10 @@ Telemetry policy notes:
 - `normal` adds message and phase counters
 - `detailed` adds latency/duration summaries and completion unwind-depth
   distribution
+- node-local `telemetry.duration_distribution` accepts `basic`, `normal`, or
+  `detailed` and defaults to `normal`
+- shared receiver and exporter local duration instruments use the selected
+  node-local distribution tier when `duration: true`
 - See [Node and Flow Metrics](node-and-flow-metrics.md) to configure and
   interpret node item metrics and processor flow metrics.
 
@@ -772,7 +903,8 @@ topics:
         on_full: drop_newest
       broadcast:
         queue_capacity: 1000
-        on_lag: drop_oldest
+        on_lag: disconnect
+        ack_mode: all
       ack_propagation:
         mode: auto
         max_in_flight: 1024
@@ -802,6 +934,12 @@ Supported `broadcast.on_lag` values:
 - `drop_oldest`
 - `disconnect`
 
+Supported `broadcast.ack_mode` values:
+
+- `first` (default): the first subscriber Ack/Nack resolves upstream
+- `all`: all subscribers eligible at publish time must Ack; requires
+  `on_lag: disconnect` and `ack_propagation.mode: auto`
+
 Supported `ack_propagation` fields:
 
 - `mode`:
@@ -827,13 +965,36 @@ and
 [`signal_type_router`](../crates/core-nodes/src/processors/signal_type_router/README.md)
 processor docs.
 
-Current limitation: in broadcast mode, `ack_propagation.mode: auto` does not
-aggregate acknowledgements across all subscribers. The first broadcast
-subscriber Ack/Nack resolves the upstream message, so upstream completion does
-not mean all broadcast subscribers processed the message. This matters
-especially with `broadcast.on_lag: drop_oldest`, where one subscriber may miss
-a message that another subscriber still Acks upstream. Future enhancements are
-tracked in [GH-2252](https://github.com/open-telemetry/otel-arrow/issues/2252).
+With `ack_propagation.mode: auto`, `broadcast.ack_mode: all` resolves upstream
+as Ack only after every subscriber eligible at publish time Acks. Any required
+Nack, or a required subscriber disappearing before Acking, resolves upstream
+as Nack. Subscribers added after publish are not required. `all` requires
+`on_lag: disconnect`, `ack_propagation.mode: auto`, and a broadcast-only
+inferred topic mode; startup rejects other combinations.
+
+If no subscribers are eligible at publish time, the empty consensus resolves
+immediately as Nack. This prevents a producer from reporting successful
+delivery before topic receivers subscribe during startup or live
+reconfiguration. The upstream source must retry or durably buffer Nacked
+messages for recovery.
+
+Choose the branch topology based on the required Ack boundary:
+
+```text
+export completion:  receiver -> retry          -> exporter
+durable acceptance: receiver -> durable buffer -> exporter
+```
+
+Retry branches keep aggregate topic completion pending until every exporter
+reaches a terminal outcome. Durable-buffer branches persist before Acking the
+topic and retry exporters independently from branch-local storage. Configure
+`ack_propagation.timeout` to exceed the retry budget or expected durable write
+latency, respectively.
+
+`ack_mode: all` provides aggregate outcome reporting, not atomic commit or
+rollback. A destination that already succeeded keeps the data even if another
+destination later fails. Once every branch durably accepts the message, export
+completion is owned by the branch-local durable buffers.
 
 Topic defaults:
 
@@ -843,6 +1004,7 @@ Topic defaults:
 - `policies.balanced.on_full = block`
 - `policies.broadcast.queue_capacity = 128`
 - `policies.broadcast.on_lag = drop_oldest`
+- `policies.broadcast.ack_mode = first`
 - `policies.ack_propagation.mode = disabled`
 - `policies.ack_propagation.max_in_flight = 1024`
 - `policies.ack_propagation.timeout = 30s`
@@ -866,6 +1028,8 @@ Exporter-local `queue_on_full` behavior:
 - queue capacities remain topic-declaration-only (no exporter-local override)
 - broadcast lag handling remains topic-declaration-only via
   `policies.broadcast.on_lag`
+- broadcast Ack aggregation remains topic-declaration-only via
+  `policies.broadcast.ack_mode`
 - Ack/Nack tracking limits remain topic-declaration-only via
   `policies.ack_propagation`
 

@@ -32,7 +32,7 @@ impl AttributeEnum for SignalType {
 pub enum Outcome {
     /// The operation was accepted and completed at the measured boundary.
     Success,
-    /// The operation was attempted but did not complete because of an error.
+    /// The operation was attempted but did not complete successfully at the measured boundary.
     Failure,
     /// The operation was explicitly not accepted because of validation, policy,
     /// admission, or capacity.
@@ -48,6 +48,12 @@ pub enum ReceiverRejectionErrorType {
     ConcurrencyLimit,
     /// The receiver-local rate limit refused the request.
     RateLimit,
+    /// The request did not contain a valid authentication credential.
+    Authentication,
+    /// The authenticated caller was not permitted to perform the request.
+    PermissionDenied,
+    /// The authorizer could not reach a decision.
+    AuthorizationUnavailable,
     /// The encoded or decoded payload exceeds the configured size limit.
     PayloadTooLarge,
     /// The request is malformed or otherwise invalid.

@@ -1,0 +1,21 @@
+file_format: definition/2
+metrics:
+- name: receiver.processing.duration
+  brief: Node-defined receiver-local processing time.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+    - otap.node.topic
+    - otap.node.custom.topic
+    - otap.node.protocol
+    - otap.node.custom.protocol
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: receiver.processing

@@ -1,7 +1,7 @@
 file_format: definition/2
 metrics:
 - name: extension.lifecycle.completed.cancelled
-  brief: Number of extension tasks that completed because they were cancelled.
+  brief: ''
   instrument: counter
   unit: '{completion}'
   stability: development
@@ -14,7 +14,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.error
-  brief: Number of extension tasks that completed with an error.
+  brief: ''
   instrument: counter
   unit: '{completion}'
   stability: development
@@ -27,7 +27,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.ok
-  brief: Number of extension tasks that completed successfully.
+  brief: ''
   instrument: counter
   unit: '{completion}'
   stability: development
@@ -40,7 +40,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.panic
-  brief: Number of extension tasks that completed because the task panicked.
+  brief: ''
   instrument: counter
   unit: '{completion}'
   stability: development
@@ -53,7 +53,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.shutdown.sent
-  brief: Number of shutdown signals sent to extension tasks.
+  brief: ''
   instrument: counter
   unit: '{shutdown}'
   stability: development
@@ -66,7 +66,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.shutdown.timeout
-  brief: Number of extension tasks that exceeded their shutdown deadline.
+  brief: ''
   instrument: counter
   unit: '{timeout}'
   stability: development
@@ -79,7 +79,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.spawned
-  brief: Number of extension tasks spawned by the engine.
+  brief: ''
   instrument: counter
   unit: '{spawn}'
   stability: development
@@ -92,7 +92,7 @@ metrics:
     otap_dataflow:
       metric_set: extension.lifecycle
 - name: extension.lifecycle.state
-  brief: Current lifecycle state of an extension task.
+  brief: ''
   instrument: gauge
   unit: '{state}'
   stability: development

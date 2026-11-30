@@ -1,0 +1,10 @@
+type: telemetry
+status:
+  class: library
+  codeowners:
+    active:
+      - drewrelmas
+      - cijothomas
+      - lquerel
+      - jmacd
+      - Dipanshusinghh

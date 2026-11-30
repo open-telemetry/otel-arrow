@@ -1,0 +1,18 @@
+file_format: definition/2
+metrics:
+- name: exporter.parquet.rows.written
+  brief: Total number of rows written into Parquet writers (appended, not necessarily flushed yet).
+  instrument: counter
+  unit: '{row}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.parquet.rows
+      availability: feature = "parquet"

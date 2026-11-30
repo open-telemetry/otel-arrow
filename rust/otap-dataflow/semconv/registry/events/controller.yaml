@@ -1,5 +1,43 @@
 file_format: definition/2
 events:
+- name: controller.console_output_drain_timeout
+  brief: Emitted by OTAP Dataflow as `controller.console_output_drain_timeout`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: frames_pending
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: controller.console_output_writer_failed
+  brief: Emitted by OTAP Dataflow as `controller.console_output_writer_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: frames_pending
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
 - name: controller.extension_factory.duplicate_registration
   brief: The controller.extension_factory.duplicate_registration internal telemetry event occurred.
   stability: development
@@ -153,6 +191,22 @@ events:
         sources:
         - crates/controller/src/live_control/runtime.rs
         availability: []
+- name: controller.global_shutdown.controller_telemetry_timeout
+  brief: Emitted by OTAP Dataflow as `controller.global_shutdown.controller_telemetry_timeout`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/live_control/runtime.rs
+        availability: []
 - name: controller.listener_group.addr_skipped
   brief: Emitted by OTAP Dataflow as `controller.listener_group.addr_skipped`.
   stability: development
@@ -246,6 +300,25 @@ events:
         - otel.controller.main
         severity_levels:
         - info
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: controller.observability_shutdown_retry_failed
+  brief: Emitted by OTAP Dataflow as `controller.observability_shutdown_retry_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
         sources:
         - crates/controller/src/lib.rs
         availability: []
@@ -1167,6 +1240,35 @@ events:
         sources:
         - crates/controller/src/live_control/runtime.rs
         availability: []
+- name: otelcol.pipeline.shutdown.dispatch_failed
+  brief: Emitted by OTAP Dataflow as `otelcol.pipeline.shutdown.dispatch_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: core_id
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: pipeline_group_id
+    requirement_level: required
+  - ref: pipeline_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/live_control/runtime.rs
+        availability: []
 - name: pipeline.core_allocation
   brief: The pipeline.core_allocation internal telemetry event occurred.
   stability: development
@@ -1358,4 +1460,195 @@ events:
         - warn
         sources:
         - crates/controller/src/lib.rs
+        availability: []
+- name: shutdown.force_exit
+  brief: Emitted by OTAP Dataflow as `shutdown.force_exit`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-controller
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: shutdown.signal_dispatch_failed
+  brief: Emitted by OTAP Dataflow as `shutdown.signal_dispatch_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: shutdown.signal_dispatched
+  brief: Emitted by OTAP Dataflow as `shutdown.signal_dispatched`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - info
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: shutdown.signal_received
+  brief: Emitted by OTAP Dataflow as `shutdown.signal_received`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - info
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: tls.cert_file.read_error
+  brief: The tls.cert_file.read_error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: cert_file
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        - otel.extension.opamp
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/extension/opamp/tls.rs
+        - crates/otap/src/http/settings/client.rs
+        - crates/otap/src/tls_utils.rs
+        availability: []
+- name: tls.cert_pem.parse_error
+  brief: Emitted by OTAP Dataflow as `tls.cert_pem.parse_error`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.opamp
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/extension/opamp/tls.rs
+        availability: []
+- name: tls.key_file.read_error
+  brief: The tls.key_file.read_error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: key_file
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        - otel.extension.opamp
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/extension/opamp/tls.rs
+        - crates/otap/src/http/settings/client.rs
+        - crates/otap/src/tls_utils.rs
+        availability: []
+- name: tls.key_pem.parse_error
+  brief: Emitted by OTAP Dataflow as `tls.key_pem.parse_error`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.opamp
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/extension/opamp/tls.rs
         availability: []

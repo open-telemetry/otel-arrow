@@ -28,7 +28,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  WEAVER_VERSION: v0.25.1
+  WEAVER_VERSION: v0.28.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -42,18 +42,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
           toolchain: stable
       # Keep specialized validation caches restore-only so they do not compete
       # with the required build caches published by Post-Merge Actions.
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ./rust/otap-dataflow
           cache-bin: false
           save-if: false
       - name: Setup Weaver
-        uses: open-telemetry/weaver/.github/actions/setup-weaver@26c685ff52b925056ff1d53476c6022638c01220 # v0.25.1
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@51a5bf95bdbb2e20fb6e16638e6bbe7dde911e93 # v0.28.0
         with:
           version: ${{ env.WEAVER_VERSION }}
       - name: Validate semantic-convention v2 registry
@@ -74,11 +75,10 @@ jobs:
         working-directory: ./rust/otap-dataflow
       # Weaver listener lifecycle (start, readiness probe, /stop, report
       # capture, artifact upload) is owned by the upstream composite
-      # actions below. The CLI and actions are pinned to v0.25.1, which
-      # fixes a race that could truncate the report returned by /stop.
+      # actions below. Keep the CLI and both actions on the same release.
       - name: Start weaver live-check listener
         id: weaver-start
-        uses: open-telemetry/weaver/.github/actions/weaver-live-check-start@26c685ff52b925056ff1d53476c6022638c01220 # v0.25.1
+        uses: open-telemetry/weaver/.github/actions/weaver-live-check-start@51a5bf95bdbb2e20fb6e16638e6bbe7dde911e93 # v0.28.0
         with:
           registry: rust/otap-dataflow/semconv
           config: rust/otap-dataflow/semconv/live-check.weaver.toml
@@ -155,7 +155,7 @@ jobs:
       - name: Stop weaver live-check and collect report
         id: weaver-stop
         if: always()
-        uses: open-telemetry/weaver/.github/actions/weaver-live-check-stop@26c685ff52b925056ff1d53476c6022638c01220 # v0.25.1
+        uses: open-telemetry/weaver/.github/actions/weaver-live-check-stop@51a5bf95bdbb2e20fb6e16638e6bbe7dde911e93 # v0.28.0
         with:
           # Match the explicit state dir from the start action so this
           # works even if start failed before exporting it via env.
@@ -204,6 +204,17 @@ jobs:
             exit 1
           fi
 
+          # Zero samples are allowed only for events annotated
+          # `exempt` in this scenario; samples they do receive are still checked.
+          declare -A exempt=()
+          while read -r name; do
+            exempt["$name"]=1
+          done < <(
+            yq eval '.events[] | select(.exempt != null) | .name' \
+              rust/otap-dataflow/semconv-live-check/internal-events.yaml \
+              | grep -Ev '^(---|null)?$' | sort -u
+          )
+
           fail=0
           for name in "${expected[@]}"; do
             read -r count worst < <(jq -r --arg n "$name" '
@@ -220,14 +231,16 @@ jobs:
                   )
                 ]
               | @tsv' "$REPORT")
-            echo "| \`$name\` | $count | $worst |" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$count" = "0" ]; then
-              echo "::error::scenario event \`$name\` received zero samples"
+            if [ "$count" = "0" ] && [ -n "${exempt[$name]:-}" ]; then
+              worst="exempt"
+            elif [ "$count" = "0" ]; then
+              echo "::error::declared event \`$name\` received zero samples"
               fail=1
             elif [ "$worst" = "violation" ]; then
               echo "::error::event \`$name\` has event-level violations"
               fail=1
             fi
+            echo "| \`$name\` | $count | $worst |" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$fail"
       - name: Bundle live-check artifacts
@@ -250,7 +263,7 @@ jobs:
           ls -la live-check-report || true
       - name: Upload live-check report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: weaver-live-check-df-engine-events
           path: live-check-report

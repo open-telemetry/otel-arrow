@@ -18,6 +18,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: exporter.azure_monitor.http
+      availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.http.responses
   brief: Number of HTTP export attempts by response category.
   instrument: counter
@@ -36,3 +37,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.azure_monitor.http
+      availability: feature = "azure-monitor"

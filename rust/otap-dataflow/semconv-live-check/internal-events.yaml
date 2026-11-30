@@ -2,4 +2,10 @@
 events:
   - name: otlp.exporter.grpc.export_error
   - name: otlp.exporter.grpc.receive
+  - name: otlp.exporter.http.export_error
+  - name: otlp.exporter.http.export_recovered
+  - name: otlp.exporter.http.notification_error
+    exempt: Ack/Nack routing failures require a closed completion channel.
+  - name: otlp.exporter.http.preparation_error
+    exempt: Valid scenario traffic cannot trigger encoding or compression failures.
   - name: tls.handshake.failed

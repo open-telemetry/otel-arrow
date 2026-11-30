@@ -15,6 +15,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.families.scraped
   brief: Number of due metric families processed.
   instrument: counter
@@ -30,6 +31,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.partial.errors
   brief: Number of source read errors skipped because other families succeeded.
   instrument: counter
@@ -45,6 +47,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrape.duration.ns
   brief: Wall-clock scrape duration.
   instrument: histogram
@@ -60,6 +63,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrape.lag.ns
   brief: Delay between scheduled and actual scrape start.
   instrument: histogram
@@ -75,6 +79,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scraper.failures
   brief: Number of scraper worker failures.
   instrument: counter
@@ -90,6 +95,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.completed
   brief: Number of scrape ticks that built and sent a metrics batch.
   instrument: counter
@@ -105,6 +111,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.failed
   brief: Number of fatal scrape failures.
   instrument: counter
@@ -120,6 +127,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.overrun
   brief: Number of scrape ticks skipped or timed out before completion.
   instrument: counter
@@ -135,6 +143,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.started
   brief: Number of scrape ticks started.
   instrument: counter
@@ -150,6 +159,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.send.failures
   brief: Number of downstream send failures.
   instrument: counter
@@ -165,6 +175,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
 - name: receiver.host_metrics.source.read.errors
   brief: Number of source read errors seen during scrapes.
   instrument: counter
@@ -180,3 +191,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"

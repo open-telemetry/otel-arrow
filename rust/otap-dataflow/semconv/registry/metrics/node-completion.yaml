@@ -1,0 +1,25 @@
+file_format: definition/2
+metrics:
+- name: node.completion.duration
+  brief: Duration from the tracked node boundary until the corresponding terminal ack or nack is routed,
+    in seconds.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node.channel
+    - otap.node.channel.custom
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: node.completion
+      rust:
+        instrument: HistogramNormal

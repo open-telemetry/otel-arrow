@@ -6,7 +6,7 @@
 //!
 //! The wrappers *consume* the test suite ([`super::test::cluster::KafkaTestCluster`]):
 //! they take `&KafkaTestCluster`, auto-set `bootstrap.servers` from it, own all
-//! engine wiring + `LocalSet` spawn + lifecycle, keep channel receiver-ends
+//! engine wiring + `LocalRuntime` spawn + lifecycle, keep channel receiver-ends
 //! alive internally, and expose intention-revealing handles. The test suite core
 //! stays broker-only and node-agnostic; only these wrappers reference node
 //! types.
@@ -14,19 +14,33 @@
 //! Each wrapper is gated by its node feature so it only compiles when that node
 //! (and its `rdkafka`) is present.
 
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 use otel_arrow_dfe_engine::context::ControllerContext;
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 use otel_arrow_dfe_engine::context::PipelineContext;
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 
 /// Builds a deterministic single-core pipeline context for the wrappers.
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 fn test_pipeline_context() -> PipelineContext {
+    test_pipeline_context_with_generation(0)
+}
+
+/// Builds a deterministic single-core pipeline context at an explicit deployment
+/// generation, so a cutover test can model an old vs new pipeline instance.
+#[cfg(feature = "kafka")]
+fn test_pipeline_context_with_generation(deployment_generation: u64) -> PipelineContext {
     let registry = TelemetryRegistryHandle::new();
     let controller_ctx = ControllerContext::new(registry);
-    controller_ctx.pipeline_context_with("test-group".into(), "test-pipeline".into(), 0, 1, 0)
+    controller_ctx.pipeline_context_with_generation(
+        "test-group".into(),
+        "test-pipeline".into(),
+        0,
+        1,
+        0,
+        deployment_generation,
+    )
 }
 
 /// Metric-observation helpers shared by the exporter and receiver harnesses.
@@ -42,7 +56,7 @@ fn test_pipeline_context() -> PipelineContext {
 /// `_` to `.` before lookup.
 // Consumed by the Kafka validation test branch; helpers may be unused on the
 // branch that only finalizes the test suite.
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 #[allow(dead_code)]
 pub(crate) mod node_metrics {
     use std::collections::HashMap;
@@ -207,14 +221,14 @@ pub(crate) mod node_metrics {
 // Exporter wrapper
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "kafka-exporter")]
+#[cfg(feature = "kafka")]
 mod exporter_harness {
     use super::test_pipeline_context;
     use crate::common::kafka::test::cluster::KafkaTestCluster;
     use crate::common::kafka::test::error::TestError;
     use crate::exporters::kafka_exporter::config::{KafkaExporterConfig, SignalConfig};
     use crate::exporters::kafka_exporter::exporter::KAFKA_EXPORTER_URN;
-    use crate::exporters::kafka_exporter::exporter::KafkaExporter;
+    use crate::exporters::kafka_exporter::exporter::test_support::new_exporter;
 
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -260,7 +274,7 @@ mod exporter_harness {
 
     impl KafkaExporterHarness {
         /// Starts the exporter with an explicit `cfg` (its `bootstrap.servers`
-        /// must already point at `cluster`). Spawns onto the current `LocalSet`.
+        /// must already point at `cluster`). Spawns onto the current `LocalRuntime`.
         pub(crate) fn start(_cluster: &KafkaTestCluster, cfg: KafkaExporterConfig) -> Self {
             let pipeline_ctx = test_pipeline_context();
             let node_config = Arc::new(NodeUserConfig::new_exporter_config(KAFKA_EXPORTER_URN));
@@ -268,7 +282,7 @@ mod exporter_harness {
             let node_id = test_node(exporter_config.name.clone());
 
             let mut exporter = ExporterWrapper::local(
-                KafkaExporter::new(pipeline_ctx, cfg).expect("kafka exporter config is valid"),
+                new_exporter(pipeline_ctx, cfg).expect("kafka exporter config is valid"),
                 node_id.clone(),
                 node_config,
                 &exporter_config,
@@ -299,6 +313,7 @@ mod exporter_harness {
                         completion_tx,
                         metrics_reporter,
                         Interests::empty(),
+                        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
                     )
                     .await
             });
@@ -424,7 +439,7 @@ mod exporter_harness {
         /// Panics if the task panicked or the exporter node returned an error,
         /// so a test cannot report a clean shutdown after a failure. Call this
         /// after [`Self::shutdown`] so the graceful-shutdown path runs to
-        /// completion instead of being cancelled when the `LocalSet` stops.
+        /// completion instead of being cancelled when the `LocalRuntime` stops.
         pub(crate) async fn await_stopped(self) {
             match self.join.await {
                 Ok(Ok(_terminal_state)) => {}
@@ -451,24 +466,56 @@ mod exporter_harness {
                 Err(e) => panic!("kafka-test: exporter task panicked: {e}"),
             }
         }
+
+        /// Awaits the spawned exporter task, then drains and counts every
+        /// Ack/Nack unwind message that was buffered on the (never-consumed)
+        /// completion channel, returning both the [`TerminalState`] and the
+        /// buffered count.
+        ///
+        /// Awaiting the task first guarantees the node has dropped its completion
+        /// sender, so the drain sees exactly the messages the node managed to
+        /// report (bounded by channel capacity) and then observes the closed
+        /// channel -- letting a test distinguish "buffered at capacity" from
+        /// "reports abandoned at the shutdown deadline".
+        ///
+        /// # Panics
+        ///
+        /// Panics if the task panicked or the exporter node returned an error
+        /// instead of a terminal state.
+        pub(crate) async fn await_terminal_state_draining_completions(
+            mut self,
+        ) -> (TerminalState, usize) {
+            let terminal_state = match self.join.await {
+                Ok(Ok(terminal_state)) => terminal_state,
+                Ok(Err(e)) => panic!("kafka-test: exporter node returned an error: {e:?}"),
+                Err(e) => panic!("kafka-test: exporter task panicked: {e}"),
+            };
+            let mut buffered = 0usize;
+            // The node has exited and dropped its sender, so `recv` yields every
+            // buffered message and then `Err` (closed) -- a bounded drain.
+            while self.completion_rx.recv().await.is_ok() {
+                buffered += 1;
+            }
+            (terminal_state, buffered)
+        }
     }
 }
 
-#[cfg(feature = "kafka-exporter")]
+#[cfg(feature = "kafka")]
 pub(crate) use exporter_harness::KafkaExporterHarness;
 
 // ---------------------------------------------------------------------------
 // Receiver wrapper
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "kafka-receiver")]
+#[cfg(feature = "kafka")]
 mod receiver_harness {
-    use super::test_pipeline_context;
+    use super::test_pipeline_context_with_generation;
     use crate::common::kafka::test::cluster::KafkaTestCluster;
     use crate::receivers::kafka_receiver::config::{KafkaReceiverConfig, SignalConfig};
     use crate::receivers::kafka_receiver::rebalance::RebalanceState;
-    use crate::receivers::kafka_receiver::receiver::KAFKA_RECEIVER_URN;
     use crate::receivers::kafka_receiver::receiver::KafkaReceiver;
+    use crate::receivers::kafka_receiver::testing::receiver_context;
 
     use std::borrow::Cow;
     use std::collections::HashMap;
@@ -476,8 +523,8 @@ mod receiver_harness {
     use std::time::Duration;
 
     use otel_arrow_dfe_channel::mpsc;
-    use otel_arrow_dfe_config::node::NodeUserConfig;
-    use otel_arrow_dfe_config::transport_headers_policy::HeaderCapturePolicy;
+    use otel_arrow_dfe_config::context::transport_policy::HeaderCapturePolicy;
+    use otel_arrow_dfe_engine::context::PipelineContext;
     use otel_arrow_dfe_engine::control::NackMsg;
     use otel_arrow_dfe_engine::control::{
         AckMsg, NodeControlMsg, RuntimeControlMsg, RuntimeCtrlMsgReceiver, runtime_ctrl_msg_channel,
@@ -517,15 +564,38 @@ mod receiver_harness {
     impl KafkaReceiverHarness {
         /// Starts the receiver with an explicit `cfg` (its `bootstrap.servers`
         /// must already point at `cluster`). An optional `capture_policy` is
-        /// installed on the effect handler before start. Spawns onto the
-        /// current `LocalSet`.
+        /// compiled into the receiver's arrival binding. Spawns onto the
+        /// current `LocalRuntime`.
         pub(crate) fn start_with_capture(
-            _cluster: &KafkaTestCluster,
+            cluster: &KafkaTestCluster,
             cfg: KafkaReceiverConfig,
             capture_policy: Option<HeaderCapturePolicy>,
         ) -> Self {
-            let pipeline_ctx = test_pipeline_context();
-            let node_config = Arc::new(NodeUserConfig::new_receiver_config(KAFKA_RECEIVER_URN));
+            Self::start_with_capture_and_generation(cluster, cfg, capture_policy, 0)
+        }
+
+        /// Like [`start_with_capture`] but builds the receiver at an explicit
+        /// deployment `generation`, so a cutover test can model an old vs new
+        /// pipeline instance (the generation is folded into a static
+        /// `group.instance.id` by `KafkaReceiver::new`).
+        pub(crate) fn start_with_capture_and_generation(
+            _cluster: &KafkaTestCluster,
+            cfg: KafkaReceiverConfig,
+            capture_policy: Option<HeaderCapturePolicy>,
+            generation: u64,
+        ) -> Self {
+            let pipeline_ctx = receiver_context(
+                test_pipeline_context_with_generation(generation),
+                capture_policy,
+            );
+            Self::start_with_context(cfg, pipeline_ctx)
+        }
+
+        /// Starts a receiver with the bindings supplied by the test.
+        pub(crate) fn start_with_context(
+            cfg: KafkaReceiverConfig,
+            pipeline_ctx: PipelineContext,
+        ) -> Self {
             let receiver =
                 KafkaReceiver::new(pipeline_ctx, cfg).expect("kafka receiver config is valid");
             let rebalance_state = receiver.rebalance_state_for_test();
@@ -543,14 +613,14 @@ mod receiver_harness {
 
             let (pipeline_ctrl_msg_tx, pipeline_ctrl_msg_rx) = runtime_ctrl_msg_channel(10);
             let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-            let mut effect_handler = local::EffectHandler::new(
+            let effect_handler = local::EffectHandler::new(
                 test_node("test_receiver"),
                 pdata_senders,
-                node_config.default_output.clone(),
+                None,
                 pipeline_ctrl_msg_tx,
                 metrics_reporter,
+                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
             );
-            effect_handler.set_capture_policy(capture_policy);
 
             let keep_alive =
                 KeepAlive(vec![Box::new(control_sender.clone()), Box::new(metrics_rx)]);
@@ -572,6 +642,17 @@ mod receiver_harness {
         /// Starts the receiver with an explicit `cfg` and no capture policy.
         pub(crate) fn start(cluster: &KafkaTestCluster, cfg: KafkaReceiverConfig) -> Self {
             Self::start_with_capture(cluster, cfg, None)
+        }
+
+        /// Starts the receiver with an explicit `cfg` at deployment `generation`
+        /// (no capture policy). Used by cutover tests to model the old and new
+        /// pipeline instances as distinct deployment generations.
+        pub(crate) fn start_with_generation(
+            cluster: &KafkaTestCluster,
+            cfg: KafkaReceiverConfig,
+            generation: u64,
+        ) -> Self {
+            Self::start_with_capture_and_generation(cluster, cfg, None, generation)
         }
 
         /// Starts the receiver with a default OTLP-proto config for `topics`.
@@ -656,6 +737,40 @@ mod receiver_harness {
             );
         }
 
+        /// Returns whether the receiver currently owns `(topic, partition)`.
+        ///
+        /// Non-panicking point-in-time check (unlike
+        /// [`wait_for_partition_assignment`]); lets a test assert a draining
+        /// receiver has released a partition and does not re-acquire it, or
+        /// observe which of several partitions a newly started receiver has
+        /// acquired without knowing in advance which one the rebalance grants.
+        pub(crate) fn is_partition_assigned(&self, topic: &str, partition: i32) -> bool {
+            self.rebalance_state.is_assigned(topic, partition)
+        }
+
+        /// Waits until the receiver's rebalance callback has assigned a partition.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the partition is not assigned when `timeout` elapses.
+        pub(crate) async fn wait_for_partition_assignment(
+            &self,
+            topic: &str,
+            partition: i32,
+            timeout: Duration,
+        ) {
+            let assigned = crate::common::kafka::test::wait::poll_until_async(
+                timeout,
+                Duration::from_millis(25),
+                || async { self.rebalance_state.is_assigned(topic, partition) },
+            )
+            .await;
+            assert!(
+                assigned,
+                "kafka-test: receiver did not acquire {topic}/{partition} before timeout"
+            );
+        }
+
         /// Acknowledges a consumed `pdata`, folding `next_ack` + `AckMsg` +
         /// control-channel send so manual-commit offsets advance.
         pub(crate) fn ack(&self, pdata: OtapPdata) {
@@ -669,7 +784,7 @@ mod receiver_harness {
         /// Negatively-acknowledges a consumed `pdata` with a permanent (terminal)
         /// nack, folding `next_nack` + `NackMsg` + control-channel send. Mirrors
         /// [`ack`](Self::ack); used to exercise the receiver's terminal-nack
-        /// contract (a Nack advances past the message).
+        /// contract (a permanent Nack advances past the message).
         pub(crate) fn nack_permanent(&self, reason: impl Into<String>, pdata: OtapPdata) {
             if let Some((_node_id, nack)) = next_nack(NackMsg::new_permanent(reason.into(), pdata))
             {
@@ -682,16 +797,27 @@ mod receiver_harness {
         /// Negatively-acknowledges a consumed `pdata` with a transient
         /// (non-permanent) nack, folding `next_nack` + `NackMsg::new` +
         /// control-channel send. Mirrors [`nack_permanent`](Self::nack_permanent)
-        /// but leaves `permanent = false`; used to prove the receiver treats a
-        /// transient nack as terminal (advances past the message) identically to
-        /// a permanent nack, since transient retry is delegated to a downstream
-        /// `processor:retry` node.
+        /// but leaves `permanent = false`; receiver tests use it for both the
+        /// explicit commit-and-skip policy and default Kafka replay policy.
         pub(crate) fn nack_transient(&self, reason: impl Into<String>, pdata: OtapPdata) {
             if let Some((_node_id, nack)) = next_nack(NackMsg::new(reason.into(), pdata)) {
                 self.control_tx
                     .send(NodeControlMsg::Nack(nack))
                     .expect("send nack to receiver");
             }
+        }
+
+        /// Waits until the receiver has processed every control message queued
+        /// before this call by collecting one metrics snapshot as a FIFO barrier.
+        pub(crate) async fn wait_for_control_barrier(&self) {
+            let (snapshot_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(64);
+            self.control_tx
+                .send(NodeControlMsg::CollectTelemetry { metrics_reporter })
+                .expect("send metrics barrier to receiver");
+            let _ = tokio::time::timeout(Duration::from_secs(5), snapshot_rx.recv_async())
+                .await
+                .expect("timed out waiting for receiver control barrier")
+                .expect("receiver control barrier channel closed");
         }
 
         /// Requests a graceful shutdown with the given `deadline` from now.
@@ -724,7 +850,7 @@ mod receiver_harness {
         /// Panics if the task panicked or the receiver node returned an error,
         /// so a test cannot report a clean shutdown after a failure. Call this
         /// after [`Self::shutdown`] so the graceful-shutdown path runs to
-        /// completion instead of being cancelled when the `LocalSet` stops.
+        /// completion instead of being cancelled when the `LocalRuntime` stops.
         pub(crate) async fn await_stopped(self) {
             match self.join.await {
                 Ok(Ok(_terminal_state)) => {}
@@ -754,7 +880,7 @@ mod receiver_harness {
     }
 }
 
-#[cfg(feature = "kafka-receiver")]
+#[cfg(feature = "kafka")]
 pub(crate) use receiver_harness::KafkaReceiverHarness;
 
 // ---------------------------------------------------------------------------
@@ -762,7 +888,7 @@ pub(crate) use receiver_harness::KafkaReceiverHarness;
 // ---------------------------------------------------------------------------
 
 /// Per-signal topic/format layout used by the `start_for` wrapper variants.
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KafkaTopics {
     /// Optional traces topic + encoding.
@@ -773,7 +899,7 @@ pub(crate) struct KafkaTopics {
     pub(crate) logs: Option<(String, crate::common::kafka::MessageFormat)>,
 }
 
-#[cfg(any(feature = "kafka-exporter", feature = "kafka-receiver"))]
+#[cfg(feature = "kafka")]
 impl KafkaTopics {
     /// A logs-only layout.
     pub(crate) fn logs(topic: impl Into<String>, fmt: crate::common::kafka::MessageFormat) -> Self {

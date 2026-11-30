@@ -1,0 +1,167 @@
+file_format: definition/2
+metrics:
+- name: receiver.database.batches.sent
+  brief: Pages sent downstream.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.cancellations
+  brief: Active database operations cancelled by a control message.
+  instrument: counter
+  unit: '{cancellation}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.checkpoint.cleanup.failures
+  brief: Stale checkpoint revisions that could not be removed.
+  instrument: counter
+  unit: '{failure}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.encoded.bytes.sent
+  brief: Encoded OTLP bytes sent downstream.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.event.time.fallbacks
+  brief: Records whose source event time cannot fit OTLP's timestamp range.
+  instrument: counter
+  unit: '{record}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.query.failures
+  brief: Query-page attempts that failed, including operation setup.
+  instrument: counter
+  unit: '{failure}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.reconnects
+  brief: Reconnect operations started after transient database failures.
+  instrument: counter
+  unit: '{attempt}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.rejection.paused
+  brief: One while polling is paused by permanent rejection, otherwise zero.
+  instrument: gauge
+  unit: '1'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.replays
+  brief: Replay schedules created after a NACK, not completed query attempts.
+  instrument: counter
+  unit: '{replay}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.rows.sent
+  brief: Database rows sent downstream.
+  instrument: counter
+  unit: '{row}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database
+- name: receiver.database.stale.feedback
+  brief: ACK/NACK feedback discarded as malformed, wrong-generation, stale, or duplicate.
+  instrument: counter
+  unit: '{feedback}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.database

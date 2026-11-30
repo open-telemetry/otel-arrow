@@ -17,6 +17,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: feedback_after_revocation
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.group.lag
   brief: Mean broker-committed consumer-group lag across every owned partition.
   instrument: gauge
@@ -34,6 +35,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: lag
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.group.partition.assignments
   brief: Partitions newly acquired by this consumer across rebalances.
   instrument: counter
@@ -51,6 +53,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: partition_assignments
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.group.partition.revocations
   brief: Owned partitions revoked from this consumer across rebalances.
   instrument: counter
@@ -68,6 +71,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: partition_revocations
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.group.partitions
   brief: Current number of partitions owned by this consumer.
   instrument: updowncounter
@@ -85,8 +89,10 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: partitions
-- name: receiver.kafka.consumer.group.rebalance.commit_failures
-  brief: Synchronous commit calls that failed while partitions were being revoked.
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.group.rebalance.commit_enqueue_failures
+  brief: Async commit-before-revoke calls that failed to enqueue locally during partition revocation.
+    A broker rejection of the commit is not counted here; it is reported by `offset_commits` with `outcome="failure"`.
   instrument: counter
   unit: '{error}'
   stability: development
@@ -101,7 +107,26 @@ metrics:
     otap_dataflow:
       metric_set: receiver.kafka.consumer
       rust:
-        field: rebalance_commit_failures
+        field: rebalance_commit_enqueue_failures
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.group.rebalance.resume_failures
+  brief: Partition resume operations that failed while clearing rebalance pause state.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      rust:
+        field: rebalance_resume_failures
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.group.rebalances
   brief: Consumer-group assignment events observed by this consumer.
   instrument: counter
@@ -119,6 +144,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: rebalances
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.records.bytes
   brief: Kafka record payload bytes delivered before filtering or decoding.
   instrument: counter
@@ -136,6 +162,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: record_bytes
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.records.duplicates
   brief: Messages skipped because their offsets were already tracked in this ownership generation.
   instrument: counter
@@ -153,6 +180,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: duplicate_records
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.records.inflight
   brief: Current number of delivered records awaiting acknowledgement and commit progress.
   instrument: updowncounter
@@ -170,6 +198,7 @@ metrics:
       metric_set: receiver.kafka.consumer
       rust:
         field: records_in_flight
+      availability: feature = "kafka"
 - name: receiver.kafka.consumer.records.received
   brief: Kafka records delivered by the consumer before filtering or decoding.
   instrument: counter
@@ -185,3 +214,122 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.kafka.consumer
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.feedback.stale
+  brief: Feedback ignored because it belongs to an obsolete replay generation.
+  instrument: counter
+  unit: '{response}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      rust:
+        field: stale_retry_feedback
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.partitions_paused
+  brief: Current number of partitions paused during transient-NACK recovery.
+  instrument: updowncounter
+  unit: '{partition}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.pause_failures
+  brief: Partition pause operations that failed during transient-NACK recovery.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.replay_attempts
+  brief: Kafka replay attempts started after transient NACK backoff.
+  instrument: counter
+  unit: '{attempt}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      rust:
+        field: replay_attempts
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.resume_failures
+  brief: Partition resume operations that failed during transient-NACK recovery.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.seek_failures
+  brief: Partition seek operations that failed during transient-NACK recovery.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      availability: feature = "kafka"
+- name: receiver.kafka.consumer.retry.transient_nacks
+  brief: Non-permanent NACK responses received from downstream.
+  instrument: counter
+  unit: '{response}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.kafka.consumer
+      rust:
+        field: transient_nacks
+      availability: feature = "kafka"

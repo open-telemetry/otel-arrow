@@ -1,7 +1,7 @@
 file_format: definition/2
 metrics:
 - name: processor.attributes.transforms
-  brief: Number of attribute transformations attempted by the processor.
+  brief: ''
   instrument: counter
   unit: '{transform}'
   stability: development

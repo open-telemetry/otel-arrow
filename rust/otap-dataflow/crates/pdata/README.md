@@ -1,5 +1,10 @@
 # OTel-Arrow Pipeline Data
 
+This crate is currently pre-1.0. Its public API may evolve between minor
+releases.
+
+## Overview
+
 PData refers generally to the pipeline data type used within an
 OpenTelemetry pipeline.  This package is the location of our core
 utilities for converting between several representations.
@@ -21,6 +26,29 @@ representations of OpenTelemetry:
 [PROST_RS]: https://github.com/tokio-rs/prost/blob/master/README.md
 [ARROW_IPC]: https://arrow.apache.org/docs/format/IPC.html
 [OTLP]: https://opentelemetry.io/docs/specs/otel/protocol/
+
+## Key Types
+
+- `OtlpProtoBytes`: encoded OTLP export requests for logs, metrics, or traces
+- `OtapArrowRecords`: Arrow record batches grouped by telemetry signal
+- `OtapPayload`: shared payload container for OTLP bytes or OTAP records
+- `Producer` and `Consumer`: OTAP Arrow stream encoding and decoding
+- `TryFromWithOptions` and `TryIntoWithOptions`: bounded representation
+  conversions
+- `TraceID` and `SpanID`: fixed-width telemetry identifiers
+
+## Usage
+
+```sh
+cargo add otel-arrow-dfe-pdata
+```
+
+```rust
+use otel_arrow_dfe_pdata::OtlpProtoBytes;
+
+let payload = OtlpProtoBytes::ExportLogsRequest(Vec::new().into());
+assert_eq!(payload.num_bytes(), 0);
+```
 
 This library a low-level interface for producing and consuming OTAP
 records.  This library includes built-in support for batching and
@@ -98,6 +126,20 @@ After passing through an intermediate representation,
 `OtapArrowRecords` of the correct signal.
 
 ## Sub-Modules
+
+### Attribute record builders
+
+`StrKeysAttributesRecordBatchBuilder` uses the ordinary string-key builder by
+default. Producers with a small, repeated vocabulary can opt into
+`new_with_known_keys` and append vocabulary positions from `KnownKey::slots()`;
+`append_key` still accepts arbitrary dynamic names. Keep format-specific names
+in the producer, not in pdata.
+
+The opt-in backend interns each known name on first use per batch and reuses its
+dictionary ID. It preserves first-seen order, dynamic-name collisions, index
+widening, and plain-string fallback. IDs remain private and reset at `finish`;
+vocabulary positions can be reused. Default builders acquire no cache or extra
+runtime dispatch. See the constructor's Rustdoc for a complete example.
 
 ### Schema
 

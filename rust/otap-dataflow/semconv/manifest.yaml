@@ -1,8 +1,9 @@
+file_format: definition_manifest/2.0
 name: io.opentelemetry.otap-dataflow
 description: >
   Semantic conventions for the attributes, entities, metrics, and events
   produced by OTAP Dataflow. The definition/2 registry is validated with
-  Weaver and checked against production Rust telemetry declarations in CI.
+  Weaver and live-checked against an exercised engine scenario in CI.
 
   Tracking issue:
   https://github.com/open-telemetry/otel-arrow/issues/1613

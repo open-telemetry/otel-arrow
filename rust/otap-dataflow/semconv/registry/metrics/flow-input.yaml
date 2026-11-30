@@ -1,0 +1,50 @@
+file_format: definition/2
+metrics:
+- name: flow.input.items
+  brief: Number of signal items (log records, spans, or metric data points) entering the flow range.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.flow
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: flow.input
+- name: flow.input.messages
+  brief: Number of PData messages entering the flow range.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.flow
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: flow.input
+- name: flow.input.size
+  brief: Logical payload bytes entering the flow range.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.flow
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: flow.input

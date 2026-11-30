@@ -1,75 +1,52 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Partition key generation for Kafka messages.
+//! Kafka partition keys derived from transport headers.
 //!
-//! This module provides functions to generate deterministic partition keys for
-//! Kafka messages based on transport headers. The transport headers are hashed
-//! into a fixed-size, hex-encoded key that librdkafka's partitioner algorithm
-//! (configured via [`PartitionerStrategy`]) then maps to a concrete partition
-//! number.
+//! Headers are hashed into a fixed-size hexadecimal key.
+//! The configured [`PartitionerStrategy`] selects the partition.
 //!
 //! [`PartitionerStrategy`]: super::config::PartitionerStrategy
 
-use otel_arrow_dfe_otap::transport_headers::TransportHeaders;
+use otel_arrow_dfe_engine::pdata_context::{HeaderValue, HeadersRead, Metadata};
 use std::hash::{Hash, Hasher};
 use xxhash_rust::xxh64::Xxh64;
 
-/// Build a deterministic partition key from transport headers.
+/// Builds a deterministic key from exact stored header names and values.
 ///
-/// Mirrors how the rotel / OpenTelemetry Collector Kafka exporters derive their
-/// partition key: the headers are sorted, a single hasher is initialized, and
-/// each sorted header is folded into that one hasher; the resulting `u64` is
-/// then hex-encoded into the Kafka record key. This ensures that requests
-/// carrying the same set of transport headers (e.g., same tenant ID, same auth
-/// token) produce the same key and are therefore routed to the same Kafka
-/// partition by librdkafka's partitioner.
-///
-/// Using the transport header name means that headers differing only in casing
-/// or formatting (e.g. `X-Tenant-Id` vs `x-tenant-id`) produce the same key.
-///
-/// # Arguments
-/// * `headers` - Transport headers captured from the inbound request.
-///
-/// # Returns
-/// A hex-encoded 16-character key, or `None` when there are no transport headers
+/// Header order and original wire-name casing do not affect the key. The
+/// configured casing of a custom stored name does affect the key.
+/// Returns a 16-character hexadecimal key, or `None` for empty headers.
 #[must_use]
-pub fn partition_key_from_transport_headers(headers: &TransportHeaders) -> Option<String> {
-    if headers.is_empty() {
+pub fn partition_key_from_transport_headers<'a>(
+    headers: impl IntoIterator<Item = HeaderValue<'a>>,
+) -> Option<String> {
+    // Sort by exact stored name, then value. Ignore original wire-name casing
+    // and input order.
+    let mut sorted: Vec<_> = headers.into_iter().collect();
+    if sorted.is_empty() {
         return None;
     }
+    sorted.sort_unstable_by(|a, b| a.name.cmp(b.name).then_with(|| a.bytes.cmp(b.bytes)));
 
-    // Sort the headers by (name, value) to make the key order-independent.
-    // TransportHeaders is backed by a Vec, so iteration order depends on
-    // insertion order; sorting removes that dependency. We sort on the
-    // normalized `name` (not `wire_name`) so headers differing only in original
-    // casing produce the same partition key.
-    let mut sorted: Vec<&_> = headers.iter().collect();
-    sorted.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.value.cmp(&b.value)));
-
-    // Initialize a single hasher and fold each sorted header into it. For each
-    // header we hash its name and value
     let mut hasher = Xxh64::new(0);
     for header in sorted {
         header.name.hash(&mut hasher);
-        header.value.hash(&mut hasher);
+        header.bytes.hash(&mut hasher);
     }
     let hash = hasher.finish();
 
-    // Hex-encode the hash bytes
     Some(hex::encode(hash.to_be_bytes()))
 }
 
-/// Determine the partition key for a signal based on its per-signal config and
-/// the pdata context.
+/// Determine the partition key for a signal from its compiled all-headers
+/// read and the pdata context metadata.
 ///
-/// This is the main entry point called by the exporter for each message. It
-/// inspects the signal's partitioning options and delegates to the appropriate
-/// key-generation function:
+/// This is the main entry point called by the exporter for each message:
 ///
-/// 1. If [`SignalConfig::partition_by_transport_headers`] is `true` and the
-///    context carries transport headers, all headers are serialized into a key
-///    via [`partition_key_from_transport_headers`].
+/// 1. If the signal enables [`SignalConfig::partition_by_transport_headers`]
+///    (so `headers` is bound) and the context carries transport headers, all
+///    headers are hashed into a key via [`partition_key_from_transport_headers`].
 /// 2. Otherwise, returns `None` which leaves the Kafka key unset (null key),
 ///    ensuring true round-robin partitioning under all [`PartitionerStrategy`]
 ///    variants.
@@ -78,16 +55,10 @@ pub fn partition_key_from_transport_headers(headers: &TransportHeaders) -> Optio
 /// [`PartitionerStrategy`]: super::config::PartitionerStrategy
 #[must_use]
 pub fn partition_key_for_signal(
-    signal_config: &super::config::SignalConfig,
-    context: &otel_arrow_dfe_otap::pdata::Context,
+    headers: Option<&HeadersRead>,
+    metadata: &Metadata,
 ) -> Option<String> {
-    if signal_config.partition_by_transport_headers() {
-        if let Some(headers) = context.transport_headers() {
-            return partition_key_from_transport_headers(headers);
-        }
-    }
-
-    None
+    partition_key_from_transport_headers(headers?.read(metadata))
 }
 
 // TODO: Explore `partition_by_trace_id` -- partition traces by hex-encoded trace ID.
@@ -101,29 +72,88 @@ pub fn partition_key_for_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otel_arrow_dfe_otap::transport_headers::TransportHeader;
+    use crate::common::kafka::MessageFormat;
+    use crate::exporters::kafka_exporter::config::SignalConfig;
+    use crate::exporters::kafka_exporter::exporter::test_support::{
+        exporter_context, kafka_test_config_builder, pipeline_context,
+    };
+    use otel_arrow_dfe_config::context::transport_headers::{
+        TransportHeader, TransportHeaders, ValueKind,
+    };
+
+    fn context_name(raw: &str) -> otel_arrow_dfe_config::ContextEntryName {
+        raw.try_into().expect("valid test context entry name")
+    }
+
+    fn transport_header_text(
+        stored_name: &str,
+        wire_name: &str,
+        value: impl Into<Vec<u8>>,
+    ) -> TransportHeader {
+        TransportHeader::captured(
+            context_name(stored_name),
+            wire_name,
+            true,
+            ValueKind::Text,
+            value.into(),
+        )
+    }
+
+    fn transport_header_binary(
+        stored_name: &str,
+        wire_name: &str,
+        value: impl Into<Vec<u8>>,
+    ) -> TransportHeader {
+        TransportHeader::captured(
+            context_name(stored_name),
+            wire_name,
+            true,
+            ValueKind::Binary,
+            value.into(),
+        )
+    }
+
+    fn key_of(headers: &TransportHeaders) -> Option<String> {
+        partition_key_from_transport_headers(headers.iter().map(HeaderValue::from))
+    }
+
+    /// Returns the all-headers read the compiler binds for a signal that
+    /// partitions by transport headers.
+    fn headers_read() -> HeadersRead {
+        let config = kafka_test_config_builder("unused:9092")
+            .with_logs(
+                SignalConfig::new("logs".into(), MessageFormat::OtlpProto)
+                    .with_partition_by_transport_headers(true),
+            )
+            .try_into()
+            .expect("partitioning test config");
+        exporter_context(pipeline_context(), &config)
+            .node_bindings()
+            .and_then(|bindings| bindings.headers().cloned())
+            .expect("headers read")
+    }
 
     // ---- Transport header partition key tests ----
 
     #[test]
     fn test_empty_transport_headers_returns_none() {
         let headers = TransportHeaders::new();
-        let key = partition_key_from_transport_headers(&headers);
+        let key = key_of(&headers);
         assert!(key.is_none());
     }
 
     #[test]
     fn test_transport_headers_key_is_deterministic() {
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
         ));
-        headers.push(TransportHeader::text("x_region", "X-Region", b"us-east-1"));
+        headers.push(transport_header_text("x_region", "X-Region", b"us-east-1"));
 
-        let key1 = partition_key_from_transport_headers(&headers);
-        let key2 = partition_key_from_transport_headers(&headers);
+        let key1 = key_of(&headers);
+        let key2 = key_of(&headers);
 
         assert_eq!(key1, key2);
         assert!(key1.is_some());
@@ -132,21 +162,21 @@ mod tests {
     #[test]
     fn test_transport_headers_different_values_produce_different_keys() {
         let mut headers1 = TransportHeaders::new();
-        headers1.push(TransportHeader::text(
+        headers1.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-a",
         ));
 
         let mut headers2 = TransportHeaders::new();
-        headers2.push(TransportHeader::text(
+        headers2.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-b",
         ));
 
-        let key1 = partition_key_from_transport_headers(&headers1);
-        let key2 = partition_key_from_transport_headers(&headers2);
+        let key1 = key_of(&headers1);
+        let key2 = key_of(&headers2);
 
         assert_ne!(key1, key2);
     }
@@ -154,32 +184,44 @@ mod tests {
     #[test]
     fn test_transport_headers_different_names_produce_different_keys() {
         let mut headers1 = TransportHeaders::new();
-        headers1.push(TransportHeader::text(
+        headers1.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"value",
         ));
 
         let mut headers2 = TransportHeaders::new();
-        headers2.push(TransportHeader::text("x_region", "X-Region", b"value"));
+        headers2.push(transport_header_text("x_region", "X-Region", b"value"));
 
-        let key1 = partition_key_from_transport_headers(&headers1);
-        let key2 = partition_key_from_transport_headers(&headers2);
+        let key1 = key_of(&headers1);
+        let key2 = key_of(&headers2);
 
         assert_ne!(key1, key2);
+    }
+
+    /// Scenario: explicit stored header names differ only by ASCII case.
+    /// Guarantees: partition keys preserve the configured stored-name identity.
+    #[test]
+    fn transport_headers_stored_name_case_affects_partition_key() {
+        let mut mixed_case = TransportHeaders::new();
+        mixed_case.push(transport_header_text("Tenant", "X-Tenant-Id", b"tenant-a"));
+
+        let mut lowercase = TransportHeaders::new();
+        lowercase.push(transport_header_text("tenant", "X-Tenant-Id", b"tenant-a"));
+
+        assert_ne!(key_of(&mixed_case), key_of(&lowercase));
     }
 
     #[test]
     fn test_transport_headers_key_is_fixed_size_hex() {
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
         ));
 
-        let key = partition_key_from_transport_headers(&headers)
-            .expect("non-empty headers should produce a key");
+        let key = key_of(&headers).expect("non-empty headers should produce a key");
 
         // The key is the hex encoding of a u64 hash (8 bytes -> 16 hex chars),
         // regardless of how large the header set is.
@@ -193,14 +235,13 @@ mod tests {
     #[test]
     fn test_transport_headers_binary_values_produce_fixed_size_hex() {
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::binary(
+        headers.push(transport_header_binary(
             "x_binary",
             "X-Binary",
             [0x01, 0x02, 0x03, 0xFF],
         ));
 
-        let key = partition_key_from_transport_headers(&headers)
-            .expect("non-empty headers should produce a key");
+        let key = key_of(&headers).expect("non-empty headers should produce a key");
 
         // Binary header values are folded into the same fixed-size hex key.
         assert_eq!(key.len(), 16);
@@ -211,24 +252,24 @@ mod tests {
     #[test]
     fn test_transport_headers_order_independent() {
         let mut headers_ab = TransportHeaders::new();
-        headers_ab.push(TransportHeader::text(
+        headers_ab.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
         ));
-        headers_ab.push(TransportHeader::text("x_region", "X-Region", b"us-east-1"));
+        headers_ab.push(transport_header_text("x_region", "X-Region", b"us-east-1"));
 
         // Same headers, reversed insertion order.
         let mut headers_ba = TransportHeaders::new();
-        headers_ba.push(TransportHeader::text("x_region", "X-Region", b"us-east-1"));
-        headers_ba.push(TransportHeader::text(
+        headers_ba.push(transport_header_text("x_region", "X-Region", b"us-east-1"));
+        headers_ba.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
         ));
 
-        let key_ab = partition_key_from_transport_headers(&headers_ab);
-        let key_ba = partition_key_from_transport_headers(&headers_ba);
+        let key_ab = key_of(&headers_ab);
+        let key_ba = key_of(&headers_ba);
 
         assert_eq!(
             key_ab, key_ba,
@@ -248,14 +289,13 @@ mod tests {
     #[test]
     fn test_transport_headers_hash_matches_documented_pipeline() {
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
         ));
 
-        let key = partition_key_from_transport_headers(&headers)
-            .expect("non-empty headers should produce a key");
+        let key = key_of(&headers).expect("non-empty headers should produce a key");
 
         // Reconstruct the documented pipeline for a single header:
         //   sort -> single hasher -> [name, value]
@@ -275,34 +315,29 @@ mod tests {
 
     // ---- partition_key_for_signal tests ----
 
-    use crate::common::kafka::MessageFormat;
-    use crate::exporters::kafka_exporter::config::SignalConfig;
     use otel_arrow_dfe_otap::pdata::Context;
 
     #[test]
     fn test_partition_key_for_signal_disabled_returns_none() {
-        let config = SignalConfig::new("topic".into(), MessageFormat::OtlpProto);
-        let context = Context::default();
-        let key = partition_key_for_signal(&config, &context);
+        let mut headers = TransportHeaders::new();
+        headers.push(transport_header_text("x_tenant_id", "X-Tenant-Id", b"t"));
+        let mut context = Context::default();
+        context.set_transport_headers(headers);
+        let key = partition_key_for_signal(None, context.metadata());
         assert!(key.is_none());
     }
 
     #[test]
     fn test_partition_key_for_signal_enabled_no_headers_returns_none() {
-        let config = SignalConfig::new("topic".into(), MessageFormat::OtlpProto)
-            .with_partition_by_transport_headers(true);
         let context = Context::default();
-        let key = partition_key_for_signal(&config, &context);
+        let key = partition_key_for_signal(Some(&headers_read()), context.metadata());
         assert!(key.is_none());
     }
 
     #[test]
     fn test_partition_key_for_signal_enabled_with_headers() {
-        let config = SignalConfig::new("topic".into(), MessageFormat::OtlpProto)
-            .with_partition_by_transport_headers(true);
-
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-123",
@@ -310,10 +345,10 @@ mod tests {
 
         let mut context = Context::default();
         context.set_transport_headers(headers.clone());
-        let key = partition_key_for_signal(&config, &context);
+        let key = partition_key_for_signal(Some(&headers_read()), context.metadata());
 
         // Should match what partition_key_from_transport_headers produces.
-        let expected = partition_key_from_transport_headers(&headers);
+        let expected = key_of(&headers);
         assert_eq!(key, expected);
         assert!(key.is_some());
     }
@@ -330,14 +365,13 @@ mod tests {
         let secret_value = "Bearer-super-secret-token-abcdef0123456789";
         let sensitive_name = "authorization";
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             sensitive_name,
             "Authorization",
             secret_value.as_bytes(),
         ));
 
-        let key = partition_key_from_transport_headers(&headers)
-            .expect("non-empty headers produce a key");
+        let key = key_of(&headers).expect("non-empty headers produce a key");
 
         assert!(
             !key.contains(secret_value),
@@ -363,13 +397,13 @@ mod tests {
     #[test]
     fn partition_key_is_stable_hash_for_same_sensitive_header() {
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader::text(
+        headers.push(transport_header_text(
             "x_tenant_id",
             "X-Tenant-Id",
             b"tenant-super-secret",
         ));
-        let k1 = partition_key_from_transport_headers(&headers).expect("key");
-        let k2 = partition_key_from_transport_headers(&headers).expect("key");
+        let k1 = key_of(&headers).expect("key");
+        let k2 = key_of(&headers).expect("key");
         assert_eq!(k1, k2, "same headers must produce the same (stable) key");
         assert!(!k1.contains("secret"), "key must not be plaintext: {k1}");
     }

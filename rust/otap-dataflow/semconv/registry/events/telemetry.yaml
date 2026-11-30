@@ -13,7 +13,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - error
         sources:
@@ -32,7 +32,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - error
         sources:
@@ -51,7 +51,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - error
         sources:
@@ -70,11 +70,32 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - error
         sources:
         - crates/telemetry/src/event.rs
+        availability: []
+- name: output_service.write_failed
+  brief: Emitted by OTAP Dataflow as `output_service.write_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: stream
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-telemetry
+        severity_levels:
+        - error
+        sources:
+        - crates/telemetry/src/output_service.rs
         availability: []
 - name: registry.define_entity
   brief: The registry.define_entity internal telemetry event occurred.
@@ -91,7 +112,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - debug
         sources:
@@ -110,7 +131,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-telemetry
+        - otel-arrow-dfe-telemetry
         severity_levels:
         - error
         sources:

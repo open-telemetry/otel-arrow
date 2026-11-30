@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: receiver.etw.drops.events
+  brief: Number of dropped ETW events.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.etw.drops
+      availability: all (feature = "etw" , target_os = "windows")

@@ -18,3 +18,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.bundles
+      availability: feature = "durable-buffer"

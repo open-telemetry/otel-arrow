@@ -1,0 +1,62 @@
+file_format: definition/2
+metrics:
+- name: processor.log_parser.failures
+  brief: Failed local parsing operations.
+  instrument: counter
+  unit: '{operation}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error.type
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.log_parser
+- name: processor.log_parser.operations
+  brief: Matching input messages whose local parsing operation terminated.
+  instrument: counter
+  unit: '{operation}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.log_parser
+- name: processor.log_parser.records
+  brief: Preserved malformed records and committed observed-time fallbacks.
+  instrument: counter
+  unit: '{record}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: format
+    requirement_level: recommended
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.log_parser

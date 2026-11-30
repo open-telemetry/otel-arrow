@@ -18,6 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.batches
+      availability: feature = "otap"
 - name: receiver.otap.batches.payload.size
   brief: Protobuf-encoded batch bytes after gRPC transport decompression.
   instrument: counter
@@ -36,6 +37,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.batches
+      availability: feature = "otap"
 - name: receiver.otap.batches.started
   brief: Number of batches admitted to the pipeline send path.
   instrument: counter
@@ -54,3 +56,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.batches
+      availability: feature = "otap"

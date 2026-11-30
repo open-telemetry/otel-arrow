@@ -46,7 +46,7 @@ metrics:
     otap_dataflow:
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.output.batches
-  brief: Number of output batches emitted by each flush
+  brief: Number of output batches successfully handed downstream by each flush
   instrument: histogram
   unit: '{batch}'
   stability: development
@@ -61,7 +61,8 @@ metrics:
     otap_dataflow:
       metric_set: otap.processor.batch
 - name: otap.processor.batch.flush.output.bytes
-  brief: Number of bytes emitted by each flush when byte size is known
+  brief: Final-representation bytes successfully handed downstream by each flush, when all output sizes
+    are known; excludes transport compression and framing
   instrument: histogram
   unit: By
   stability: development
@@ -166,9 +167,25 @@ metrics:
     otap_dataflow:
       metric_set: otap.processor.batch
 - name: otap.processor.batch.nacked.outbound.slots
-  brief: Number of requests nacked due to outbound slot exhaustion
+  brief: Number of requests nacked due to inbound slot exhaustion
   instrument: counter
   unit: '{msg}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: otap.processor.batch
+- name: otap.processor.batch.passthrough.batches
+  brief: Number of inputs forwarded as-is, without re-batching or completion tracking, because their size
+    was already within the configured [min_size, max_size] range on arrival.
+  instrument: counter
+  unit: '{batch}'
   stability: development
   requirement_level: recommended
   entity_associations:

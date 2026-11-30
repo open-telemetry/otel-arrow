@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: exporter.azure_data_explorer.batches
+  brief: Number of logical ADX batches reaching a terminal outcome.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.azure_data_explorer
+      availability: feature = "azure-data-explorer"

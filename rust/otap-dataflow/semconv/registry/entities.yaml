@@ -10,7 +10,7 @@ entities:
     otap_dataflow:
       scope_descriptor: engine
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: EngineEntityAttributeSet
         source: crates/engine/src/attributes.rs
 - type: otap.controller
@@ -25,7 +25,7 @@ entities:
     otap_dataflow:
       scope_descriptor: controller.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: EngineAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -45,7 +45,7 @@ entities:
     otap_dataflow:
       scope_descriptor: pipeline.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: PipelineAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -66,7 +66,7 @@ entities:
     otap_dataflow:
       scope_descriptor: extension.scope.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: ExtensionScopeAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -89,7 +89,7 @@ entities:
     otap_dataflow:
       scope_descriptor: extension.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: ExtensionAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -112,7 +112,7 @@ entities:
     otap_dataflow:
       scope_descriptor: node.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: NodeAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -136,7 +136,7 @@ entities:
     otap_dataflow:
       scope_descriptor: node.custom.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: NodeWithCustomAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -161,7 +161,7 @@ entities:
     otap_dataflow:
       scope_descriptor: node.topic.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: NodeWithTopicAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -186,7 +186,7 @@ entities:
     otap_dataflow:
       scope_descriptor: node.custom.topic.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: NodeWithCustomTopicAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -216,7 +216,7 @@ entities:
     otap_dataflow:
       scope_descriptor: node.channel.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: NodeChannelAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -242,7 +242,7 @@ entities:
     otap_dataflow:
       scope_descriptor: extension.channel.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: ExtensionChannelAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
@@ -267,7 +267,7 @@ entities:
     otap_dataflow:
       scope_descriptor: flow.attrs
       rust:
-        package: otap-df-engine
+        package: otel-arrow-dfe-engine
         type: FlowAttributeSet
         source: crates/engine/src/flow_metrics.rs
       parent_entities:
@@ -283,8 +283,89 @@ entities:
     otap_dataflow:
       scope_descriptor: controller.monitor.attrs
       rust:
-        package: otap-df-controller
+        package: otel-arrow-dfe-controller
         type: ControllerMonitorAttributes
         source: crates/controller/src/controller_monitor.rs
       parent_entities:
       - otap.engine
+- type: otap.node.channel.custom
+  brief: A node channel endpoint with user-defined telemetry attributes.
+  stability: development
+  requirement_level: recommended
+  identity:
+  - ref: channel.id
+  - ref: channel.impl
+  - ref: channel.kind
+  - ref: channel.mode
+  - ref: channel.type
+  - ref: core.id
+  - ref: custom
+  - ref: deployment.generation
+  - ref: node.id
+  - ref: node.port
+  - ref: node.type
+  - ref: node.urn
+  - ref: numa.node.id
+  - ref: pipeline.group.id
+  - ref: pipeline.id
+  - ref: service.instance.id
+  annotations:
+    otap_dataflow:
+      scope_descriptor: node.channel.custom.attrs
+      rust:
+        package: otel-arrow-dfe-engine
+        type: NodeWithCustomChannelAttributeSet
+        source: crates/engine/src/attributes.rs
+      parent_entities:
+      - otap.node.channel
+      dynamic_identity: true
+- type: otap.node.custom.protocol
+  brief: A receiver node scoped to a transport protocol with user-defined telemetry attributes.
+  stability: development
+  requirement_level: recommended
+  identity:
+  - ref: core.id
+  - ref: custom
+  - ref: deployment.generation
+  - ref: node.id
+  - ref: node.type
+  - ref: node.urn
+  - ref: numa.node.id
+  - ref: pipeline.group.id
+  - ref: pipeline.id
+  - ref: protocol
+  - ref: service.instance.id
+  annotations:
+    otap_dataflow:
+      scope_descriptor: node.custom.protocol.attrs
+      rust:
+        package: otel-arrow-dfe-core-nodes
+        type: NodeWithCustomProtocolAttributeSet
+        source: crates/core-nodes/src/receivers/syslog_cef_receiver/mod.rs
+      parent_entities:
+      - otap.node.custom
+      dynamic_identity: true
+- type: otap.node.protocol
+  brief: A receiver node scoped to a transport protocol.
+  stability: development
+  requirement_level: recommended
+  identity:
+  - ref: core.id
+  - ref: deployment.generation
+  - ref: node.id
+  - ref: node.type
+  - ref: node.urn
+  - ref: numa.node.id
+  - ref: pipeline.group.id
+  - ref: pipeline.id
+  - ref: protocol
+  - ref: service.instance.id
+  annotations:
+    otap_dataflow:
+      scope_descriptor: node.protocol.attrs
+      rust:
+        package: otel-arrow-dfe-core-nodes
+        type: NodeWithProtocolAttributeSet
+        source: crates/core-nodes/src/receivers/syslog_cef_receiver/mod.rs
+      parent_entities:
+      - otap.node

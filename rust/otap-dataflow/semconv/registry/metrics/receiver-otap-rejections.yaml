@@ -18,6 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.rejections
+      availability: feature = "otap"
 - name: receiver.otap.rejections.streams
   brief: Number of rejected OTAP streaming RPCs.
   instrument: counter
@@ -36,3 +37,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.rejections
+      availability: feature = "otap"

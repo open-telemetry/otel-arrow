@@ -21,7 +21,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         sources:
@@ -46,7 +46,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -81,7 +81,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - error
@@ -112,7 +112,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - error
         - info
@@ -141,7 +141,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         sources:
@@ -166,7 +166,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - warn
@@ -202,7 +202,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - error
@@ -233,7 +233,34 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
+        severity_levels:
+        - warn
+        sources:
+        - crates/quiver/src/engine.rs
+        availability: []
+- name: quiver.segment.drop_metadata_missing_bundle
+  brief: Emitted by OTAP Dataflow as `quiver.segment.drop_metadata_missing_bundle`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: bundle
+    requirement_level: required
+  - ref: error_type
+    requirement_level: required
+  - ref: reason
+    requirement_level: required
+  - ref: segment
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -262,7 +289,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - error
@@ -284,8 +311,6 @@ events:
     requirement_level: recommended
   - ref: path
     requirement_level: recommended
-  - ref: segment
-    requirement_level: recommended
   - ref: segment_count
     requirement_level: recommended
   entity_associations:
@@ -296,9 +321,8 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
-        - debug
         - error
         - info
         - warn
@@ -321,7 +345,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - info
         sources:
@@ -342,7 +366,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - info
         sources:
@@ -367,7 +391,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -392,7 +416,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - error
         sources:
@@ -417,7 +441,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -438,7 +462,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - info
         sources:
@@ -459,7 +483,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - info
         sources:
@@ -496,7 +520,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -526,7 +550,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -551,7 +575,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         sources:
@@ -576,7 +600,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -607,7 +631,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - warn
@@ -634,7 +658,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -663,7 +687,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - error
         - warn
@@ -711,7 +735,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - error
         - info
@@ -755,7 +779,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - debug
         - error
@@ -783,7 +807,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - warn
         sources:
@@ -810,7 +834,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-quiver
+        - otel-arrow-dfe-quiver
         severity_levels:
         - info
         sources:

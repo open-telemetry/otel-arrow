@@ -21,7 +21,7 @@
 //!
 //! Example configuration (YAML):
 //! You can optionally scope the transformation using `apply_to`. Valid values: signal, resource, scope.
-//! If omitted, defaults to [signal].
+//! If omitted, defaults to `signal`.
 //! ```yaml
 //! actions:
 //!   - action: "rename"
@@ -29,7 +29,7 @@
 //!     destination_key: "rpc.method"       # Renames http.method to rpc.method
 //!   - key: "db.statement"
 //!     action: "delete"       # Removes db.statement attribute
-//!   # apply_to: ["signal", "resource"]  # Optional; defaults to ["signal"]
+//! # apply_to: ["signal", "resource"]  # Optional; defaults to ["signal"]
 //! ```
 //!
 //! Implementation uses otel_arrow_dfe_pdata::otap::transform::transform_attributes for
@@ -45,18 +45,24 @@ use linkme::distributed_slice;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
-use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension;
 use otel_arrow_dfe_engine::config::ProcessorConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
+use otel_arrow_dfe_engine::control::NackMsg;
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_engine::local::processor as local;
 use otel_arrow_dfe_engine::message::Message;
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::process_duration::ComputeDuration;
 use otel_arrow_dfe_engine::processor::ProcessorWrapper;
-use otel_arrow_dfe_otap::{
-    OTAP_PROCESSOR_FACTORIES, opaque_string::OpaqueString, pdata::OtapPdata,
+use otel_arrow_dfe_engine::{
+    ConsumerEffectHandlerExtension, MessageSourceLocalEffectHandlerExtension,
 };
+use otel_arrow_dfe_otap::{
+    OTAP_PROCESSOR_FACTORIES,
+    opaque_string::OpaqueString,
+    pdata::{OtapPdata, PdataEffectHandlerExtension},
+};
+#[cfg(test)]
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
 use otel_arrow_dfe_pdata::otap::transform::apply_attribute_transform;
 use otel_arrow_dfe_pdata::otap::{
@@ -80,7 +86,7 @@ pub const ATTRIBUTES_PROCESSOR_URN: &str = "urn:otel:processor:attribute";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Actions that can be performed on attributes.
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
     /// Rename an existing attribute key (non-standard; deviates from Go config).
     Rename {
@@ -167,6 +173,7 @@ const fn default_hash_algorithm() -> HashAlgorithm {
 ///
 /// You can control which attribute domains are transformed via `apply_to`.
 /// Valid values: "signal" (default), "resource", "scope".
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// List of actions to apply in order.
     #[serde(default)]
@@ -419,10 +426,18 @@ impl local::Processor<OtapPdata> for AttributesProcessor {
                     return res;
                 }
 
-                let signal = pdata.signal_type();
-                let (context, payload) = pdata.into_parts();
-
-                let mut records: OtapArrowRecords = payload.try_into_with_default()?;
+                let arrow_pdata = match effect_handler.materialize_otap(pdata).await {
+                    Ok(arrow_pdata) => arrow_pdata,
+                    Err(error) => {
+                        let (error, pdata) = error.into_parts();
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                            .await?;
+                        return Ok(());
+                    }
+                };
+                let signal = arrow_pdata.signal_type();
+                let (context, mut records) = arrow_pdata.into_parts();
 
                 // Apply transform across selected domains and record per-(action, domain) stats.
                 let result = effect_handler.timed(&self.compute_duration, || {
@@ -563,6 +578,7 @@ pub static ATTRIBUTES_PROCESSOR_FACTORY: otel_arrow_dfe_engine::ProcessorFactory
              _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
                 create_attributes_processor(pipeline_ctx, node, node_config, proc_cfg)
             },
+        context_declarations: None,
         wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
         validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<Config>,
     };
@@ -598,6 +614,7 @@ mod tests {
     use otel_arrow_dfe_engine::message::Message;
     use otel_arrow_dfe_engine::testing::{node::test_node, processor::TestRuntime};
     use otel_arrow_dfe_otap::pdata::OtapPdata;
+    use otel_arrow_dfe_pdata::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
         Metric, MetricsData, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
@@ -608,7 +625,6 @@ mod tests {
         logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber},
         resource::v1::Resource,
     };
-    use otel_arrow_dfe_pdata::{OtlpProtoBytes, PayloadData};
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use prost::Message as _;
     use serde_json::json;
@@ -638,6 +654,62 @@ mod tests {
                 ],
             )],
         )])
+    }
+
+    /// Scenario: Processor configuration misspells an actions or apply_to field.
+    /// Guarantees: Factory validation rejects unknown fields instead of using defaults.
+    #[test]
+    fn test_config_rejects_unknown_fields() {
+        for cfg in [
+            json!({"actons": [{"action": "delete", "key": "secret"}]}),
+            json!({"actions": [], "apply_too": ["resource"]}),
+        ] {
+            let error = (ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&cfg).unwrap_err();
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
+    }
+
+    /// Scenario: A supported action contains an unknown field or a misplaced apply_to.
+    /// Guarantees: Valid actions still parse, but unknown action fields fail factory validation.
+    #[test]
+    fn test_config_rejects_unknown_action_fields() {
+        for action in [
+            json!({"action": "rename", "source_key": "old", "destination_key": "new"}),
+            json!({"action": "delete", "key": "x"}),
+            json!({"action": "insert", "key": "x", "value": "new"}),
+            json!({"action": "upsert", "key": "x", "value": "new"}),
+            json!({"action": "update", "key": "x", "value": "new"}),
+            json!({"action": "hash", "key": "x"}),
+        ] {
+            (ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({"actions": [action.clone()]}))
+                .unwrap();
+            for field in ["extra", "apply_to"] {
+                let mut invalid = action.clone();
+                invalid[field] = json!(["signal"]);
+                let error =
+                    (ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({"actions": [invalid]}))
+                        .unwrap_err();
+                assert!(error.to_string().contains("unknown field"), "{error}");
+            }
+        }
+    }
+
+    /// Scenario: Unsupported actions contain their operation-specific configuration fields.
+    /// Guarantees: Strict supported-action validation preserves acceptance of ignored actions.
+    #[test]
+    fn test_config_preserves_unsupported_actions() {
+        let cfg = json!({"actions": [
+            {"action": "extract", "key": "x", "pattern": "(.*)"},
+            {"action": "convert", "key": "y", "converted_type": "string"}
+        ]});
+        (ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&cfg).unwrap();
+        let parsed: Config = serde_json::from_value(cfg).unwrap();
+        assert!(
+            parsed
+                .actions
+                .iter()
+                .all(|action| matches!(action, Action::Unsupported))
+        );
     }
 
     #[test]
@@ -1338,7 +1410,11 @@ mod tests {
         let input = ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
                 scope_logs: vec![ScopeLogs {
-                    log_records: vec![LogRecord::build().finish(), LogRecord::build().finish()],
+                    log_records: vec![
+                        LogRecord::build().finish(),
+                        LogRecord::build().finish(),
+                        LogRecord::build().finish(),
+                    ],
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -1397,6 +1473,12 @@ mod tests {
                 let log_1 = &decoded.resource_logs[0].scope_logs[0].log_records[1];
                 assert_eq!(
                     log_1.attributes,
+                    vec![KeyValue::new("b", AnyValue::new_string("val"))]
+                );
+
+                let log_2 = &decoded.resource_logs[0].scope_logs[0].log_records[2];
+                assert_eq!(
+                    log_2.attributes,
                     vec![KeyValue::new("b", AnyValue::new_string("val"))]
                 );
             })
@@ -2236,10 +2318,7 @@ mod tests {
                 let out = ctx.drain_pdata().await;
                 let first = out.into_iter().next().expect("one output").payload();
 
-                let otap_batch = match first.into_data() {
-                    PayloadData::OtapArrowRecords(otap_batch) => otap_batch,
-                    _ => panic!("unexpected output payload type"),
-                };
+                let otap_batch = first.otap_ref().expect("expected native OTAP output");
 
                 assert!(
                     otap_batch.get(ArrowPayloadType::LogAttrs).is_none(),

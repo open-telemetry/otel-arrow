@@ -1,5 +1,111 @@
 file_format: definition/2
 metrics:
+- name: processor.wasm_processor.pdata.guest.counter.add.calls
+  brief: Number of guest `counter-add` calls accepted (name within both the length and cardinality bounds).
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
+- name: processor.wasm_processor.pdata.guest.counter.add.rejected.cardinality
+  brief: Number of guest `counter-add` calls rejected (silently no-op'd) because accepting the name would
+    exceed the host's distinct-counter cardinality bound. Means the plugin is tracking more counters than
+    the host allows, and some of its counts are being lost.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
+- name: processor.wasm_processor.pdata.guest.counter.add.rejected.name.len
+  brief: 'Number of guest `counter-add` calls rejected (silently no-op''d) because the counter name exceeded
+    the host''s maximum name length. Distinct from the cardinality rejection below: this one means the
+    plugin is emitting a malformed name.'
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
+- name: processor.wasm_processor.pdata.guest.counter.add.value
+  brief: Cumulative sum of values accepted through guest `counter-add` calls. Saturates at `u64::MAX`
+    for the lifetime of the plugin instance.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      recording: observed
+      availability: feature = "wasm"
+- name: processor.wasm_processor.pdata.guest.host.service.calls.rejected
+  brief: Number of guest `log`/`counter-add`/`get-config` calls rejected (silently no-op'd) because the
+    shared token-bucket rate limiter was empty. The limiter is scoped to the plugin instance's whole lifetime,
+    not reset per `initialize`/`process` call. A non-zero value is how an operator tells a throttled plugin
+    apart from a quiet one.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
+- name: processor.wasm_processor.pdata.guest.log.message.truncated
+  brief: Number of guest `log` messages truncated to the host's maximum retained length before being forwarded
+    to telemetry.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.guest.process.calls
   brief: Number of guest `process` calls attempted.
   instrument: counter
@@ -15,6 +121,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.guest.process.errors
   brief: Number of guest `process` calls that failed or trapped.
   instrument: counter
@@ -30,6 +137,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.kernel.calls
   brief: Total host kernel invocations dispatched by the guest.
   instrument: counter
@@ -45,6 +153,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.pdata.dropped
   brief: Number of pdata messages intentionally dropped by guest `process` returning `none`.
   instrument: counter
@@ -60,3 +169,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata
+      availability: feature = "wasm"

@@ -1,5 +1,9 @@
 # ClickHouse Exporter
 
+- Type: `exporter:clickhouse` (`urn:otel:exporter:clickhouse`)
+- Feature gate: `clickhouse`
+- Stability: Experimental
+
 This exporter accepts OTAP Arrow payloads and serialized OTLP requests,
 reshapes them into ClickHouse-compatible Arrow `RecordBatch`es, and inserts
 them into ClickHouse over HTTP using the official ClickHouse Rust client
@@ -52,7 +56,7 @@ Run from the `rust/otap-dataflow` workspace directory.
 
 ```bash
 cd rust/otap-dataflow
-cargo run --features clickhouse-exporter -- --config configs/trafficgen-clickhouse.yaml
+cargo run --features clickhouse -- --config configs/trafficgen-clickhouse.yaml
 ```
 
 ### 3. Query ClickHouse
@@ -111,9 +115,14 @@ Top-level config fields:
 - `endpoint`
 - `database`
 - `username`
-- `password` (supports `${env:VAR}` / `${env:VAR:-default}` substitution, e.g. `"${env:CLICKHOUSE_PASSWORD}"`)
+- `password` (supports `${env:VAR}` / `${env:VAR:-default}` substitution, e.g. `"${env:CLICKHOUSE_PASSWORD}"`;
+  required when `auth` is `password`, may be empty; must be omitted or empty
+  when `auth` is `ssl_certificate`)
+- `auth` (optional, `password` (default) or `ssl_certificate`, see
+  [Certificate login](#certificate-login))
 - `async_insert`
 - `max_in_flight` (positive integer, defaults to `10`)
+- `tls` (optional, see [TLS / mTLS](#tls--mtls))
 - `table_defaults`
 - `tables`
 
@@ -133,6 +142,103 @@ Table config supports:
 - per-table TTL
 - engine override
 - `create_schema`
+
+## TLS / mTLS
+
+The exporter supports TLS and mutual TLS (mTLS) for the ClickHouse HTTP
+connection. Without a `tls` block, basic `https://` endpoints work
+automatically through the built-in rustls features. Add a `tls` block to
+configure custom CA certificates and/or client certificates for mTLS.
+
+```yaml
+nodes:
+  exporter:
+    type: "exporter:clickhouse"
+    config:
+      endpoint: "https://clickhouse.example.com:8443"
+      database: otap
+      username: clickhouse
+      password: "${env:CLICKHOUSE_PASSWORD}"
+      tls:
+        ca_file: /certs/ca.crt
+        cert_file: /certs/client.crt
+        key_file: /certs/client.key
+```
+
+Available `tls` fields:
+
+<!-- markdownlint-disable MD013 -->
+
+| Field | Description |
+| --- | --- |
+| `ca_file` | Path to a PEM-encoded CA certificate bundle for server verification |
+| `ca_pem` | Inline PEM-encoded CA certificate (alternative to `ca_file`) |
+| `cert_file` | Path to a PEM-encoded client certificate for mTLS |
+| `cert_pem` | Inline PEM-encoded client certificate (alternative to `cert_file`) |
+| `key_file` | Path to a PEM-encoded client private key for mTLS |
+| `key_pem` | Inline PEM-encoded client private key (alternative to `key_file`) |
+| `insecure` | When `true`, disables TLS for non-`https://` endpoints (default `false`) |
+| `include_system_ca_certs_pool` | Whether to include the system CA trust store (default `true`) |
+| `server_name_override` | Override the TLS server name used for certificate verification |
+
+<!-- markdownlint-enable MD013 -->
+
+For mTLS, both a client certificate and key must be provided. The `tls`
+configuration uses the same shared `TlsClientConfig` struct as other
+exporters (e.g. the OTLP gRPC exporter), so the field names and behavior
+are consistent across the data plane.
+
+**Important notes:**
+
+- TLS requires an `https://` endpoint. An `http://` endpoint with TLS
+  material (custom CA, client certificates) is rejected at startup.
+- The exporter uses the workspace's crypto provider selected via the
+  `crypto-*` Cargo features (ring, aws-lc, openssl, or symcrypt).
+- Certificates are loaded once at startup. The `reload_interval` field is
+  not currently supported; certificate rotation requires restarting the
+  data plane. See [#4165](https://github.com/open-telemetry/otel-arrow/issues/4165).
+
+### Certificate login
+
+Presenting a client certificate secures the TLS connection, but on its own it
+does **not** log the exporter in as the user named in the certificate. With
+the default `auth: password`, the exporter always logs in with `username` and
+`password`, so a ClickHouse user whose only login method is a certificate
+(`ssl_certificates` / `IDENTIFIED WITH ssl_certificate`) fails with
+`AUTHENTICATION_FAILED`.
+
+Set `auth: ssl_certificate` to log in with the client certificate instead.
+ClickHouse then matches the certificate's Common Name or Subject Alternative
+Name against the `ssl_certificates` definition of `username`:
+
+```yaml
+nodes:
+  exporter:
+    type: "exporter:clickhouse"
+    config:
+      endpoint: "https://clickhouse.example.com:8443"
+      database: otap
+      username: telemetry_ingest
+      auth: ssl_certificate
+      tls:
+        ca_file: /certs/ca.crt
+        cert_file: /certs/tls.crt   # CN=telemetry_ingest
+        key_file: /certs/tls.key
+```
+
+With `auth: ssl_certificate` the exporter checks at startup that:
+
+- `endpoint` uses `https://`
+- the `tls` block provides a client certificate (`cert_file` or a non-empty
+  `cert_pem`) and key (`key_file` or a non-empty `key_pem`)
+- `username` is not empty
+- `password` is omitted or empty (ClickHouse rejects certificate login
+  combined with a password)
+
+On the ClickHouse side, the HTTPS interface must verify client certificates
+(for example `openSSL.server.caConfig` plus `verificationMode`), and the user
+must be defined with `ssl_certificates` (`common_name` or `subject_alt_name`)
+matching the certificate.
 
 ## Schema Shape
 
@@ -315,15 +421,30 @@ attribute tables do not exist.
 
 ## Telemetry
 
+These tables list telemetry emitted directly by this node. Common engine
+runtime metric sets may also be attached by the pipeline telemetry policy.
+
+### Metric Sets
+
 Input PData message volume is reported by the engine through
 `channel.receiver.messages` and is not duplicated by the exporter.
 
 <!-- markdownlint-disable MD013 -->
 
+#### `exporter.attempted`
+
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.exports.messages` | `{message}` | `signal`, `outcome` | Number of PData messages whose ClickHouse export reached a terminal outcome. |
-| `exporter.exports.duration` | `s` | `signal`, `outcome` | Time from dequeuing PData through the terminal ClickHouse write result, including conversion, queueing, and transformation. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome` | Number of ClickHouse export attempts, including preparation-only outcomes. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome` | Attempt time through the terminal ClickHouse write result, excluding Ack/Nack notification. Emitted when component duration is enabled. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+
+#### `exporter.clickhouse`
+
+| Metric | Unit | Attributes | Description |
+| --- | --- | --- | --- |
+| `exporter.clickhouse.rows.written` | `{row}` | `signal` | Total number of rows written successfully into ClickHouse. |
+| `exporter.clickhouse.batches.transformed` | `{batch}` | `path` | Total number of log batches transformed by the given path (`fast_path`, `generic_fallback`, `otlp_direct`, `otlp_legacy_fallback`). |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -337,8 +458,8 @@ DDL snapshot coverage currently lives in `table_snapshots/` and covers:
 The recommended validation loop for intentional DDL changes is:
 
 ```bash
-cargo test -p otel-arrow-dfe-contrib-nodes --features clickhouse-exporter
-INSTA_UPDATE=always cargo test -p otel-arrow-dfe-contrib-nodes --features clickhouse-exporter
+cargo test -p otel-arrow-dfe-contrib-nodes --features clickhouse
+INSTA_UPDATE=always cargo test -p otel-arrow-dfe-contrib-nodes --features clickhouse
 ```
 
 ## Important Files

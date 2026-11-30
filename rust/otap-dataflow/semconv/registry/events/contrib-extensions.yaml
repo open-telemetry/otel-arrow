@@ -19,7 +19,109 @@ events:
         sources:
         - crates/contrib-extensions/src/azure_identity_auth/auth.rs
         availability:
-        - feature = "azure-identity-auth-extension"
+        - feature = "azure-identity-auth"
+- name: azure_key_vault.acquisition_failed
+  brief: Emitted by OTAP Dataflow as `azure_key_vault.acquisition_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: category
+    requirement_level: required
+  - ref: stage
+    requirement_level: required
+  entity_associations:
+  - otap.extension
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-extensions
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-extensions/src/common/azure_key_vault/error.rs
+        availability:
+        - any (feature = "azure-key-vault-sasl-auth" , feature = "azure-key-vault-user-pass-auth")
+- name: flat_file_api_key_auth.credential_refresh_failed
+  brief: Emitted by OTAP Dataflow as `flat_file_api_key_auth.credential_refresh_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.extension
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.flat_file_api_key_auth
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-extensions/src/flat_file_api_key_auth/auth.rs
+        availability:
+        - feature = "flat-file-api-key-auth"
+- name: flat_file_sasl_auth.credential_refresh_failed
+  brief: Emitted by OTAP Dataflow as `flat_file_sasl_auth.credential_refresh_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.extension
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.flat_file_sasl_auth
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-extensions/src/flat_file_sasl_auth/auth.rs
+        availability:
+        - feature = "flat-file-sasl-auth"
+- name: flat_file_user_pass_auth.credential_refresh_failed
+  brief: Emitted by OTAP Dataflow as `flat_file_user_pass_auth.credential_refresh_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.extension
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.flat_file_user_pass_auth
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-extensions/src/flat_file_user_pass_auth/auth.rs
+        availability:
+        - feature = "flat-file-user-pass-auth"
+- name: gcp_auth.token_refresh_failed
+  brief: Emitted by OTAP Dataflow as `gcp_auth.token_refresh_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.extension
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.extension.gcp_auth
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-extensions/src/gcp_auth/auth.rs
+        availability:
+        - feature = "gcp-auth"
 - name: k8s_service_account_token_auth.access_review_failed
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.access_review_failed`.
   stability: development
@@ -33,13 +135,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.access_review_no_status
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.access_review_no_status`.
   stability: development
@@ -50,13 +152,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.access_review_timeout
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.access_review_timeout`.
   stability: development
@@ -70,13 +172,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.admission_denied
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.admission_denied`.
   stability: development
@@ -92,13 +194,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/core.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.audience_unbound
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.audience_unbound`.
   stability: development
@@ -112,13 +214,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/core.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.authorized
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.authorized`.
   stability: development
@@ -134,13 +236,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/core.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.client_init_failed
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.client_init_failed`.
   stability: development
@@ -154,13 +256,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.credential_missing
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.credential_missing`.
   stability: development
@@ -171,13 +273,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/authorizer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.not_service_account
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.not_service_account`.
   stability: development
@@ -191,13 +293,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/core.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.token_review_failed
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.token_review_failed`.
   stability: development
@@ -211,13 +313,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.token_review_no_status
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.token_review_no_status`.
   stability: development
@@ -228,13 +330,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.token_review_timeout
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.token_review_timeout`.
   stability: development
@@ -248,13 +350,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - warn
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/reviewer.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: k8s_service_account_token_auth.token_unauthenticated
   brief: Emitted by OTAP Dataflow as `k8s_service_account_token_auth.token_unauthenticated`.
   stability: development
@@ -268,13 +370,13 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-contrib-extensions
+        - otel-arrow-dfe-contrib-extensions
         severity_levels:
         - debug
         sources:
         - crates/contrib-extensions/src/k8s_service_account_token_auth/core.rs
         availability:
-        - feature = "k8s-service-account-token-auth-extension"
+        - feature = "k8s-service-account-token-auth"
 - name: oauth2_client_auth.insecure_token_url
   brief: Emitted by OTAP Dataflow as `oauth2_client_auth.insecure_token_url`.
   stability: development
@@ -294,7 +396,7 @@ events:
         sources:
         - crates/contrib-extensions/src/oauth2_client_auth/auth.rs
         availability:
-        - feature = "oauth2-client-auth-extension"
+        - feature = "oauth2-client-auth"
 - name: oauth2_client_auth.token_refresh_failed
   brief: Emitted by OTAP Dataflow as `oauth2_client_auth.token_refresh_failed`.
   stability: development
@@ -314,4 +416,4 @@ events:
         sources:
         - crates/contrib-extensions/src/oauth2_client_auth/auth.rs
         availability:
-        - feature = "oauth2-client-auth-extension"
+        - feature = "oauth2-client-auth"

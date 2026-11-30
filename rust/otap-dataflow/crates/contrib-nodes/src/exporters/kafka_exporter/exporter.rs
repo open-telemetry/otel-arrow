@@ -28,7 +28,9 @@ use super::topic_router::TopicRouter;
 use crate::common::kafka::aws::ProducerClientContext;
 #[cfg(feature = "aws")]
 use crate::common::kafka::security::build_aws_msk_context;
-use crate::common::kafka::{MSG_FORMAT_OTAP, MSG_FORMAT_OTLP, MessageFormat};
+use crate::common::kafka::{
+    MSG_FORMAT_OTAP, MSG_FORMAT_OTLP, MSG_FORMAT_PLAINTEXT, MSG_FORMAT_SYSLOG, MessageFormat,
+};
 use async_trait::async_trait;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
@@ -48,10 +50,16 @@ use otel_arrow_dfe_engine::exporter::ExporterWrapper;
 use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::{
+    ConfigNodeContextDeclaration, ContextConsumerSelector, ContextDeclaration,
+    ContextDeclarationProvider, ContextDomain, ContextError, HeadersRead, NodeBindings,
+    NodeContextDeclarations, ValueRead,
+};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
-use otel_arrow_dfe_otap::pdata::OtapPdata;
+use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::Producer as PdataProducer;
+use otel_arrow_dfe_pdata_codec::{EncodePolicy, EncodingPlan, PdataEncoding};
 use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::FromClientConfigAndContext;
@@ -189,6 +197,17 @@ struct SendMeta {
     payload_bytes: usize,
 }
 
+/// The ack/nack a finalized delivery still needs to report upstream, produced by
+/// [`KafkaExporter::record_completion_metrics`] once the success/failure metric
+/// has been recorded.
+enum ReportIntent {
+    /// The delivery succeeded; ack the original pdata upstream.
+    Ack,
+    /// The delivery failed; nack the original pdata upstream with `reason`.
+    /// `permanent` selects a permanent (non-retryable) vs transient nack.
+    Nack { reason: String, permanent: bool },
+}
+
 /// Bounded, self-managing set of in-flight Kafka deliveries.
 ///
 /// Wraps a [`FuturesUnordered`] of boxed futures that each await a delivery and
@@ -312,6 +331,72 @@ pub struct KafkaExporter {
     traces_allowed_topics_regex: Option<Vec<Regex>>,
     metrics_allowed_topics_regex: Option<Vec<Regex>>,
     logs_allowed_topics_regex: Option<Vec<Regex>>,
+    /// Context reads for the lifetime of this pipeline generation.
+    reads: ContextReads,
+}
+
+/// Context reads one signal needs for routing and partitioning.
+#[derive(Debug, Default)]
+struct SignalReads {
+    /// First value of `topic_from_transport_header`, when configured.
+    topic: Option<ValueRead>,
+    /// All captured headers, when `partition_by_transport_headers` is enabled.
+    headers: Option<HeadersRead>,
+}
+
+/// Per-signal context reads resolved from the node's compiled bindings.
+#[derive(Debug)]
+struct ContextReads {
+    traces: SignalReads,
+    metrics: SignalReads,
+    logs: SignalReads,
+}
+
+impl ContextReads {
+    fn bind(
+        bindings: &NodeBindings,
+        config: &KafkaExporterConfig,
+    ) -> Result<Self, KafkaExporterError> {
+        let signal = |signal: Option<&SignalConfig>| -> Result<SignalReads, KafkaExporterError> {
+            let Some(signal) = signal else {
+                return Ok(SignalReads::default());
+            };
+            let topic = signal
+                .topic_from_transport_header()
+                .map(|name| {
+                    bindings
+                        .value(&TopicRouter::topic_read_selector(name))
+                        .cloned()
+                        .map_err(|e| KafkaExporterError::Configuration(e.to_string()))
+                })
+                .transpose()?;
+            let headers = signal
+                .partition_by_transport_headers()
+                .then(|| {
+                    bindings.headers().cloned().ok_or_else(|| {
+                        KafkaExporterError::Configuration(
+                            "partition_by_transport_headers requires a declared transport header read"
+                                .to_owned(),
+                        )
+                    })
+                })
+                .transpose()?;
+            Ok(SignalReads { topic, headers })
+        };
+        Ok(Self {
+            traces: signal(config.traces())?,
+            metrics: signal(config.metrics())?,
+            logs: signal(config.logs())?,
+        })
+    }
+
+    fn signal(&self, signal_type: SignalType) -> &SignalReads {
+        match signal_type {
+            SignalType::Traces => &self.traces,
+            SignalType::Metrics => &self.metrics,
+            SignalType::Logs => &self.logs,
+        }
+    }
 }
 
 /// Factory registration for the Kafka exporter.
@@ -334,8 +419,42 @@ pub static KAFKA_EXPORTER_FACTORY: ExporterFactory<OtapPdata> = ExporterFactory 
             ))
         },
     validate_config: validate_typed_config::<KafkaExporterConfig>,
+    context_declarations: Some(ContextDeclarationProvider::from_typed_config::<
+        KafkaExporterConfig,
+    >()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
 };
+
+impl ConfigNodeContextDeclaration for KafkaExporterConfig {
+    fn context_declarations(
+        &self,
+    ) -> Result<NodeContextDeclarations, otel_arrow_dfe_config::error::Error> {
+        Ok([self.traces(), self.metrics(), self.logs()]
+            .into_iter()
+            .flat_map(signal_context_declarations)
+            .collect())
+    }
+}
+
+fn signal_context_declarations(
+    signal: Option<&SignalConfig>,
+) -> impl Iterator<Item = ContextDeclaration> {
+    let topic = signal
+        .and_then(SignalConfig::topic_from_transport_header)
+        .map(|name| ContextDeclaration::Consumes {
+            selector: ContextConsumerSelector::Entries {
+                entries: Box::new([TopicRouter::topic_read_selector(name)]),
+            },
+        });
+    let partition = signal
+        .is_some_and(SignalConfig::partition_by_transport_headers)
+        .then_some(ContextDeclaration::Consumes {
+            selector: ContextConsumerSelector::AllCaptured {
+                domain: ContextDomain::TransportHeader,
+            },
+        });
+    topic.into_iter().chain(partition)
+}
 
 impl KafkaExporter {
     /// Creates a new Kafka exporter from configuration.
@@ -351,6 +470,13 @@ impl KafkaExporter {
         pipeline_ctx: PipelineContext,
         config: KafkaExporterConfig,
     ) -> Result<Self, KafkaExporterError> {
+        let bindings = pipeline_ctx.node_bindings().ok_or_else(|| {
+            KafkaExporterError::Configuration(
+                "kafka exporter requires compiled context bindings".to_owned(),
+            )
+        })?;
+        let reads = ContextReads::bind(&bindings, &config)?;
+
         // Warn about producer_config keys that may be overwritten by first-class fields.
         for key in config.overridden_producer_config_keys() {
             otel_warn!(
@@ -399,6 +525,7 @@ impl KafkaExporter {
             traces_allowed_topics_regex,
             metrics_allowed_topics_regex,
             logs_allowed_topics_regex,
+            reads,
         })
     }
 
@@ -453,6 +580,7 @@ impl KafkaExporter {
             serde_json::from_value(config.clone()).map_err(|e| ConfigError::InvalidUserConfig {
                 error: e.to_string(),
             })?;
+        config.validate_context_declarations(&pipeline_ctx)?;
         KafkaExporter::new(pipeline_ctx, config).map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),
         })
@@ -476,45 +604,48 @@ impl KafkaExporter {
 
     /// Builds the Kafka record headers (format header + propagated transport headers).
     ///
-    /// The encoding format (`otlp` or `otap`) is always written under the
+    /// The encoding format is always written under the
     /// `format_header_key`. Any propagated transport header with the same
-    /// name is skipped to avoid collision.
+    /// name is skipped to avoid collision. Fails when the context does not
+    /// meet the exporter's context requirements.
     fn build_kafka_headers(
         encoding: MessageFormat,
         format_header_key: &str,
         context: &otel_arrow_dfe_otap::pdata::Context,
-        effect_handler: Option<&EffectHandler<OtapPdata>>,
-    ) -> OwnedHeaders {
-        let mut headers = OwnedHeaders::new();
-
-        // Always write the message format header.
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> Result<OwnedHeaders, ContextError> {
         let format_value = match encoding {
             MessageFormat::OtlpProto => MSG_FORMAT_OTLP,
             MessageFormat::OtapProto => MSG_FORMAT_OTAP,
+            MessageFormat::Plaintext => MSG_FORMAT_PLAINTEXT,
+            MessageFormat::Syslog => MSG_FORMAT_SYSLOG,
         };
-        headers = headers.insert(Header {
-            key: format_header_key,
-            value: Some(format_value),
-        });
+        let format_headers = || {
+            OwnedHeaders::new().insert(Header {
+                key: format_header_key,
+                value: Some(format_value),
+            })
+        };
 
-        // Propagate transport headers onto the Kafka record if a propagation
-        // policy is configured and the pdata context carries transport headers.
-        if let Some(policy) = effect_handler.and_then(|eh| eh.propagation_policy()) {
-            if let Some(transport_headers) = context.transport_headers() {
-                for propagated in policy.propagate(transport_headers) {
-                    // Skip propagated headers that collide with the format header.
-                    if propagated.header_name == format_header_key {
-                        continue;
-                    }
-                    headers = headers.insert(Header {
-                        key: propagated.header_name,
-                        value: Some(propagated.value),
-                    });
+        // insert consumes the collection. Initialize it with the format header
+        // on the first propagated value, or on return if none was emitted.
+        let mut headers = None;
+        if let Some(sink) = effect_handler.sink() {
+            sink.propagate(context.metadata(), |value| {
+                if value.wire_name != format_header_key {
+                    headers = Some(
+                        headers
+                            .take()
+                            .unwrap_or_else(format_headers)
+                            .insert(Header {
+                                key: value.wire_name,
+                                value: Some(value.bytes),
+                            }),
+                    );
                 }
-            }
+            })?;
         }
-
-        headers
+        Ok(headers.unwrap_or_else(format_headers))
     }
 
     /// Encodes a single PData message and enqueues it to Kafka, returning the
@@ -537,9 +668,10 @@ impl KafkaExporter {
     /// 2. Static per-signal topic: fallback used only when the configured header
     ///    key is absent (or no header routing is configured).
     ///
-    /// When the exporter's [`EffectHandler`] has a propagation policy and the
-    /// pdata context carries transport headers, matching headers are emitted as
-    /// Kafka record headers alongside the mandatory `MessageFormat` header.
+    /// When the exporter's [`EffectHandler`] has a sink binding, its propagated
+    /// context values are emitted as Kafka record headers alongside the
+    /// mandatory `MessageFormat` header. A context that does not meet the
+    /// exporter's context requirements is permanently nacked.
     ///
     /// Both text and binary transport header values are emitted as-is since
     /// Kafka headers are opaque byte sequences with string keys (unlike gRPC,
@@ -554,12 +686,14 @@ impl KafkaExporter {
     ///   enqueue failure was already reported as a nack); there is no in-flight
     ///   delivery to track.
     /// * `Err(e)` -- a pre-send failure (unconfigured signal, invalid dynamic
-    ///   topic, or encode failure) was already reported as a permanent nack.
+    ///   topic, context read failure, or encode failure) was already reported
+    ///   as a permanent nack.
     async fn enqueue_pdata(
         &mut self,
         pdata: OtapPdata,
         reporter: &dyn AckNackReporter,
-        effect_handler: Option<&EffectHandler<OtapPdata>>,
+        effect_handler: &EffectHandler<OtapPdata>,
+        encoding_plan: &EncodingPlan,
     ) -> Result<Option<(ExporterDeliveryFuture, SendMeta)>, KafkaExporterError> {
         let export_start = Instant::now();
         let signal_type = pdata.signal_type();
@@ -603,48 +737,83 @@ impl KafkaExporter {
             &self.logs_allowed_topics_regex,
         );
 
-        // Resolve topic via the dynamic topic router *before* doing any encoding
-        // work. If a transport header supplied an invalid topic,
-        // permanently nack the batch
-        let topic = match TopicRouter::resolve(
+        // Resolve the destination and propagation requirements before encoding.
+        let reads = self.reads.signal(signal_type);
+        let destination = TopicRouter::resolve(
             signal_config,
             allowed_regex,
-            &context,
+            reads.topic.as_ref(),
+            context.metadata(),
             signal_type,
             &mut self.metrics,
-        ) {
-            Ok(t) => t,
+        )
+        .and_then(|topic| {
+            let headers = Self::build_kafka_headers(
+                encoding,
+                self.config.message_format_header(),
+                &context,
+                effect_handler,
+            )?;
+            Ok((topic, headers))
+        });
+        let (topic, headers) = match destination {
+            Ok(destination) => destination,
             Err(e) => {
-                self.metrics.record_failure(
-                    signal_type,
-                    KafkaExporterErrorType::InvalidTopic,
-                    export_start.elapsed(),
-                    None,
-                );
-                let _ = reporter
-                    .nack_permanent(e.to_string(), OtapPdata::new(context, payload))
-                    .await;
+                let error_type = if matches!(e, KafkaExporterError::Context(_)) {
+                    otel_warn!(
+                        "kafka.exporter.context.failed",
+                        signal_type = ?signal_type,
+                        error = %e,
+                    );
+                    KafkaExporterErrorType::Context
+                } else {
+                    KafkaExporterErrorType::InvalidTopic
+                };
+                self.metrics
+                    .record_failure(signal_type, error_type, export_start.elapsed(), None);
+                Self::report_completion(
+                    ReportIntent::Nack {
+                        reason: e.to_string(),
+                        permanent: true,
+                    },
+                    OtapPdata::new(context, payload),
+                    reporter,
+                    effect_handler,
+                )
+                .await;
                 return Err(e);
             }
         };
 
-        let partition_key = partitioner::partition_key_for_signal(signal_config, &context);
-
-        // Build Kafka headers (format header + propagated transport headers)
-        let format_header_key = self.config.message_format_header();
-        let headers =
-            Self::build_kafka_headers(encoding, format_header_key, &context, effect_handler);
+        let partition_key =
+            partitioner::partition_key_for_signal(reads.headers.as_ref(), context.metadata());
 
         // Encode payload to bytes using the per-signal encoding.
         // This block borrows &mut self.pdata_producer so it must complete
         // before we borrow self.config again for the topic reference below.
         let encoding_start = Instant::now();
         let encode_result = match encoding {
-            MessageFormat::OtlpProto => encoder::encode_to_otlp_bytes(payload.clone()),
-            MessageFormat::OtapProto => encoder::encode_to_batch_arrow_record_bytes(
-                payload.clone(),
-                &mut self.pdata_producer,
-            ),
+            MessageFormat::OtlpProto => {
+                let mut encoding_payload = payload.clone();
+                effect_handler
+                    .encode_owned(&mut encoding_payload, encoding_plan)
+                    .await
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|error| KafkaExporterError::OtlpConversion(error.to_string()))
+            }
+            MessageFormat::OtapProto => effect_handler
+                .materialize_otap_payload(payload.clone())
+                .await
+                .map_err(|error| KafkaExporterError::OtapArrowRecordsConversion(error.to_string()))
+                .and_then(|records| {
+                    encoder::encode_to_batch_arrow_record_bytes(records, &mut self.pdata_producer)
+                }),
+            MessageFormat::Plaintext => Err(KafkaExporterError::Configuration(
+                "plaintext encoding is not supported by the Kafka exporter".to_string(),
+            )),
+            MessageFormat::Syslog => Err(KafkaExporterError::Configuration(
+                "syslog encoding is not supported by the Kafka exporter".to_string(),
+            )),
         };
 
         // nack on failed encoding bytes
@@ -741,13 +910,12 @@ impl KafkaExporter {
                     reporter.nack(reason, refused).await
                 };
                 if let Err(e) = nack_result {
-                    if let Some(eh) = effect_handler {
-                        eh.info(&format!(
+                    effect_handler
+                        .info(&format!(
                             "Failed to report nack for Kafka export enqueue failure: {}",
                             e
                         ))
                         .await;
-                    }
                 }
                 // Enqueue failure was reported synchronously; there is no
                 // in-flight delivery to track.
@@ -769,8 +937,20 @@ impl KafkaExporter {
         meta: SendMeta,
         result: Result<OwnedDeliveryResult, Canceled>,
         reporter: &dyn AckNackReporter,
-        effect_handler: Option<&EffectHandler<OtapPdata>>,
+        effect_handler: &EffectHandler<OtapPdata>,
     ) {
+        let (intent, pdata) = self.record_completion_metrics(meta, result);
+        Self::report_completion(intent, pdata, reporter, effect_handler).await;
+    }
+
+    /// Records the success/failure metric for a resolved delivery and returns
+    /// the ack/nack that still needs to be reported, paired with the pdata to
+    /// return upstream.
+    fn record_completion_metrics(
+        &mut self,
+        meta: SendMeta,
+        result: Result<OwnedDeliveryResult, Canceled>,
+    ) -> (ReportIntent, OtapPdata) {
         let SendMeta {
             signal_type,
             topic,
@@ -796,16 +976,7 @@ impl KafkaExporter {
                 );
                 self.metrics
                     .record_success(signal_type, export_start.elapsed(), payload_bytes);
-                if let Err(e) = reporter.ack(pdata).await {
-                    if let Some(eh) = effect_handler {
-                        eh.info(&format!(
-                            "Failed to report ack for Kafka export (export succeeded): {}",
-                            e
-                        ))
-                        .await;
-                    }
-                }
-                return;
+                return (ReportIntent::Ack, pdata);
             }
             Ok(Err((kafka_err, _owned_message))) => kafka_err,
             Err(_canceled) => rdkafka::error::KafkaError::Canceled,
@@ -833,28 +1004,52 @@ impl KafkaExporter {
             permanent = permanent,
             error = %kafka_err,
         );
-        let reason = kafka_err.to_string();
-        let nack_result = if permanent {
-            reporter.nack_permanent(reason, pdata).await
-        } else {
-            reporter.nack(reason, pdata).await
+        (
+            ReportIntent::Nack {
+                reason: kafka_err.to_string(),
+                permanent,
+            },
+            pdata,
+        )
+    }
+
+    /// Reports the ack/nack for a finalized delivery to the upstream via the
+    /// reporter.
+    async fn report_completion(
+        intent: ReportIntent,
+        pdata: OtapPdata,
+        reporter: &dyn AckNackReporter,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) {
+        let (report_result, _context) = match intent {
+            ReportIntent::Ack => (
+                reporter.ack(pdata).await,
+                "ack for Kafka export (export succeeded)",
+            ),
+            ReportIntent::Nack { reason, permanent } => {
+                let result = if permanent {
+                    reporter.nack_permanent(reason, pdata).await
+                } else {
+                    reporter.nack(reason, pdata).await
+                };
+                (result, "nack for Kafka export failure")
+            }
         };
-        if let Err(e) = nack_result {
-            if let Some(eh) = effect_handler {
-                eh.info(&format!(
+        if let Err(e) = report_result {
+            effect_handler
+                .info(&format!(
                     "Failed to report nack for Kafka export failure: {}",
                     e
                 ))
                 .await;
-            }
         }
     }
 
     /// Drain in-flight deliveries on shutdown, bounded by `deadline`.
     ///
     /// Flushes the producer so queued messages get one final chance to be
-    /// delivered, then purges anything still queued so we never block past the
-    /// deadline.
+    /// delivered within the deadline, then unconditionally purges anything still
+    /// queued or in flight.
     async fn drain_and_flush(
         &mut self,
         deadline: Instant,
@@ -874,12 +1069,15 @@ impl KafkaExporter {
                 "kafka.exporter.shutdown.flush_failed",
                 error = %e,
             );
-            // Flush timed out or failed; purge anything still queued (in-flight
-            // and not-yet-queued) so the producer drop does not block. Purged
-            // messages trigger their delivery callbacks with a purge error.
-            self.producer
-                .purge(rdkafka::producer::PurgeConfig::default().queue().inflight());
         }
+
+        // Purge anything still queued or in flight after the bounded flush so
+        // every tracked delivery future resolves promptly (delivered, or a
+        // purge/`Canceled` error). A record that already delivered is a no-op
+        // here; anything else has its delivery callback fired so the drain loop
+        // can finalize it without waiting on the broker's delivery timeout.
+        self.producer
+            .purge(rdkafka::producer::PurgeConfig::default().queue().inflight());
     }
 
     /// Applies a live configuration change pushed via
@@ -902,11 +1100,9 @@ impl KafkaExporter {
     /// effect immediately (a lowered bound is enforced at once; a raised bound
     /// applies to subsequent deliveries).
     ///
-    /// Reconfiguration is best-effort: if the incoming config fails to
-    /// deserialize/validate, or the new producer fails to build, the error is
-    /// logged and the existing producer keeps running. This mirrors the
-    /// reconfiguration posture of sibling nodes (e.g. the condense-attributes
-    /// and retry processors), which warn-and-keep rather than failing the node.
+    /// Returns an error before draining or replacing the running producer if
+    /// validation or producer creation fails. Context reads are fixed at
+    /// construction; changes to them require a pipeline rollout.
     ///
     /// # Known limitations
     ///
@@ -937,20 +1133,29 @@ impl KafkaExporter {
         in_flight: &mut InFlightSends,
         reporter: &dyn AckNackReporter,
         effect_handler: &EffectHandler<OtapPdata>,
-    ) {
-        // Deserialize and validate the incoming config. On failure, keep the
-        // current producer/config running.
-        let new_config: KafkaExporterConfig = match serde_json::from_value(config) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                otel_warn!(
-                    "kafka.exporter.reconfigure_error",
-                    error = %e,
-                    "ignoring invalid Config; keeping current configuration",
-                );
-                return;
+    ) -> Result<(), KafkaExporterError> {
+        let new_config: KafkaExporterConfig = serde_json::from_value(config)
+            .map_err(|e| KafkaExporterError::Configuration(e.to_string()))?;
+
+        // Compare per signal: moving a read between logs and traces can leave
+        // the node's aggregate declarations unchanged but its cached reads wrong.
+        for (signal, current, next) in [
+            (
+                SignalType::Traces,
+                self.config.traces(),
+                new_config.traces(),
+            ),
+            (
+                SignalType::Metrics,
+                self.config.metrics(),
+                new_config.metrics(),
+            ),
+            (SignalType::Logs, self.config.logs(), new_config.logs()),
+        ] {
+            if !signal_context_declarations(current).eq(signal_context_declarations(next)) {
+                return Err(KafkaExporterError::ContextReadsChanged(signal));
             }
-        };
+        }
 
         // Warn about producer_config keys overridden by first-class fields,
         // matching the startup behavior.
@@ -963,52 +1168,26 @@ impl KafkaExporter {
             );
         }
 
+        let (new_traces_regex, new_metrics_regex, new_logs_regex) =
+            Self::compile_signal_allowed_regexes(&new_config)?;
+
         // Build the replacement producer before touching the running one, using
         // the appropriate (AWS-gated) client context. On failure, keep the
         // current producer/config running.
         let client_config = new_config.build_client_config();
 
         #[cfg(feature = "aws")]
-        let new_producer_result = {
+        let new_producer = {
             let producer_context = match build_aws_msk_context(new_config.auth()) {
                 Some(ctx) => ProducerClientContext::AwsMsk(ctx),
                 None => ProducerClientContext::Default(DefaultClientContext),
             };
             ExporterFutureProducer::from_config_and_context(&client_config, producer_context)
-        };
+        }?;
 
         #[cfg(not(feature = "aws"))]
-        let new_producer_result =
-            ExporterFutureProducer::from_config_and_context(&client_config, DefaultClientContext);
-
-        let new_producer = match new_producer_result {
-            Ok(producer) => producer,
-            Err(e) => {
-                otel_warn!(
-                    "kafka.exporter.reconfigure_error",
-                    error = %e,
-                    "failed to build producer for new config; keeping current configuration",
-                );
-                return;
-            }
-        };
-
-        // Recompile the dynamic-routing allowlist regexes for the new config
-        // before touching the running one. On failure, keep the current
-        // producer/config running.
-        let (new_traces_regex, new_metrics_regex, new_logs_regex) =
-            match Self::compile_signal_allowed_regexes(&new_config) {
-                Ok(regexes) => regexes,
-                Err(e) => {
-                    otel_warn!(
-                        "kafka.exporter.reconfigure_error",
-                        error = %e,
-                        "failed to compile allowed_topics_regex for new config; \
-                         keeping current configuration",
-                    );
-                    return;
-                }
-            };
+        let new_producer =
+            ExporterFutureProducer::from_config_and_context(&client_config, DefaultClientContext)?;
 
         effect_handler
             .info("Reconfiguring Kafka exporter: draining old producer before swap")
@@ -1035,7 +1214,7 @@ impl KafkaExporter {
         // producer's delivery channels before it is dropped.
         while !in_flight.is_empty() {
             let (meta, result) = in_flight.next_completion().await;
-            self.finalize_send_completion(meta, result, reporter, Some(effect_handler))
+            self.finalize_send_completion(meta, result, reporter, effect_handler)
                 .await;
         }
 
@@ -1070,6 +1249,7 @@ impl KafkaExporter {
         effect_handler
             .info("Kafka exporter reconfiguration complete")
             .await;
+        Ok(())
     }
 }
 
@@ -1080,6 +1260,8 @@ impl Exporter<OtapPdata> for KafkaExporter {
         mut inbox: ExporterInbox<OtapPdata>,
         effect_handler: EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, EngineError> {
+        let encoding_plan =
+            effect_handler.resolve_encoding_plan(&PdataEncoding::OTLP, EncodePolicy::default())?;
         effect_handler
             .info(&format!(
                 "Starting Kafka exporter with brokers: {}",
@@ -1126,7 +1308,7 @@ impl Exporter<OtapPdata> for KafkaExporter {
                             meta,
                             result,
                             &ack_nack_reporter,
-                            Some(&effect_handler),
+                            &effect_handler,
                         )
                         .await;
                         continue;
@@ -1148,19 +1330,17 @@ impl Exporter<OtapPdata> for KafkaExporter {
                     // gate), it drains one completion and returns it so we can
                     // finalize its ack/nack here.
                     if let Ok(Some((delivery, meta))) = self
-                        .enqueue_pdata(pdata, &ack_nack_reporter, Some(&effect_handler))
+                        .enqueue_pdata(pdata, &ack_nack_reporter, &effect_handler, &encoding_plan)
                         .await
+                        && let Some((done_meta, done_result)) = in_flight.push(delivery, meta).await
                     {
-                        if let Some((done_meta, done_result)) = in_flight.push(delivery, meta).await
-                        {
-                            self.finalize_send_completion(
-                                done_meta,
-                                done_result,
-                                &ack_nack_reporter,
-                                Some(&effect_handler),
-                            )
-                            .await;
-                        }
+                        self.finalize_send_completion(
+                            done_meta,
+                            done_result,
+                            &ack_nack_reporter,
+                            &effect_handler,
+                        )
+                        .await;
                     }
                 }
                 Message::Control(NodeControlMsg::CollectTelemetry {
@@ -1190,19 +1370,43 @@ impl Exporter<OtapPdata> for KafkaExporter {
                     // Graceful shutdown: ingress is already closed by the
                     // engine's receiver-first drain. Flush the producer (bounded
                     // by `deadline`) so pipelined deliveries get a final chance,
-                    // then finalize every tracked in-flight delivery so its
-                    // ack/nack is reported before we return, then purge anything
-                    // still queued so we never block past the deadline.
+                    // then purge anything still queued or in flight so every
+                    // tracked delivery future resolves promptly.
                     self.drain_and_flush(deadline, &effect_handler).await;
+
+                    // Drain and finalize every tracked in-flight delivery.
+                    let shutdown_deadline = tokio::time::Instant::from_std(deadline);
+                    let mut abandoned_reports = 0usize;
                     while !in_flight.is_empty() {
                         let (meta, result) = in_flight.next_completion().await;
-                        self.finalize_send_completion(
-                            meta,
-                            result,
-                            &ack_nack_reporter,
-                            Some(&effect_handler),
+                        // Always record the metric so accounting is complete even
+                        // past the deadline.
+                        let (intent, pdata) = self.record_completion_metrics(meta, result);
+                        // Report the ack/nack only while there is deadline budget
+                        // left; a report that cannot start or complete before the
+                        // deadline is abandoned rather than allowed to block.
+                        let reported = tokio::time::timeout_at(
+                            shutdown_deadline,
+                            Self::report_completion(
+                                intent,
+                                pdata,
+                                &ack_nack_reporter,
+                                &effect_handler,
+                            ),
                         )
-                        .await;
+                        .await
+                        .is_ok();
+                        if !reported {
+                            abandoned_reports += 1;
+                        }
+                    }
+                    if abandoned_reports > 0 {
+                        otel_warn!(
+                            "kafka.exporter.shutdown.deadline_exceeded",
+                            message = "Kafka in-flight ack/nack reports abandoned at the \
+                                       shutdown deadline",
+                            abandoned = abandoned_reports,
+                        );
                     }
 
                     effect_handler.info("Kafka exporter stopped").await;
@@ -1224,8 +1428,16 @@ impl Exporter<OtapPdata> for KafkaExporter {
                     // the bounded flush plus old-producer drop can block the
                     // pipeline. Tracked in the live-reconfiguration issue
                     // (https://github.com/open-telemetry/otel-arrow/issues/3768).
-                    self.reconfigure(config, &mut in_flight, &ack_nack_reporter, &effect_handler)
-                        .await;
+                    if let Err(error) = self
+                        .reconfigure(config, &mut in_flight, &ack_nack_reporter, &effect_handler)
+                        .await
+                    {
+                        otel_error!(
+                            "kafka.exporter.reconfigure_error",
+                            error = %error,
+                            "direct Config rejected; keeping current configuration",
+                        );
+                    }
                 }
                 Message::Control(_) => {
                     // Ignore other control messages
@@ -1253,6 +1465,51 @@ pub mod test_support {
         let metrics_registry_handle = TelemetryRegistryHandle::new();
         let controller_ctx = ControllerContext::new(metrics_registry_handle);
         controller_ctx.pipeline_context_with("test-group".into(), "test-pipeline".into(), 0, 1, 0)
+    }
+
+    /// Returns `pipeline_ctx` scoped to a Kafka exporter node, carrying the
+    /// bindings the context compiler produces for `config`.
+    ///
+    /// The exporter config is not serializable, so the compiled node config
+    /// carries only the signal fields that determine context declarations.
+    #[must_use]
+    pub fn exporter_context(
+        pipeline_ctx: PipelineContext,
+        config: &KafkaExporterConfig,
+    ) -> PipelineContext {
+        let signal = |signal: Option<&SignalConfig>| {
+            signal.map(|signal| {
+                serde_json::json!({
+                    "topic": signal.topic(),
+                    "topic_from_transport_header": signal.topic_from_transport_header(),
+                    "partition_by_transport_headers": signal.partition_by_transport_headers(),
+                })
+            })
+        };
+        let mut node_config = NodeUserConfig::new_exporter_config(KAFKA_EXPORTER_URN);
+        node_config.config = serde_json::json!({
+            "brokers": "unused:9092",
+            "client_id": "test-client",
+            "traces": signal(config.traces()),
+            "metrics": signal(config.metrics()),
+            "logs": signal(config.logs()),
+        });
+        otel_arrow_dfe_engine::testing::single_node_test_context(
+            pipeline_ctx,
+            &otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY,
+            "kafka-exporter",
+            &node_config,
+        )
+        .expect("exporter test context bindings should compile")
+    }
+
+    /// Creates an exporter whose context reads bind to the bindings compiled
+    /// for `config`.
+    pub fn new_exporter(
+        pipeline_ctx: PipelineContext,
+        config: KafkaExporterConfig,
+    ) -> Result<KafkaExporter, KafkaExporterError> {
+        KafkaExporter::new(exporter_context(pipeline_ctx, &config), config)
     }
 
     /// Builds a minimal Kafka exporter config builder for tests.
@@ -1312,8 +1569,8 @@ pub mod test_support {
         header_wire_name: &str,
         header_value: &str,
     ) -> OtapPdata {
-        use otel_arrow_dfe_config::transport_headers::{
-            TransportHeader, TransportHeaders, ValueKind,
+        use otel_arrow_dfe_config::context::transport_headers::{
+            TransportHeader, TransportHeaders,
         };
 
         let bytes = Bytes::from_static(b"payload");
@@ -1328,12 +1585,12 @@ pub mod test_support {
         };
 
         let mut headers = TransportHeaders::new();
-        headers.push(TransportHeader {
-            name: header_wire_name.to_ascii_lowercase(),
-            wire_name: header_wire_name.to_string(),
-            value_kind: ValueKind::Text,
-            value: header_value.as_bytes().to_vec(),
-        });
+        headers.push(TransportHeader::text(
+            header_wire_name
+                .try_into()
+                .expect("valid test context entry name"),
+            header_value.as_bytes(),
+        ));
         let mut context = Context::default();
         context.set_transport_headers(headers);
 
@@ -1444,15 +1701,22 @@ pub mod test_support {
     /// pipelines many deliveries via [`KafkaExporter::enqueue_pdata`] and
     /// [`KafkaExporter::finalize_send_completion`]; here they are chained inline
     /// so tests can assert the outcome synchronously.
+    /// Reuse the supplied effect handler and startup-resolved encoding plan for
+    /// successive sends in one test pipeline, just as the production loop does.
     pub async fn export_once(
         exporter: &mut KafkaExporter,
         pdata: OtapPdata,
         reporter: &dyn AckNackReporter,
+        effect_handler: &EffectHandler<OtapPdata>,
+        encoding_plan: &EncodingPlan,
     ) -> Result<(), KafkaExporterError> {
         // Pre-send failures (unconfigured signal, invalid dynamic topic, encode
         // failure) and synchronous enqueue failures are already reported by
         // `enqueue_pdata`; propagate any error and stop.
-        let (delivery, meta) = match exporter.enqueue_pdata(pdata, reporter, None).await? {
+        let (delivery, meta) = match exporter
+            .enqueue_pdata(pdata, reporter, effect_handler, encoding_plan)
+            .await?
+        {
             Some(send) => send,
             None => return Ok(()),
         };
@@ -1472,7 +1736,7 @@ pub mod test_support {
             )),
         };
         exporter
-            .finalize_send_completion(meta, result, reporter, None)
+            .finalize_send_completion(meta, result, reporter, effect_handler)
             .await;
         match delivery_err {
             Some(e) => Err(e),
@@ -1488,13 +1752,16 @@ pub mod test_support {
         use crate::exporters::kafka_exporter::config::{CompressionType, RequiredAcks};
         use crate::exporters::kafka_exporter::partitioner::partition_key_from_transport_headers;
         use bytes::Bytes;
-        use otel_arrow_dfe_config::transport_headers::{
+        use otel_arrow_dfe_config::ContextEntryName;
+        use otel_arrow_dfe_config::context::policy::ContextPolicy;
+        use otel_arrow_dfe_config::context::transport_headers::{
             TransportHeader, TransportHeaders, ValueKind,
         };
-        use otel_arrow_dfe_config::transport_headers_policy::{
+        use otel_arrow_dfe_config::context::transport_policy::{
             HeaderPropagationPolicy, PropagationDefault, PropagationSelector,
             PropagationSelectorType,
         };
+        use otel_arrow_dfe_engine::pdata_context::HeaderValue;
         use otel_arrow_dfe_otap::pdata::Context;
         use otel_arrow_dfe_pdata::OtlpProtoBytes;
         use prost::Message as _;
@@ -1506,11 +1773,15 @@ pub mod test_support {
         use crate::common::kafka::node_harness::node_metrics::{kafka_exports, measurement_value};
         use crate::common::kafka::test::cluster::KafkaTestCluster;
         use crate::common::kafka::test::message::count_by_partition;
-        use crate::common::kafka::test::{run_on_local_set, with_cluster};
+        use crate::common::kafka::test::{run_on_local_runtime, with_cluster};
 
-        // Engine/telemetry helpers used by the header-propagation unit tests.
+        // Engine/telemetry helpers used by send and header-propagation tests.
         use otel_arrow_dfe_engine::local::exporter::EffectHandler;
-        use otel_arrow_dfe_engine::testing::test_node;
+        use otel_arrow_dfe_engine::pdata_context::CompiledHeaderPropagationPolicy;
+        use otel_arrow_dfe_engine::runtime_services::{
+            CodecEffectHandler, PipelineRuntimeServices,
+        };
+        use otel_arrow_dfe_engine::testing::{test_node, test_pipeline_runtime_services};
         use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
         // rdkafka helpers used across integration tests.
@@ -1535,71 +1806,213 @@ pub mod test_support {
         use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::{
             ResourceSpans, ScopeSpans, Span,
         };
+        use otel_arrow_dfe_pdata_codec::OtapPayload;
 
-        /// Tests that payload is properly cloned for both OTLP and OTAP serialization formats.
-        /// This ensures no borrow-after-move errors occur when the encoder consumes the payload.
-        #[tokio::test]
-        async fn test_export_otlp_format_payload_handling() {
-            let pipeline_ctx = pipeline_context();
-            let config = kafka_test_config("localhost:9092");
-            // logs signal uses OtlpProto by default in kafka_test_config
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
-
-            let reporter = RecordingReporter::new();
-            let pdata = sample_pdata(SignalType::Logs);
-
-            // This would fail with borrow-after-move if payload isn't cloned for encoder
-            let result = export_once(&mut exporter, pdata, &reporter).await;
-
-            // Expected to fail (no live broker) but should not have compilation/borrow errors
-            let _ = result;
+        // Construct once per test pipeline so sends share codec state and a startup plan.
+        fn test_runtime(
+            runtime_services: PipelineRuntimeServices,
+        ) -> (EffectHandler<OtapPdata>, EncodingPlan) {
+            let (_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
+            let effect_handler = EffectHandler::new(
+                test_node("kafka-export-test"),
+                metrics_reporter,
+                runtime_services,
+            );
+            let encoding_plan = effect_handler
+                .resolve_encoding_plan(&PdataEncoding::OTLP, EncodePolicy::default())
+                .expect("OTLP encoder is registered");
+            (effect_handler, encoding_plan)
         }
 
-        /// Tests that payload is properly cloned for OTAP serialization format.
-        #[tokio::test]
-        async fn test_export_otap_format_payload_handling() {
-            let pipeline_ctx = pipeline_context();
-            let config: KafkaExporterConfig =
-                KafkaExporterConfigBuilder::new("localhost:9092", "test-client")
-                    .with_traces(SignalConfig::new(
-                        "test-traces".into(),
-                        MessageFormat::OtlpProto,
-                    ))
-                    .with_metrics(SignalConfig::new(
-                        "test-metrics".into(),
-                        MessageFormat::OtlpProto,
-                    ))
-                    .with_logs(SignalConfig::new(
-                        "test-logs".into(),
-                        MessageFormat::OtapProto,
-                    ))
-                    .try_into()
-                    .expect("test config should be valid");
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
-
-            let reporter = RecordingReporter::new();
-            let pdata = sample_pdata(SignalType::Logs);
-
-            // This would fail with borrow-after-move if payload isn't cloned for encoder
-            let result = export_once(&mut exporter, pdata, &reporter).await;
-
-            // Expected to fail (no live broker) but should not have compilation/borrow errors
-            let _ = result;
+        fn context_name(raw: &str) -> ContextEntryName {
+            raw.try_into().expect("valid test context entry name")
         }
 
-        // ---- KafkaExporter::new() validation ----
+        fn transport_header(
+            stored_name: &str,
+            wire_name: &str,
+            value: impl Into<Vec<u8>>,
+        ) -> TransportHeader {
+            TransportHeader::captured(
+                context_name(stored_name),
+                wire_name,
+                true,
+                ValueKind::Text,
+                value.into(),
+            )
+        }
+
+        /// Scenario: OTAP export receives malformed nested OTLP, then valid legacy and encoded OTLP.
+        /// Guarantees: the pipeline's strict decoder permanently nacks the malformed batch and
+        /// is reused for successful subsequent sends without creating a separate codec service.
+        #[tokio::test(flavor = "local")]
+        async fn otap_export_uses_pipeline_decode_policy_and_reuses_decoder() {
+            let topic = "it-codec-strict";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
+                    let config = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtapProto),
+                    );
+                    let mut exporter = new_exporter(pipeline_context(), config).unwrap();
+                    let reporter = RecordingReporter::new();
+                    let services = PipelineRuntimeServices::new(
+                        otel_arrow_dfe_config::codecs::CodecsConfig::resolve([
+                            &serde_yaml::from_str::<otel_arrow_dfe_config::codecs::CodecsConfig>(
+                                "bindings: {otlp-bytes: {decode: {validation: strict}}}",
+                            )
+                            .unwrap(),
+                        ]),
+                    )
+                    .unwrap();
+                    let (effect_handler, encoding_plan) = test_runtime(services);
+                    let codecs = effect_handler.codec_service();
+                    let codec = codecs.registry().resolve(&PdataEncoding::OTLP).unwrap();
+                    let bytes = logs_request_bytes();
+                    let mut malformed = bytes.clone();
+                    // A framed resource whose nested field declares five bytes but contains one.
+                    malformed.extend_from_slice(&[0x0a, 0x03, 0x1a, 0x05, 0x00]);
+                    let pdata = OtapPdata::new_default(
+                        codec
+                            .admit(SignalType::Logs, malformed.into())
+                            .unwrap()
+                            .into(),
+                    );
+
+                    let result = export_once(
+                        &mut exporter,
+                        pdata,
+                        &reporter,
+                        &effect_handler,
+                        &encoding_plan,
+                    )
+                    .await;
+                    assert!(matches!(
+                        result,
+                        Err(KafkaExporterError::OtapArrowRecordsConversion(_))
+                    ));
+                    assert_eq!(reporter.permanent_nack_reasons().len(), 1);
+                    assert_eq!(reporter.ack_count(), 0);
+                    assert_eq!(codecs.test_instance_count().unwrap(), 1);
+
+                    for pdata in [
+                        logs_pdata(bytes.clone(), None),
+                        OtapPdata::new_default(
+                            codec.admit(SignalType::Logs, bytes.into()).unwrap().into(),
+                        ),
+                    ] {
+                        export_once(
+                            &mut exporter,
+                            pdata,
+                            &reporter,
+                            &effect_handler,
+                            &encoding_plan,
+                        )
+                        .await
+                        .unwrap();
+                        let msg = consumer.recv().await;
+                        let _ = msg.assert_topic(topic).assert_format_otap();
+                        assert!(BatchArrowRecords::decode(msg.payload.as_deref().unwrap()).is_ok());
+                        assert_eq!(codecs.test_instance_count().unwrap(), 1);
+                    }
+                    assert_eq!(reporter.ack_count(), 2);
+                    assert_eq!(reporter.permanent_nack_reasons().len(), 1);
+                    assert!(reporter.nack_reasons().is_empty());
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: signals route topics by one header and partition by all headers.
+        /// Guarantees: both context reads are declared.
+        #[test]
+        fn declarations_use_generic_bindings() {
+            use otel_arrow_dfe_engine::pdata_context::{
+                ContextEntrySelector, ContextEntrySelectorForm, ContextEntryTake,
+                ContextEntryTarget, ContextNameMatching,
+            };
+
+            let config = serde_json::json!({
+                "brokers": "localhost:9092",
+                "client_id": "test",
+                "traces": {
+                    "topic": "traces-static",
+                    "topic_from_transport_header": "x-traces-topic",
+                    "partition_by_transport_headers": false,
+                    "encoding": "otlp_proto"
+                },
+                "logs": {
+                    "topic": "logs-static",
+                    "partition_by_transport_headers": true,
+                    "encoding": "otlp_proto"
+                }
+            });
+
+            let decls = (KAFKA_EXPORTER_FACTORY
+                .context_declarations
+                .expect("Kafka exporter should declare context")
+                .declarations)(&config)
+            .unwrap();
+            let expected: NodeContextDeclarations = [
+                ContextDeclaration::Consumes {
+                    selector: ContextConsumerSelector::Entries {
+                        entries: vec![ContextEntrySelector {
+                            target: ContextEntryTarget::Primitive {
+                                domain: ContextDomain::TransportHeader,
+                                name: context_name("x-traces-topic"),
+                                matching: ContextNameMatching::AsciiCaseInsensitive,
+                            },
+                            form: ContextEntrySelectorForm::Value,
+                            take: ContextEntryTake::First,
+                        }]
+                        .into_boxed_slice(),
+                    },
+                },
+                ContextDeclaration::Consumes {
+                    selector: ContextConsumerSelector::AllCaptured {
+                        domain: ContextDomain::TransportHeader,
+                    },
+                },
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(decls, expected);
+        }
+
+        /// Scenario: Kafka config has no topic-header or header-partition reads.
+        /// Guarantees: the component declares no context reads.
+        #[test]
+        fn declarations_are_empty_without_kafka_context_reads() {
+            let config = serde_json::json!({
+                "brokers": "localhost:9092",
+                "client_id": "test",
+                "logs": {
+                    "topic": "logs-static",
+                    "encoding": "otlp_proto"
+                }
+            });
+
+            let decls = (KAFKA_EXPORTER_FACTORY
+                .context_declarations
+                .expect("Kafka exporter should declare context")
+                .declarations)(&config)
+            .unwrap();
+            assert!(decls.is_empty());
+        }
+
+        // ---- KafkaExporter construction validation ----
 
         #[test]
         fn new_succeeds_with_valid_config() {
             let ctx = pipeline_context();
             let config = kafka_test_config("localhost:9092");
-            let result = KafkaExporter::new(ctx, config);
+            let result = new_exporter(ctx, config);
             assert!(result.is_ok());
         }
 
-        /// Scenario (security: dynamic topic routing): operator allowlist regex
+        /// Scenario: (security: dynamic topic routing) operator allowlist regex
         /// patterns are compiled by `compile_allowed_topic_regexes`, the same
         /// function the exporter uses at construction/reconfigure.
         /// Guarantees: patterns are anchored to a whole-topic match -- `tenant_.*`
@@ -1648,7 +2061,7 @@ pub mod test_support {
             );
         }
 
-        /// Scenario (security: dynamic topic routing): an operator pattern
+        /// Scenario: (security: dynamic topic routing) an operator pattern
         /// crafted to break out of the `\A(?:<pattern>)\z` anchoring wrapper
         /// (`tenant_.)\z|(?:evil.`) is compiled through the exporter's allowlist
         /// path.
@@ -1695,7 +2108,7 @@ pub mod test_support {
                 .with_compression(CompressionType::Zstd)
                 .try_into()
                 .expect("config with compression should be valid");
-            let result = KafkaExporter::new(ctx, config);
+            let result = new_exporter(ctx, config);
             assert!(result.is_ok());
         }
 
@@ -1713,7 +2126,7 @@ pub mod test_support {
                 .try_into()
                 .expect("config with tls should be valid");
             // rdkafka validates cert paths at create() time, so this should fail
-            let result = KafkaExporter::new(ctx, config);
+            let result = new_exporter(ctx, config);
             assert!(result.is_err());
         }
 
@@ -1731,7 +2144,7 @@ pub mod test_support {
                 .try_into()
                 .expect("config with insecure tls should be valid");
             // Even with insecure=true, missing cert files cause create() to fail
-            let result = KafkaExporter::new(ctx, config);
+            let result = new_exporter(ctx, config);
             assert!(result.is_err());
         }
 
@@ -1741,7 +2154,7 @@ pub mod test_support {
         fn get_signal_config_returns_correct_topics() {
             let ctx = pipeline_context();
             let config = kafka_test_config("localhost:9092");
-            let exporter = KafkaExporter::new(ctx, config).unwrap();
+            let exporter = new_exporter(ctx, config).unwrap();
 
             let traces_cfg =
                 KafkaExporter::get_signal_config(&exporter.config, SignalType::Traces).unwrap();
@@ -1771,7 +2184,7 @@ pub mod test_support {
                     ))
                     .try_into()
                     .expect("config with traces+logs should be valid");
-            let exporter = KafkaExporter::new(ctx, config).unwrap();
+            let exporter = new_exporter(ctx, config).unwrap();
 
             assert!(KafkaExporter::get_signal_config(&exporter.config, SignalType::Traces).is_ok());
             assert!(KafkaExporter::get_signal_config(&exporter.config, SignalType::Logs).is_ok());
@@ -1805,7 +2218,7 @@ pub mod test_support {
 
         /// Scenario: A reporter receives successful, transient, and permanent outcomes.
         /// Guarantees: Each outcome is retained in its corresponding bounded test collection.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn recording_reporter_tracks_acks_and_nacks() {
             let reporter = RecordingReporter::new();
             let pdata = sample_pdata(SignalType::Traces);
@@ -1830,7 +2243,7 @@ pub mod test_support {
 
         /// Scenario: A traces message reaches an exporter configured only for logs.
         /// Guarantees: The message is permanently nacked and counted as an unconfigured-signal failure.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn test_export_unconfigured_signal_type_is_nacked() {
             let pipeline_ctx = pipeline_context();
             // Only logs configured -- no traces, no metrics
@@ -1842,13 +2255,20 @@ pub mod test_support {
                     ))
                     .try_into()
                     .expect("test config should be valid");
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
+            let mut exporter = new_exporter(pipeline_ctx, config).expect("config should be valid");
 
             let reporter = RecordingReporter::new();
+            let (effect_handler, encoding_plan) = test_runtime(test_pipeline_runtime_services());
             let pdata = sample_pdata(SignalType::Traces); // unconfigured signal type
 
-            let result = export_once(&mut exporter, pdata, &reporter).await;
+            let result = export_once(
+                &mut exporter,
+                pdata,
+                &reporter,
+                &effect_handler,
+                &encoding_plan,
+            )
+            .await;
             assert!(result.is_err());
             assert!(matches!(
                 result.unwrap_err(),
@@ -1898,9 +2318,146 @@ pub mod test_support {
             );
         }
 
+        /// Scenario: The production constructor runs in a pipeline context that has no compiled
+        /// context bindings, with and without header-driven routing or partitioning.
+        /// Guarantees: construction always fails with a configuration error, so a node that
+        /// skipped context compilation is never silently started.
+        #[test]
+        fn new_without_bindings_is_rejected() {
+            for signal in [
+                SignalConfig::new("logs".into(), MessageFormat::OtlpProto),
+                SignalConfig::new("logs".into(), MessageFormat::OtlpProto)
+                    .with_topic_from_transport_header(context_name("x-target-topic")),
+                SignalConfig::new("logs".into(), MessageFormat::OtlpProto)
+                    .with_partition_by_transport_headers(true),
+            ] {
+                let config: KafkaExporterConfig =
+                    KafkaExporterConfigBuilder::new("localhost:9092", "test-client")
+                        .with_logs(signal)
+                        .try_into()
+                        .expect("test config should be valid");
+                assert!(matches!(
+                    KafkaExporter::new(pipeline_context(), config),
+                    Err(KafkaExporterError::Configuration(_))
+                ));
+            }
+        }
+
+        /// Scenario: A direct Config changes the static topic and adds, removes, or changes
+        /// a signal's routing or partition read, including a read already declared for metrics.
+        /// Guarantees: the exporter rejects the whole update and keeps the original static topic.
+        #[tokio::test(flavor = "local")]
+        async fn direct_config_rejects_context_read_changes() {
+            run_on_local_runtime(|cluster| async move {
+                let mut original = logs_reconfig_json(cluster.bootstrap_servers(), "original");
+                original["metrics"] = serde_json::json!({
+                    "topic": "metrics",
+                    "topic_from_transport_header": "X-Topic",
+                    "partition_by_transport_headers": true
+                });
+                let mut exporter = new_exporter(
+                    pipeline_context(),
+                    serde_json::from_value(original.clone()).expect("valid config"),
+                )
+                .expect("Kafka exporter");
+                let mut in_flight = InFlightSends::new(exporter.config.max_in_flight());
+                let reporter = RecordingReporter::new();
+                let (handler, _) = test_runtime(test_pipeline_runtime_services());
+                for (signal, field, value) in [
+                    ("logs", "partition_by_transport_headers", true.into()),
+                    ("logs", "topic_from_transport_header", "X-Topic".into()),
+                    ("metrics", "partition_by_transport_headers", false.into()),
+                    ("metrics", "topic_from_transport_header", "X-Other".into()),
+                    (
+                        "metrics",
+                        "topic_from_transport_header",
+                        serde_json::Value::Null,
+                    ),
+                ] {
+                    let mut candidate = original.clone();
+                    candidate[signal][field] = value;
+                    candidate["logs"]["topic"] = "changed".into();
+                    assert!(matches!(
+                        exporter
+                            .reconfigure(candidate, &mut in_flight, &reporter, &handler)
+                            .await,
+                        Err(KafkaExporterError::ContextReadsChanged(_))
+                    ));
+                    assert_eq!(
+                        exporter.config.logs().expect("logs config").topic(),
+                        "original"
+                    );
+                }
+            })
+            .await;
+        }
+
+        /// Scenario: A context whose composite entry was materialized from a different
+        /// declaration of the same name reaches an exporter whose propagation selects it.
+        /// Guarantees: the message is permanently nacked and counted as a context failure
+        /// instead of being sent without the propagated headers.
+        #[tokio::test]
+        async fn test_export_context_mismatch_is_permanently_nacked() {
+            let policy_with_route = |route: &str| {
+                let context: ContextPolicy = serde_json::from_value(serde_json::json!({
+                    "entries": {"outbound": [
+                        {"type": "constant", "name": "route", "value": route}
+                    ]}
+                }))
+                .expect("valid context policy");
+                let policy: HeaderPropagationPolicy = serde_json::from_value(serde_json::json!({
+                    "default": {
+                        "selector": {"type": "named", "named": ["outbound:route"]},
+                        "name": "stored_name"
+                    }
+                }))
+                .expect("valid propagation policy");
+                CompiledHeaderPropagationPolicy::compile_standalone(policy, &context)
+                    .expect("propagation policy compiles")
+            };
+
+            let mut exporter =
+                new_exporter(pipeline_context(), kafka_test_config("localhost:9092"))
+                    .expect("config should be valid");
+            let reporter = RecordingReporter::new();
+            let (mut effect_handler, encoding_plan) =
+                test_runtime(test_pipeline_runtime_services());
+            effect_handler.set_propagation_policy(Some(policy_with_route("current")));
+
+            let (mut context, payload) = sample_pdata(SignalType::Logs).into_parts();
+            context.materialize_context(policy_with_route("stale").materialization_plan());
+
+            let result = export_once(
+                &mut exporter,
+                OtapPdata::new(context, payload),
+                &reporter,
+                &effect_handler,
+                &encoding_plan,
+            )
+            .await;
+            assert!(matches!(result, Err(KafkaExporterError::Context(_))));
+            assert_eq!(reporter.ack_count(), 0);
+            assert!(reporter.nack_reasons().is_empty());
+            assert_eq!(reporter.permanent_nack_reasons().len(), 1);
+            assert_eq!(
+                exporter
+                    .metrics
+                    .failures
+                    .get(
+                        crate::exporters::kafka_exporter::metrics::KafkaExporterFailureAttributes {
+                            signal: SignalType::Logs,
+                            error_type: KafkaExporterErrorType::Context,
+                        }
+                    )
+                    .messages
+                    .get(),
+                1,
+            );
+        }
+
         /// Scenario: A transport header supplies an invalid dynamic Kafka topic.
         /// Guarantees: The message is permanently nacked and classified as an invalid-topic failure.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn test_export_invalid_dynamic_topic_is_permanently_nacked() {
             let pipeline_ctx = pipeline_context();
             // Logs configured to resolve their topic from a transport header.
@@ -1908,19 +2465,26 @@ pub mod test_support {
                 KafkaExporterConfigBuilder::new("localhost:9092", "test-client")
                     .with_logs(
                         SignalConfig::new("test-logs".into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic"),
+                            .with_topic_from_transport_header(context_name("x-target-topic")),
                     )
                     .try_into()
                     .expect("test config should be valid");
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
+            let mut exporter = new_exporter(pipeline_ctx, config).expect("config should be valid");
 
             let reporter = RecordingReporter::new();
+            let (effect_handler, encoding_plan) = test_runtime(test_pipeline_runtime_services());
             // Header supplies an invalid topic ("bad topic/name" contains a space and slash).
             let pdata =
                 sample_pdata_with_header(SignalType::Logs, "X-Target-Topic", "bad topic/name");
 
-            let result = export_once(&mut exporter, pdata, &reporter).await;
+            let result = export_once(
+                &mut exporter,
+                pdata,
+                &reporter,
+                &effect_handler,
+                &encoding_plan,
+            )
+            .await;
             assert!(result.is_err());
             assert!(
                 matches!(
@@ -2080,12 +2644,11 @@ pub mod test_support {
             let mut context = Context::default();
             if let Some((wire_name, value)) = header {
                 let mut headers = TransportHeaders::new();
-                headers.push(TransportHeader {
-                    name: wire_name.to_ascii_lowercase(),
-                    wire_name: wire_name.to_string(),
-                    value_kind: ValueKind::Text,
-                    value: value.as_bytes().to_vec(),
-                });
+                headers.push(transport_header(
+                    &wire_name.to_ascii_lowercase(),
+                    wire_name,
+                    value.as_bytes(),
+                ));
                 context.set_transport_headers(headers);
             }
             OtapPdata::new(context, proto.into())
@@ -2108,6 +2671,21 @@ pub mod test_support {
                 Interests::ACKS_OR_NACKS | Interests::RETURN_DATA,
                 TestCallData::default().into(),
                 654321,
+            )
+        }
+
+        /// Wraps the shared crafted OTAP logs records (see
+        /// [`encoder::logs_otap_records_with_stale_dict_key`]) in an
+        /// [`OtapPdata`] with an OTAP payload, so the batch reaches the producer
+        /// (`produce_bar` -> `encode_transport_optimized`) unchanged.
+        ///
+        /// The records carry a dictionary-encoded attribute value column with a
+        /// null row whose raw physical key holds a stale index equal to the
+        /// dictionary length, exercising the out-of-range stale-key path.
+        fn logs_otap_pdata_with_stale_dict_key() -> OtapPdata {
+            OtapPdata::new(
+                Context::default(),
+                OtapPayload::from(encoder::logs_otap_records_with_stale_dict_key()),
             )
         }
 
@@ -2348,32 +2926,39 @@ pub mod test_support {
 
         // ---- Security: dynamic topic routing ----
 
-        /// Scenario (security: dynamic topic routing): a routing header requests a topic that is not permitted by
+        /// Scenario: a routing header requests a topic that is not permitted by
         /// the signal's operator-configured regex allowlist.
         /// Guarantees: the disallowed header topic is permanently nacked (never
         /// transiently retried) and is not routed to the static topic, so a
         /// client-controlled header cannot direct data to an arbitrary topic.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn disallowed_dynamic_topic_is_permanently_nacked() {
             let pipeline_ctx = pipeline_context();
             let config: KafkaExporterConfig =
                 KafkaExporterConfigBuilder::new("localhost:9092", "test-client")
                     .with_logs(
                         SignalConfig::new("static-logs".into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic")
+                            .with_topic_from_transport_header(context_name("x-target-topic"))
                             .with_allowed_topics_regex(["tenant_.*"]),
                     )
                     .try_into()
                     .expect("config should be valid");
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
+            let mut exporter = new_exporter(pipeline_ctx, config).expect("config should be valid");
 
             let reporter = RecordingReporter::new();
+            let (effect_handler, encoding_plan) = test_runtime(test_pipeline_runtime_services());
             // Header requests a syntactically valid but disallowed topic.
             let pdata =
                 sample_pdata_with_header(SignalType::Logs, "X-Target-Topic", "evil-destination");
 
-            let result = export_once(&mut exporter, pdata, &reporter).await;
+            let result = export_once(
+                &mut exporter,
+                pdata,
+                &reporter,
+                &effect_handler,
+                &encoding_plan,
+            )
+            .await;
             assert!(result.is_err());
             assert!(
                 matches!(
@@ -2395,11 +2980,11 @@ pub mod test_support {
             );
         }
 
-        /// Scenario (security: dynamic topic routing): a routing header requests a topic permitted by the regex
+        /// Scenario: (security: dynamic topic routing) a routing header requests a topic permitted by the regex
         /// allowlist, exported through the fully-wired node to the mock broker.
         /// Guarantees: an allowed header topic is produced to that topic, so the
         /// routing constraint does not block legitimate tenant-scoped routing.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn allowed_dynamic_topic_is_delivered() {
             let static_topic = "it-sec-static";
             let allowed_topic = "tenant_a_logs";
@@ -2412,7 +2997,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic")
+                            .with_topic_from_transport_header(context_name("x-target-topic"))
                             .with_allowed_topics_regex(["tenant_.*"]),
                     );
                     let exporter = KafkaExporterHarness::start(&cluster, cfg);
@@ -2439,7 +3024,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (security: dynamic topic routing): a signal uses an
+        /// Scenario: (security: dynamic topic routing) a signal uses an
         /// exact-match `allowed_topics` list (not a regex allowlist); one record
         /// carries a routing header naming a listed topic and another names an
         /// unlisted topic, both exported through the fully-wired node.
@@ -2447,7 +3032,7 @@ pub mod test_support {
         /// topic while the unlisted topic is permanently nacked and never
         /// delivered, so the non-regex allowlist enforces the same
         /// client-cannot-pick-arbitrary-topics constraint as the regex form.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exact_match_allowed_topic_delivered_and_unlisted_nacked() {
             let static_topic = "it-sec-exact-static";
             let allowed_topic = "tenant_exact_logs";
@@ -2460,7 +3045,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic")
+                            .with_topic_from_transport_header(context_name("x-target-topic"))
                             .with_allowed_topics([allowed_topic]),
                     );
                     let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
@@ -2507,11 +3092,11 @@ pub mod test_support {
 
         // ---- Shutdown and live reconfiguration ----
 
-        /// Scenario (shutdown and live reconfiguration): enqueue several records then request a graceful shutdown
+        /// Scenario: (shutdown and live reconfiguration) enqueue several records then request a graceful shutdown
         /// with a generous deadline.
         /// Guarantees: all buffered records are flushed and remain consumable
         /// after shutdown (no data loss on graceful stop).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn shutdown_flushes_buffered_records() {
             let topic = "it-shutdown-flush";
             with_cluster(
@@ -2545,11 +3130,9 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): push a `Config` control message that repoints the logs
-        /// signal at a different topic, then export a record.
-        /// Guarantees: after reconfiguration the exporter produces to the new
-        /// topic (build-and-swap of the producer takes effect for later sends).
-        #[tokio::test]
+        /// Scenario: A direct Config changes the static logs topic and only the case of its routing header.
+        /// Guarantees: the existing header read remains valid and a record without the header lands on the new topic.
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_switches_topic() {
             let original_topic = "it-reconfig-original";
             let new_topic = "it-reconfig-new";
@@ -2561,14 +3144,15 @@ pub mod test_support {
                     let consumer = cluster.consumer().subscribe(&[new_topic]);
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
-                        SignalConfig::new(original_topic.into(), MessageFormat::OtlpProto),
+                        SignalConfig::new(original_topic.into(), MessageFormat::OtlpProto)
+                            .with_topic_from_transport_header(context_name("X-Target-Topic")),
                     );
                     let exporter = KafkaExporterHarness::start(&cluster, cfg);
 
                     // Reconfigure to the new topic before sending.
-                    exporter
-                        .send_config(logs_reconfig_json(cluster.bootstrap_servers(), new_topic))
-                        .await;
+                    let mut config = logs_reconfig_json(cluster.bootstrap_servers(), new_topic);
+                    config["logs"]["topic_from_transport_header"] = "x-target-topic".into();
+                    exporter.send_config(config).await;
 
                     let payload = logs_request_bytes();
                     exporter
@@ -2591,14 +3175,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): export a record, confirm it lands on the original topic,
+        /// Scenario: (shutdown and live reconfiguration) export a record, confirm it lands on the original topic,
         /// then push a `Config` control message repointing the logs signal at a
         /// new topic and export another record.
         /// Guarantees: records exported before the reconfigure are delivered to
         /// the original topic and records exported after it go to the new topic,
         /// so a live reconfigure neither drops already-accepted data nor retro-
         /// actively reroutes it (the pre-swap drain preserves prior deliveries).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_flushes_inflight_before_swap() {
             let original_topic = "it-reconfig-flush-original";
             let new_topic = "it-reconfig-flush-new";
@@ -2659,7 +3243,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): block the first Kafka
+        /// Scenario: (shutdown and live reconfiguration) block the first Kafka
         /// delivery (stall it at the broker), queue a second batch (P2) behind
         /// it, then send a `Config` that changes the logs topic, then release
         /// the first delivery.
@@ -2669,7 +3253,7 @@ pub mod test_support {
         /// exported to the ORIGINAL topic under the configuration in effect when
         /// they were accepted, and only a batch accepted after the `Config` (P3)
         /// may land on the new topic.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         #[ignore]
         async fn reconfigure_routes_pre_config_backlog_to_old_topic() {
             let original_topic = "it-reconfig-backlog-original";
@@ -2763,12 +3347,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): push an invalid `Config` control message (a config with no
+        /// Scenario: (shutdown and live reconfiguration) push an invalid `Config` control message (a config with no
         /// signal topics, which fails validation) to a running exporter.
         /// Guarantees: the invalid reconfigure is ignored, the exporter keeps
         /// running on its original config (a later send still lands on the
         /// original topic), and shutdown remains clean.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_with_invalid_config_keeps_running() {
             let topic = "it-reconfig-invalid";
             with_cluster(
@@ -2809,12 +3393,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): request a graceful shutdown with a short deadline while the
+        /// Scenario: (shutdown and live reconfiguration) request a graceful shutdown with a short deadline while the
         /// exporter is pointed at an unreachable broker with a buffered record.
         /// Guarantees: the deadline-bounded drain/flush/purge returns promptly
         /// instead of hanging on the unavailable broker (the shutdown completes
         /// well within a generous outer timeout).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn shutdown_honors_deadline_when_broker_unavailable() {
             // Point at an unroutable address so every send/flush stalls until
             // the deadline rather than succeeding.
@@ -2828,7 +3412,7 @@ pub mod test_support {
                 .try_into()
                 .expect("config should be valid");
 
-            run_on_local_set(|cluster| async move {
+            run_on_local_runtime(|cluster| async move {
                 let exporter = KafkaExporterHarness::start(&cluster, cfg);
 
                 let payload = logs_request_bytes();
@@ -2853,11 +3437,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (shutdown and live reconfiguration): enqueue many records then request a graceful shutdown with
+        /// Scenario: (shutdown and live reconfiguration) enqueue many records then request a graceful shutdown with
         /// a generous deadline.
         /// Guarantees: the deadline-bounded drain flushes all buffered records
         /// under sustained load, so none are lost on a graceful stop.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn shutdown_flushes_under_sustained_traffic() {
             let topic = "it-shutdown-sustained";
             const N: usize = 50;
@@ -2892,6 +3476,657 @@ pub mod test_support {
             .await;
         }
 
+        /// Scenario: (shutdown and live reconfiguration) a buffered record is
+        /// held against an in-cluster broker whose round-trip is stalled far past
+        /// a short shutdown deadline, with a bounded librdkafka delivery timeout.
+        /// Guarantees: the deadline-bounded flush-then-purge returns and the
+        /// exporter reaches its terminal state well within a bound far shorter
+        /// than the broker stall, so a stalled in-cluster broker cannot block the
+        /// shutdown past its deadline (complements the unreachable-address case
+        /// by stalling a reachable broker and clearing the fault on teardown).
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_deadline_bounded_flush_with_stalled_broker() {
+            let topic = "it-shutdown-stalled-broker";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_logs(SignalConfig::new(topic.into(), MessageFormat::OtlpProto))
+                        // Bound librdkafka delivery so a stalled record fails fast.
+                        .with_timeout_ms(500)
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Stall the broker far past the shutdown deadline. A large
+                    // round-trip delay (not a full broker_down) lets the purge's
+                    // off-path work eventually settle so teardown stays clean.
+                    cluster.faults().round_trip_time(1, Duration::from_secs(30));
+
+                    exporter
+                        .send_pdata(logs_pdata(logs_request_bytes(), None))
+                        .await
+                        .expect("send pdata");
+
+                    let start = Instant::now();
+                    exporter.shutdown(Duration::from_millis(500)).await;
+                    tokio::time::timeout(Duration::from_secs(10), exporter.await_stopped())
+                        .await
+                        .expect("shutdown must not hang past the deadline");
+                    assert!(
+                        start.elapsed() < Duration::from_secs(9),
+                        "shutdown took too long against a stalled broker: {:?}",
+                        start.elapsed()
+                    );
+
+                    // Restore normal latency so any deadline-exceeded off-path
+                    // work can settle before the cluster is torn down.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(1));
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) a batch is exported and
+        /// confirmed delivered, the exporter is gracefully shut down, and only
+        /// after it has fully stopped is the topic re-inspected.
+        /// Guarantees: the exporter produces exactly the records accepted before
+        /// shutdown and nothing after -- the topic holds only the pre-shutdown
+        /// batch (`recv_n` count matches, then `assert_no_more_messages`),
+        /// codifying that the exporter stops sending once shutdown completes.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_stops_accepting_sends_no_new_records_after_shutdown() {
+            let topic = "it-shutdown-no-new-records";
+            const N: usize = 3;
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
+                    let cfg = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    let payload = logs_request_bytes();
+                    for _ in 0..N {
+                        exporter
+                            .send_pdata(logs_pdata(payload.clone(), None))
+                            .await
+                            .expect("send pre-shutdown pdata");
+                    }
+
+                    exporter.shutdown(Duration::from_secs(5)).await;
+                    exporter.await_stopped().await;
+
+                    // Exactly the pre-shutdown batch reached the topic, and no
+                    // further records were produced after shutdown completed.
+                    let msgs = consumer.recv_n(N).await;
+                    assert_eq!(
+                        msgs.len(),
+                        N,
+                        "exactly the pre-shutdown batch must be produced"
+                    );
+                    for msg in &msgs {
+                        let _ = msg.assert_topic(topic).assert_payload(&payload);
+                    }
+                    consumer
+                        .assert_no_more_messages(Duration::from_millis(500))
+                        .await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) N byte-distinct records
+        /// are accepted and buffered, then the exporter is gracefully shut down
+        /// against a healthy single-partition broker, modeling the engine draining
+        /// an old pipeline instance during a cutover.
+        /// Guarantees: the shutdown drain delivers every accepted record with no
+        /// loss and no duplication -- the single partition ends with exactly the
+        /// contiguous offsets `0..N` (no gaps == no loss, no repeats == no
+        /// duplicates) and the delivered payload set is exactly the accepted set
+        /// (the broker receives nothing that was not accepted), documenting the
+        /// at-least-once exporter's actual once-delivered behavior on a clean
+        /// shutdown.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_delivers_all_records_without_duplication() {
+            let topic = "it-shutdown-no-dup";
+            const N: usize = 12;
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
+                    let cfg = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Each record carries a distinct sequence in its payload so
+                    // duplicates and losses are both detectable by payload set.
+                    let mut accepted: std::collections::HashSet<Vec<u8>> =
+                        std::collections::HashSet::new();
+                    for seq in 0..N {
+                        let payload = logs_request_bytes_seq(seq);
+                        let _ = accepted.insert(payload.clone());
+                        exporter
+                            .send_pdata(logs_pdata(payload, None))
+                            .await
+                            .expect("send pre-shutdown pdata");
+                    }
+                    assert_eq!(accepted.len(), N, "sequenced payloads must be distinct");
+
+                    exporter.shutdown(Duration::from_secs(10)).await;
+                    exporter.await_stopped().await;
+
+                    // Exactly N records are delivered on the single partition.
+                    let msgs = consumer.recv_n(N).await;
+                    assert_eq!(
+                        msgs.len(),
+                        N,
+                        "the shutdown drain must deliver every accepted record"
+                    );
+
+                    // No gaps and no duplicates: the partition holds exactly the
+                    // contiguous offsets 0..N.
+                    let mut offsets: Vec<i64> = msgs.iter().map(|m| m.offset).collect();
+                    offsets.sort_unstable();
+                    let expected: Vec<i64> = (0..N as i64).collect();
+                    assert_eq!(
+                        offsets, expected,
+                        "delivered offsets must be the contiguous range 0..N with \
+                         no gaps (no loss) and no repeats (no duplication)",
+                    );
+
+                    // The delivered payload set is exactly the accepted set: no
+                    // record is lost and the broker receives nothing that was not
+                    // accepted.
+                    let delivered: std::collections::HashSet<Vec<u8>> = msgs
+                        .iter()
+                        .map(|m| m.payload.clone().expect("record carries a payload"))
+                        .collect();
+                    assert_eq!(
+                        delivered, accepted,
+                        "the delivered payloads must exactly match the accepted \
+                         payloads (no loss, no unaccepted records)",
+                    );
+
+                    // Nothing beyond the accepted batch reaches the broker.
+                    consumer
+                        .assert_no_more_messages(Duration::from_millis(500))
+                        .await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) live-reconfiguration
+        /// cutover on the SAME broker and SAME topic -- the OLD exporter (A)
+        /// delivers a batch, then the NEW exporter (B) is started against the same
+        /// topic and delivers its own batch (NEW Ready), and only THEN is A shut
+        /// down.
+        /// Guarantees: following the engine order (start new, confirm working,
+        /// then shut down old), both instances' records are delivered with no
+        /// loss, and the NEW exporter keeps delivering after the OLD instance has
+        /// fully stopped -- a same-topic cutover does not disturb the new
+        /// instance.
+        #[tokio::test(flavor = "local")]
+        async fn cutover_new_exporter_same_broker_starts_before_old_shuts_down() {
+            let topic = "it-cutover-same-topic";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
+
+                    // OLD exporter (A): deliver a distinct batch.
+                    let cfg_a = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_a = KafkaExporterHarness::start(&cluster, cfg_a);
+                    let p_a = logs_request_bytes_seq(1);
+                    exporter_a
+                        .send_pdata(logs_pdata(p_a.clone(), None))
+                        .await
+                        .expect("A send");
+                    let _ = consumer.recv().await.assert_payload(&p_a);
+
+                    // Engine order step 1+2: start the NEW exporter (B) on the
+                    // same topic and confirm it delivers (NEW Ready).
+                    let cfg_b = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_b = KafkaExporterHarness::start(&cluster, cfg_b);
+                    let p_b = logs_request_bytes_seq(2);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_b.clone(), None))
+                        .await
+                        .expect("B send");
+                    let _ = consumer.recv().await.assert_payload(&p_b);
+
+                    // Engine order step 3: only now shut down the OLD instance.
+                    exporter_a.shutdown(Duration::from_secs(5)).await;
+                    exporter_a.await_stopped().await;
+
+                    // The NEW exporter keeps delivering after the OLD is gone.
+                    let p_b2 = logs_request_bytes_seq(3);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_b2.clone(), None))
+                        .await
+                        .expect("B send post-cutover");
+                    let _ = consumer.recv().await.assert_payload(&p_b2);
+
+                    exporter_b.shutdown(Duration::from_secs(5)).await;
+                    exporter_b.await_stopped().await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) live-reconfiguration
+        /// cutover on the SAME broker but DISTINCT topics -- the OLD exporter (A)
+        /// produces to topic X while the NEW exporter (B) is started against topic
+        /// Y and confirmed delivering (NEW Ready), and only THEN is A shut down.
+        /// Guarantees: the NEW exporter's post-cutover records land on topic Y and
+        /// topic X receives nothing after the OLD instance stops -- a topic-change
+        /// cutover on one broker routes new data to the new topic without
+        /// disturbing or cross-contaminating the old topic.
+        #[tokio::test(flavor = "local")]
+        async fn cutover_new_exporter_same_broker_distinct_topics_starts_before_old_shuts_down() {
+            let topic_x = "it-cutover-topic-x";
+            let topic_y = "it-cutover-topic-y";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic_x).topic(topic_y),
+                |cluster| async move {
+                    let consumer_x = cluster.consumer().subscribe(&[topic_x]);
+                    let consumer_y = cluster.consumer().subscribe(&[topic_y]);
+
+                    // OLD exporter (A) -> topic X.
+                    let cfg_a = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic_x.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_a = KafkaExporterHarness::start(&cluster, cfg_a);
+                    let p_x = logs_request_bytes_seq(1);
+                    exporter_a
+                        .send_pdata(logs_pdata(p_x.clone(), None))
+                        .await
+                        .expect("A send to X");
+                    let _ = consumer_x
+                        .recv()
+                        .await
+                        .assert_topic(topic_x)
+                        .assert_payload(&p_x);
+
+                    // NEW exporter (B) -> topic Y, confirmed delivering (Ready).
+                    let cfg_b = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic_y.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_b = KafkaExporterHarness::start(&cluster, cfg_b);
+                    let p_y = logs_request_bytes_seq(2);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_y.clone(), None))
+                        .await
+                        .expect("B send to Y");
+                    let _ = consumer_y
+                        .recv()
+                        .await
+                        .assert_topic(topic_y)
+                        .assert_payload(&p_y);
+
+                    // Engine order step 3: shut down the OLD instance.
+                    exporter_a.shutdown(Duration::from_secs(5)).await;
+                    exporter_a.await_stopped().await;
+
+                    // NEW exporter keeps routing to topic Y after the cutover.
+                    let p_y2 = logs_request_bytes_seq(3);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_y2.clone(), None))
+                        .await
+                        .expect("B send to Y post-cutover");
+                    let _ = consumer_y
+                        .recv()
+                        .await
+                        .assert_topic(topic_y)
+                        .assert_payload(&p_y2);
+
+                    // Topic X receives nothing after the OLD instance stops.
+                    consumer_x
+                        .assert_no_more_messages(Duration::from_millis(500))
+                        .await;
+
+                    exporter_b.shutdown(Duration::from_secs(5)).await;
+                    exporter_b.await_stopped().await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) live-reconfiguration
+        /// cutover where the NEW exporter (B) points at a DIFFERENT broker than
+        /// the OLD exporter (A). B is started against broker B and confirmed
+        /// delivering (NEW Ready), and only THEN is A shut down on broker A.
+        /// Guarantees: the NEW exporter's records land on broker B before and
+        /// after the cutover, fully isolated from the OLD instance on broker A --
+        /// shutting down the old instance cannot affect the new broker's
+        /// deliveries.
+        #[tokio::test(flavor = "local")]
+        async fn cutover_new_exporter_different_broker_starts_before_old_shuts_down() {
+            let topic_a = "it-cutover-exp-broker-a";
+            let topic_b = "it-cutover-exp-broker-b";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic_a),
+                |cluster_a| async move {
+                    // Build the SECOND broker on the same LocalSet thread.
+                    let cluster_b = KafkaTestCluster::builder().topic(topic_b).build();
+                    let consumer_b = cluster_b.consumer().subscribe(&[topic_b]);
+
+                    // OLD exporter (A) on broker A.
+                    let cfg_a = logs_config(
+                        cluster_a.bootstrap_servers(),
+                        SignalConfig::new(topic_a.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_a = KafkaExporterHarness::start(&cluster_a, cfg_a);
+                    let consumer_a = cluster_a.consumer().subscribe(&[topic_a]);
+                    let p_a = logs_request_bytes_seq(1);
+                    exporter_a
+                        .send_pdata(logs_pdata(p_a.clone(), None))
+                        .await
+                        .expect("A send to broker A");
+                    let _ = consumer_a.recv().await.assert_payload(&p_a);
+
+                    // NEW exporter (B) on broker B, confirmed delivering (Ready).
+                    let cfg_b = logs_config(
+                        cluster_b.bootstrap_servers(),
+                        SignalConfig::new(topic_b.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_b = KafkaExporterHarness::start(&cluster_b, cfg_b);
+                    let p_b = logs_request_bytes_seq(2);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_b.clone(), None))
+                        .await
+                        .expect("B send to broker B");
+                    let _ = consumer_b.recv().await.assert_payload(&p_b);
+
+                    // Engine order step 3: shut down the OLD instance on broker A.
+                    exporter_a.shutdown(Duration::from_secs(5)).await;
+                    exporter_a.await_stopped().await;
+
+                    // NEW exporter on broker B keeps delivering after the cutover.
+                    let p_b2 = logs_request_bytes_seq(3);
+                    exporter_b
+                        .send_pdata(logs_pdata(p_b2.clone(), None))
+                        .await
+                        .expect("B send to broker B post-cutover");
+                    let _ = consumer_b.recv().await.assert_payload(&p_b2);
+
+                    exporter_b.shutdown(Duration::from_secs(5)).await;
+                    exporter_b.await_stopped().await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) live-reconfiguration
+        /// cutover where the OLD exporter (A) handles logs only and the NEW
+        /// exporter (B) is a multi-signal instance (traces + metrics + logs) to
+        /// distinct topics. B is started and confirmed delivering every signal
+        /// (NEW Ready), and only THEN is A shut down.
+        /// Guarantees: the NEW multi-signal exporter delivers all three signals to
+        /// their topics before and after the cutover, so a cutover to a
+        /// broader-signal instance keeps every signal flowing while the OLD
+        /// logs-only instance shuts down.
+        #[tokio::test(flavor = "local")]
+        async fn cutover_new_exporter_multi_signal_starts_before_old_shuts_down() {
+            let old_logs = "it-cutover-old-logs";
+            let new_traces = "it-cutover-new-traces";
+            let new_metrics = "it-cutover-new-metrics";
+            let new_logs = "it-cutover-new-logs";
+            with_cluster(
+                KafkaTestCluster::builder()
+                    .topic(old_logs)
+                    .topic(new_traces)
+                    .topic(new_metrics)
+                    .topic(new_logs),
+                |cluster| async move {
+                    let logs_consumer_old = cluster.consumer().subscribe(&[old_logs]);
+                    let traces_consumer = cluster.consumer().subscribe(&[new_traces]);
+                    let metrics_consumer = cluster.consumer().subscribe(&[new_metrics]);
+                    let logs_consumer_new = cluster.consumer().subscribe(&[new_logs]);
+
+                    // OLD exporter (A): logs only.
+                    let cfg_a = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(old_logs.into(), MessageFormat::OtlpProto),
+                    );
+                    let exporter_a = KafkaExporterHarness::start(&cluster, cfg_a);
+                    let old_payload = logs_request_bytes_seq(1);
+                    exporter_a
+                        .send_pdata(logs_pdata(old_payload.clone(), None))
+                        .await
+                        .expect("A send logs");
+                    let _ = logs_consumer_old.recv().await.assert_payload(&old_payload);
+
+                    // NEW exporter (B): traces + metrics + logs to distinct topics.
+                    let cfg_b = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_traces(SignalConfig::new(
+                            new_traces.into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        .with_metrics(SignalConfig::new(
+                            new_metrics.into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        .with_logs(SignalConfig::new(new_logs.into(), MessageFormat::OtlpProto))
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter_b = KafkaExporterHarness::start(&cluster, cfg_b);
+
+                    // Confirm all three NEW signals deliver (NEW Ready).
+                    let (traces, traces_payload) = traces_pdata();
+                    let (metrics, metrics_payload) = metrics_pdata();
+                    let new_logs_payload = logs_request_bytes_seq(2);
+                    exporter_b.send_pdata(traces).await.expect("B send traces");
+                    exporter_b
+                        .send_pdata(metrics)
+                        .await
+                        .expect("B send metrics");
+                    exporter_b
+                        .send_pdata(logs_pdata(new_logs_payload.clone(), None))
+                        .await
+                        .expect("B send logs");
+                    let _ = traces_consumer
+                        .recv()
+                        .await
+                        .assert_topic(new_traces)
+                        .assert_payload(&traces_payload);
+                    let _ = metrics_consumer
+                        .recv()
+                        .await
+                        .assert_topic(new_metrics)
+                        .assert_payload(&metrics_payload);
+                    let _ = logs_consumer_new
+                        .recv()
+                        .await
+                        .assert_topic(new_logs)
+                        .assert_payload(&new_logs_payload);
+
+                    // Engine order step 3: shut down the OLD logs-only instance.
+                    exporter_a.shutdown(Duration::from_secs(5)).await;
+                    exporter_a.await_stopped().await;
+
+                    // The NEW multi-signal exporter keeps delivering every signal
+                    // after the cutover.
+                    let (traces2, traces_payload2) = traces_pdata();
+                    exporter_b
+                        .send_pdata(traces2)
+                        .await
+                        .expect("B send traces post");
+                    let _ = traces_consumer
+                        .recv()
+                        .await
+                        .assert_topic(new_traces)
+                        .assert_payload(&traces_payload2);
+
+                    exporter_b.shutdown(Duration::from_secs(5)).await;
+                    exporter_b.await_stopped().await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) a batch carrying a NACKS
+        /// subscriber unwind frame is in flight when the broker's produce path is
+        /// failing, and the exporter is then shut down.
+        /// Guarantees: the in-flight delivery finalized during the shutdown drain
+        /// routes a nack that returns the original pdata to the retry processor
+        /// (`recv_nack` yields a message whose refused pdata is preserved), so a
+        /// failing produce at shutdown never silently drops accepted data. The
+        /// test asserts the no-loss unwind invariant, not an exact
+        /// permanent-vs-transient split, because the mock broker coalesces
+        /// pipelined records so the injected-error-to-send mapping is
+        /// nondeterministic (the classification itself is unit-tested in
+        /// `error.rs`).
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_nacks_in_flight_delivery_under_produce_outage() {
+            const OUTAGE_SENDS: usize = 8;
+            with_cluster(
+                KafkaTestCluster::builder().topic("it-shutdown-outage-nack"),
+                |cluster| async move {
+                    let _consumer = cluster.consumer().subscribe(&["it-shutdown-outage-nack"]);
+                    cluster.faults().fail_produce(
+                        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_POLICY_VIOLATION; OUTAGE_SENDS],
+                    );
+
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_logs(SignalConfig::new(
+                            "it-shutdown-outage-nack".into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        .with_max_in_flight(4)
+                        // Long enough that the record is still in flight when the
+                        // shutdown drain finalizes it, rather than timing out
+                        // first.
+                        .with_timeout_ms(30_000)
+                        .try_into()
+                        .expect("config should be valid");
+                    let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    exporter
+                        .send_pdata(logs_pdata_subscribed(logs_request_bytes(), None))
+                        .await
+                        .expect("send subscribed pdata");
+
+                    // Shutdown with a short deadline so the failing in-flight
+                    // delivery is finalized (nacked) during the drain.
+                    exporter.shutdown(Duration::from_millis(500)).await;
+
+                    let mut nack = exporter
+                        .recv_nack(Duration::from_secs(10))
+                        .await
+                        .expect("a failed in-flight delivery must unwind a nack at shutdown");
+                    assert!(
+                        nack.refused.num_items() >= 1,
+                        "the refused pdata is returned to the retry processor \
+                         (no silent loss on shutdown)",
+                    );
+
+                    exporter.await_stopped().await;
+                    cluster.faults().clear_produce_failures();
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) one batch per signal
+        /// (traces, metrics, logs) is enqueued to distinct topics and is still in
+        /// flight (broker round-trip briefly stalled) when a graceful shutdown is
+        /// requested.
+        /// Guarantees: the shutdown drain flushes the single shared producer for
+        /// all three signals, so every signal's in-flight batch is delivered and
+        /// the terminal snapshot reports one success per signal -- a mixed-signal
+        /// in-flight set is fully drained on shutdown with no signal left behind.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_drains_mixed_signal_in_flight_batches() {
+            let traces_topic = "it-shutdown-mixed-traces";
+            let metrics_topic = "it-shutdown-mixed-metrics";
+            let logs_topic = "it-shutdown-mixed-logs";
+            with_cluster(
+                KafkaTestCluster::builder()
+                    .topic(traces_topic)
+                    .topic(metrics_topic)
+                    .topic(logs_topic),
+                |cluster| async move {
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_traces(SignalConfig::new(
+                            traces_topic.into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        .with_metrics(SignalConfig::new(
+                            metrics_topic.into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        .with_logs(SignalConfig::new(
+                            logs_topic.into(),
+                            MessageFormat::OtlpProto,
+                        ))
+                        // Room for all three signals to be in flight at once.
+                        .with_max_in_flight(8)
+                        .with_timeout_ms(10_000)
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Briefly stall the broker so the three sends are still in
+                    // flight when shutdown begins, forcing the drain to flush a
+                    // mixed-signal in-flight set.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(300));
+
+                    let (traces, _traces_payload) = traces_pdata();
+                    let (metrics, _metrics_payload) = metrics_pdata();
+                    let logs_payload = logs_request_bytes();
+                    exporter.send_pdata(traces).await.expect("send traces");
+                    exporter.send_pdata(metrics).await.expect("send metrics");
+                    exporter
+                        .send_pdata(logs_pdata(logs_payload, None))
+                        .await
+                        .expect("send logs");
+
+                    // Restore latency so the shutdown flush can deliver promptly.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(1));
+
+                    exporter.shutdown(Duration::from_secs(5)).await;
+                    let ts = exporter.await_terminal_state().await;
+                    let snaps = ts.metrics();
+                    assert_eq!(
+                        kafka_exports(snaps, "traces", "success"),
+                        1,
+                        "traces in-flight batch must drain to success on shutdown",
+                    );
+                    assert_eq!(
+                        kafka_exports(snaps, "metrics", "success"),
+                        1,
+                        "metrics in-flight batch must drain to success on shutdown",
+                    );
+                    assert_eq!(
+                        kafka_exports(snaps, "logs", "success"),
+                        1,
+                        "logs in-flight batch must drain to success on shutdown",
+                    );
+                },
+            )
+            .await;
+        }
+
         // ---- InFlightSends bound enforcement (unit) ----
 
         /// Builds a delivery future that resolves immediately to a successful
@@ -2916,12 +4151,12 @@ pub mod test_support {
             (delivery, meta)
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 1`, a second `push` is issued while one
+        /// Scenario: (backpressure) with `max_in_flight = 1`, a second `push` is issued while one
         /// delivery is already outstanding.
         /// Guarantees: `InFlightSends::push` enforces the bound itself -- the
         /// over-limit push first drains and returns the prior completion, and the
         /// set never holds more than `max_in_flight` outstanding deliveries.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn in_flight_push_enforces_bound_by_draining() {
             let mut in_flight = InFlightSends::new(1);
             assert!(in_flight.is_empty());
@@ -2966,12 +4201,12 @@ pub mod test_support {
 
         // ---- Backpressure & delivery-future pipelining ----
 
-        /// Scenario (backpressure): the default (`max_in_flight = 10`) config exports a
+        /// Scenario: (backpressure) the default (`max_in_flight = 10`) config exports a
         /// sequence of distinct payloads to a single-partition topic.
         /// Guarantees: even with the pipelined default, single-partition delivery
         /// keeps records in send order at strictly increasing offsets, so leaving
         /// `max_in_flight` unset never reorders deliveries within a partition.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn default_max_in_flight_preserves_partition_ordering() {
             let topic = "it-mif-default-order";
             const N: usize = 10;
@@ -3010,12 +4245,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8`, many batches are pipelined to a
+        /// Scenario: (backpressure) with `max_in_flight = 8`, many batches are pipelined to a
         /// live mock broker.
         /// Guarantees: pipelining never loses or duplicates data -- every sent
         /// batch is delivered exactly once (readable back) and the terminal
         /// `messages{logs,success}` counter equals the number of sends.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn pipelined_sends_all_deliver_and_ack() {
             let topic = "it-mif-pipelined-deliver";
             const N: usize = 40;
@@ -3064,13 +4299,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8` AND a fixed partition key, many
+        /// Scenario: (backpressure) with `max_in_flight = 8` AND a fixed partition key, many
         /// same-key batches are pipelined to a 4-partition topic.
         /// Guarantees: librdkafka preserves per-partition ordering even under
         /// pipelining -- all same-key records land on one partition at strictly
         /// increasing offsets in send order, so raising `max_in_flight` never
         /// reorders records that share a key.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn pipelined_preserves_per_partition_order_with_keys() {
             let topic = "it-mif-pipelined-order";
             const N: usize = 20;
@@ -3128,13 +4363,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): every broker round trip is stalled while `max_in_flight = 4`
+        /// Scenario: (backpressure) every broker round trip is stalled while `max_in_flight = 4`
         /// and far more than 4 batches are sent.
         /// Guarantees: the bounded in-flight set applies backpressure without
         /// unbounded buffering -- despite the stall, all sent batches are
         /// eventually delivered exactly once once the stall clears at delivery
         /// time, with no loss.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn bounded_concurrency_caps_in_flight_and_delivers() {
             let topic = "it-mif-backpressure";
             const N: usize = 24;
@@ -3177,13 +4412,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): fill the in-flight set so one pdata is parked in the loop,
+        /// Scenario: (backpressure) fill the in-flight set so one pdata is parked in the loop,
         /// then request shutdown.
         /// Guarantees: no data is dropped when a pdata is parked at shutdown --
         /// the engine's receiver-first drain plus the loop's ordering ensure the
         /// parked batch is still enqueued and delivered before the terminal
         /// state (assert via the delivered count equal to the send count).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn parked_pdata_is_enqueued_before_shutdown() {
             let topic = "it-mif-parked-shutdown";
             const N: usize = 12;
@@ -3225,12 +4460,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): a pdata is parked behind a full in-flight set pointed at an
+        /// Scenario: (backpressure) a pdata is parked behind a full in-flight set pointed at an
         /// unroutable broker, then shutdown arrives with a bounded deadline.
         /// Guarantees: shutdown stays deadline-bounded even when a pdata is
         /// parked and the broker is unavailable -- the drain returns well within
         /// a generous outer timeout instead of hanging on the stalled delivery.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn shutdown_with_parked_pdata_and_stalled_broker_is_deadline_bounded() {
             let cfg: KafkaExporterConfig =
                 KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
@@ -3243,7 +4478,7 @@ pub mod test_support {
                     .try_into()
                     .expect("config should be valid");
 
-            run_on_local_set(|cluster| async move {
+            run_on_local_runtime(|cluster| async move {
                 let exporter = KafkaExporterHarness::start(&cluster, cfg);
 
                 // Two batches: the first occupies the single in-flight slot
@@ -3270,13 +4505,505 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8`, a burst of batches is buffered and
+        /// Scenario: (shutdown and live reconfiguration) a large in-flight set
+        /// (`max_in_flight = 64`, filled with 64 stalled deliveries) is pointed at
+        /// an unroutable broker when a graceful shutdown arrives with a short
+        /// deadline.
+        /// Guarantees: the shutdown stays deadline-bounded even with many
+        /// concurrent in-flight deliveries -- the flush-then-purge resolves every
+        /// stalled future so the (otherwise unbounded) drain loop terminates well
+        /// within a generous outer timeout, every send is accounted exactly once
+        /// (`success + failure == N`), and the deadline-forced drain finalizes the
+        /// stalled deliveries as failures (at least one purge-nack) rather than
+        /// leaking them, so a large in-flight set neither stalls the deadline nor
+        /// silently drops a delivery.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_with_many_in_flight_and_stalled_broker_is_deadline_bounded() {
+            const N: usize = 64;
+            let cfg: KafkaExporterConfig =
+                KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
+                    .with_logs(SignalConfig::new(
+                        "it-mif-many-stalled".into(),
+                        MessageFormat::OtlpProto,
+                    ))
+                    .with_max_in_flight(N)
+                    .with_timeout_ms(500)
+                    .try_into()
+                    .expect("config should be valid");
+
+            run_on_local_runtime(|cluster| async move {
+                let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                // Fill the in-flight set: all N deliveries stall at the
+                // unreachable broker, so none can resolve on its own before the
+                // shutdown drain.
+                for _ in 0..N {
+                    exporter
+                        .send_pdata(logs_pdata(logs_request_bytes(), None))
+                        .await
+                        .expect("send pdata");
+                }
+
+                // The whole stop must finish within a generous outer bound far
+                // shorter than an unbounded drain of 64 stalled deliveries would
+                // take.
+                let start = Instant::now();
+                let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+                    exporter.shutdown(Duration::from_millis(500)).await;
+                    exporter.await_terminal_state().await
+                })
+                .await;
+                let ts = outcome.expect(
+                    "shutdown must stay bounded with a large in-flight set + stalled broker",
+                );
+                assert!(
+                    start.elapsed() < Duration::from_secs(14),
+                    "shutdown took too long with a large in-flight set: {:?}",
+                    start.elapsed(),
+                );
+
+                // Every in-flight send is accounted exactly once; none leaks past
+                // the deadline-forced drain.
+                let snaps = ts.metrics();
+                let success = kafka_exports(snaps, "logs", "success");
+                let failure = kafka_exports(snaps, "logs", "failure");
+                assert_eq!(
+                    success + failure,
+                    N as u64,
+                    "every in-flight send is accounted exactly once on a \
+                     deadline-bounded shutdown",
+                );
+                // The deadline-forced drain must FINALIZE the stalled deliveries
+                // as failures (purge-nacked), not leak them. Against an unroutable
+                // broker with a 500ms deadline none can deliver, so at least one
+                // failure is guaranteed.
+                assert!(
+                    failure >= 1,
+                    "the deadline-forced drain must finalize the stalled in-flight \
+                     deliveries as failures (purge-nacked), not leak them; \
+                     got success={success}, failure={failure}",
+                );
+            })
+            .await;
+        }
+
+        /// Scenario: (shutdown and live reconfiguration) a large in-flight set
+        /// (`max_in_flight = 64`, filled with 64 stalled deliveries) is pointed at
+        /// a reachable but very slow broker (round-trip stalled far past the
+        /// deadline) when a graceful shutdown arrives with a short deadline.
+        /// Guarantees: as with the unroutable-broker case, the shutdown stays
+        /// deadline-bounded with many concurrent in-flight deliveries against a
+        /// slow-reachable broker -- the drain returns well within a generous outer
+        /// timeout, every send is accounted exactly once (`success + failure ==
+        /// N`), and the deadline-forced drain finalizes the stalled deliveries as
+        /// failures (at least one purge-nack) rather than leaking them, covering
+        /// the slow-broker failure mode distinct from an unroutable address.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_with_many_in_flight_and_slow_broker_is_deadline_bounded() {
+            let topic = "it-mif-many-slow";
+            const N: usize = 64;
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_logs(SignalConfig::new(topic.into(), MessageFormat::OtlpProto))
+                        .with_max_in_flight(N)
+                        .with_timeout_ms(500)
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Stall the reachable broker far past the shutdown deadline so
+                    // the in-flight deliveries cannot settle on their own.
+                    cluster.faults().round_trip_time(1, Duration::from_secs(30));
+
+                    // Fill the in-flight set with N stalled deliveries.
+                    for _ in 0..N {
+                        exporter
+                            .send_pdata(logs_pdata(logs_request_bytes(), None))
+                            .await
+                            .expect("send pdata");
+                    }
+
+                    let start = Instant::now();
+                    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+                        exporter.shutdown(Duration::from_millis(500)).await;
+                        exporter.await_terminal_state().await
+                    })
+                    .await;
+                    let ts = outcome.expect(
+                        "shutdown must stay bounded with a large in-flight set + slow broker",
+                    );
+                    assert!(
+                        start.elapsed() < Duration::from_secs(14),
+                        "shutdown took too long with a large in-flight set: {:?}",
+                        start.elapsed(),
+                    );
+
+                    let snaps = ts.metrics();
+                    let success = kafka_exports(snaps, "logs", "success");
+                    let failure = kafka_exports(snaps, "logs", "failure");
+                    assert_eq!(
+                        success + failure,
+                        N as u64,
+                        "every in-flight send is accounted exactly once on a \
+                         deadline-bounded shutdown against a slow broker",
+                    );
+                    // The deadline-forced drain must FINALIZE the stalled
+                    // deliveries as failures (purge-nacked), not leak them. A 30s
+                    // round-trip stall against a 500ms deadline guarantees none can
+                    // deliver, so at least one failure is guaranteed.
+                    assert!(
+                        failure >= 1,
+                        "the deadline-forced drain must finalize the stalled \
+                         in-flight deliveries as failures (purge-nacked), not leak \
+                         them; got success={success}, failure={failure}",
+                    );
+
+                    // Restore normal latency so any deadline-exceeded off-path
+                    // work can settle before the cluster is torn down.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(1));
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown stall) a large subscribed in-flight set
+        /// (`max_in_flight = 40`, exceeding the harness's 16-slot completion
+        /// channel) is pointed at an unroutable broker when a graceful shutdown
+        /// arrives with a short deadline, and the routed nacks are never
+        /// consumed (no `recv_nack`), modelling a control manager that stopped
+        /// draining completions at the deadline.
+        /// Guarantees: the shutdown finalize loop stays bounded by the deadline
+        /// even when its ack/nack completions cannot be delivered to a consumer,
+        /// so the node returns its terminal state within the deadline plus a
+        /// bounded flush/purge slack rather than blocking forever on the full
+        /// completion channel, and every in-flight send is accounted exactly
+        /// once (`success + failure == N`).
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_finalize_loop_deadline_bounded_with_undrained_completions() {
+            // N exceeds the harness completion-channel capacity (16), so the
+            // finalize loop must send more completions than the channel can
+            // buffer without a consumer.
+            const N: usize = 40;
+            let cfg: KafkaExporterConfig =
+                KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
+                    .with_logs(SignalConfig::new(
+                        "it-finalize-stall-unroutable".into(),
+                        MessageFormat::OtlpProto,
+                    ))
+                    .with_max_in_flight(N)
+                    .with_timeout_ms(500)
+                    .try_into()
+                    .expect("config should be valid");
+
+            run_on_local_runtime(|cluster| async move {
+                let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                // Fill the in-flight set with N subscribed batches so each one's
+                // purge-nack routes a PipelineCompletionMsg onto the bounded,
+                // never-drained completion channel.
+                for _ in 0..N {
+                    exporter
+                        .send_pdata(logs_pdata_subscribed(logs_request_bytes(), None))
+                        .await
+                        .expect("send subscribed pdata");
+                }
+
+                // Deliberately do NOT read the completion channel: no
+                // `recv_nack`/`try_recv_completion`. The finalize loop must
+                // still return bounded by the deadline.
+                let shutdown_deadline = Duration::from_millis(500);
+                // Deadline plus a generous slack for the flush/purge and task
+                // scheduling; far shorter than an unbounded block on a full
+                // completion channel.
+                let bound = Duration::from_secs(4);
+                let start = Instant::now();
+                let ts = tokio::time::timeout(bound, async {
+                    exporter.shutdown(shutdown_deadline).await;
+                    exporter.await_terminal_state().await
+                })
+                .await
+                .expect(
+                    "shutdown finalize loop must stay deadline-bounded even when \
+                     ack/nack completions are never consumed",
+                );
+                assert!(
+                    start.elapsed() < bound,
+                    "shutdown exceeded its bounded window with undrained \
+                     completions: {:?}",
+                    start.elapsed(),
+                );
+
+                let snaps = ts.metrics();
+                let success = kafka_exports(snaps, "logs", "success");
+                let failure = kafka_exports(snaps, "logs", "failure");
+                assert_eq!(
+                    success + failure,
+                    N as u64,
+                    "every in-flight send is accounted exactly once on a \
+                     deadline-bounded shutdown with undrained completions",
+                );
+            })
+            .await;
+        }
+
+        /// Scenario: (shutdown stall) a large subscribed in-flight set
+        /// (`max_in_flight = 40`, exceeding the harness's 16-slot completion
+        /// channel) is pointed at a reachable but very slow broker (round-trip
+        /// stalled far past the deadline) when a graceful shutdown arrives with
+        /// a short deadline, and the routed nacks are never consumed.
+        /// Guarantees: as with the unroutable-broker case, the finalize loop
+        /// stays bounded by the deadline against a slow-reachable broker even
+        /// when its completions cannot be delivered to a consumer -- the node
+        /// returns its terminal state within the deadline plus a bounded slack
+        /// and every in-flight send is accounted exactly once
+        /// (`success + failure == N`), covering the slow-broker failure mode
+        /// distinct from an unroutable address.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_finalize_bounded_with_slow_broker_and_undrained_completions() {
+            let topic = "it-finalize-stall-slow";
+            const N: usize = 40;
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_logs(SignalConfig::new(topic.into(), MessageFormat::OtlpProto))
+                        .with_max_in_flight(N)
+                        .with_timeout_ms(500)
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Stall the reachable broker far past the shutdown deadline so
+                    // the in-flight deliveries cannot settle on their own and are
+                    // purge-nacked by the shutdown drain.
+                    cluster.faults().round_trip_time(1, Duration::from_secs(30));
+
+                    // Fill the in-flight set with N subscribed batches so each
+                    // purge-nack routes a PipelineCompletionMsg onto the bounded,
+                    // never-drained completion channel.
+                    for _ in 0..N {
+                        exporter
+                            .send_pdata(logs_pdata_subscribed(logs_request_bytes(), None))
+                            .await
+                            .expect("send subscribed pdata");
+                    }
+
+                    // Deliberately do NOT drain the completion channel.
+                    let shutdown_deadline = Duration::from_millis(500);
+                    let bound = Duration::from_secs(4);
+                    let start = Instant::now();
+                    let ts = tokio::time::timeout(bound, async {
+                        exporter.shutdown(shutdown_deadline).await;
+                        exporter.await_terminal_state().await
+                    })
+                    .await
+                    .expect(
+                        "shutdown finalize loop must stay deadline-bounded against \
+                         a slow broker even when completions are never consumed",
+                    );
+                    assert!(
+                        start.elapsed() < bound,
+                        "shutdown exceeded its bounded window with a slow broker \
+                         and undrained completions: {:?}",
+                        start.elapsed(),
+                    );
+
+                    let snaps = ts.metrics();
+                    let success = kafka_exports(snaps, "logs", "success");
+                    let failure = kafka_exports(snaps, "logs", "failure");
+                    assert_eq!(
+                        success + failure,
+                        N as u64,
+                        "every in-flight send is accounted exactly once on a \
+                         deadline-bounded shutdown against a slow broker with \
+                         undrained completions",
+                    );
+
+                    // Restore normal latency so any deadline-exceeded off-path
+                    // work can settle before the cluster is torn down.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(1));
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown drain, completion channel overflows) the in-flight
+        /// set is filled to one MORE than the harness's 16-slot completion channel
+        /// capacity (`max_in_flight = 17`) against a reachable broker whose
+        /// round-trip is stalled far past the deadline, so every send is still in
+        /// flight (no steady-state completion) when a graceful shutdown arrives,
+        /// and the routed nacks are never consumed.
+        /// Guarantees: the shutdown drain buffers exactly capacity-many (16)
+        /// subscriber nacks onto the never-drained completion channel and then,
+        /// because each ack/nack report is bounded by the deadline, ABANDONS the
+        /// remaining report(s) rather than blocking on the full channel -- so the
+        /// node returns its terminal state within the deadline plus a bounded
+        /// flush/purge slack while still accounting every in-flight send exactly
+        /// once (`success + failure == N`, since metrics are recorded before the
+        /// report attempt). This exercises the deadline-abandonment branch that a
+        /// backlog sized exactly to capacity would leave untouched.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_drain_bounded_when_completion_channel_fills() {
+            let topic = "it-finalize-channel-full";
+            // The harness completion channel holds 16. Send one MORE so the drain
+            // fills the channel with 16 buffered nacks and must abandon at least
+            // one report (N - CHANNEL_CAP) at the deadline instead of blocking.
+            const CHANNEL_CAP: usize = 16;
+            const N: usize = CHANNEL_CAP + 1;
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
+                        .with_logs(SignalConfig::new(topic.into(), MessageFormat::OtlpProto))
+                        .with_max_in_flight(N)
+                        .with_timeout_ms(500)
+                        .try_into()
+                        .expect("config should be valid");
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    // Stall the reachable broker far past the shutdown deadline so
+                    // the sends stay in flight through shutdown (no steady-state
+                    // completion), and the shutdown drain purges + finalizes them.
+                    cluster.faults().round_trip_time(1, Duration::from_secs(30));
+
+                    for _ in 0..N {
+                        exporter
+                            .send_pdata(logs_pdata_subscribed(logs_request_bytes(), None))
+                            .await
+                            .expect("send subscribed pdata");
+                    }
+
+                    // Never drain the completion channel DURING shutdown: once the
+                    // drain fills it, any further report must be abandoned at the
+                    // deadline rather than block. Awaiting the terminal state
+                    // first (node exits, drops its sender), then draining the
+                    // buffered nacks, is wrapped in an outer bound so a blocked
+                    // drain fails loudly instead of hanging.
+                    let shutdown_deadline = Duration::from_millis(500);
+                    let bound = Duration::from_secs(4);
+                    let start = Instant::now();
+                    let (ts, buffered) = tokio::time::timeout(bound, async {
+                        exporter.shutdown(shutdown_deadline).await;
+                        exporter.await_terminal_state_draining_completions().await
+                    })
+                    .await
+                    .expect(
+                        "the shutdown drain must not block once the completion \
+                         channel fills with unconsumed nacks; it must be \
+                         deadline-bounded",
+                    );
+                    assert!(
+                        start.elapsed() < bound,
+                        "shutdown drain blocked on a full completion channel: {:?}",
+                        start.elapsed(),
+                    );
+
+                    // The drain buffers exactly channel capacity, then abandons the
+                    // overflow: N (17) sends produce CHANNEL_CAP (16) buffered nacks,
+                    // proving at least one report was abandoned at the deadline.
+                    assert_eq!(
+                        buffered,
+                        CHANNEL_CAP,
+                        "drain should buffer exactly channel capacity nacks and \
+                         abandon the overflow ({} report(s)) at the deadline",
+                        N - CHANNEL_CAP,
+                    );
+
+                    let snaps = ts.metrics();
+                    let success = kafka_exports(snaps, "logs", "success");
+                    let failure = kafka_exports(snaps, "logs", "failure");
+                    assert_eq!(
+                        success + failure,
+                        N as u64,
+                        "every in-flight send is accounted exactly once even when \
+                         the completion channel fills and reports are abandoned \
+                         during the shutdown drain",
+                    );
+
+                    // Restore normal latency so any deadline-exceeded off-path
+                    // work can settle before the cluster is torn down.
+                    cluster
+                        .faults()
+                        .round_trip_time(1, Duration::from_millis(1));
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (shutdown stall, no external deadline enforcement) the
+        /// exporter node's `start()` future is driven directly by the harness
+        /// (no engine-level `timeout_at`/abort wrapping the task), with a large
+        /// subscribed in-flight set against an unroutable broker and a short
+        /// shutdown deadline whose completions are never consumed.
+        /// Guarantees: because nothing external aborts the node at the deadline,
+        /// the node must self-bound its shutdown -- `await_terminal_state`
+        /// resolves within the deadline plus a bounded flush/purge slack, driven
+        /// by the deadline itself rather than by a generous outer safety
+        /// timeout. This documents that the burden of honoring the deadline is
+        /// entirely on the node's own shutdown loop.
+        #[tokio::test(flavor = "local")]
+        async fn shutdown_start_future_returns_by_deadline_under_stall() {
+            const N: usize = 40;
+            let cfg: KafkaExporterConfig =
+                KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
+                    .with_logs(SignalConfig::new(
+                        "it-finalize-no-external-bound".into(),
+                        MessageFormat::OtlpProto,
+                    ))
+                    .with_max_in_flight(N)
+                    .with_timeout_ms(500)
+                    .try_into()
+                    .expect("config should be valid");
+
+            run_on_local_runtime(|cluster| async move {
+                let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                for _ in 0..N {
+                    exporter
+                        .send_pdata(logs_pdata_subscribed(logs_request_bytes(), None))
+                        .await
+                        .expect("send subscribed pdata");
+                }
+
+                // A tight self-bound tied to the deadline: the node is trusted
+                // to return by its own deadline (there is no external abort), so
+                // the terminal state must arrive within the deadline plus a
+                // bounded flush/purge slack -- NOT merely within a generous
+                // multi-second safety net.
+                let shutdown_deadline = Duration::from_millis(500);
+                let self_bound = Duration::from_secs(3);
+                let start = Instant::now();
+                exporter.shutdown(shutdown_deadline).await;
+                let outcome =
+                    tokio::time::timeout(self_bound, exporter.await_terminal_state()).await;
+                assert!(
+                    outcome.is_ok(),
+                    "the node must self-bound its shutdown to the deadline (no \
+                     external enforcement aborts it); elapsed={:?}",
+                    start.elapsed(),
+                );
+                assert!(
+                    start.elapsed() < self_bound,
+                    "shutdown was not self-bounded by the deadline: {:?}",
+                    start.elapsed(),
+                );
+            })
+            .await;
+        }
+
+        /// Scenario: (backpressure) with `max_in_flight = 8`, a burst of batches is buffered and
         /// still in flight when graceful shutdown is requested.
         /// Guarantees: the shutdown drain finalizes every pipelined in-flight
         /// delivery before the terminal state, so all buffered batches are
         /// flushed (delivered) and the terminal `messages{logs,success}` counter
         /// equals the number of sends.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn shutdown_drains_pipelined_in_flight_sends() {
             let topic = "it-mif-shutdown-drain";
             const N: usize = 40;
@@ -3314,7 +5041,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8`, a batch is in flight on the old
+        /// Scenario: (backpressure) with `max_in_flight = 8`, a batch is in flight on the old
         /// producer when a `Config` repoints the logs topic, then a batch is
         /// accepted after the swap.
         /// Guarantees: reconfiguration drains and finalizes any pipelined
@@ -3331,7 +5058,7 @@ pub mod test_support {
         /// pre-existing `reconfigure_routes_pre_config_backlog_to_old_topic`
         /// tracks the stricter routing guarantee that this engine ordering
         /// currently prevents.)
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_drains_pipelined_in_flight_before_swap() {
             let original_topic = "it-mif-reconfig-original";
             let new_topic = "it-mif-reconfig-new";
@@ -3402,7 +5129,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): the exporter starts with `max_in_flight = 8`,
+        /// Scenario: (backpressure) the exporter starts with `max_in_flight = 8`,
         /// then a live `Config` lowers it to `1` and a burst of batches is sent
         /// afterward.
         /// Guarantees: reconfiguration rebuilds the in-flight set at the new,
@@ -3410,7 +5137,7 @@ pub mod test_support {
         /// loss -- all sent batches land exactly once at strictly increasing
         /// offsets on a single partition. A stale bound of 8 (the pre-config
         /// value) would silently ignore the lowered concurrency limit.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_lowers_max_in_flight_and_still_delivers() {
             let topic = "it-mif-reconfig-lower";
             const N: usize = 24;
@@ -3462,7 +5189,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): the exporter starts with the default
+        /// Scenario: (backpressure) the exporter starts with the default
         /// `max_in_flight = 1`, then a live `Config` raises it to `8` and a burst
         /// of batches is sent afterward against a per-round-trip stall.
         /// Guarantees: reconfiguration rebuilds the in-flight set at the new,
@@ -3470,7 +5197,7 @@ pub mod test_support {
         /// delivered exactly once despite the stall. A stale bound of 1 (the
         /// pre-config value) would still deliver, so the invariant asserted here
         /// is no-loss across a raised-bound reconfigure.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_raises_max_in_flight_and_still_delivers() {
             let topic = "it-mif-reconfig-raise";
             const N: usize = 24;
@@ -3523,14 +5250,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): a batch is pipelined in flight under
+        /// Scenario: (backpressure) a batch is pipelined in flight under
         /// `max_in_flight = 8`, then a live `Config` lowers the bound to `1`
         /// (repointing to a new topic), then a batch is accepted after the swap.
         /// Guarantees: reconfiguration drains and finalizes the in-flight
         /// delivery on the old producer BEFORE rebuilding the in-flight set at
         /// the new bound, so no already-accepted batch is dropped when the bound
         /// changes; the post-config batch is delivered under the new bound.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn reconfigure_bound_change_with_in_flight_batch_loses_nothing() {
             let original_topic = "it-mif-reconfig-bound-original";
             let new_topic = "it-mif-reconfig-bound-new";
@@ -3602,7 +5329,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 4`, a run of produce requests is
+        /// Scenario: (backpressure) with `max_in_flight = 4`, a run of produce requests is
         /// rejected (a broker outage) while deliveries are pipelined.
         /// Guarantees: pipelined in-flight failures are fully accounted and
         /// bounded -- every sent batch resolves to exactly one outcome
@@ -3620,7 +5347,7 @@ pub mod test_support {
         /// real broker with a controllable produce rate; the serial-path
         /// `recovers_after_prolonged_produce_outage` covers the exact split
         /// where one produce request maps to one send.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn prolonged_outage_keeps_pipelined_sends_bounded() {
             let topic = "it-mif-outage-bounded";
             const OUTAGE_SENDS: usize = 8;
@@ -3670,14 +5397,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8`, an unroutable broker purges the
+        /// Scenario: (backpressure) with `max_in_flight = 8`, an unroutable broker purges the
         /// pipelined in-flight deliveries at shutdown; the batch carries a
         /// subscriber unwind frame.
         /// Guarantees: a delivery future cancelled by the shutdown purge is
         /// reported as a TRANSIENT nack that returns the original pdata to the
         /// retry processor (never permanent, never acked, never dropped), so a
         /// purge-on-shutdown does not silently lose data.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn purged_pipelined_send_is_transiently_nacked_with_pdata() {
             let cfg: KafkaExporterConfig =
                 KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
@@ -3690,7 +5417,7 @@ pub mod test_support {
                     .try_into()
                     .expect("config should be valid");
 
-            run_on_local_set(|cluster| async move {
+            run_on_local_runtime(|cluster| async move {
                 let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
 
                 // Enqueue a batch that will never deliver (unroutable broker);
@@ -3723,90 +5450,115 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (backpressure): a burst of batches is sent against a tiny librdkafka producer
-        /// queue (`queue.buffering.max.messages = 1`) so an enqueue is rejected
-        /// as queue-full.
-        /// Guarantees: an enqueue failure is reported (the failure counter
-        /// advances) without being tracked in the in-flight set, and the loop
-        /// keeps running so a later, well-spaced send still delivers.
-        ///
-        /// NOTE: forcing a deterministic `QueueFull` on the in-process mock is
-        /// timing-dependent -- librdkafka drains its queue on the 1s poll cycle,
-        /// so a rejection is not guaranteed on every run. If no enqueue is
-        /// rejected here the test still asserts the loop stays healthy (the
-        /// trailing send delivers); it does not assert a failure occurred. A
-        /// deterministic queue-full requires a real broker with a controllable
-        /// send rate.
-        #[tokio::test]
+        /// Scenario: a down broker holds one batch in a one-message producer queue,
+        /// forcing the next batch to fail enqueue before the broker recovers.
+        /// Guarantees: queue-full returns the refused payload in a transient NACK;
+        /// the queued batch and a later send are ACKed and consumed after recovery,
+        /// with exactly two successes, one failure, and no duplicate completions.
+        #[tokio::test(flavor = "local")]
         async fn enqueue_failure_reports_nack_without_tracking() {
+            use otel_arrow_dfe_engine::control::PipelineCompletionMsg;
+            use rdkafka::error::KafkaError;
+            use rdkafka::types::RDKafkaErrorCode;
+
             let topic = "it-mif-enqueue-full";
-            const BURST: usize = 200;
             with_cluster(
                 KafkaTestCluster::builder().topic(topic),
                 |cluster| async move {
-                    let consumer = cluster.consumer().subscribe(&[topic]);
+                    // Keep the first delivery pending until the second enqueue
+                    // has failed. Queue pressure cannot race with broker delivery.
+                    cluster.faults().all_brokers_down();
                     let cfg = KafkaExporterConfigBuilder::new(cluster.bootstrap_servers(), "it")
                         .with_logs(SignalConfig::new(topic.into(), MessageFormat::OtlpProto))
-                        .with_max_in_flight(64)
-                        // Force the smallest possible producer queue so a rapid
-                        // burst can overflow it before the poll thread drains.
+                        // Admit the second batch while the first is still pending.
+                        .with_max_in_flight(2)
+                        // Outlast the bounded NACK wait while the broker is down.
+                        .with_timeout_ms(30_000)
                         .with_producer_config(std::collections::HashMap::from([(
                             "queue.buffering.max.messages".to_string(),
                             "1".to_string(),
                         )]))
                         .try_into()
                         .expect("config should be valid");
-                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+                    let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
+                    let queued = logs_request_bytes_seq(1);
+                    let rejected = logs_request_bytes_seq(2);
 
-                    // Fire a rapid burst to try to overflow the 1-deep queue.
-                    for _ in 0..BURST {
+                    for payload in [&queued, &rejected] {
                         exporter
-                            .send_pdata(logs_pdata(logs_request_bytes(), None))
+                            .send_pdata(logs_pdata_subscribed(payload.clone(), None))
                             .await
                             .expect("send pdata");
                     }
 
-                    // Regardless of whether any enqueue was rejected, the loop
-                    // must stay healthy: a trailing, well-spaced send delivers.
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let nack = exporter
+                        .recv_nack(Duration::from_secs(10))
+                        .await
+                        .expect("the second enqueue must return a NACK while the broker is down");
+                    assert!(!nack.permanent, "queue-full must be retryable");
+                    assert_eq!(
+                        nack.reason,
+                        KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull).to_string(),
+                        "the failure must be queue-full, not a delivery timeout"
+                    );
+                    assert_eq!(
+                        nack.refused
+                            .payload_ref()
+                            .encoded_bytes()
+                            .expect("refused payload stays encoded")
+                            .as_ref(),
+                        rejected.as_slice(),
+                        "the NACK must return the rejected batch intact"
+                    );
+
+                    cluster.faults().all_brokers_up();
+                    let completion = exporter.try_recv_completion(Duration::from_secs(30)).await;
+                    assert!(
+                        matches!(completion, Some(PipelineCompletionMsg::DeliverAck { .. })),
+                        "the queued batch must be ACKed after broker recovery: {completion:?}"
+                    );
+
+                    // An ACK proves the producer has released its queue slot;
+                    // sending into the harness channel alone does not prove delivery.
                     let marker = logs_request_bytes_seq(424_242);
                     exporter
-                        .send_pdata(logs_pdata(marker.clone(), None))
+                        .send_pdata(logs_pdata_subscribed(marker.clone(), None))
                         .await
                         .expect("send trailing pdata");
-
-                    let msgs = consumer.collect_until_idle(Duration::from_secs(2)).await;
+                    let completion = exporter.try_recv_completion(Duration::from_secs(30)).await;
                     assert!(
-                        msgs.iter()
-                            .any(|m| m.payload.as_deref() == Some(marker.as_slice())),
-                        "the loop keeps running after enqueue pressure; trailing send delivers"
+                        matches!(completion, Some(PipelineCompletionMsg::DeliverAck { .. })),
+                        "the trailing batch must be ACKed after queue pressure: {completion:?}"
                     );
+
+                    // Start the consumer after recovery so the deliberate outage
+                    // cannot leave transport errors queued ahead of the records.
+                    // Its default earliest offset includes both completed deliveries.
+                    let consumer = cluster.consumer().assign_partition(topic, 0);
+                    for expected in [&queued, &marker] {
+                        let msg = consumer.recv().await;
+                        let _ = msg.assert_topic(topic).assert_payload(expected);
+                    }
 
                     exporter.shutdown(Duration::from_secs(10)).await;
-                    let ts = exporter.await_terminal_state().await;
+                    let (ts, extra_completions) =
+                        exporter.await_terminal_state_draining_completions().await;
+                    assert_eq!(extra_completions, 0, "each batch completes exactly once");
                     let snaps = ts.metrics();
-                    // Every batch is accounted as either a success or a failure;
-                    // none vanish. (Failures may be 0 if the queue never
-                    // overflowed on this run -- see the NOTE above.)
-                    let success = kafka_exports(snaps, "logs", "success");
-                    let failure = kafka_exports(snaps, "logs", "failure");
-                    assert_eq!(
-                        success + failure,
-                        (BURST + 1) as u64,
-                        "every batch is accounted as success or failure, none lost"
-                    );
+                    assert_eq!(kafka_exports(snaps, "logs", "success"), 2);
+                    assert_eq!(kafka_exports(snaps, "logs", "failure"), 1);
                 },
             )
             .await;
         }
 
-        /// Scenario (backpressure): with `max_in_flight = 8`, a single batch carrying many log
+        /// Scenario: (backpressure) with `max_in_flight = 8`, a single batch carrying many log
         /// records is exported.
         /// Guarantees: the export counter counts per batch, not per record, even
         /// under pipelining -- a 25-record batch increments
         /// `messages{logs,success}` by exactly 1, so pipelining does not change
         /// the batch-counting semantics.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn pipelined_export_counts_one_per_batch() {
             let topic = "it-mif-per-batch-count";
             const RECORDS: usize = 25;
@@ -3842,12 +5594,12 @@ pub mod test_support {
 
         // ---- Retry correctness ----
 
-        /// Scenario (retry correctness): an OTAP-encoded signal whose OTLP bytes cannot be converted
+        /// Scenario: an OTAP-encoded signal whose OTLP bytes cannot be converted
         /// to `OtapArrowRecords` fails encoding before any send.
         /// Guarantees: an encoding failure is classified as a single permanent
         /// nack (never transient, no ack), so the retry processor drops it at
         /// the source rather than retrying an error that can never resolve.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn encoding_failure_is_permanently_nacked() {
             let pipeline_ctx = pipeline_context();
             // Logs on the OTAP wire format: export must convert the OTLP bytes
@@ -3862,13 +5614,20 @@ pub mod test_support {
                     ))
                     .try_into()
                     .expect("config should be valid");
-            let mut exporter =
-                KafkaExporter::new(pipeline_ctx, config).expect("config should be valid");
+            let mut exporter = new_exporter(pipeline_ctx, config).expect("config should be valid");
 
             let reporter = RecordingReporter::new();
+            let (effect_handler, encoding_plan) = test_runtime(test_pipeline_runtime_services());
             let pdata = logs_pdata(logs_request_bytes_invalid_utf8_array(), None);
 
-            let result = export_once(&mut exporter, pdata, &reporter).await;
+            let result = export_once(
+                &mut exporter,
+                pdata,
+                &reporter,
+                &effect_handler,
+                &encoding_plan,
+            )
+            .await;
             assert!(result.is_err(), "malformed OTAP encoding should error");
 
             assert_eq!(reporter.ack_count(), 0, "a failed encode must not ack");
@@ -3884,13 +5643,13 @@ pub mod test_support {
             );
         }
 
-        /// Scenario (retry correctness): a send to an unreachable broker fails; the refused batch
+        /// Scenario: (retry correctness) a send to an unreachable broker fails; the refused batch
         /// carries a subscriber frame so its nack unwinds through the real
         /// effect handler.
         /// Guarantees: a send failure reaches the retry processor as a
         /// non-permanent (retryable) nack carrying the refused pdata, so an
         /// upstream `processor:retry` can schedule a retry.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn transient_nack_reaches_retry_on_send_failure() {
             let cfg: KafkaExporterConfig =
                 KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
@@ -3902,7 +5661,7 @@ pub mod test_support {
                     .try_into()
                     .expect("config should be valid");
 
-            run_on_local_set(|cluster| async move {
+            run_on_local_runtime(|cluster| async move {
                 let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
 
                 exporter
@@ -3929,12 +5688,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (retry correctness): a header requests a topic outside the regex allowlist; the
+        /// Scenario: (retry correctness) a header requests a topic outside the regex allowlist; the
         /// refused batch carries a subscriber frame.
         /// Guarantees: a disallowed dynamic topic reaches the retry processor as
         /// a permanent nack, so the retry processor forwards it upstream
         /// immediately instead of retrying an error that can never resolve.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn permanent_nack_reaches_retry_on_disallowed_topic() {
             let static_topic = "it-retry-static";
             with_cluster(
@@ -3943,7 +5702,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic")
+                            .with_topic_from_transport_header(context_name("x-target-topic"))
                             .with_allowed_topics_regex(["tenant_.*"]),
                     );
                     let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
@@ -3972,13 +5731,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (retry correctness): a stand-in retry processor re-sends the refused batch on
+        /// Scenario: (retry correctness) a stand-in retry processor re-sends the refused batch on
         /// each transient nack; the mock broker rejects the first few produce
         /// requests, then accepts.
         /// Guarantees: transient nacks are retryable and a retried batch
         /// eventually delivers once the broker recovers, with no data loss --
         /// the out-of-process retry contract holds end-to-end.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn transient_nack_retried_until_success_then_acked() {
             let topic = "it-retry-until-success";
             with_cluster(
@@ -4036,12 +5795,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (retry correctness): a stand-in retry processor treats a permanent nack as
+        /// Scenario: (retry correctness) a stand-in retry processor treats a permanent nack as
         /// terminal and does not re-send.
         /// Guarantees: a permanently-nacked batch is dropped at the source (no
         /// re-send, nothing produced, no dead-letter queue) and counts as one
         /// failed batch -- retry exhaustion / drop-at-source behavior.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn permanent_nack_is_not_retried() {
             let static_topic = "it-retry-drop-static";
             let disallowed = "evil-destination";
@@ -4054,7 +5813,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic")
+                            .with_topic_from_transport_header(context_name("x-target-topic"))
                             .with_allowed_topics_regex(["tenant_.*"]),
                     );
                     let mut exporter = KafkaExporterHarness::start(&cluster, cfg);
@@ -4098,13 +5857,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (retry correctness): a stand-in retry processor re-sends on each transient nack
+        /// Scenario: (retry correctness) a stand-in retry processor re-sends on each transient nack
         /// while the broker rejects a bounded number of produce requests, then
         /// accepts every subsequent attempt.
         /// Guarantees: retry redelivery is bounded by the number of retries the
         /// processor performs (at-least-once), characterizing the duplicate
         /// window as bounded rather than unbounded.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn retried_transient_send_duplicates_bounded() {
             let topic = "it-retry-dup-bounded";
             with_cluster(
@@ -4167,7 +5926,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (retry correctness): the exporter is configured with the
+        /// Scenario: (retry correctness) the exporter is configured with the
         /// smallest allowed `max_message_bytes` (1000) and an oversized batch
         /// (many records, > 1000 encoded bytes) carrying a subscriber unwind
         /// frame is exported, followed by a normal single-record batch on the
@@ -4180,7 +5939,7 @@ pub mod test_support {
         /// survives so the subsequent normal batch still delivers
         /// (`messages{logs,success}`) -- so a single message that exceeds the
         /// size limit cannot stall the exporter or be retried pointlessly.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn oversized_payload_is_permanently_nacked_and_loop_survives() {
             let topic = "it-oversized-logs";
             with_cluster(
@@ -4252,32 +6011,61 @@ pub mod test_support {
 
         // ---- Delivery semantics ----
 
-        /// Scenario (delivery semantics): a successful send to a live mock broker resolves the
-        /// delivery callback with success and the exporter reports an ack.
-        /// Guarantees: the success path increments the exported counter and
-        /// propagates exactly one ack with no nacks (ACK propagation on the
-        /// callback-resolved delivery).
-        #[tokio::test]
+        /// Scenario: legacy and generalized OTLP batches are forwarded to a live mock broker.
+        /// Guarantees: both retain their bytes without creating codec instances, and each
+        /// successful delivery reports exactly one ack with no nacks.
+        #[tokio::test(flavor = "local")]
         async fn send_success_reports_ack() {
             let topic = "it-delivery-ack";
             with_cluster(
                 KafkaTestCluster::builder().topic(topic),
                 |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
                     let pipeline_ctx = pipeline_context();
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(topic.into(), MessageFormat::OtlpProto),
                     );
                     let mut exporter =
-                        KafkaExporter::new(pipeline_ctx, cfg).expect("config should be valid");
+                        new_exporter(pipeline_ctx, cfg).expect("config should be valid");
                     let reporter = RecordingReporter::new();
+                    let (effect_handler, encoding_plan) =
+                        test_runtime(test_pipeline_runtime_services());
 
-                    let pdata = logs_pdata(logs_request_bytes(), None);
-                    export_once(&mut exporter, pdata, &reporter)
+                    let codecs = effect_handler.codec_service();
+                    let codec = codecs.registry().resolve(&PdataEncoding::OTLP).unwrap();
+                    let bytes = logs_request_bytes();
+                    for pdata in [
+                        logs_pdata(bytes.clone(), None),
+                        OtapPdata::new_default(
+                            codec
+                                .admit(SignalType::Logs, Bytes::from(bytes.clone()))
+                                .unwrap()
+                                .into(),
+                        ),
+                    ] {
+                        export_once(
+                            &mut exporter,
+                            pdata,
+                            &reporter,
+                            &effect_handler,
+                            &encoding_plan,
+                        )
                         .await
                         .expect("send should succeed against the live mock broker");
+                        let _ = consumer
+                            .recv()
+                            .await
+                            .assert_topic(topic)
+                            .assert_payload(&bytes);
+                    }
 
-                    assert_eq!(reporter.ack_count(), 1, "successful send should ack once");
+                    assert_eq!(codecs.test_instance_count().unwrap(), 0);
+                    assert_eq!(
+                        reporter.ack_count(),
+                        2,
+                        "each successful send should ack once"
+                    );
                     assert!(
                         reporter.nack_reasons().is_empty()
                             && reporter.permanent_nack_reasons().is_empty(),
@@ -4288,12 +6076,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): a send whose delivery callback resolves with a Kafka error
+        /// Scenario: a send whose delivery callback resolves with a Kafka error
         /// (unreachable broker, bounded by a short timeout).
         /// Guarantees: a send failure is classified as a single transient nack
         /// (not permanent) and produces no ack, so the retry processor can
         /// retry it.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn send_failure_reports_transient_nack() {
             // Unroutable broker so the send fails; bound the wait so the await
             // resolves promptly.
@@ -4307,15 +6095,22 @@ pub mod test_support {
                 .try_into()
                 .expect("config should be valid");
 
-            run_on_local_set(|_cluster| async move {
-                let mut exporter =
-                    KafkaExporter::new(pipeline_ctx, cfg).expect("config should be valid");
+            run_on_local_runtime(|_cluster| async move {
+                let mut exporter = new_exporter(pipeline_ctx, cfg).expect("config should be valid");
                 let reporter = RecordingReporter::new();
+                let (effect_handler, encoding_plan) =
+                    test_runtime(test_pipeline_runtime_services());
 
                 let pdata = logs_pdata(logs_request_bytes(), None);
                 let result = tokio::time::timeout(
                     Duration::from_secs(10),
-                    export_once(&mut exporter, pdata, &reporter),
+                    export_once(
+                        &mut exporter,
+                        pdata,
+                        &reporter,
+                        &effect_handler,
+                        &encoding_plan,
+                    ),
                 )
                 .await
                 .expect("send must resolve within the bounded timeout");
@@ -4335,12 +6130,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): export several batches to a live mock broker through the
+        /// Scenario: (delivery semantics) export several batches to a live mock broker through the
         /// fully-wired node.
         /// Guarantees: every batch is delivered (readable back from the broker)
         /// and the terminal `logs.exported` counter equals the number of sends
         /// with zero `logs.failed` (ACK-side accounting on success).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn delivery_success_increments_exported() {
             let topic = "it-delivery-exported";
             const N: usize = 5;
@@ -4383,12 +6178,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): the broker rejects produce requests (injected non-retriable
+        /// Scenario: (delivery semantics) the broker rejects produce requests (injected non-retriable
         /// produce errors) so the delivery callback resolves with a failure.
         /// Guarantees: a broker-reported produce failure increments
         /// `logs.failed` and not `logs.exported`, so the NACK-side accounting
         /// reflects the delivery-callback failure.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn produce_failure_increments_failed() {
             let topic = "it-delivery-failed";
             with_cluster(
@@ -4436,13 +6231,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): the send targets a broker that never responds (unroutable
+        /// Scenario: the send targets a broker that never responds (unroutable
         /// address) with a short `timeout_ms`.
         /// Guarantees: the delivery await is bounded by `message.timeout.ms`
         /// (mapped from `timeout_ms`) and resolves as a failure well within a
         /// generous outer bound, so a slow/unavailable broker never hangs the
         /// send loop.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn send_times_out_within_bound_when_broker_unavailable() {
             let pipeline_ctx = pipeline_context();
             let cfg = KafkaExporterConfigBuilder::new("127.0.0.1:1", "it-client")
@@ -4454,10 +6249,11 @@ pub mod test_support {
                 .try_into()
                 .expect("config should be valid");
 
-            run_on_local_set(|_cluster| async move {
-                let mut exporter =
-                    KafkaExporter::new(pipeline_ctx, cfg).expect("config should be valid");
+            run_on_local_runtime(|_cluster| async move {
+                let mut exporter = new_exporter(pipeline_ctx, cfg).expect("config should be valid");
                 let reporter = RecordingReporter::new();
+                let (effect_handler, encoding_plan) =
+                    test_runtime(test_pipeline_runtime_services());
 
                 let start = Instant::now();
                 let result = tokio::time::timeout(
@@ -4466,6 +6262,8 @@ pub mod test_support {
                         &mut exporter,
                         logs_pdata(logs_request_bytes(), None),
                         &reporter,
+                        &effect_handler,
+                        &encoding_plan,
                     ),
                 )
                 .await
@@ -4485,13 +6283,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): partitioning by transport headers is enabled and many
+        /// Scenario: (delivery semantics) partitioning by transport headers is enabled and many
         /// records carry the same header set (hence the same partition key) to a
         /// multi-partition topic.
         /// Guarantees: a stable partition key maps every same-key record to a
         /// single partition (key-to-partition stability), and the produced key
         /// matches the documented header-derived key.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn same_partition_key_maps_to_stable_partition() {
             let topic = "it-delivery-stable-key";
             const N: usize = 20;
@@ -4520,7 +6318,11 @@ pub mod test_support {
                             logs_pdata(logs_request_bytes(), Some(("X-Tenant-Id", "tenant-42")));
                         let (context, _payload) = pdata.into_parts();
                         partition_key_from_transport_headers(
-                            context.transport_headers().expect("headers"),
+                            context
+                                .transport_headers()
+                                .expect("headers")
+                                .iter()
+                                .map(HeaderValue::from),
                         )
                         .expect("headers produce a key")
                     };
@@ -4556,11 +6358,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): partitioning is disabled (null record key) and many records
+        /// Scenario: (delivery semantics) partitioning is disabled (null record key) and many records
         /// are produced to a multi-partition topic.
         /// Guarantees: null-key records are spread across all partitions in a
         /// near-even distribution (round-robin), and no record carries a key.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn null_key_distributes_evenly_across_partitions() {
             let topic = "it-delivery-roundrobin";
             const PARTS: i32 = 4;
@@ -4635,12 +6437,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): a strictly ordered sequence of distinct payloads is exported
+        /// Scenario: (delivery semantics) a strictly ordered sequence of distinct payloads is exported
         /// to a single-partition topic.
         /// Guarantees: the serial send loop preserves per-partition order --
         /// records arrive in send order at strictly increasing offsets
         /// (0, 1, 2, ...), so ordering is not reshuffled by the exporter.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn preserves_per_partition_order() {
             let topic = "it-delivery-order";
             const N: usize = 10;
@@ -4679,13 +6481,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): the broker rejects a produce request while the exporter has
+        /// Scenario: (delivery semantics) the broker rejects a produce request while the exporter has
         /// a bounded delivery timeout.
         /// Guarantees: a produce failure yields exactly one failed batch bounded
         /// by `timeout_ms` (a transient nack for the retry processor), and on the
         /// in-process mock a rejected produce does not persist -- so no duplicate
         /// is created here.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn produce_failure_is_bounded_and_not_persisted_on_mock() {
             let topic = "it-delivery-persist";
             with_cluster(
@@ -4739,7 +6541,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): the exporter is configured with
+        /// Scenario: (delivery semantics) the exporter is configured with
         /// `allow_auto_create_topics = false` (the default-deny posture) and a
         /// signal whose topic does not exist on the broker; a record is
         /// exported to that undeclared topic.
@@ -4747,7 +6549,7 @@ pub mod test_support {
         /// success) and the undeclared topic is not auto-created on the broker,
         /// so a misconfigured or client-influenced topic cannot silently spawn
         /// new broker topics.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn undeclared_topic_with_auto_create_disabled_is_not_delivered() {
             let declared = "it-autocreate-declared";
             let undeclared = "it-autocreate-undeclared";
@@ -4792,14 +6594,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): the exporter is configured with a
+        /// Scenario: (delivery semantics) the exporter is configured with a
         /// non-zero `linger_ms` and several distinct records are exported in
         /// rapid succession to a single-partition topic.
         /// Guarantees: producer-side lingering/batching does not drop or reorder
         /// records -- every record is delivered and they arrive in send order at
         /// strictly increasing offsets -- so enabling linger for throughput does
         /// not compromise per-partition ordering or completeness.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn linger_batches_multiple_records_and_preserves_order() {
             const N: usize = 5;
             let topic = "it-linger-order";
@@ -4843,14 +6645,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (delivery semantics): a logs batch containing zero log
+        /// Scenario: (delivery semantics) a logs batch containing zero log
         /// records (an empty but well-formed OTLP request) is exported.
         /// Guarantees: an empty batch is handled deterministically per the
         /// exporter's per-batch model -- it produces exactly one record that is
         /// delivered and durably persisted (`messages{logs,success} == 1`, one
         /// record on the partition), rather than being dropped, double-counted,
         /// or failing the exporter -- pinning the empty-batch behavior.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn empty_batch_produces_one_record() {
             let topic = "it-empty-batch";
             with_cluster(
@@ -4894,11 +6696,11 @@ pub mod test_support {
 
         // ---- Kafka integration: encodings and routing ----
 
-        /// Scenario (Kafka integration: encodings and routing): export an OTLP logs batch and read the produced record back
+        /// Scenario: (Kafka integration: encodings and routing) export an OTLP logs batch and read the produced record back
         /// from the mock broker.
         /// Guarantees: the record lands on the configured topic with the exact
         /// payload bytes and an OTLP message-format header.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_otlp_to_mock_broker() {
             let topic = "it-logs-otlp";
             with_cluster(
@@ -4931,10 +6733,10 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export an OTLP traces batch to the mock broker.
+        /// Scenario: (Kafka integration: encodings and routing) export an OTLP traces batch to the mock broker.
         /// Guarantees: the traces record lands on the configured topic with the
         /// exact payload bytes and an OTLP message-format header.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_traces_otlp_to_mock_broker() {
             let topic = "it-traces-otlp";
             with_cluster(
@@ -4965,10 +6767,10 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export an OTLP metrics batch to the mock broker.
+        /// Scenario: (Kafka integration: encodings and routing) export an OTLP metrics batch to the mock broker.
         /// Guarantees: the metrics record lands on the configured topic with the
         /// exact payload bytes and an OTLP message-format header.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_metrics_otlp_to_mock_broker() {
             let topic = "it-metrics-otlp";
             with_cluster(
@@ -5000,10 +6802,10 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export a logs batch configured for OTAP encoding.
+        /// Scenario: (Kafka integration: encodings and routing) export a logs batch configured for OTAP encoding.
         /// Guarantees: the record carries the OTAP message-format header and its
         /// payload decodes as a `BatchArrowRecords` protobuf message.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_otap_sets_otap_format_header() {
             let topic = "it-logs-otap";
             with_cluster(
@@ -5039,11 +6841,55 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export a traces batch configured for OTAP encoding.
+        /// Scenario: (Kafka integration) export a logs OTAP batch whose
+        /// dictionary-encoded attribute value column has a null row carrying a
+        /// stale physical key equal to the dictionary length. Encoding runs
+        /// inline in the exporter task; before the fix this triggered an
+        /// out-of-bounds panic in transport-optimized encoding that surfaced as
+        /// a JoinError (the production "Join task error: task ... panicked").
+        /// Guarantees: the exporter serializes and delivers the batch without
+        /// panicking. The produced record lands on the configured topic with the
+        /// OTAP message-format header and decodes as a `BatchArrowRecords`, and
+        /// the exporter shuts down cleanly.
+        #[tokio::test(flavor = "local")]
+        async fn exports_logs_otap_with_stale_dict_key_does_not_panic() {
+            let topic = "it-logs-otap-stale-key";
+            with_cluster(
+                KafkaTestCluster::builder().topic(topic),
+                |cluster| async move {
+                    let consumer = cluster.consumer().subscribe(&[topic]);
+                    let cfg = logs_config(
+                        cluster.bootstrap_servers(),
+                        SignalConfig::new(topic.into(), MessageFormat::OtapProto),
+                    );
+                    let exporter = KafkaExporterHarness::start(&cluster, cfg);
+
+                    exporter
+                        .send_pdata(logs_otap_pdata_with_stale_dict_key())
+                        .await
+                        .expect("send pdata");
+
+                    let msg = consumer.recv().await;
+                    let _ = msg.assert_topic(topic).assert_format_otap();
+                    let decoded =
+                        BatchArrowRecords::decode(msg.payload.as_deref().expect("payload"));
+                    assert!(
+                        decoded.is_ok(),
+                        "OTAP payload with a stale null dictionary key should encode and decode as BatchArrowRecords"
+                    );
+
+                    exporter.shutdown(Duration::from_millis(500)).await;
+                    exporter.await_stopped().await;
+                },
+            )
+            .await;
+        }
+
+        /// Scenario: (Kafka integration: encodings and routing) export a traces batch configured for OTAP encoding.
         /// Guarantees: the traces record carries the OTAP message-format header
         /// and its payload decodes as a `BatchArrowRecords` protobuf message, so
         /// OTAP encoding is validated for traces (not just logs).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_traces_otap_sets_otap_format_header() {
             let topic = "it-traces-otap";
             with_cluster(
@@ -5076,11 +6922,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export a metrics batch configured for OTAP encoding.
+        /// Scenario: (Kafka integration: encodings and routing) export a metrics batch configured for OTAP encoding.
         /// Guarantees: the metrics record carries the OTAP message-format header
         /// and its payload decodes as a `BatchArrowRecords` protobuf message, so
         /// OTAP encoding is validated for metrics (not just logs).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_metrics_otap_sets_otap_format_header() {
             let topic = "it-metrics-otap";
             with_cluster(
@@ -5113,13 +6959,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): export one OTLP-encoded and one OTAP-encoded logs batch to
+        /// Scenario: (Kafka integration: encodings and routing) export one OTLP-encoded and one OTAP-encoded logs batch to
         /// separate topics and read the broker's partition watermarks.
         /// Guarantees: each successfully-sent record is durably persisted on its
         /// partition (`high - low == 1`), so delivery is confirmed against the
         /// broker's stored state, not just a consumer read-back, for both
         /// encodings.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn otlp_and_otap_payloads_persist_on_broker() {
             let otlp_topic = "it-persist-otlp";
             let otap_topic = "it-persist-otap";
@@ -5170,13 +7016,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): a single exporter is configured for all three signals on
+        /// Scenario: (Kafka integration: encodings and routing) a single exporter is configured for all three signals on
         /// distinct topics and one batch of each signal is exported in one run.
         /// Guarantees: each signal is produced to its own topic with the correct
         /// message-format header, and the terminal snapshot records exactly one
         /// success per signal -- so a mixed-signal configuration routes and
         /// counts each signal independently without cross-talk.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_all_three_signals_to_distinct_topics() {
             let traces_topic = "it-mixed-traces";
             let metrics_topic = "it-mixed-metrics";
@@ -5249,7 +7095,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): a malformed payload (invalid UTF-8 nested in an array
+        /// Scenario: (Kafka integration: encodings and routing) a malformed payload (invalid UTF-8 nested in an array
         /// attribute) is exported on the OTAP wire format for each signal, then
         /// a valid batch is exported on the same running exporter.
         /// Guarantees: each malformed batch fails to encode and increments
@@ -5257,7 +7103,7 @@ pub mod test_support {
         /// broker, and the event loop survives -- a subsequent valid batch on
         /// the same signal still delivers and increments `messages{signal,
         /// success}` -- so a poison payload cannot stall the exporter.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn encoding_failure_increments_failure_metric_per_signal() {
             // (signal name, topic, malformed pdata, valid pdata builder)
             async fn run_case(
@@ -5347,13 +7193,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): the broker rejects a logs produce request (injected
+        /// Scenario: (Kafka integration: encodings and routing) the broker rejects a logs produce request (injected
         /// non-retriable errors) so the delivery callback resolves with a
         /// failure.
         /// Guarantees: a broker-reported produce failure increments
         /// `logs.failed` and not `logs.exported`, so the failure path is
         /// accounted for the logs signal.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn logs_send_failure_increments_failed() {
             let topic = "it-fail-logs";
             with_cluster(
@@ -5388,13 +7234,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): the broker rejects a traces produce request (injected
+        /// Scenario: (Kafka integration: encodings and routing) the broker rejects a traces produce request (injected
         /// non-retriable errors) so the delivery callback resolves with a
         /// failure.
         /// Guarantees: a broker-reported produce failure increments
         /// `traces.failed` and not `traces.exported`, so the failure path is
         /// accounted for the traces signal.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn traces_send_failure_increments_failed() {
             let topic = "it-fail-traces";
             with_cluster(
@@ -5427,13 +7273,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): the broker rejects a metrics produce request (injected
+        /// Scenario: (Kafka integration: encodings and routing) the broker rejects a metrics produce request (injected
         /// non-retriable errors) so the delivery callback resolves with a
         /// failure.
         /// Guarantees: a broker-reported produce failure increments
         /// `metrics.failed` and not `metrics.exported`, so the failure path is
         /// accounted for the metrics signal.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn metrics_send_failure_increments_failed() {
             let topic = "it-fail-metrics";
             with_cluster(
@@ -5466,7 +7312,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): a caller configures the not-yet-implemented `otlp_json`
+        /// Scenario: (Kafka integration: encodings and routing) a caller configures the not-yet-implemented `otlp_json`
         /// message format via config deserialization.
         /// Guarantees: `MessageFormat` accepts `otlp_proto` and `otap_proto` but
         /// rejects `otlp_json`, pinning the documented gap that OTLP JSON
@@ -5488,11 +7334,11 @@ pub mod test_support {
             );
         }
 
-        /// Scenario (Kafka integration: encodings and routing): route a record to a topic named by a transport header while
+        /// Scenario: (Kafka integration: encodings and routing) route a record to a topic named by a transport header while
         /// a different static topic is configured.
         /// Guarantees: the record is produced to the header-specified dynamic
         /// topic (the consumer only subscribes to that topic).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn routes_to_topic_from_transport_header() {
             let static_topic = "it-static-topic";
             let dynamic_topic = "it-dynamic-topic";
@@ -5505,7 +7351,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic"),
+                            .with_topic_from_transport_header(context_name("x-target-topic")),
                     );
                     let exporter = KafkaExporterHarness::start(&cluster, cfg);
 
@@ -5527,11 +7373,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): derive the record partition key from transport headers with
+        /// Scenario: (Kafka integration: encodings and routing) derive the record partition key from transport headers with
         /// a Murmur2Random partitioner.
         /// Guarantees: the produced record's key matches the key computed by
         /// `partition_key_from_transport_headers` for the same headers.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn sets_partition_key_from_transport_headers() {
             let topic = "it-partition-key";
             with_cluster(
@@ -5556,7 +7402,7 @@ pub mod test_support {
                         let headers = context
                             .transport_headers()
                             .expect("pdata should carry transport headers");
-                        partition_key_from_transport_headers(headers)
+                        partition_key_from_transport_headers(headers.iter().map(HeaderValue::from))
                             .expect("headers should produce a partition key")
                     };
 
@@ -5572,7 +7418,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: encodings and routing): `build_kafka_headers` runs with a header-propagation policy
+        /// Scenario: (Kafka integration: encodings and routing) `build_kafka_headers` runs with a header-propagation policy
         /// configured on the effect handler and a pdata context carrying
         /// transport headers.
         /// Guarantees: the produced Kafka headers include the message-format
@@ -5585,18 +7431,12 @@ pub mod test_support {
             // Context with two transport headers, one of which collides with the
             // format-header key and must be skipped.
             let mut transport = TransportHeaders::new();
-            transport.push(TransportHeader {
-                name: "x-tenant-id".to_string(),
-                wire_name: "X-Tenant-Id".to_string(),
-                value_kind: ValueKind::Text,
-                value: b"acme".to_vec(),
-            });
-            transport.push(TransportHeader {
-                name: MSG_FORMAT_HEADER.to_string(),
-                wire_name: MSG_FORMAT_HEADER.to_string(),
-                value_kind: ValueKind::Text,
-                value: b"attacker-override".to_vec(),
-            });
+            transport.push(transport_header("x-tenant-id", "X-Tenant-Id", b"acme"));
+            transport.push(transport_header(
+                MSG_FORMAT_HEADER,
+                MSG_FORMAT_HEADER,
+                b"attacker-override",
+            ));
             let mut context = Context::default();
             context.set_transport_headers(transport);
 
@@ -5611,17 +7451,26 @@ pub mod test_support {
                 },
                 vec![],
             );
+            let policy = CompiledHeaderPropagationPolicy::compile_standalone(
+                policy,
+                &ContextPolicy::default(),
+            )
+            .expect("propagation policy compiles");
             let (_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
-            let mut eh: EffectHandler<OtapPdata> =
-                EffectHandler::new(test_node("hdr-test"), reporter);
+            let mut eh: EffectHandler<OtapPdata> = EffectHandler::new(
+                test_node("hdr-test"),
+                reporter,
+                test_pipeline_runtime_services(),
+            );
             eh.set_propagation_policy(Some(policy));
 
             let headers = KafkaExporter::build_kafka_headers(
                 MessageFormat::OtlpProto,
                 MSG_FORMAT_HEADER,
                 &context,
-                Some(&eh),
-            );
+                &eh,
+            )
+            .expect("context meets requirements");
 
             // Collect the produced (key, value) pairs.
             let mut found: Vec<(String, Vec<u8>)> = Vec::new();
@@ -5656,7 +7505,82 @@ pub mod test_support {
             );
         }
 
-        /// Scenario (Kafka integration: encodings and routing): `build_kafka_headers` runs with no propagation policy
+        /// Scenario: Kafka propagation selects constant and UUID-v7 members without captured headers.
+        /// Guarantees: generated members are appended beside the required format header.
+        #[test]
+        fn build_kafka_headers_propagates_generated_members_without_captured_headers() {
+            let context_policy: ContextPolicy = serde_json::from_value(serde_json::json!({
+                "entries": {
+                    "outbound": [
+                        {
+                            "type": "constant",
+                            "name": "route",
+                            "value": "kafka"
+                        },
+                        {
+                            "type": "randomness",
+                            "name": "correlation",
+                            "value": "uuid7"
+                        }
+                    ]
+                }
+            }))
+            .expect("valid generated context policy");
+            let propagation: HeaderPropagationPolicy = serde_json::from_value(serde_json::json!({
+                "default": {
+                    "selector": {
+                        "type": "named",
+                        "named": ["outbound:route", "outbound:correlation"]
+                    },
+                    "name": "stored_name"
+                }
+            }))
+            .expect("valid propagation policy");
+            let policy =
+                CompiledHeaderPropagationPolicy::compile_standalone(propagation, &context_policy)
+                    .expect("generated propagation policy compiles");
+            let mut context = Context::default();
+            context.materialize_context(policy.materialization_plan());
+
+            let (_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
+            let mut effect_handler: EffectHandler<OtapPdata> = EffectHandler::new(
+                test_node("generated-header-test"),
+                reporter,
+                test_pipeline_runtime_services(),
+            );
+            effect_handler.set_propagation_policy(Some(policy));
+
+            let headers = KafkaExporter::build_kafka_headers(
+                MessageFormat::OtlpProto,
+                MSG_FORMAT_HEADER,
+                &context,
+                &effect_handler,
+            )
+            .expect("context meets requirements");
+            let found = (0..headers.count())
+                .map(|index| {
+                    let header = headers.get(index);
+                    (
+                        header.key.to_string(),
+                        header.value.map(<[u8]>::to_vec).unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            assert!(
+                found
+                    .iter()
+                    .any(|(key, value)| key == "route" && value == b"kafka")
+            );
+            let correlation = found
+                .iter()
+                .find(|(key, _)| key == "correlation")
+                .expect("correlation header");
+            assert_eq!(correlation.1.len(), 36);
+            assert_eq!(correlation.1[14], b'7');
+        }
+
+        /// Scenario: (Kafka integration: encodings and routing) `build_kafka_headers` runs with no propagation policy
         /// configured (the default).
         /// Guarantees: only the message-format header is written and no
         /// transport headers leak onto the record, pinning the default
@@ -5664,25 +7588,24 @@ pub mod test_support {
         #[test]
         fn build_kafka_headers_writes_only_format_header_without_policy() {
             let mut transport = TransportHeaders::new();
-            transport.push(TransportHeader {
-                name: "x-tenant-id".to_string(),
-                wire_name: "X-Tenant-Id".to_string(),
-                value_kind: ValueKind::Text,
-                value: b"acme".to_vec(),
-            });
+            transport.push(transport_header("x-tenant-id", "X-Tenant-Id", b"acme"));
             let mut context = Context::default();
             context.set_transport_headers(transport);
 
             let (_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
-            let eh: EffectHandler<OtapPdata> =
-                EffectHandler::new(test_node("hdr-test-none"), reporter);
+            let eh: EffectHandler<OtapPdata> = EffectHandler::new(
+                test_node("hdr-test-none"),
+                reporter,
+                test_pipeline_runtime_services(),
+            );
 
             let headers = KafkaExporter::build_kafka_headers(
                 MessageFormat::OtlpProto,
                 MSG_FORMAT_HEADER,
                 &context,
-                Some(&eh),
-            );
+                &eh,
+            )
+            .expect("context meets requirements");
 
             assert_eq!(
                 headers.count(),
@@ -5696,12 +7619,12 @@ pub mod test_support {
 
         // ---- Kafka integration: acknowledgements ----
 
-        /// Scenario (Kafka integration: acknowledgements): export a logs batch with `required_acks = All` (maps to
+        /// Scenario: (Kafka integration: acknowledgements) export a logs batch with `required_acks = All` (maps to
         /// `request.required.acks = -1`, leader plus all in-sync replicas).
         /// Guarantees: the record is delivered and read back intact and the
         /// batch counts as exactly one `logs_exported`, so the exporter's
         /// delivery path works end-to-end under the strongest ack setting.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_with_acks_all_round_trips() {
             let topic = "it-acks-all";
             with_cluster(
@@ -5742,13 +7665,13 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (Kafka integration: acknowledgements): export a logs batch with `required_acks = None` (maps to
+        /// Scenario: (Kafka integration: acknowledgements) export a logs batch with `required_acks = None` (maps to
         /// `request.required.acks = 0`, fire-and-forget with no broker ack).
         /// Guarantees: the exporter's delivery callback still resolves so the
         /// record is delivered and read back intact and counts as one
         /// `logs_exported`, so acks=0 does not break the ack accounting or lose
         /// the record.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_with_acks_none_round_trips() {
             let topic = "it-acks-none";
             with_cluster(
@@ -5791,52 +7714,52 @@ pub mod test_support {
 
         // ---- Kafka integration: compression ----
 
-        /// Scenario (Kafka integration: compression): export a logs batch with gzip compression enabled.
+        /// Scenario: (Kafka integration: compression) export a logs batch with gzip compression enabled.
         /// Guarantees: the record round-trips (delivered, persisted, and read
         /// back with the original decompressed payload), so gzip is accepted by
         /// the producer end-to-end.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_gzip_round_trips() {
             assert_compression_round_trips("it-gzip", CompressionType::Gzip).await;
         }
 
-        /// Scenario (Kafka integration: compression): export a logs batch with snappy compression enabled.
+        /// Scenario: (Kafka integration: compression) export a logs batch with snappy compression enabled.
         /// Guarantees: the record round-trips (delivered, persisted, and read
         /// back with the original decompressed payload), promoting snappy from
         /// "defined but not end-to-end tested" to round-trip validated on the
         /// mock broker.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_snappy_round_trips() {
             assert_compression_round_trips("it-snappy", CompressionType::Snappy).await;
         }
 
-        /// Scenario (Kafka integration: compression): export a logs batch with lz4 compression enabled.
+        /// Scenario: (Kafka integration: compression) export a logs batch with lz4 compression enabled.
         /// Guarantees: the record round-trips (delivered, persisted, and read
         /// back with the original decompressed payload), promoting lz4 from
         /// "defined but not end-to-end tested" to round-trip validated on the
         /// mock broker.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_lz4_round_trips() {
             assert_compression_round_trips("it-lz4", CompressionType::Lz4).await;
         }
 
-        /// Scenario (Kafka integration: compression): export a logs batch with zstd compression enabled.
+        /// Scenario: (Kafka integration: compression) export a logs batch with zstd compression enabled.
         /// Guarantees: the record round-trips (delivered, persisted, and read
         /// back with the original decompressed payload), so zstd is accepted by
         /// the producer end-to-end.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn exports_logs_zstd_round_trips() {
             assert_compression_round_trips("it-zstd", CompressionType::Zstd).await;
         }
 
         // ---- Failure recovery ----
 
-        /// Scenario (failure recovery): a broker restart with explicit leader reassignment happens
+        /// Scenario: (failure recovery) a broker restart with explicit leader reassignment happens
         /// between two groups of exports on a replicated single-partition topic.
         /// Guarantees: records produced before and after the restart are all
         /// delivered and none already accepted are lost, so the exporter
         /// recovers across a broker restart / leader election.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn recovers_across_broker_restart_and_leader_reassignment() {
             let topic = "it-delivery-restart";
             with_cluster(
@@ -5887,7 +7810,7 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (failure recovery): the broker rejects a bounded run of consecutive produce
+        /// Scenario: (failure recovery) the broker rejects a bounded run of consecutive produce
         /// requests (a prolonged outage), after which produce succeeds again;
         /// the exporter keeps draining its queue across the transition.
         /// Guarantees: each rejected produce increments `messages{logs,failure}`
@@ -5895,7 +7818,7 @@ pub mod test_support {
         /// (`messages{logs,success} == 1`), so the exporter recovers after a
         /// sustained outage without stalling -- and no rejected produce
         /// persists (`success` count equals the delivered record count).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn recovers_after_prolonged_produce_outage() {
             let topic = "it-prolonged-outage";
             // Inject exactly OUTAGE_SENDS non-retriable produce errors; the mock
@@ -5979,12 +7902,12 @@ pub mod test_support {
 
         // ---- Telemetry ----
 
-        /// Scenario (telemetry): after a successful export and graceful shutdown, inspect the
+        /// Scenario: (telemetry) after a successful export and graceful shutdown, inspect the
         /// terminal metric snapshots' schema.
         /// Guarantees: shared export outcomes and Kafka-specific payload,
         /// operation, and routing measurements use their dedicated metric sets
         /// with the expected units.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn terminal_snapshot_exposes_both_metric_sets_with_expected_units() {
             let topic = "it-telemetry-schema";
             with_cluster(
@@ -6052,12 +7975,12 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): export a single pdata batch that contains many log records.
+        /// Scenario: (telemetry) export a single pdata batch that contains many log records.
         /// Guarantees: the export counter increments exactly once for the batch
         /// (`messages{signal=logs,outcome=success} == 1`), documenting that the
         /// exporter counts per pdata/batch -- not per record -- so the recorded
         /// per-batch counting semantics do not silently change.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn export_counts_one_per_batch_regardless_of_record_count() {
             let topic = "it-telemetry-per-batch";
             with_cluster(
@@ -6090,11 +8013,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): a downstream node acknowledges a batch (a
+        /// Scenario: (telemetry) a downstream node acknowledges a batch (a
         /// `NodeControlMsg::Ack` reaches the exporter).
         /// Guarantees: the terminal exporter ignores the downstream control and
         /// does not misclassify it as an export outcome.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn downstream_ack_does_not_emit_export_metrics() {
             let topic = "it-telemetry-ack";
             with_cluster(
@@ -6121,11 +8044,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): a downstream node refuses a batch (a `NodeControlMsg::Nack`
+        /// Scenario: (telemetry) a downstream node refuses a batch (a `NodeControlMsg::Nack`
         /// with a benign reason reaches the exporter).
         /// Guarantees: the terminal exporter safely handles the downstream
         /// control without misclassifying it as an export failure.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn downstream_nack_does_not_emit_export_metrics() {
             let topic = "it-telemetry-nack";
             with_cluster(
@@ -6152,14 +8075,14 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): a downstream nack carries an adversarial reason string
+        /// Scenario: (telemetry) a downstream nack carries an adversarial reason string
         /// (embedded control characters and an overlong value), which the
         /// exporter logs after sanitizing.
         /// Guarantees: the exporter shuts down cleanly without emitting an
         /// unbounded metric attribute, so client-influenced nack reasons cannot
         /// crash, hang, or corrupt the telemetry path (the sanitizer's exact
         /// output is pinned separately by the `sanitize_for_log` unit tests).
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn nack_reason_with_control_characters_is_handled_safely() {
             let topic = "it-telemetry-nack-adversarial";
             with_cluster(
@@ -6189,11 +8112,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): one batch is routed via a transport header while another is
+        /// Scenario: (telemetry) one batch is routed via a transport header while another is
         /// routed via the static per-signal topic.
         /// Guarantees: the bounded `topic.source` observations distinguish the
         /// header and static routing decisions end-to-end.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn topic_source_attributes_reflect_header_vs_static_routing() {
             let static_topic = "it-telemetry-static";
             let dynamic_topic = "it-telemetry-dynamic";
@@ -6206,7 +8129,7 @@ pub mod test_support {
                     let cfg = logs_config(
                         cluster.bootstrap_servers(),
                         SignalConfig::new(static_topic.into(), MessageFormat::OtlpProto)
-                            .with_topic_from_transport_header("x-target-topic"),
+                            .with_topic_from_transport_header(context_name("x-target-topic")),
                     );
                     let exporter = KafkaExporterHarness::start(&cluster, cfg);
 
@@ -6253,11 +8176,11 @@ pub mod test_support {
             .await;
         }
 
-        /// Scenario (telemetry): successful exports and an ignored downstream
+        /// Scenario: (telemetry) successful exports and an ignored downstream
         /// ack are followed by a broker-rejected export on a second exporter.
         /// Guarantees: each final snapshot contains every terminal export
         /// outcome up to shutdown, while the downstream ack adds no outcome.
-        #[tokio::test]
+        #[tokio::test(flavor = "local")]
         async fn final_snapshot_reflects_all_activity_up_to_shutdown() {
             const N: usize = 3;
             let ok_topic = "it-telemetry-final-ok";

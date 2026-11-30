@@ -4,8 +4,8 @@
 //! # OTLP receiver architecture
 //!
 //! Once the TCP listener is bound the receiver builds three OTLP-specific gRPC servers (logs,
-//! metrics, traces). Each server is backed by the shared codecs in `otap_grpc::otlp::server`,
-//! producing lazily-decoded [`OtapPdata`](OtapPdata) that are pushed straight into
+//! metrics, traces). Each server is backed by the shared codecs in `grpc::otlp::server`,
+//! producing lazily-decoded [`OtapPdata`](otel_arrow_dfe_otap::pdata::OtapPdata) that are pushed straight into
 //! the pipeline. The `AckRegistry` aggregates the per-signal subscription maps that connect
 //! incoming requests with their ACK/NACK responses when `wait_for_result` is enabled.
 //!
@@ -23,19 +23,19 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 );
 
 use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
-use otel_arrow_dfe_otap::otap_grpc::otlp::server_new::{
-    LogsServiceServer, MetricsServiceServer, OtlpServerSettings, RouteResponse, TraceServiceServer,
+use otel_arrow_dfe_otap::grpc::otlp::server::{
+    AuthorizationLayer, LogsServiceServer, MetricsServiceServer, OtlpServerSettings,
+    TraceServiceServer,
 };
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::tls_utils::{build_tls_acceptor, create_tls_stream};
-#[cfg(test)]
-use otel_arrow_dfe_pdata::TryIntoWithOptions;
 
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::ReceiverFactory;
 use otel_arrow_dfe_engine::admission::{AdmissionDimension, SharedAdmissionGate};
+use otel_arrow_dfe_engine::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer as BearerTokenAuthorizerCapability;
 use otel_arrow_dfe_engine::clock;
 use otel_arrow_dfe_engine::config::ReceiverConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
@@ -43,16 +43,19 @@ use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind, format_error_sources};
 use otel_arrow_dfe_engine::memory_limiter::SharedReceiverAdmissionState;
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::{ArrivalBinding, ContextDeclarationProvider};
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
+use otel_arrow_dfe_engine::shared::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer;
 use otel_arrow_dfe_engine::shared::receiver as shared;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
+use otel_arrow_dfe_otap::grpc;
+use otel_arrow_dfe_otap::grpc::settings::GrpcServerSettings;
+use otel_arrow_dfe_otap::http::settings::HttpServerSettings;
 use otel_arrow_dfe_otap::memory_pressure_layer::MemoryPressureLayer;
-use otel_arrow_dfe_otap::otap_grpc::common;
-use otel_arrow_dfe_otap::otap_grpc::common::AckRegistry;
-use otel_arrow_dfe_otap::otap_grpc::server_settings::GrpcServerSettings;
-use otel_arrow_dfe_otap::otlp_http::HttpServerSettings;
-use otel_arrow_dfe_otap::otlp_metrics::{OtlpProtocol, OtlpReceiverMetrics};
+use otel_arrow_dfe_otap::otlp::metrics::{OtlpProtocol, OtlpReceiverMetrics};
 use otel_arrow_dfe_otap::rate_limit_layer::RateLimitLayer;
+use otel_arrow_dfe_otap::receiver::ack;
+use otel_arrow_dfe_otap::receiver::ack::{AckRegistry, RouteResponse};
 use otel_arrow_dfe_otap::shared_concurrency::SharedConcurrencyLayer;
 use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 use parking_lot::Mutex;
@@ -73,6 +76,8 @@ use tower::util::Either;
 
 /// URN for the OTLP Receiver
 pub const OTLP_RECEIVER_URN: &str = "urn:otel:receiver:otlp";
+
+const DEFAULT_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for OTLP Receiver.
 ///
@@ -180,7 +185,7 @@ impl Protocols {
 ///
 /// Several optimisations keep the hot path inexpensive:
 /// - Incoming request bodies stay in their serialized OTLP form thanks to the custom
-///   [`OtlpBytesCodec`](crate::otap_grpc::otlp::server_new::OtlpBytesCodec), allowing downstream stages
+///   `OtlpBytesCodec`, allowing downstream stages
 ///   to decode lazily.
 /// - `AckRegistry` maintains per-signal ACK subscription slots so `wait_for_result` lookups avoid
 ///   extra bookkeeping and route responses directly back to callers.
@@ -196,6 +201,7 @@ pub struct OTLPReceiver {
     // Global concurrency cap derived from downstream capacity. When both gRPC and HTTP are
     // enabled, this prevents combined ingress from exceeding what the pipeline can absorb.
     global_max_concurrent_requests: Option<usize>,
+    authorizer: Option<Box<dyn BearerTokenAuthorizer>>,
 }
 
 /// Declares the OTLP receiver as a shared receiver factory.
@@ -204,30 +210,35 @@ pub struct OTLPReceiver {
 #[distributed_slice(OTAP_RECEIVER_FACTORIES)]
 pub static OTLP_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
     name: OTLP_RECEIVER_URN,
-    create:
-        |pipeline: PipelineContext,
-         node: NodeId,
-         node_config: Arc<NodeUserConfig>,
-         receiver_config: &ReceiverConfig,
-         _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
-            let admission = pipeline.admission().clone();
-            let mut receiver = OTLPReceiver::from_config(pipeline, &node_config.config)?;
-            receiver.rate_limiter = admission
-                .bind_shared(AdmissionDimension::Bytes, receiver.admission_state.clone())
-                .map_err(
-                    |error| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-                        error: error.to_string(),
-                    },
-                )?;
-            receiver.tune_max_concurrent_requests(receiver_config.output_pdata_channel.capacity);
+    create: |pipeline: PipelineContext,
+             node: NodeId,
+             node_config: Arc<NodeUserConfig>,
+             receiver_config: &ReceiverConfig,
+             capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
+        let admission = pipeline.admission().clone();
+        let mut receiver = OTLPReceiver::from_config(pipeline, &node_config.config)?;
+        receiver.authorizer = capabilities
+            .optional_shared::<BearerTokenAuthorizerCapability>()
+            .map_err(
+                |error| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: error.to_string(),
+                },
+            )?;
+        receiver.rate_limiter = admission
+            .bind_shared(AdmissionDimension::Bytes, receiver.admission_state.clone())
+            .map_err(
+                |error| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: error.to_string(),
+                },
+            )?;
+        receiver.tune_max_concurrent_requests(receiver_config.output_pdata_channel.capacity);
 
-            Ok(ReceiverWrapper::shared(
-                receiver,
-                node,
-                node_config,
-                receiver_config,
-            ))
-        },
+        Ok(
+            ReceiverWrapper::shared(receiver, node, node_config, receiver_config)
+                .with_startup_readiness(),
+        )
+    },
+    context_declarations: Some(ContextDeclarationProvider::arriving()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<Config>,
 };
@@ -255,24 +266,23 @@ impl OTLPReceiver {
                     .to_string(),
             });
         }
-
         // Validate that gRPC and HTTP do not have conflicting listening addresses.
         // Conflicts occur when:
         // - Same port with either IP being unspecified (0.0.0.0 or ::), since unspecified binds all interfaces
         // - Same port with identical specific IPs
         // Different specific IPs on the same port are allowed (different network interfaces).
-        if let (Some(grpc), Some(http)) = (&config.protocols.grpc, &config.protocols.http) {
-            if grpc.listening_addr.port() == http.listening_addr.port() {
-                let g_ip = grpc.listening_addr.ip();
-                let h_ip = http.listening_addr.ip();
-                if g_ip.is_unspecified() || h_ip.is_unspecified() || g_ip == h_ip {
-                    return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-                        error: format!(
-                            "gRPC and HTTP protocols have conflicting listening addresses ({} and {})",
-                            grpc.listening_addr, http.listening_addr
-                        ),
-                    });
-                }
+        if let (Some(grpc), Some(http)) = (&config.protocols.grpc, &config.protocols.http)
+            && grpc.listening_addr.port() == http.listening_addr.port()
+        {
+            let g_ip = grpc.listening_addr.ip();
+            let h_ip = http.listening_addr.ip();
+            if g_ip.is_unspecified() || h_ip.is_unspecified() || g_ip == h_ip {
+                return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: format!(
+                        "gRPC and HTTP protocols have conflicting listening addresses ({} and {})",
+                        grpc.listening_addr, http.listening_addr
+                    ),
+                });
             }
         }
 
@@ -287,6 +297,7 @@ impl OTLPReceiver {
             ),
             rate_limiter: None,
             global_max_concurrent_requests: None,
+            authorizer: None,
         })
     }
 
@@ -297,10 +308,13 @@ impl OTLPReceiver {
 
         // Tune per-protocol limits relative to downstream capacity.
         if let Some(grpc) = self.config.protocols.grpc.as_mut() {
-            common::tune_max_concurrent_requests(grpc, downstream_capacity);
+            grpc::settings::tune_max_concurrent_requests(grpc, downstream_capacity);
         }
         if let Some(http) = self.config.protocols.http.as_mut() {
-            otel_arrow_dfe_otap::otlp_http::tune_max_concurrent_requests(http, downstream_capacity);
+            otel_arrow_dfe_otap::http::settings::tune_max_concurrent_requests(
+                http,
+                downstream_capacity,
+            );
         }
     }
 
@@ -338,15 +352,9 @@ impl OTLPReceiver {
             0
         };
 
-        let logs_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
-        let metrics_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
-        let traces_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
+        let logs_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
+        let metrics_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
+        let traces_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
 
         // Build gRPC service servers only if gRPC is enabled.
         let (logs_server, metrics_server, traces_server) = if let Some(settings) = grpc_settings {
@@ -384,7 +392,7 @@ impl OTLPReceiver {
 
     fn handle_ack(&mut self, registry: &AckRegistry, ack: AckMsg<OtapPdata>) {
         let signal = ack.accepted.signal_type();
-        let resp = common::route_ack_response(registry, ack);
+        let resp = ack::route_ack_response(registry, ack);
         let mut metrics = self.metrics.lock();
         match resp {
             RouteResponse::Sent => metrics.record_acknowledgement(signal, Outcome::Success),
@@ -397,7 +405,7 @@ impl OTLPReceiver {
 
     fn handle_nack(&mut self, registry: &AckRegistry, nack: NackMsg<OtapPdata>) {
         let signal = nack.refused.signal_type();
-        let resp = common::route_nack_response(registry, nack);
+        let resp = ack::route_nack_response(registry, nack);
         let mut metrics = self.metrics.lock();
         match resp {
             RouteResponse::Sent => metrics.record_acknowledgement(signal, Outcome::Refused),
@@ -462,6 +470,17 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
         mut ctrl_msg_recv: shared::ControlChannel<OtapPdata>,
         effect_handler: shared::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        // Each request forms its whole context through the arrival binding.
+        let captures_identity = effect_handler
+            .node_bindings()
+            .and_then(|bindings| bindings.arrival())
+            .map(ArrivalBinding::captures_identity)
+            .ok_or_else(|| Error::ReceiverError {
+                receiver: effect_handler.receiver_id(),
+                kind: ReceiverErrorKind::Configuration,
+                error: "OTLP receiver requires a compiled arrival binding".to_owned(),
+                source_detail: String::new(),
+            })?;
         let grpc_enabled = self.config.protocols.grpc.is_some();
         let both_enabled = self.config.protocols.has_both();
 
@@ -512,7 +531,10 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
             .protocols
             .grpc
             .as_ref()
-            .map(|config| config.build_settings());
+            .map(OtlpServerSettings::from);
+
+        let authorizer: Option<Arc<dyn BearerTokenAuthorizer>> =
+            self.authorizer.take().map(Arc::from);
 
         // Build signal services (gRPC servers are only built if gRPC is enabled).
         let (logs_server, metrics_server, traces_server, ack_registry) = self
@@ -586,8 +608,35 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
                 )
             };
 
-            let mut server =
-                common::apply_server_tuning(Server::builder(), grpc_config).layer(limit_layer);
+            let authorization_layer = authorizer.clone().map(|authorizer| {
+                AuthorizationLayer::new(
+                    authorizer,
+                    self.metrics.clone(),
+                    grpc_config.timeout.unwrap_or(DEFAULT_AUTHORIZATION_TIMEOUT),
+                    captures_identity,
+                )
+            });
+            // ServiceBuilder runs layers in insertion order, so admission limits
+            // remain outside authorization and reject saturated requests first.
+            let server_layers = ServiceBuilder::new()
+                .layer(limit_layer)
+                .option_layer(authorization_layer);
+            // Apply the HTTP/2 `max_concurrent_streams` limit here rather than in
+            // `grpc::server::apply_server_tuning`. OTLP uses unary RPCs (one short-lived HTTP/2 stream
+            // per request), so tracking the request limit is safe: the stream limit only throttles
+            // in-flight exports transiently. Streaming protocols (OTAP) need a different policy and
+            // apply their own limit.
+            let tuned = grpc::server::apply_server_tuning(Server::builder(), grpc_config);
+            let fallback_streams =
+                grpc_config.max_concurrent_requests.min(u32::MAX as usize) as u32;
+            let max_concurrent_streams = grpc_config
+                .max_concurrent_streams
+                .map(|value| if value == 0 { fallback_streams } else { value })
+                .unwrap_or(fallback_streams)
+                .max(1);
+            let mut server = tuned
+                .max_concurrent_streams(Some(max_concurrent_streams))
+                .layer(server_layers);
 
             if let Some(timeout) = grpc_config.timeout {
                 server = server.timeout(timeout);
@@ -636,7 +685,7 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
         let http_shutdown = CancellationToken::new();
         let http_task: Option<HttpServerTask> =
             if let Some(http_config) = self.config.protocols.http.clone() {
-                Some(Box::pin(otel_arrow_dfe_otap::otlp_http::serve(
+                Some(Box::pin(otel_arrow_dfe_otap::http::otlp::server::serve(
                     effect_handler.clone(),
                     http_config,
                     ack_registry.clone(),
@@ -644,11 +693,18 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
                     self.admission_state.clone(),
                     self.rate_limiter.clone(),
                     global_semaphore.clone(),
+                    authorizer.clone(),
                     http_shutdown.clone(),
                 )))
             } else {
                 None
             };
+
+        // gRPC setup is complete above, but HTTP binds and configures TLS when its future is
+        // first polled. Let the HTTP path signal readiness after that deferred setup finishes.
+        if http_task.is_none() {
+            effect_handler.signal_ready();
+        }
 
         // Run the event loop based on which protocols are enabled.
         let terminal_state = self
@@ -829,22 +885,24 @@ impl OTLPReceiver {
         // Ensure HTTP shutdown is triggered and wait for it to complete.
         http_shutdown.cancel();
 
-        if grpc_enabled && !grpc_task_done {
-            if let Err(error) = grpc_fut.await {
-                self.metrics
-                    .lock()
-                    .record_transport_error(OtlpProtocol::Grpc);
-                return Err(self.map_transport_error(effect_handler, error));
-            }
+        if grpc_enabled
+            && !grpc_task_done
+            && let Err(error) = grpc_fut.await
+        {
+            self.metrics
+                .lock()
+                .record_transport_error(OtlpProtocol::Grpc);
+            return Err(self.map_transport_error(effect_handler, error));
         }
 
-        if http_enabled && !http_task_done {
-            if let Err(error) = http_fut.await {
-                self.metrics
-                    .lock()
-                    .record_transport_error(OtlpProtocol::Http);
-                return Err(self.map_transport_error(effect_handler, error));
-            }
+        if http_enabled
+            && !http_task_done
+            && let Err(error) = http_fut.await
+        {
+            self.metrics
+                .lock()
+                .record_transport_error(OtlpProtocol::Http);
+            return Err(self.map_transport_error(effect_handler, error));
         }
 
         Ok(TerminalState::new(
@@ -859,19 +917,24 @@ mod tests {
     use super::*;
 
     use otel_arrow_dfe_channel::error::RecvError;
-    use otel_arrow_dfe_config::SignalType;
+    use otel_arrow_dfe_config::{ContextEntryName, SignalType};
+    use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::policy::{
         MemoryLimiterMode, RateLimitAggregation, RateLimitEnforcement, RateLimitPressure,
         RateLimitUnit, RateLimiterPolicy, TokenBucketPolicy,
     };
-    use otel_arrow_dfe_config::transport_headers_policy::{
+    use otel_arrow_dfe_config::context::transport_policy::{
         CaptureDefaults, CaptureRule, HeaderCapturePolicy,
     };
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::MessageSourceSharedEffectHandlerExtension;
     use otel_arrow_dfe_engine::ProducerEffectHandlerExtension;
     use otel_arrow_dfe_engine::admission::{AdmissionBinder, AdmissionContext, AdmissionDecision};
+    use otel_arrow_dfe_engine::capability::CapabilityError;
+    use otel_arrow_dfe_engine::capability::auth::{
+        AuthorizedIdentity, AuthzDecision, BearerToken, DenyReason,
+    };
     use otel_arrow_dfe_engine::clock;
     use otel_arrow_dfe_engine::context::ControllerContext;
     use otel_arrow_dfe_engine::control::NackMsg;
@@ -887,10 +950,10 @@ mod tests {
         test_node,
     };
     use otel_arrow_dfe_otap::compression::CompressionMethod;
-    use otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot;
-    use otel_arrow_dfe_otap::otlp_http::RpcStatus;
+    use otel_arrow_dfe_otap::receiver::ack::AckSlot;
+    use otel_arrow_dfe_otap::http::otlp::RpcStatus;
     use otel_arrow_dfe_otap::testing::{next_ack, next_nack};
-    use otel_arrow_dfe_pdata::OtlpProtoBytes;
+    use otel_arrow_dfe_pdata_codec::builtins::resolve_otlp;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::logs_service_client::LogsServiceClient;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::{
         ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -899,12 +962,18 @@ mod tests {
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::{
         ExportMetricsServiceRequest, ExportMetricsServiceResponse,
     };
+
+    fn context_name(raw: &str) -> ContextEntryName {
+        ContextEntryName::try_from(raw).expect("valid test context entry name")
+    }
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::trace::v1::trace_service_client::TraceServiceClient;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::trace::v1::{
         ExportTraceServiceRequest, ExportTraceServiceResponse,
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{InstrumentationScope, KeyValue};
-    use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
+        LogRecord, ResourceLogs, ScopeLogs,
+    };
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{ResourceMetrics, ScopeMetrics};
     use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
     use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::{ResourceSpans, ScopeSpans};
@@ -914,6 +983,7 @@ mod tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     fn shared_rate_gate(
@@ -932,9 +1002,50 @@ mod tests {
     use http_body_util::Full;
     use hyper::Method;
     use hyper::client::conn::http1;
-    use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST, RETRY_AFTER};
+    use hyper::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST, RETRY_AFTER};
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpStream;
+
+    struct CountingAuthorizer(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl BearerTokenAuthorizer for CountingAuthorizer {
+        async fn authorize(
+            &self,
+            _credential: &BearerToken,
+        ) -> Result<AuthzDecision, CapabilityError> {
+            _ = self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(AuthzDecision::allow_anonymous())
+        }
+    }
+
+    struct PolicyAuthorizer;
+
+    #[async_trait::async_trait]
+    impl BearerTokenAuthorizer for PolicyAuthorizer {
+        async fn authorize(
+            &self,
+            credential: &BearerToken,
+        ) -> Result<AuthzDecision, CapabilityError> {
+            Ok(match credential.expose_token() {
+                "allowed" => {
+                    AuthzDecision::allow(AuthorizedIdentity::new().with_subject("test-subject"))
+                }
+                "invalid" => AuthzDecision::deny(DenyReason::InvalidCredential),
+                _ => AuthzDecision::deny(DenyReason::NotPermitted),
+            })
+        }
+    }
+
+    fn authorized_identity_policy() -> AuthorizedIdentityPolicy {
+        serde_json::from_value(serde_json::json!([
+            {
+                "claim": "sub",
+                "store_as": "customer_id"
+            }
+        ]))
+        .expect("valid authorized identity policy")
+    }
 
     fn test_config(addr: SocketAddr) -> Config {
         let grpc = GrpcServerSettings {
@@ -964,6 +1075,227 @@ mod tests {
                 http: Some(http),
             },
         }
+    }
+
+    fn test_pipeline_context() -> PipelineContext {
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        ControllerContext::new(telemetry_registry_handle).pipeline_context_with(
+            "grp".into(),
+            "pipeline".into(),
+            0,
+            1,
+            0,
+        )
+    }
+
+    async fn start_receiver_expect_error(receiver: OTLPReceiver) -> Error {
+        start_expect_error(receiver, true).await
+    }
+
+    async fn start_expect_error(mut receiver: OTLPReceiver, arrival_binding: bool) -> Error {
+        receiver.tune_max_concurrent_requests(1);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
+        let _ctrl_tx = ctrl_tx;
+        let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel(1);
+        let (readiness_signaller, readiness_probe) =
+            otel_arrow_dfe_engine::readiness::ReadinessSignaller::pair_for_test(
+                Duration::from_secs(1),
+            );
+        let (_metrics_rx, metrics_reporter) =
+            otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(1);
+        let effect_handler = shared_receiver::EffectHandler::<OtapPdata>::new(
+            test_node("otlp_startup_failure"),
+            HashMap::new(),
+            None,
+            runtime_ctrl_tx,
+            metrics_reporter,
+            otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+        );
+        let effect_handler = if arrival_binding {
+            otel_arrow_dfe_engine::testing::receiver::with_arrival_binding(effect_handler)
+        } else {
+            effect_handler
+        }
+        .with_readiness_signaller_for_test(readiness_signaller);
+
+        let error = match <OTLPReceiver as shared_receiver::Receiver<OtapPdata>>::start(
+            Box::new(receiver),
+            shared_receiver::ControlChannel::new(SharedReceiver::mpsc(ctrl_rx)),
+            effect_handler,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("receiver startup should fail"),
+        };
+        assert_eq!(
+            readiness_probe.wait_ready().await,
+            Err(otel_arrow_dfe_engine::readiness::ReadinessProbeError::SignallerDropped),
+            "failed startup must not signal readiness"
+        );
+        error
+    }
+
+    /// Scenario: The OTLP receiver starts without a compiled arrival binding.
+    /// Guarantees: startup fails with a configuration error before listening,
+    /// instead of accepting requests whose context cannot be formed.
+    #[tokio::test]
+    async fn otlp_startup_requires_arrival_binding() {
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({"protocols": {"grpc": {"listening_addr": "127.0.0.1:0"}}}),
+        )
+        .expect("valid OTLP config");
+
+        let error = start_expect_error(receiver, false).await;
+        assert!(
+            matches!(
+                &error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Configuration,
+                    error,
+                    ..
+                } if error.contains("compiled arrival binding")
+            ),
+            "unexpected startup error: {error:?}"
+        );
+    }
+
+    /// Scenario: The OTLP gRPC listening address is already owned by another TCP listener.
+    /// Guarantees: gRPC startup returns the original bind failure before entering its serving loop.
+    #[tokio::test]
+    async fn otlp_grpc_startup_reports_bind_failure() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gRPC listen address");
+        let addr = listener.local_addr().expect("reserved listener address");
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({
+                "protocols": {
+                    "grpc": {
+                        "listening_addr": addr.to_string()
+                    }
+                }
+            }),
+        )
+        .expect("valid OTLP gRPC config");
+
+        let error = start_receiver_expect_error(receiver).await;
+        assert!(
+            matches!(
+                error,
+                Error::IoError {
+                    ref error,
+                    ..
+                } if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                )
+            ),
+            "expected bind conflict error, got {error}"
+        );
+    }
+
+    /// Scenario: The OTLP HTTP listening address is already owned by another TCP listener.
+    /// Guarantees: HTTP startup reports a transport failure instead of reaching its serving loop.
+    #[tokio::test]
+    async fn otlp_http_startup_reports_bind_failure() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve HTTP listen address");
+        let addr = listener.local_addr().expect("reserved listener address");
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({
+                "protocols": {
+                    "http": {
+                        "listening_addr": addr.to_string()
+                    }
+                }
+            }),
+        )
+        .expect("valid OTLP HTTP config");
+
+        let error = start_receiver_expect_error(receiver).await;
+        assert!(
+            matches!(
+                error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Transport,
+                    ..
+                }
+            ),
+            "expected HTTP transport error, got {error}"
+        );
+    }
+
+    /// Scenario: OTLP gRPC startup receives incomplete server TLS material.
+    /// Guarantees: TLS configuration fails before the receiver signals readiness or serves traffic.
+    #[tokio::test]
+    async fn otlp_grpc_startup_reports_tls_failure() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({
+                "protocols": {
+                    "grpc": {
+                        "listening_addr": "127.0.0.1:0",
+                        "tls": {
+                            "cert_pem": "incomplete TLS material"
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("syntactically valid OTLP gRPC TLS config");
+
+        let error = start_receiver_expect_error(receiver).await;
+        assert!(
+            matches!(
+                error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Configuration,
+                    ..
+                }
+            ),
+            "expected gRPC TLS configuration error, got {error}"
+        );
+    }
+
+    /// Scenario: OTLP HTTP startup receives incomplete server TLS material.
+    /// Guarantees: TLS initialization fails before the HTTP server signals readiness.
+    #[tokio::test]
+    async fn otlp_http_startup_reports_tls_failure() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({
+                "protocols": {
+                    "http": {
+                        "listening_addr": "127.0.0.1:0",
+                        "tls": {
+                            "cert_pem": "incomplete TLS material"
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("syntactically valid OTLP HTTP TLS config");
+
+        let error = start_receiver_expect_error(receiver).await;
+        assert!(
+            matches!(
+                error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Transport,
+                    ..
+                }
+            ),
+            "expected HTTP TLS transport error, got {error}"
+        );
+        assert!(
+            error.to_string().contains("TLS"),
+            "expected TLS configuration detail, got {error}"
+        );
     }
 
     async fn post_otlp_http_with_encoding(
@@ -1002,6 +1334,32 @@ mod tests {
         body: Vec<u8>,
     ) -> Result<(http::StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
         post_otlp_http_with_encoding(addr, path, body, None).await
+    }
+
+    async fn post_otlp_http_with_authorization(
+        addr: SocketAddr,
+        path: &'static str,
+        body: Vec<u8>,
+        authorization: &str,
+    ) -> Result<(http::StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
+        let stream = TcpStream::connect(addr).await?;
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await?;
+        _ = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(AUTHORIZATION, authorization)
+            .body(Full::new(Bytes::from(body)))?;
+
+        let resp = sender.send_request(req).await?;
+        let status = resp.status();
+        let body = resp.into_body().collect().await?.to_bytes();
+        Ok((status, body))
     }
 
     async fn post_otlp_http_response(
@@ -1092,13 +1450,31 @@ mod tests {
         }
     }
 
+    fn encoded_request(pdata: &OtapPdata, signal: SignalType) -> &[u8] {
+        assert_eq!(
+            pdata.payload_ref().encoding(),
+            Some(&otel_arrow_dfe_pdata_codec::PdataEncoding::OTLP)
+        );
+        assert_eq!(pdata.signal_type(), signal);
+        pdata
+            .payload_ref()
+            .encoded_bytes()
+            .expect("OTLP receiver must preserve encoded storage")
+    }
+
     fn create_logs_pdata() -> OtapPdata {
         let request = create_logs_service_request();
         let mut bytes = Vec::new();
         request
             .encode(&mut bytes)
             .expect("encode test OTLP request");
-        OtapPdata::new_default(OtlpProtoBytes::ExportLogsRequest(Bytes::from(bytes)).into())
+        OtapPdata::new_default(
+            resolve_otlp()
+                .expect("validated OTLP codec")
+                .admit(SignalType::Logs, Bytes::from(bytes))
+                .expect("admit OTLP logs")
+                .into(),
+        )
     }
 
     async fn yield_cycles(count: usize) {
@@ -1110,9 +1486,9 @@ mod tests {
     async fn run_wait_for_result_dst_seed(seed: u64) {
         let sim_clock = SimClock::new();
         let _clock_guard = sim_clock.install();
-        let (rt, local_tasks) = otel_arrow_dfe_engine::testing::setup_test_runtime();
+        let rt = otel_arrow_dfe_engine::testing::setup_test_runtime();
 
-        rt.block_on(local_tasks.run_until(async move {
+        rt.block_on(async move {
             let scenario = seed % 4;
             let shutdown_reason = format!("dst shutdown seed {seed}");
 
@@ -1130,6 +1506,7 @@ mod tests {
                 ),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
             };
             receiver.tune_max_concurrent_requests(16);
 
@@ -1147,6 +1524,7 @@ mod tests {
                 Some("out".into()),
                 runtime_ctrl_tx,
                 metrics_reporter,
+                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
             );
             let request_effect_handler = effect_handler.clone();
 
@@ -1312,7 +1690,7 @@ mod tests {
                 .expect("receiver loop should finish")
                 .unwrap()
                 .expect("receiver loop should succeed");
-        }));
+        });
     }
 
     fn create_metrics_service_request() -> ExportMetricsServiceRequest {
@@ -1397,6 +1775,9 @@ mod tests {
         assert_eq!(grpc.max_decoding_message_size, Some(4 * 1024 * 1024));
         assert_eq!(grpc.http2_keepalive_interval, Some(Duration::from_secs(30)));
         assert_eq!(grpc.http2_keepalive_timeout, Some(Duration::from_secs(10)));
+        // Parsed config value only. When unset, the OTLP serve path derives the applied HTTP/2
+        // stream limit from `max_concurrent_requests` (unary RPCs make that safe); the OTAP
+        // receiver applies a different policy.
         assert_eq!(grpc.max_concurrent_streams, None);
 
         // Test gRPC with compression
@@ -1841,17 +2222,12 @@ mod tests {
                     .expect("No logs message received");
 
                 // Validate logs payload
-                let logs_proto: OtlpProtoBytes = logs_pdata
-                    .clone()
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OtlpProtoBytes");
-                assert!(matches!(logs_proto, OtlpProtoBytes::ExportLogsRequest(_)));
+                let logs_proto = encoded_request(&logs_pdata, SignalType::Logs);
 
                 let expected = create_logs_service_request();
                 let mut expected_bytes = Vec::new();
                 expected.encode(&mut expected_bytes).unwrap();
-                assert_eq!(&expected_bytes, logs_proto.as_bytes());
+                assert_eq!(&expected_bytes, logs_proto);
 
                 // Send Ack back to unblock the gRPC handler
                 if let Some((_node_id, ack)) = next_ack(AckMsg::new(logs_pdata)) {
@@ -1867,20 +2243,12 @@ mod tests {
                     .expect("No metrics message received");
 
                 // Validate metrics payload
-                let metrics_proto: OtlpProtoBytes = metrics_pdata
-                    .clone()
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OtlpProtoBytes");
-                assert!(matches!(
-                    metrics_proto,
-                    OtlpProtoBytes::ExportMetricsRequest(_)
-                ));
+                let metrics_proto = encoded_request(&metrics_pdata, SignalType::Metrics);
 
                 let expected = create_metrics_service_request();
                 let mut expected_bytes = Vec::new();
                 expected.encode(&mut expected_bytes).unwrap();
-                assert_eq!(&expected_bytes, metrics_proto.as_bytes());
+                assert_eq!(&expected_bytes, metrics_proto);
 
                 // Send Ack back to unblock the gRPC handler
                 if let Some((_node_id, ack)) = next_ack(AckMsg::new(metrics_pdata)) {
@@ -1896,20 +2264,12 @@ mod tests {
                     .expect("No trace message received");
 
                 // Validate trace payload
-                let trace_proto: OtlpProtoBytes = trace_pdata
-                    .clone()
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OtlpProtoBytes");
-                assert!(matches!(
-                    trace_proto,
-                    OtlpProtoBytes::ExportTracesRequest(_)
-                ));
+                let trace_proto = encoded_request(&trace_pdata, SignalType::Traces);
 
                 let expected = create_traces_service_request();
                 let mut expected_bytes = Vec::new();
                 expected.encode(&mut expected_bytes).unwrap();
-                assert_eq!(&expected_bytes, trace_proto.as_bytes());
+                assert_eq!(&expected_bytes, trace_proto);
 
                 // Send Ack back to unblock the gRPC handler
                 if let Some((_node_id, ack)) = next_ack(AckMsg::new(trace_pdata)) {
@@ -1921,6 +2281,9 @@ mod tests {
         }
     }
 
+    /// Scenario: the gRPC receiver runs without a bound authorizer capability.
+    /// Guarantees: existing unauthenticated OTLP traffic is forwarded and
+    /// acknowledged unchanged.
     #[test]
     fn test_otlp_receiver_ack() {
         let test_runtime = TestRuntime::new();
@@ -1944,6 +2307,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -1959,6 +2323,8 @@ mod tests {
             .run_validation_concurrent(validation_procedure());
     }
 
+    /// Scenario: An HTTP OTLP receiver runs without an authorizer and waits for downstream acknowledgment.
+    /// Guarantees: Unauthenticated logs, metrics, and traces remain encoded and complete after Ack.
     #[test]
     fn test_otlp_http_receiver_ack() {
         let test_runtime = TestRuntime::new();
@@ -1991,6 +2357,274 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
+                admission_state: SharedReceiverAdmissionState::from_process_state(
+                    &pipeline_ctx.memory_pressure_state(),
+                ),
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+
+        let scenario = move |ctx: TestContext<OtapPdata>| {
+            Box::pin(async move {
+                for (path, request_bytes, expected) in [
+                    (
+                        "/v1/logs",
+                        create_logs_service_request().encode_to_vec(),
+                        ExportLogsServiceResponse::default().encode_to_vec(),
+                    ),
+                    (
+                        "/v1/metrics",
+                        create_metrics_service_request().encode_to_vec(),
+                        ExportMetricsServiceResponse::default().encode_to_vec(),
+                    ),
+                    (
+                        "/v1/traces",
+                        create_traces_service_request().encode_to_vec(),
+                        ExportTraceServiceResponse::default().encode_to_vec(),
+                    ),
+                ] {
+                    let (status, body) = post_otlp_http(http_listen, path, request_bytes)
+                        .await
+                        .expect("http request should succeed");
+                    assert_eq!(status, http::StatusCode::OK);
+                    assert_eq!(body.as_ref(), expected.as_slice());
+                }
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
+                    .await
+                    .expect("Failed to send shutdown");
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        test_runtime
+            .set_receiver(receiver)
+            .run_test(scenario)
+            .run_validation_concurrent(validation_procedure());
+    }
+
+    /// Scenario: a gRPC receiver with a bound authorizer receives one denied
+    /// request followed by one allowed request.
+    /// Guarantees: the denied request returns `PERMISSION_DENIED` without
+    /// forwarding, while the allowed request reaches the downstream channel.
+    #[test]
+    fn test_otlp_grpc_authorization_controls_forwarding() {
+        let test_runtime = TestRuntime::new();
+        let grpc_addr = "127.0.0.1";
+        let grpc_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let grpc_endpoint = format!("http://{grpc_addr}:{grpc_port}");
+        let grpc_listen: SocketAddr = format!("{grpc_addr}:{grpc_port}").parse().unwrap();
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN));
+
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut config = test_config(grpc_listen);
+        config
+            .protocols
+            .grpc
+            .as_mut()
+            .expect("gRPC test config")
+            .wait_for_result = false;
+
+        let receiver = ReceiverWrapper::shared(
+            OTLPReceiver {
+                config,
+                metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
+                rate_limiter: None,
+                global_max_concurrent_requests: None,
+                authorizer: Some(Box::new(PolicyAuthorizer)),
+                admission_state: SharedReceiverAdmissionState::from_process_state(
+                    &pipeline_ctx.memory_pressure_state(),
+                ),
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+
+        let scenario = move |ctx: TestContext<OtapPdata>| {
+            Box::pin(async move {
+                let mut logs_client = LogsServiceClient::connect(grpc_endpoint)
+                    .await
+                    .expect("connect gRPC logs client");
+
+                let mut denied = tonic::Request::new(create_logs_service_request());
+                _ = denied.metadata_mut().insert(
+                    "authorization",
+                    "Bearer denied".parse().expect("valid metadata value"),
+                );
+                let status = logs_client
+                    .export(denied)
+                    .await
+                    .expect_err("denied request must fail");
+                assert_eq!(status.code(), tonic::Code::PermissionDenied);
+
+                let mut allowed = tonic::Request::new(create_logs_service_request());
+                _ = allowed.metadata_mut().insert(
+                    "authorization",
+                    "Bearer allowed".parse().expect("valid metadata value"),
+                );
+                _ = logs_client
+                    .export(allowed)
+                    .await
+                    .expect("allowed request must succeed");
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
+                    .await
+                    .expect("send shutdown");
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        let validation = |mut ctx: NotSendValidateContext<OtapPdata>| {
+            Box::pin(async move {
+                let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                    .await
+                    .expect("allowed gRPC request must reach downstream")
+                    .expect("downstream channel must remain open");
+                let mut expected = Vec::new();
+                create_logs_service_request()
+                    .encode(&mut expected)
+                    .expect("encode expected gRPC payload");
+                assert_eq!(
+                    encoded_request(&pdata, SignalType::Logs),
+                    expected.as_slice()
+                );
+
+                if let Ok(Ok(_)) = timeout(Duration::from_millis(200), ctx.recv()).await {
+                    panic!("denied gRPC request reached downstream");
+                }
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        test_runtime
+            .set_receiver(receiver)
+            .run_test(scenario)
+            .run_validation_concurrent(validation);
+    }
+
+    /// Scenario: an authorized OTLP gRPC request passes through the tonic
+    /// server with a subject projection policy configured on the receiver.
+    /// Guarantees: the verified identity survives tonic request reconstruction
+    /// and its subject is stored on the pdata forwarded downstream.
+    #[test]
+    fn test_otlp_grpc_captures_authorized_identity() {
+        let test_runtime = TestRuntime::new();
+        let grpc_addr = "127.0.0.1";
+        let grpc_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let grpc_endpoint = format!("http://{grpc_addr}:{grpc_port}");
+        let grpc_listen: SocketAddr = format!("{grpc_addr}:{grpc_port}").parse().unwrap();
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN));
+
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut config = test_config(grpc_listen);
+        config
+            .protocols
+            .grpc
+            .as_mut()
+            .expect("gRPC test config")
+            .wait_for_result = false;
+
+        let receiver = ReceiverWrapper::shared(
+            OTLPReceiver {
+                config,
+                metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
+                rate_limiter: None,
+                global_max_concurrent_requests: None,
+                authorizer: Some(Box::new(PolicyAuthorizer)),
+                admission_state: SharedReceiverAdmissionState::from_process_state(
+                    &pipeline_ctx.memory_pressure_state(),
+                ),
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+
+        let scenario = move |ctx: TestContext<OtapPdata>| {
+            Box::pin(async move {
+                let mut logs_client = LogsServiceClient::connect(grpc_endpoint)
+                    .await
+                    .expect("connect gRPC logs client");
+                let mut request = tonic::Request::new(create_logs_service_request());
+                let authorization = ["Bearer", "allowed"].join(" ");
+                _ = request.metadata_mut().insert(
+                    "authorization",
+                    authorization.parse().expect("valid metadata value"),
+                );
+
+                _ = logs_client
+                    .export(request)
+                    .await
+                    .expect("authorized gRPC request must succeed");
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
+                    .await
+                    .expect("send shutdown");
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        let validation = |mut ctx: NotSendValidateContext<OtapPdata>| {
+            Box::pin(async move {
+                let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                    .await
+                    .expect("authorized gRPC request must reach downstream")
+                    .expect("downstream channel must remain open");
+                let entries = pdata
+                    .authorized_identity_entries()
+                    .expect("authorized identity entries must be captured");
+                assert_eq!(
+                    entries
+                        .get("customer_id")
+                        .and_then(|entry| entry.value().as_str()),
+                    Some("test-subject")
+                );
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        test_runtime
+            .set_receiver(receiver)
+            .with_authorized_identity_policy(Some(authorized_identity_policy()))
+            .run_test(scenario)
+            .run_validation_concurrent(validation);
+    }
+
+    /// Scenario: an HTTP receiver with a bound authorizer receives one denied
+    /// request followed by one allowed request.
+    /// Guarantees: the denied request returns HTTP 403 without forwarding,
+    /// while the allowed request reaches the downstream channel.
+    #[test]
+    fn test_otlp_http_authorization_controls_forwarding() {
+        let test_runtime = TestRuntime::new();
+        let http_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let http_listen: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN));
+
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut config = test_config_http_only(http_listen);
+        config
+            .protocols
+            .http
+            .as_mut()
+            .expect("HTTP test config")
+            .wait_for_result = false;
+
+        let receiver = ReceiverWrapper::shared(
+            OTLPReceiver {
+                config,
+                metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
+                rate_limiter: None,
+                global_max_concurrent_requests: None,
+                authorizer: Some(Box::new(PolicyAuthorizer)),
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2004,49 +2638,53 @@ mod tests {
             Box::pin(async move {
                 let request = create_logs_service_request();
                 let mut request_bytes = Vec::new();
-                request.encode(&mut request_bytes).unwrap();
+                request
+                    .encode(&mut request_bytes)
+                    .expect("encode HTTP request");
 
-                let (status, body) = post_otlp_http(http_listen, "/v1/logs", request_bytes)
-                    .await
-                    .expect("http request should succeed");
+                let (status, _) = post_otlp_http_with_authorization(
+                    http_listen,
+                    "/v1/logs",
+                    request_bytes.clone(),
+                    "Bearer denied",
+                )
+                .await
+                .expect("denied HTTP request must return a response");
+                assert_eq!(status, http::StatusCode::FORBIDDEN);
 
+                let (status, _) = post_otlp_http_with_authorization(
+                    http_listen,
+                    "/v1/logs",
+                    request_bytes,
+                    "Bearer allowed",
+                )
+                .await
+                .expect("allowed HTTP request must return a response");
                 assert_eq!(status, http::StatusCode::OK);
-
-                let mut expected = Vec::new();
-                ExportLogsServiceResponse::default()
-                    .encode(&mut expected)
-                    .unwrap();
-                assert_eq!(body.as_ref(), expected.as_slice());
 
                 ctx.send_shutdown(Instant::now(), "Test complete")
                     .await
-                    .expect("Failed to send shutdown");
+                    .expect("send shutdown");
             }) as Pin<Box<dyn Future<Output = ()>>>
         };
 
         let validation = |mut ctx: NotSendValidateContext<OtapPdata>| {
             Box::pin(async move {
-                let logs_pdata = timeout(Duration::from_secs(3), ctx.recv())
+                let pdata = timeout(Duration::from_secs(3), ctx.recv())
                     .await
-                    .expect("Timed out waiting for logs message")
-                    .expect("No logs message received");
+                    .expect("allowed HTTP request must reach downstream")
+                    .expect("downstream channel must remain open");
+                let mut expected = Vec::new();
+                create_logs_service_request()
+                    .encode(&mut expected)
+                    .expect("encode expected HTTP payload");
+                assert_eq!(
+                    encoded_request(&pdata, SignalType::Logs),
+                    expected.as_slice()
+                );
 
-                let logs_proto: OtlpProtoBytes = logs_pdata
-                    .clone()
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OtlpProtoBytes");
-                assert!(matches!(logs_proto, OtlpProtoBytes::ExportLogsRequest(_)));
-
-                let expected = create_logs_service_request();
-                let mut expected_bytes = Vec::new();
-                expected.encode(&mut expected_bytes).unwrap();
-                assert_eq!(&expected_bytes, logs_proto.as_bytes());
-
-                if let Some((_node_id, ack)) = next_ack(AckMsg::new(logs_pdata)) {
-                    ctx.send_control_msg(NodeControlMsg::Ack(ack))
-                        .await
-                        .expect("Failed to send Ack");
+                if let Ok(Ok(_)) = timeout(Duration::from_millis(200), ctx.recv()).await {
+                    panic!("denied HTTP request reached downstream");
                 }
             }) as Pin<Box<dyn Future<Output = ()>>>
         };
@@ -2057,8 +2695,173 @@ mod tests {
             .run_validation_concurrent(validation);
     }
 
+    /// Scenario: an authorized OTLP HTTP request is handled with a subject
+    /// projection policy configured on the receiver.
+    /// Guarantees: the verified subject is stored under the configured context
+    /// entry name on the pdata forwarded downstream.
+    #[test]
+    fn test_otlp_http_captures_authorized_identity() {
+        let test_runtime = TestRuntime::new();
+        let http_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let http_listen: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN));
+
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut config = test_config_http_only(http_listen);
+        config
+            .protocols
+            .http
+            .as_mut()
+            .expect("HTTP test config")
+            .wait_for_result = false;
+
+        let receiver = ReceiverWrapper::shared(
+            OTLPReceiver {
+                config,
+                metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
+                rate_limiter: None,
+                global_max_concurrent_requests: None,
+                authorizer: Some(Box::new(PolicyAuthorizer)),
+                admission_state: SharedReceiverAdmissionState::from_process_state(
+                    &pipeline_ctx.memory_pressure_state(),
+                ),
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+
+        let scenario = move |ctx: TestContext<OtapPdata>| {
+            Box::pin(async move {
+                let mut request_bytes = Vec::new();
+                create_logs_service_request()
+                    .encode(&mut request_bytes)
+                    .expect("encode HTTP request");
+                let authorization = ["Bearer", "allowed"].join(" ");
+
+                let (status, _) = post_otlp_http_with_authorization(
+                    http_listen,
+                    "/v1/logs",
+                    request_bytes,
+                    &authorization,
+                )
+                .await
+                .expect("authorized HTTP request must return a response");
+                assert_eq!(status, http::StatusCode::OK);
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
+                    .await
+                    .expect("send shutdown");
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        let validation = |mut ctx: NotSendValidateContext<OtapPdata>| {
+            Box::pin(async move {
+                let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                    .await
+                    .expect("authorized HTTP request must reach downstream")
+                    .expect("downstream channel must remain open");
+                let entries = pdata
+                    .authorized_identity_entries()
+                    .expect("authorized identity entries must be captured");
+                assert_eq!(
+                    entries
+                        .get("customer_id")
+                        .and_then(|entry| entry.value().as_str()),
+                    Some("test-subject")
+                );
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        test_runtime
+            .set_receiver(receiver)
+            .with_authorized_identity_policy(Some(authorized_identity_policy()))
+            .run_test(scenario)
+            .run_validation_concurrent(validation);
+    }
+
+    /// Scenario: an OTLP HTTP receiver has an identity projection policy but no authorizer.
+    /// Guarantees: an admitted request carries no authorization-derived context entries.
+    #[test]
+    fn test_otlp_http_identity_policy_without_authorizer_captures_nothing() {
+        let test_runtime = TestRuntime::new();
+        let http_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let http_listen: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN));
+
+        let telemetry_registry_handle = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut config = test_config_http_only(http_listen);
+        config
+            .protocols
+            .http
+            .as_mut()
+            .expect("HTTP test config")
+            .wait_for_result = false;
+
+        let receiver = ReceiverWrapper::shared(
+            OTLPReceiver {
+                config,
+                metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
+                rate_limiter: None,
+                global_max_concurrent_requests: None,
+                authorizer: None,
+                admission_state: SharedReceiverAdmissionState::from_process_state(
+                    &pipeline_ctx.memory_pressure_state(),
+                ),
+            },
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+
+        let scenario = move |ctx: TestContext<OtapPdata>| {
+            Box::pin(async move {
+                let mut request_bytes = Vec::new();
+                create_logs_service_request()
+                    .encode(&mut request_bytes)
+                    .expect("encode HTTP request");
+
+                let (status, _) = post_otlp_http(http_listen, "/v1/logs", request_bytes)
+                    .await
+                    .expect("HTTP request must return a response");
+                assert_eq!(status, http::StatusCode::OK);
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
+                    .await
+                    .expect("send shutdown");
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        let validation = |mut ctx: NotSendValidateContext<OtapPdata>| {
+            Box::pin(async move {
+                let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                    .await
+                    .expect("HTTP request must reach downstream")
+                    .expect("downstream channel must remain open");
+                assert!(
+                    pdata.authorized_identity_entries().is_none(),
+                    "unauthenticated pdata must not carry trusted identity entries"
+                );
+            }) as Pin<Box<dyn Future<Output = ()>>>
+        };
+
+        test_runtime
+            .set_receiver(receiver)
+            .with_authorized_identity_policy(Some(authorized_identity_policy()))
+            .run_test(scenario)
+            .run_validation_concurrent(validation);
+    }
+
     /// Test HTTP-only mode: receiver configured with only HTTP protocol (no gRPC).
     /// This matches the new flexibility matching Go collector's behavior.
+    /// Scenario: The receiver enables HTTP without a gRPC listener.
+    /// Guarantees: HTTP requests produce unchanged encoded OTLP with normal acknowledgment handling.
     #[test]
     fn test_otlp_http_only_mode() {
         let test_runtime = TestRuntime::new();
@@ -2083,6 +2886,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2123,17 +2927,12 @@ mod tests {
                     .expect("Timed out waiting for logs message")
                     .expect("No logs message received");
 
-                let logs_proto: OtlpProtoBytes = logs_pdata
-                    .clone()
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OtlpProtoBytes");
-                assert!(matches!(logs_proto, OtlpProtoBytes::ExportLogsRequest(_)));
+                let logs_proto = encoded_request(&logs_pdata, SignalType::Logs);
 
                 let expected = create_logs_service_request();
                 let mut expected_bytes = Vec::new();
                 expected.encode(&mut expected_bytes).unwrap();
-                assert_eq!(&expected_bytes, logs_proto.as_bytes());
+                assert_eq!(&expected_bytes, logs_proto);
 
                 if let Some((_node_id, ack)) = next_ack(AckMsg::new(logs_pdata)) {
                     ctx.send_control_msg(NodeControlMsg::Ack(ack))
@@ -2182,6 +2981,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2247,6 +3047,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2321,6 +3122,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2411,6 +3213,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2478,6 +3281,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2544,6 +3348,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2647,6 +3452,7 @@ mod tests {
                 ),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
             },
             test_node(test_runtime.config().name.clone()),
             node_config,
@@ -2730,6 +3536,7 @@ mod tests {
                 ),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
             },
             test_node(test_runtime.config().name.clone()),
             node_config,
@@ -2825,6 +3632,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2905,6 +3713,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -2972,6 +3781,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3040,6 +3850,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3133,8 +3944,10 @@ mod tests {
                 unit: RateLimitUnit::RequestBytes,
                 pressure: RateLimitPressure::Soft,
                 token_bucket: TokenBucketPolicy {
-                    allow: request_weight,
-                    interval: Duration::from_secs(1),
+                    // Keep the bucket saturated for the entire test so the request
+                    // deterministically reaches the pre-decode rejection path.
+                    allow: 1,
+                    interval: Duration::from_secs(60 * 60),
                     burst: Some(burst),
                 },
             },
@@ -3149,6 +3962,7 @@ mod tests {
 
         let metrics = Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx)));
         let scenario_metrics = metrics.clone();
+        let authorization_calls = Arc::new(AtomicUsize::new(0));
 
         let receiver = ReceiverWrapper::shared(
             OTLPReceiver {
@@ -3156,6 +3970,10 @@ mod tests {
                 metrics,
                 rate_limiter: Some(rate_limiter),
                 global_max_concurrent_requests: None,
+                authorizer: (!oversized).then(|| {
+                    Box::new(CountingAuthorizer(authorization_calls.clone()))
+                        as Box<dyn BearerTokenAuthorizer>
+                }),
                 admission_state,
             },
             test_node(test_runtime.config().name.clone()),
@@ -3164,15 +3982,23 @@ mod tests {
         );
 
         let scenario = move |ctx: TestContext<OtapPdata>| {
+            let authorization_calls = authorization_calls.clone();
             Box::pin(async move {
                 let mut logs_client = LogsServiceClient::connect(grpc_endpoint.clone())
                     .await
                     .expect("Failed to connect to server");
 
-                let status = logs_client
-                    .export(create_logs_service_request())
+                let mut request = tonic::Request::new(create_logs_service_request());
+                _ = request
+                    .metadata_mut()
+                    .insert("authorization", "Bearer allowed".parse().unwrap());
+                let result = logs_client.export(request).await;
+
+                ctx.send_shutdown(Instant::now(), "Test complete")
                     .await
-                    .expect_err("rate limit should reject request");
+                    .expect("Failed to send shutdown");
+
+                let status = result.expect_err("rate limit should reject request");
 
                 assert_eq!(status.code(), tonic::Code::ResourceExhausted);
                 let (expected_message, expected_pushback) = if oversized {
@@ -3188,6 +4014,9 @@ mod tests {
                         .and_then(|value| value.to_str().ok()),
                     expected_pushback
                 );
+                if !oversized {
+                    assert_eq!(authorization_calls.load(Ordering::Relaxed), 0);
+                }
 
                 {
                     let metrics = scenario_metrics.lock();
@@ -3204,15 +4033,11 @@ mod tests {
                     assert_eq!(
                         metrics
                             .requests_for(SignalType::Logs, OtlpProtocol::Grpc)
-                            .started
+                            .accepted
                             .get(),
                         0
                     );
                 }
-
-                ctx.send_shutdown(Instant::now(), "Test complete")
-                    .await
-                    .expect("Failed to send shutdown");
             }) as Pin<Box<dyn Future<Output = ()>>>
         };
 
@@ -3273,6 +4098,7 @@ mod tests {
                 metrics,
                 rate_limiter: Some(rate_limiter),
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state,
             },
             test_node(test_runtime.config().name.clone()),
@@ -3295,8 +4121,7 @@ mod tests {
                 {
                     let metrics = scenario_metrics.lock();
                     let requests = metrics.requests_for(SignalType::Logs, OtlpProtocol::Grpc);
-                    assert_eq!(requests.started.get(), 1);
-                    assert_eq!(requests.payload_size.get(), request_weight);
+                    assert_eq!(requests.accepted.get(), 1);
                     assert_eq!(
                         metrics
                             .rejections_for(
@@ -3321,13 +4146,10 @@ mod tests {
                     .await
                     .expect("Timed out waiting for admitted gRPC request")
                     .expect("No admitted gRPC request received");
-                let proto: OtlpProtoBytes = pdata
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OTLP bytes");
+                let proto = encoded_request(&pdata, SignalType::Logs);
                 let mut expected = Vec::new();
                 request.encode(&mut expected).unwrap();
-                assert_eq!(proto.as_bytes(), expected.as_slice());
+                assert_eq!(proto, expected.as_slice());
             }) as Pin<Box<dyn Future<Output = ()>>>
         };
 
@@ -3353,7 +4175,7 @@ mod tests {
 
     /// Scenario: an OTLP gRPC request reaches a saturated bucket before its weight is known.
     /// Guarantees: the client receives a generic resource-exhausted response without
-    /// request-specific pushback, and the request is not admitted.
+    /// request-specific pushback, and neither authorization nor admission runs.
     #[test]
     fn test_otlp_grpc_transient_rate_limit_rejection() {
         run_otlp_grpc_rate_limit_rejection_test(false);
@@ -3417,6 +4239,7 @@ mod tests {
                 metrics,
                 rate_limiter: Some(rate_limiter),
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state,
             },
             test_node(test_runtime.config().name.clone()),
@@ -3439,8 +4262,7 @@ mod tests {
                 {
                     let metrics = scenario_metrics.lock();
                     let requests = metrics.requests_for(SignalType::Logs, OtlpProtocol::Http);
-                    assert_eq!(requests.started.get(), 1);
-                    assert_eq!(requests.payload_size.get(), request_weight);
+                    assert_eq!(requests.accepted.get(), 1);
                     assert_eq!(
                         metrics
                             .rejections_for(
@@ -3465,11 +4287,8 @@ mod tests {
                     .await
                     .expect("Timed out waiting for admitted HTTP request")
                     .expect("No admitted HTTP request received");
-                let proto: OtlpProtoBytes = pdata
-                    .payload()
-                    .try_into_with_default()
-                    .expect("can convert to OTLP bytes");
-                assert_eq!(proto.as_bytes(), expected_request_bytes.as_slice());
+                let proto = encoded_request(&pdata, SignalType::Logs);
+                assert_eq!(proto, expected_request_bytes.as_slice());
             }) as Pin<Box<dyn Future<Output = ()>>>
         };
 
@@ -3547,6 +4366,7 @@ mod tests {
                 metrics,
                 rate_limiter: Some(rate_limiter),
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state,
             },
             test_node(test_runtime.config().name.clone()),
@@ -3578,7 +4398,7 @@ mod tests {
                     assert_eq!(
                         metrics
                             .requests_for(SignalType::Logs, OtlpProtocol::Http)
-                            .started
+                            .accepted
                             .get(),
                         0
                     );
@@ -3632,6 +4452,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3733,6 +4554,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3815,6 +4637,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3905,6 +4728,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -3964,6 +4788,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4028,6 +4853,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4149,6 +4975,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: Some(1),
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4246,7 +5073,7 @@ mod tests {
             header_names
                 .iter()
                 .map(|name| CaptureRule {
-                    match_names: vec![name.to_string()],
+                    match_names: vec![context_name(name)],
                     store_as: None,
                     sensitive: false,
                     value_kind: None,
@@ -4311,6 +5138,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4424,6 +5252,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4495,7 +5324,8 @@ mod tests {
                     "should capture exactly one x-trace-bin header"
                 );
                 assert_eq!(
-                    trace_headers[0].value, raw_bytes_for_validation,
+                    trace_headers[0].value.bytes,
+                    raw_bytes_for_validation.as_slice(),
                     "captured binary header should contain raw decoded bytes, not base64 wire form"
                 );
 
@@ -4540,6 +5370,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4646,6 +5477,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),
@@ -4740,6 +5572,7 @@ mod tests {
                 metrics: Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))),
                 rate_limiter: None,
                 global_max_concurrent_requests: None,
+                authorizer: None,
                 admission_state: SharedReceiverAdmissionState::from_process_state(
                     &pipeline_ctx.memory_pressure_state(),
                 ),

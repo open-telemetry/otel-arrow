@@ -41,17 +41,28 @@ use crate::error::{Error, TypedError};
 use crate::message::Sender;
 use crate::node::NodeId;
 use crate::output_router::OutputRouter;
-use crate::terminal_state::TerminalState;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::pdata_context::ContextMaterializationPlan;
+use crate::pdata_context::{Arrival, ContextError, Metadata, NodeBindings};
+use crate::readiness::ReadinessSignaller;
+use crate::receiver::ReceiverContextMaterialization;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::receiver::legacy_bindings_mut;
+use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
+use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
 use async_trait::async_trait;
 use otel_arrow_dfe_channel::error::RecvError;
 use otel_arrow_dfe_config::PortName;
-use otel_arrow_dfe_config::transport_headers_policy::HeaderCapturePolicy;
+use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
+use otel_arrow_dfe_config::context::transport_policy::{CaptureStats, CompiledHeaderCapturePolicy};
+use otel_arrow_dfe_pdata_codec::CodecService;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetHandler};
-use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use otel_arrow_dfe_telemetry::reporter::{MetricsReporter, ReportOutcome};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
 
 /// A trait for ingress receivers (!Send definition).
@@ -135,14 +146,20 @@ pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     /// Output-port router.
     pub router: OutputRouter<Sender<PData>>,
-    /// Capture policy for extracting transport headers from inbound metadata.
-    /// `None` when no capture policy is configured (zero overhead).
-    capture_policy: Option<HeaderCapturePolicy>,
+    /// Runtime bindings: compiler-owned and shared with the node's pipeline
+    /// context, or handler-local when created by the legacy policy setters.
+    node_bindings: Option<Arc<NodeBindings>>,
+    /// Data-type-specific context materialization shared by local handler clones.
+    context_materialization_plan: Option<ReceiverContextMaterialization<PData>>,
+    /// Optional signal used to gate pipeline startup on receiver initialization.
+    readiness: Option<ReadinessSignaller>,
+    /// Shares the runtime's budget so fatal handoff cannot restart the error-path flush timeout.
+    pub(crate) terminal_metrics_deadline: TerminalMetricsDeadline,
 }
 
 /// Implementation for the `!Send` effect handler.
 impl<PData> EffectHandler<PData> {
-    /// Creates a new local (!Send) `EffectHandler` with the given receiver name and timer request sender.
+    /// Creates a local receiver effect handler.
     #[must_use]
     pub fn new(
         node_id: NodeId,
@@ -150,14 +167,18 @@ impl<PData> EffectHandler<PData> {
         default_port: Option<PortName>,
         node_request_sender: RuntimeCtrlMsgSender<PData>,
         metrics_reporter: MetricsReporter,
+        runtime_services: PipelineRuntimeServices,
     ) -> Self {
-        let mut core = EffectHandlerCore::new(node_id.clone(), metrics_reporter);
+        let mut core = EffectHandlerCore::new(node_id.clone(), metrics_reporter, runtime_services);
         core.set_runtime_ctrl_msg_sender(node_request_sender);
         let router = OutputRouter::new(node_id, msg_senders, default_port);
         EffectHandler {
             core,
             router,
-            capture_policy: None,
+            node_bindings: None,
+            context_materialization_plan: None,
+            readiness: None,
+            terminal_metrics_deadline: TerminalMetricsDeadline::default(),
         }
     }
 
@@ -191,17 +212,122 @@ impl<PData> EffectHandler<PData> {
         self.core.node_interests()
     }
 
-    /// Returns the capture policy if a header capture policy is configured.
+    /// Returns the capture policy.
     ///
-    /// Returns `None` when no capture policy is active (zero overhead).
+    /// `None` disables capture.
     #[must_use]
-    pub fn capture_policy(&self) -> Option<&HeaderCapturePolicy> {
-        self.capture_policy.as_ref()
+    pub fn capture_policy(&self) -> Option<&CompiledHeaderCapturePolicy> {
+        self.node_bindings.as_deref()?.header_capture_policy()
     }
 
     /// Sets the capture policy for transport header extraction.
-    pub fn set_capture_policy(&mut self, policy: Option<HeaderCapturePolicy>) {
-        self.capture_policy = policy;
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_capture_policy(&mut self, policy: Option<CompiledHeaderCapturePolicy>) {
+        self.legacy_bindings_mut().set_header_capture_policy(policy);
+    }
+
+    /// Returns the authorized identity claim projection policy.
+    #[must_use]
+    pub fn authorized_identity_policy(&self) -> Option<&AuthorizedIdentityPolicy> {
+        self.node_bindings.as_deref()?.authorized_identity_policy()
+    }
+
+    /// Sets the authorized identity claim projection policy.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_authorized_identity_policy(&mut self, policy: Option<AuthorizedIdentityPolicy>) {
+        self.legacy_bindings_mut()
+            .set_authorized_identity_policy(policy);
+    }
+
+    /// Returns bindings for the legacy policy setters.
+    #[cfg(any(test, feature = "test-utils"))]
+    fn legacy_bindings_mut(&mut self) -> &mut NodeBindings {
+        legacy_bindings_mut(
+            &mut self.node_bindings,
+            self.context_materialization_plan.as_ref(),
+        )
+    }
+
+    /// Returns this receiver's immutable runtime bindings.
+    #[must_use]
+    pub fn node_bindings(&self) -> Option<&Arc<NodeBindings>> {
+        self.node_bindings.as_ref()
+    }
+
+    pub(crate) fn set_node_bindings(&mut self, bindings: Arc<NodeBindings>) {
+        self.node_bindings = Some(bindings);
+    }
+
+    /// Forms complete request metadata from an Arrival. Callers should reject
+    /// requests when this returns an error.
+    ///
+    /// Requires an installed arrival binding, even when no capture is configured.
+    pub fn form_context(
+        &self,
+        arrival: Arrival<'_>,
+    ) -> Result<(Metadata, Option<CaptureStats>), ContextError> {
+        self.node_bindings
+            .as_deref()
+            .and_then(NodeBindings::arrival)
+            .ok_or(ContextError::MissingArrivalBinding)?
+            .form(arrival)
+    }
+
+    /// Materializes configured context entries before receiver output.
+    pub fn materialize_context(&self, data: &mut PData) {
+        if let Some(materialization) = &self.context_materialization_plan {
+            materialization.apply(data);
+        }
+    }
+
+    /// Sets the pipeline's data-type-specific context materialization.
+    pub(crate) fn set_context_materialization(
+        &mut self,
+        materialization: Option<ReceiverContextMaterialization<PData>>,
+    ) {
+        if let Some(bindings) = &mut self.node_bindings {
+            Arc::make_mut(bindings).set_materialization_plan(
+                materialization
+                    .as_ref()
+                    .map(|materialization| materialization.plan.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        self.context_materialization_plan = materialization;
+    }
+
+    /// Installs a data-type-specific context materializer.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_context_materializer(
+        &mut self,
+        plan: ContextMaterializationPlan,
+        materialize: fn(&mut PData, &ContextMaterializationPlan),
+    ) {
+        self.set_context_materialization(Some(ReceiverContextMaterialization::new(
+            plan,
+            materialize,
+        )));
+    }
+
+    pub(crate) fn set_readiness_signaller(&mut self, readiness: Option<ReadinessSignaller>) {
+        self.readiness = readiness;
+    }
+
+    /// Attaches an observable readiness signal to a receiver effect handler in tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn with_readiness_signaller_for_test(mut self, readiness: ReadinessSignaller) -> Self {
+        self.readiness = Some(readiness);
+        self
+    }
+
+    /// Signals that fallible receiver startup has completed.
+    ///
+    /// This is a no-op for receivers that did not opt into startup readiness.
+    pub fn signal_ready(&self) {
+        if let Some(readiness) = &self.readiness {
+            readiness.ready();
+        }
     }
 
     /// Sends a message to the next node(s) in the pipeline using the default port.
@@ -212,9 +338,10 @@ impl<PData> EffectHandler<PData> {
     /// # Errors
     ///
     /// Returns an [`TypedError::ChannelSendError`] if the message could not be sent or
-    /// [`TypedError::Error::ReceiverError`] if the default port is not configured.
+    /// [`Error::ReceiverError`] if the default port is not configured.
     #[inline]
-    pub async fn send_message(&self, data: PData) -> Result<(), TypedError<PData>> {
+    pub async fn send_message(&self, mut data: PData) -> Result<(), TypedError<PData>> {
+        self.materialize_context(&mut data);
         self.router.send_default(data).await
     }
 
@@ -228,8 +355,12 @@ impl<PData> EffectHandler<PData> {
     /// Returns a [`TypedError::ChannelSendError`] containing [`SendError::Full`] if the
     /// channel is full, or [`SendError::Closed`] if the channel is closed.
     /// Returns a [`TypedError::Error`] if no default port is configured.
+    ///
+    /// [`SendError::Full`]: otel_arrow_dfe_channel::error::SendError::Full
+    /// [`SendError::Closed`]: otel_arrow_dfe_channel::error::SendError::Closed
     #[inline]
-    pub fn try_send_message(&self, data: PData) -> Result<(), TypedError<PData>> {
+    pub fn try_send_message(&self, mut data: PData) -> Result<(), TypedError<PData>> {
+        self.materialize_context(&mut data);
         self.router.try_send_default(data)
     }
 
@@ -240,10 +371,15 @@ impl<PData> EffectHandler<PData> {
     /// Returns a [`Error::ChannelSendError`] if the message could not be sent, or
     /// [`Error::ReceiverError`] if the port does not exist.
     #[inline]
-    pub async fn send_message_to<P>(&self, port: P, data: PData) -> Result<(), TypedError<PData>>
+    pub async fn send_message_to<P>(
+        &self,
+        port: P,
+        mut data: PData,
+    ) -> Result<(), TypedError<PData>>
     where
         P: Into<PortName>,
     {
+        self.materialize_context(&mut data);
         self.router.send_to(port, data).await
     }
 
@@ -257,11 +393,15 @@ impl<PData> EffectHandler<PData> {
     /// Returns a [`TypedError::ChannelSendError`] containing [`SendError::Full`] if the
     /// channel is full, or [`SendError::Closed`] if the channel is closed.
     /// Returns a [`TypedError::Error`] if the port does not exist.
+    ///
+    /// [`SendError::Full`]: otel_arrow_dfe_channel::error::SendError::Full
+    /// [`SendError::Closed`]: otel_arrow_dfe_channel::error::SendError::Closed
     #[inline]
-    pub fn try_send_message_to<P>(&self, port: P, data: PData) -> Result<(), TypedError<PData>>
+    pub fn try_send_message_to<P>(&self, port: P, mut data: PData) -> Result<(), TypedError<PData>>
     where
         P: Into<PortName>,
     {
+        self.materialize_context(&mut data);
         self.router.try_send_to(port, data)
     }
 
@@ -287,10 +427,11 @@ impl<PData> EffectHandler<PData> {
         self.core.udp_socket(addr, self.receiver_id())
     }
 
-    /// Print an info message to stdout.
+    /// Print an info message to the engine's diagnostic stream (stderr).
     ///
     /// This method provides a standardized way for receivers to output
-    /// informational messages without blocking the async runtime.
+    /// informational messages. It never waits for the console: a full
+    /// diagnostic queue drops the message.
     pub async fn info(&self, message: &str) {
         self.core.info(message).await;
     }
@@ -319,6 +460,50 @@ impl<PData> EffectHandler<PData> {
         self.core.notify_receiver_drained().await
     }
 
+    /// Returns the pipeline's shared terminal metrics deadline.
+    ///
+    /// Fatal exits without a stop request should call this after resource
+    /// cleanup. An existing pipeline deadline is preserved; otherwise this
+    /// lazily establishes one finite reporting budget shared by all nodes.
+    #[must_use]
+    pub fn terminal_metrics_deadline(&self) -> Instant {
+        self.terminal_metrics_deadline.get()
+    }
+
+    /// Hands final node metrics to the collector before returning a fatal error.
+    ///
+    /// Normal exits return their snapshots in [`TerminalState`] instead. This
+    /// handoff records the supplied absolute deadline in the pipeline's shared
+    /// terminal budget and publishes using the earliest recorded deadline. The
+    /// runtime flushes accepted snapshots within that same budget after the
+    /// receiver returns. An unavailable or full standalone reporter is reported
+    /// as an error, never as a successful handoff.
+    ///
+    /// Handoff is not transactional: if a later snapshot fails or reaches the
+    /// deadline, earlier accepted snapshots remain available to the collector.
+    /// The terminal state is consumed; the failing snapshot and any remaining
+    /// snapshots are dropped. Do not retain cloned snapshots to retry the whole
+    /// batch, which could duplicate the accepted prefix.
+    pub async fn report_terminal_metrics(
+        &self,
+        terminal: TerminalState,
+    ) -> Result<(), TelemetryError> {
+        self.terminal_metrics_deadline.record(terminal.deadline());
+        let deadline = self.terminal_metrics_deadline.get();
+        for snapshot in terminal.into_metrics() {
+            if self
+                .core
+                .metrics_reporter
+                .report_snapshot_reliably_until(snapshot, deadline)
+                .await?
+                == ReportOutcome::Deferred
+            {
+                return Err(TelemetryError::InternalBufferFull);
+            }
+        }
+        Ok(())
+    }
+
     /// Reports metrics collected by the receiver.
     #[allow(dead_code)] // Will be used in the future. ToDo report metrics from channel and messages.
     pub(crate) fn report_metrics<M: MetricSetHandler + 'static>(
@@ -329,6 +514,12 @@ impl<PData> EffectHandler<PData> {
     }
 
     // More methods will be added in the future as needed.
+}
+
+impl<PData> CodecEffectHandler for EffectHandler<PData> {
+    fn codec_service(&self) -> &CodecService {
+        self.core.runtime_services.codecs()
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +539,79 @@ mod tests {
         mpsc::Channel::new(capacity)
     }
 
+    /// Scenario: A fatal-exit handoff encounters available, full, then closed standalone metrics channels.
+    /// Guarantees: Accepted snapshots arrive once; full and closed reporters return explicit errors rather than successful handoffs.
+    #[tokio::test(start_paused = true)]
+    async fn terminal_metrics_handoff_reports_full_and_closed_channels() {
+        let (pipeline, _registry) = crate::testing::test_pipeline_ctx();
+        let mut metrics = crate::engine_metrics::EngineMetrics::register(&pipeline);
+        metrics.cpu_utilization.set(0.5);
+        let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
+        let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+        let handler = EffectHandler::<u64>::new(
+            test_node("recv"),
+            HashMap::new(),
+            None,
+            ctrl_tx,
+            reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
+        let deadline = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+        handler
+            .report_terminal_metrics(TerminalState::new(deadline, [metrics.snapshot()]))
+            .await
+            .expect("available capacity accepts snapshot");
+        assert!(matches!(
+            handler
+                .report_terminal_metrics(TerminalState::new(deadline, [metrics.snapshot()]))
+                .await,
+            Err(TelemetryError::InternalBufferFull)
+        ));
+        let accepted = reports.try_recv().expect("accepted snapshot");
+        assert_eq!(accepted.descriptor().name, "engine");
+        assert!(reports.is_empty());
+        drop(reports);
+        assert!(matches!(
+            handler
+                .report_terminal_metrics(TerminalState::new(deadline, [metrics.snapshot()]))
+                .await,
+            Err(TelemetryError::MetricsChannelClosed)
+        ));
+    }
+
+    /// Scenario: A multi-snapshot fatal-exit handoff fills a standalone channel after its first snapshot.
+    /// Guarantees: Handoff returns an error without rolling back or duplicating the accepted prefix.
+    #[tokio::test(start_paused = true)]
+    async fn terminal_metrics_handoff_preserves_accepted_prefix() {
+        let (pipeline, _registry) = crate::testing::test_pipeline_ctx();
+        let mut metrics = crate::engine_metrics::EngineMetrics::register(&pipeline);
+        let snapshots = [0.25, 0.5, 0.75].map(|value| {
+            metrics.cpu_utilization.set(value);
+            metrics.snapshot()
+        });
+        let expected = snapshots[0].get_metrics().to_vec();
+        let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
+        let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+        let handler = EffectHandler::<u64>::new(
+            test_node("recv"),
+            HashMap::new(),
+            None,
+            ctrl_tx,
+            reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
+        let deadline = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+        assert!(matches!(
+            handler
+                .report_terminal_metrics(TerminalState::new(deadline, snapshots))
+                .await,
+            Err(TelemetryError::InternalBufferFull)
+        ));
+        let accepted = reports.try_recv().expect("first snapshot remains accepted");
+        assert_eq!(accepted.get_metrics(), &expected);
+        assert!(reports.is_empty(), "remaining snapshots were not accepted");
+    }
+
     #[tokio::test]
     async fn effect_handler_send_message_to_named_port() {
         let (a_tx, a_rx) = channel::<u64>(10);
@@ -359,7 +623,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         eh.send_message_to("b", 42).await.unwrap();
 
@@ -380,7 +651,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         eh.send_message(7).await.unwrap();
         assert_eq!(rx.recv().await.unwrap(), 7);
@@ -403,6 +681,7 @@ mod tests {
             Some("a".into()),
             ctrl_tx,
             metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
         );
 
         eh.send_message(11).await.unwrap();
@@ -426,7 +705,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         let res = eh.send_message(5).await;
         assert!(res.is_err());
@@ -455,7 +741,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         let ports: HashSet<_> = eh.connected_ports().into_iter().collect();
         let expected: HashSet<_> = [Cow::from("a"), Cow::from("b")].into_iter().collect();
@@ -476,6 +769,7 @@ mod tests {
             Some("out".into()),
             ctrl_tx,
             metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
         );
 
         // Should succeed when channel has capacity
@@ -497,6 +791,7 @@ mod tests {
             Some("out".into()),
             ctrl_tx,
             metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
         );
 
         // First send should succeed
@@ -520,7 +815,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         // Should return configuration error when no default sender
         let result = eh.try_send_message(99);
@@ -538,7 +840,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         // Should succeed when sending to a specific port
         assert!(eh.try_send_message_to("b", 42).is_ok());
@@ -555,7 +864,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         // First send should succeed
         assert!(eh.try_send_message_to("out", 1).is_ok());
@@ -575,7 +891,14 @@ mod tests {
 
         let (ctrl_tx, _ctrl_rx) = runtime_ctrl_msg_channel(4);
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
-        let eh = EffectHandler::new(test_node("recv"), senders, None, ctrl_tx, metrics_reporter);
+        let eh = EffectHandler::new(
+            test_node("recv"),
+            senders,
+            None,
+            ctrl_tx,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
 
         // Should return error for unknown port
         let result = eh.try_send_message_to("unknown", 99);

@@ -1,0 +1,18 @@
+file_format: definition/2
+metrics:
+- name: flow.compute.duration
+  brief: Sum of per-node compute durations, in seconds, for messages traversing the flow range.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.flow
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: flow.compute

@@ -18,6 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.items
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.produced
   brief: Number of items sent downstream.
   instrument: counter
@@ -36,6 +37,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.items
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.queued
   brief: Current number of items queued in durable storage.
   instrument: gauge
@@ -54,6 +56,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.items
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.rejected
   brief: Number of items in permanently rejected bundles.
   instrument: counter
@@ -72,6 +75,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.items
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.requeued
   brief: Number of items requeued for retry after a NACK.
   instrument: counter
@@ -90,3 +94,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer.items
+      availability: feature = "durable-buffer"

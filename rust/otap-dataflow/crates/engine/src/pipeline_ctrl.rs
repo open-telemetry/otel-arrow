@@ -10,8 +10,8 @@
 //! Note 2: Other runtime-control messages coordinate shutdown and completion flow.
 
 use crate::channel_metrics::{
-    NodeInputItemMetrics, NodeInputMetrics, NodeInputSizeMetrics, NodeOutputItemMetrics,
-    NodeOutputMetrics, NodeOutputSizeMetrics,
+    NodeCompletionMetrics, NodeInputItemMetrics, NodeInputMetrics, NodeInputSizeMetrics,
+    NodeOutputItemMetrics, NodeOutputMetrics, NodeOutputSizeMetrics,
 };
 use crate::clock;
 use crate::completion_emission_metrics::CompletionEmissionMetricsHandle;
@@ -24,6 +24,7 @@ use crate::control::{
 };
 use crate::control_plane_metrics::{PipelineCompletionMetricsState, RuntimeControlMetricsState};
 use crate::error::Error;
+use crate::forced_shutdown::ForcedShutdownTrigger;
 use crate::memory_limiter::MemoryPressureChanged;
 use crate::pipeline_metrics::PipelineMetricsMonitor;
 use crate::terminal_state::TerminalMetricsDeadline;
@@ -160,21 +161,25 @@ fn opt_min<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     }
 }
 
-/// Per-node metrics handles for recording consumed/produced outcomes.
+/// Per-node metrics handles for recording input/output outcomes.
 pub(crate) struct NodeMetricHandles {
     /// Registry handle for automatic unregistration on drop.
     pub(crate) registry: TelemetryRegistryHandle,
-    /// Consumed-message metrics for the node's input channel.
+    /// Message metrics for the node's input channel.
     pub(crate) input: Option<MeasurementMetricSet<NodeInputMetrics>>,
-    /// Optional consumed-item metrics for the node's input channel.
+    /// Completion duration measured from the node's input boundary.
+    pub(crate) input_completion: Option<MeasurementMetricSet<NodeCompletionMetrics>>,
+    /// Optional item metrics for the node's input channel.
     pub(crate) input_items: Option<MeasurementMetricSet<NodeInputItemMetrics>>,
-    /// Optional consumed-size metrics for the node's input channel.
+    /// Optional size metrics for the node's input channel.
     pub(crate) input_size: Option<MeasurementMetricSet<NodeInputSizeMetrics>>,
-    /// Produced-message metrics indexed by output port.
+    /// Message metrics indexed by output port.
     pub(crate) outputs: Vec<MeasurementMetricSet<NodeOutputMetrics>>,
-    /// Optional produced-item metrics indexed by output port.
+    /// Completion duration measured from output boundaries, indexed by port.
+    pub(crate) output_completion: Vec<MeasurementMetricSet<NodeCompletionMetrics>>,
+    /// Optional item metrics indexed by output port.
     pub(crate) output_items: Vec<MeasurementMetricSet<NodeOutputItemMetrics>>,
-    /// Optional produced-size metrics indexed by output port.
+    /// Optional size metrics indexed by output port.
     pub(crate) output_size: Vec<MeasurementMetricSet<NodeOutputSizeMetrics>>,
     /// Completion-emission metrics for completions routed by the node.
     pub(crate) completion_emission: Option<CompletionEmissionMetricsHandle>,
@@ -189,6 +194,9 @@ pub(crate) fn report_node_metrics_with_handles(
         if let Some(input) = &mut handles.input {
             metrics_reporter.report_measurement(input)?;
         }
+        if let Some(input_completion) = &mut handles.input_completion {
+            metrics_reporter.report_measurement(input_completion)?;
+        }
         if let Some(input_items) = &mut handles.input_items {
             metrics_reporter.report_measurement(input_items)?;
         }
@@ -197,6 +205,9 @@ pub(crate) fn report_node_metrics_with_handles(
         }
         for output in &mut handles.outputs {
             metrics_reporter.report_measurement(output)?;
+        }
+        for output_completion in &mut handles.output_completion {
+            metrics_reporter.report_measurement(output_completion)?;
         }
         for output_items in &mut handles.output_items {
             metrics_reporter.report_measurement(output_items)?;
@@ -224,6 +235,9 @@ pub(crate) fn snapshot_node_metrics_with_handles(
         if let Some(input) = &mut handles.input {
             snapshots.extend(input.terminal_snapshots());
         }
+        if let Some(input_completion) = &mut handles.input_completion {
+            snapshots.extend(input_completion.terminal_snapshots());
+        }
         if let Some(input_items) = &mut handles.input_items {
             snapshots.extend(input_items.terminal_snapshots());
         }
@@ -232,6 +246,9 @@ pub(crate) fn snapshot_node_metrics_with_handles(
         }
         for output in &mut handles.outputs {
             snapshots.extend(output.terminal_snapshots());
+        }
+        for output_completion in &mut handles.output_completion {
+            snapshots.extend(output_completion.terminal_snapshots());
         }
         for output_items in &mut handles.output_items {
             snapshots.extend(output_items.terminal_snapshots());
@@ -256,6 +273,11 @@ impl Drop for NodeMetricHandles {
         if let Some(input) = self.input.take() {
             let _ = self.registry.unregister_metric_set(input.metric_set_key());
         }
+        if let Some(input_completion) = self.input_completion.take() {
+            let _ = self
+                .registry
+                .unregister_metric_set(input_completion.metric_set_key());
+        }
         if let Some(input_items) = self.input_items.take() {
             let _ = self
                 .registry
@@ -268,6 +290,11 @@ impl Drop for NodeMetricHandles {
         }
         for output in self.outputs.drain(..) {
             let _ = self.registry.unregister_metric_set(output.metric_set_key());
+        }
+        for output_completion in self.output_completion.drain(..) {
+            let _ = self
+                .registry
+                .unregister_metric_set(output_completion.metric_set_key());
         }
         for output_items in self.output_items.drain(..) {
             let _ = self
@@ -313,7 +340,7 @@ pub struct RuntimeCtrlMsgManager<PData> {
     /// Admission refusal metrics handles for periodic reporting.
     admission_metrics: Vec<crate::admission::metrics::AdmissionMetricsHandle>,
 
-    /// Per-node metrics handles for recording consumed/produced outcomes.
+    /// Per-node metrics handles for recording input/output outcomes.
     node_metric_handles: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
 
     /// Flags controlling capture of internal engine metrics.
@@ -322,11 +349,13 @@ pub struct RuntimeCtrlMsgManager<PData> {
     /// Messages that could not be delivered because the target node's control
     /// channel was full. Buffered here instead of blocking the event loop,
     /// which would cause a circular-wait stall on the single-threaded
-    /// LocalSet runtime.
+    /// LocalRuntime runtime.
     pending_sends: VecDeque<(usize, NodeControlMsg<PData>)>,
     runtime_control_metrics: RuntimeControlMetricsState,
     /// One absolute deadline shared by all pipeline terminal metric handoffs.
     terminal_metrics_deadline: TerminalMetricsDeadline,
+    /// Retained pipeline lifecycle notification emitted when graceful shutdown expires.
+    forced_shutdown_trigger: ForcedShutdownTrigger,
 }
 
 impl<PData> RuntimeCtrlMsgManager<PData> {
@@ -346,6 +375,7 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
         admission_metrics: Vec<crate::admission::metrics::AdmissionMetricsHandle>,
         node_metric_handles: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
         terminal_metrics_deadline: TerminalMetricsDeadline,
+        forced_shutdown_trigger: ForcedShutdownTrigger,
     ) -> Self {
         let mut result = Self {
             runtime_control_metrics: RuntimeControlMetricsState::new(
@@ -371,6 +401,7 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
             telemetry: telemetry_policy,
             pending_sends: VecDeque::new(),
             terminal_metrics_deadline,
+            forced_shutdown_trigger,
         };
 
         // Register telemetry timers for all nodes centrally, using the
@@ -434,41 +465,42 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
 
             let now = clock::now();
 
-            if let Some(deadline) = shutdown_deadline {
-                if now >= deadline {
-                    shutdown_deadline_forced = true;
-                    self.runtime_control_metrics
-                        .record_shutdown_deadline_forced(now);
-                    self.event_reporter
-                        .report(EngineEvent::drain_deadline_reached(
-                            self.pipeline_key.clone(),
-                            shutdown_reason.clone(),
-                        ));
-                    if let Some(reason) = shutdown_reason.as_ref() {
-                        for node_id in self.control_senders.non_receiver_ids() {
-                            self.send(
-                                node_id,
-                                NodeControlMsg::Shutdown {
-                                    deadline,
-                                    reason: reason.clone(),
-                                },
-                            );
-                        }
-                        for node_id in pending_receivers.iter().copied() {
-                            self.send(
-                                node_id,
-                                NodeControlMsg::Shutdown {
-                                    deadline,
-                                    reason: reason.clone(),
-                                },
-                            );
-                        }
+            if let Some(deadline) = shutdown_deadline
+                && now >= deadline
+            {
+                self.forced_shutdown_trigger.trigger();
+                shutdown_deadline_forced = true;
+                self.runtime_control_metrics
+                    .record_shutdown_deadline_forced(now);
+                self.event_reporter
+                    .report(EngineEvent::drain_deadline_reached(
+                        self.pipeline_key.clone(),
+                        shutdown_reason.clone(),
+                    ));
+                if let Some(reason) = shutdown_reason.as_ref() {
+                    for node_id in self.control_senders.non_receiver_ids() {
+                        self.send(
+                            node_id,
+                            NodeControlMsg::Shutdown {
+                                deadline,
+                                reason: reason.clone(),
+                            },
+                        );
                     }
-                    // Deadline-forced drain is a major lifecycle boundary; do
-                    // not wait for the periodic flush interval to surface it.
-                    self.report_runtime_control_metrics();
-                    break;
+                    for node_id in pending_receivers.iter().copied() {
+                        self.send(
+                            node_id,
+                            NodeControlMsg::Shutdown {
+                                deadline,
+                                reason: reason.clone(),
+                            },
+                        );
+                    }
                 }
+                // Deadline-forced drain is a major lifecycle boundary; do
+                // not wait for the periodic flush interval to surface it.
+                self.report_runtime_control_metrics();
+                break;
             }
 
             let next_earliest = if is_draining_ingress {
@@ -498,10 +530,10 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
                     consecutive_runtime_ctrl += 1;
                     match msg {
                         RuntimeControlMsg::Shutdown { deadline, reason } => {
-                            self.terminal_metrics_deadline.record(deadline);
                             if is_draining_ingress {
                                 continue;
                             }
+                            self.terminal_metrics_deadline.record(deadline);
                             self.event_reporter.report(EngineEvent::shutdown_requested(
                                 self.pipeline_key.clone(),
                                 Some(reason.clone()),
@@ -678,11 +710,11 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
                     }
                 }
                 _ = async {
-                    if let Some(when) = next_earliest {
-                        if when > now {
+                    if let Some(when) = next_earliest
+                        && when > now
+                    {
                             clock::sleep_until(when).await;
                         }
-                    }
                 }, if next_earliest.is_some() => {
                     consecutive_runtime_ctrl = 0;
                     if !is_draining_ingress {
@@ -755,6 +787,19 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
                         error = err.to_string()
                     );
                 }
+                #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
+                for bucket in &mut pipeline_metrics_monitor.poll_time_buckets {
+                    if let Err(err) = self
+                        .metrics_reporter
+                        .report_reliably_until(bucket, terminal_metrics_deadline)
+                        .await
+                    {
+                        otel_warn!(
+                            "tokio.metrics.final_reporting.fail",
+                            error = err.to_string()
+                        );
+                    }
+                }
             }
 
             if let Err(err) = self
@@ -783,9 +828,7 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
             );
         }
 
-        if self.telemetry.runtime_metrics >= MetricLevel::Normal {
-            let _ = self.report_node_metrics();
-        }
+        let _ = self.report_node_metrics();
 
         Ok(())
     }
@@ -845,6 +888,12 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
                 {
                     otel_warn!("tokio.metrics.reporting.fail", error = err.to_string());
                 }
+                #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
+                for bucket in &mut pipeline_metrics_monitor.poll_time_buckets {
+                    if let Err(err) = self.metrics_reporter.report(bucket) {
+                        otel_warn!("tokio.metrics.reporting.fail", error = err.to_string());
+                    }
+                }
             }
         }
 
@@ -860,10 +909,8 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
                 }
             }
         }
-        if self.telemetry.runtime_metrics >= MetricLevel::Normal {
-            if let Err(err) = self.report_node_metrics() {
-                otel_warn!("node.metrics.reporting.fail", error = err.to_string());
-            }
+        if let Err(err) = self.report_node_metrics() {
+            otel_warn!("node.metrics.reporting.fail", error = err.to_string());
         }
 
         for (node_id, msg) in to_send {
@@ -871,7 +918,7 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
         }
     }
 
-    /// Report all per-node consumed/produced metric sets.
+    /// Report all per-node input/output metric sets.
     fn report_node_metrics(&mut self) -> Result<(), TelemetryError> {
         report_node_metrics_with_handles(&self.node_metric_handles, &mut self.metrics_reporter)
     }
@@ -996,7 +1043,7 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
                     // Completion delivery cannot block the dispatcher for the
                     // same reason runtime-control cannot: a full node-control
                     // inbox would otherwise stall unwinding for unrelated
-                    // upstream work on the same LocalSet.
+                    // upstream work on the same LocalRuntime.
                     self.pending_sends.push_back((node_id, msg));
                     self.completion_metrics
                         .set_pending_sends_buffered(self.pending_sends.len());
@@ -1047,87 +1094,73 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
         interests: Interests,
         route: &RouteData,
         signal: Option<SignalType>,
-        produced_items: u32,
-        consumed_items: u32,
-        produced_size: u64,
-        consumed_size: u64,
+        output_items: u32,
+        input_items: u32,
+        output_size: u64,
+        input_size: u64,
         outcome: RequestOutcome,
         now_ns: u64,
     ) {
         let mut handles_guard = self.node_metric_handles.borrow_mut();
-        if let Some(Some(handles)) = handles_guard.get_mut(node_id) {
-            if interests.contains(Interests::CONSUMER_METRICS) {
-                if let Some(input) = &mut handles.input {
-                    if let Some(signal) = signal {
-                        let outcome = match outcome {
-                            RequestOutcome::Success => Outcome::Success,
-                            RequestOutcome::Failure => Outcome::Failure,
-                            RequestOutcome::Refused => Outcome::Refused,
-                        };
-                        let input = input.with(SignalOutcomeAttributes { signal, outcome });
-                        input.messages.inc();
-                        if consumed_items > 0
-                            && let Some(input_items) = &mut handles.input_items
-                        {
-                            input_items
-                                .with(SignalOutcomeAttributes { signal, outcome })
-                                .items
-                                .add(consumed_items as u64);
-                        }
-                        if consumed_size > 0
-                            && let Some(input_size) = &mut handles.input_size
-                        {
-                            input_size
-                                .with(SignalOutcomeAttributes { signal, outcome })
-                                .size
-                                .add(consumed_size);
-                        }
-                        if route.entry_time_ns > 0 && now_ns > 0 {
-                            let duration_ns = now_ns.saturating_sub(route.entry_time_ns);
-                            input
-                                .duration
-                                .record(Duration::from_nanos(duration_ns).as_secs_f64());
-                        }
-                    }
-                }
+        if let Some(Some(handles)) = handles_guard.get_mut(node_id)
+            && let Some(signal) = signal
+        {
+            let outcome = match outcome {
+                RequestOutcome::Success => Outcome::Success,
+                RequestOutcome::Failure => Outcome::Failure,
+                RequestOutcome::Refused => Outcome::Refused,
+            };
+            let attributes = SignalOutcomeAttributes { signal, outcome };
+
+            if interests.contains(Interests::NODE_INPUT_METRICS)
+                && let Some(input) = &mut handles.input
+            {
+                input.with(attributes).messages.inc();
             }
-            if interests.contains(Interests::PRODUCER_METRICS) {
-                let port = route.output_port_index as usize;
-                if let Some(output) = handles.outputs.get_mut(port) {
-                    if let Some(signal) = signal {
-                        let outcome = match outcome {
-                            RequestOutcome::Success => Outcome::Success,
-                            RequestOutcome::Failure => Outcome::Failure,
-                            RequestOutcome::Refused => Outcome::Refused,
-                        };
-                        let output = output.with(SignalOutcomeAttributes { signal, outcome });
-                        output.messages.inc();
-                        if produced_items > 0
-                            && let Some(output_items) = handles.output_items.get_mut(port)
-                        {
-                            output_items
-                                .with(SignalOutcomeAttributes { signal, outcome })
-                                .items
-                                .add(produced_items as u64);
-                        }
-                        if produced_size > 0
-                            && let Some(output_size) = handles.output_size.get_mut(port)
-                        {
-                            output_size
-                                .with(SignalOutcomeAttributes { signal, outcome })
-                                .size
-                                .add(produced_size);
-                        }
-                        if !interests.contains(Interests::CONSUMER_METRICS)
-                            && route.entry_time_ns > 0
-                            && now_ns > 0
-                        {
-                            let duration_ns = now_ns.saturating_sub(route.entry_time_ns);
-                            output
-                                .duration
-                                .record(Duration::from_nanos(duration_ns).as_secs_f64());
-                        }
-                    }
+            if input_items > 0
+                && let Some(input_item_metrics) = &mut handles.input_items
+            {
+                input_item_metrics
+                    .with(attributes)
+                    .items
+                    .add(input_items as u64);
+            }
+            if input_size > 0
+                && let Some(input_size_metrics) = &mut handles.input_size
+            {
+                input_size_metrics.with(attributes).size.add(input_size);
+            }
+
+            let port = route.output_port_index as usize;
+            if interests.contains(Interests::NODE_OUTPUT_METRICS)
+                && let Some(output) = handles.outputs.get_mut(port)
+            {
+                output.with(attributes).messages.inc();
+            }
+            if output_items > 0
+                && let Some(output_item_metrics) = handles.output_items.get_mut(port)
+            {
+                output_item_metrics
+                    .with(attributes)
+                    .items
+                    .add(output_items as u64);
+            }
+            if output_size > 0
+                && let Some(output_size_metrics) = handles.output_size.get_mut(port)
+            {
+                output_size_metrics.with(attributes).size.add(output_size);
+            }
+
+            if interests.contains(Interests::NODE_COMPLETION_DURATION)
+                && route.entry_time_ns > 0
+                && now_ns > 0
+            {
+                let duration =
+                    Duration::from_nanos(now_ns.saturating_sub(route.entry_time_ns)).as_secs_f64();
+                if let Some(input_completion) = &mut handles.input_completion {
+                    input_completion.with(attributes).duration.record(duration);
+                } else if let Some(output_completion) = handles.output_completion.get_mut(port) {
+                    output_completion.with(attributes).duration.record(duration);
                 }
             }
         }
@@ -1237,20 +1270,25 @@ impl<PData: Unwindable> PipelineCompletionMsgDispatcher<PData> {
                 None => return (None, unwind_depth),
                 Some(frame) => {
                     unwind_depth += 1;
-                    // Every popped frame may still contribute produced/consumed
+                    // Every popped frame may still contribute input/output
                     // outcome metrics even if it is not the next Ack/Nack
                     // subscriber. Unwinding therefore serves both routing and
                     // per-node accounting.
-                    if frame.interests.intersects(Interests::PIPELINE_METRICS) {
+                    if frame.interests.intersects(
+                        Interests::NODE_METRICS
+                            | Interests::NODE_COMPLETION_DURATION
+                            | Interests::NODE_ITEM_COUNTS
+                            | Interests::NODE_SIZE,
+                    ) {
                         self.record_frame_metrics(
                             frame.node_id,
                             frame.interests,
                             &frame.route,
                             signal,
-                            frame.produced_items,
-                            frame.consumed_items,
-                            frame.produced_size,
-                            frame.consumed_size,
+                            frame.output_items,
+                            frame.input_items,
+                            frame.output_size,
+                            frame.input_size,
                             outcome,
                             now_ns,
                         );
@@ -1349,7 +1387,8 @@ mod tests {
     use super::*;
     use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
     use crate::channel_metrics::{
-        NodeInputItemMetrics, NodeInputMetrics, NodeOutputItemMetrics, NodeOutputMetrics,
+        NodeCompletionMetrics, NodeInputItemMetrics, NodeInputMetrics, NodeOutputItemMetrics,
+        NodeOutputMetrics,
     };
     use crate::context::{ControllerContext, PipelineContextParams};
     use crate::control::{AckMsg, Frame, NackMsg, RouteData, nanos_since_birth};
@@ -1376,7 +1415,6 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
-    use tokio::task::LocalSet;
     use tokio::time::timeout;
 
     const TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(3600);
@@ -1485,6 +1523,7 @@ mod tests {
             pipeline_entity_key,
         );
 
+        let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
         let manager = RuntimeCtrlMsgManager::new(
             DeployedPipelineKey {
                 pipeline_group_id,
@@ -1504,6 +1543,7 @@ mod tests {
             Vec::new(),
             empty_node_metric_handles(),
             TerminalMetricsDeadline::default(),
+            forced_shutdown_trigger,
         );
 
         (manager, pipeline_tx, pipeline_entity_guard)
@@ -1572,66 +1612,65 @@ mod tests {
     /// 2. Timer expiration after specified duration
     /// 3. TimerTick message delivery to the correct node
     /// 4. Automatic timer recurrence (key feature of the manager)
-    #[tokio::test]
+    /// Scenario: a node starts a recurring runtime-control timer.
+    /// Guarantees: timer ticks reach the requesting node and recur after delivery.
+    #[tokio::test(flavor = "local")]
     async fn test_run_start_timer_integration() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            let node = nodes.first().expect("ok");
+            let duration = Duration::from_millis(100);
 
-                let node = nodes.first().expect("ok");
-                let duration = Duration::from_millis(100);
+            // Start the manager in the background using spawn_local (not Send)
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background using spawn_local (not Send)
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send StartTimer message to schedule a recurring timer
+            let start_msg = RuntimeControlMsg::StartTimer {
+                node_id: node.index,
+                duration,
+            };
+            pipeline_tx.send(start_msg).await.unwrap();
 
-                // Send StartTimer message to schedule a recurring timer
-                let start_msg = RuntimeControlMsg::StartTimer {
-                    node_id: node.index,
-                    duration,
-                };
-                pipeline_tx.send(start_msg).await.unwrap();
+            // Wait for the timer to expire and verify TimerTick delivery
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let tick_result =
+                timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
 
-                // Wait for the timer to expire and verify TimerTick delivery
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let tick_result =
-                    timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
-
-                assert!(
-                    tick_result.is_ok(),
-                    "Should receive TimerTick within timeout"
-                );
-                match tick_result.unwrap() {
-                    Ok(NodeControlMsg::TimerTick {}) => {
-                        // Success - received expected TimerTick
-                    }
-                    Ok(other) => panic!("Expected TimerTick, got {other:?}"),
-                    Err(e) => panic!("Failed to receive message: {e:?}"),
+            assert!(
+                tick_result.is_ok(),
+                "Should receive TimerTick within timeout"
+            );
+            match tick_result.unwrap() {
+                Ok(NodeControlMsg::TimerTick {}) => {
+                    // Success - received expected TimerTick
                 }
+                Ok(other) => panic!("Expected TimerTick, got {other:?}"),
+                Err(e) => panic!("Failed to receive message: {e:?}"),
+            }
 
-                // Verify automatic recurrence - should get another tick
-                let second_tick_result =
-                    timeout(Duration::from_millis(150), async { receiver.recv().await }).await;
+            // Verify automatic recurrence - should get another tick
+            let second_tick_result =
+                timeout(Duration::from_millis(150), async { receiver.recv().await }).await;
 
-                assert!(
-                    second_tick_result.is_ok(),
-                    "Should receive second TimerTick for recurring timer"
-                );
+            assert!(
+                second_tick_result.is_ok(),
+                "Should receive second TimerTick for recurring timer"
+            );
 
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates that:
@@ -1639,129 +1678,128 @@ mod tests {
     /// 2. CancelTimer messages properly prevent timer execution
     /// 3. No TimerTick messages are delivered for canceled timers
     /// 4. The cancellation is processed before the timer would naturally expire
-    #[tokio::test]
+    /// Scenario: a node cancels a previously scheduled runtime-control timer.
+    /// Guarantees: the cancelled timer does not deliver a later tick.
+    #[tokio::test(flavor = "local")]
     async fn test_run_cancel_timer_integration() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            let node = nodes.first().expect("ok");
+            let duration = Duration::from_millis(100);
 
-                let node = nodes.first().expect("ok");
-                let duration = Duration::from_millis(100);
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Schedule a timer
+            let start_msg = RuntimeControlMsg::StartTimer {
+                node_id: node.index,
+                duration,
+            };
+            pipeline_tx.send(start_msg).await.unwrap();
 
-                // Schedule a timer
-                let start_msg = RuntimeControlMsg::StartTimer {
-                    node_id: node.index,
-                    duration,
-                };
-                pipeline_tx.send(start_msg).await.unwrap();
+            // Immediately cancel the timer before it expires
+            let cancel_msg = RuntimeControlMsg::CancelTimer {
+                node_id: node.index,
+            };
+            pipeline_tx.send(cancel_msg).await.unwrap();
 
-                // Immediately cancel the timer before it expires
-                let cancel_msg = RuntimeControlMsg::CancelTimer {
-                    node_id: node.index,
-                };
-                pipeline_tx.send(cancel_msg).await.unwrap();
+            // Wait and verify no TimerTick is received (timeout expected)
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let tick_result =
+                timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
 
-                // Wait and verify no TimerTick is received (timeout expected)
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let tick_result =
-                    timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
+            assert!(
+                tick_result.is_err(),
+                "Should not receive TimerTick for canceled timer"
+            );
 
-                assert!(
-                    tick_result.is_err(),
-                    "Should not receive TimerTick for canceled timer"
-                );
-
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates the manager's ability to handle multiple timers simultaneously:
     /// 1. Multiple nodes can have active timers concurrently
     /// 2. Each timer fires independently based on its own duration
     /// 3. Timer messages are delivered to the correct recipients
-    #[tokio::test]
+    /// Scenario: several nodes schedule timers concurrently.
+    /// Guarantees: each timer delivers ticks to its own node independently.
+    #[tokio::test(flavor = "local")]
     async fn test_run_multiple_timers_integration() {
-        let local = LocalSet::new();
         let clock = clock::SimClock::new();
         let _clock_guard = clock.install();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-                let node1 = nodes.first().expect("ok");
-                let node2 = nodes.get(1).expect("ok");
-                let duration1 = Duration::from_millis(80); // Shorter - should fire first
-                let duration2 = Duration::from_millis(120); // Longer - should fire second
+            let node1 = nodes.first().expect("ok");
+            let node2 = nodes.get(1).expect("ok");
+            let duration1 = Duration::from_millis(80); // Shorter - should fire first
+            let duration2 = Duration::from_millis(120); // Longer - should fire second
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Schedule timers for both nodes
-                let start_msg1 = RuntimeControlMsg::StartTimer {
-                    node_id: node1.index,
-                    duration: duration1,
-                };
-                let start_msg2 = RuntimeControlMsg::StartTimer {
-                    node_id: node2.index,
-                    duration: duration2,
-                };
+            // Schedule timers for both nodes
+            let start_msg1 = RuntimeControlMsg::StartTimer {
+                node_id: node1.index,
+                duration: duration1,
+            };
+            let start_msg2 = RuntimeControlMsg::StartTimer {
+                node_id: node2.index,
+                duration: duration2,
+            };
 
-                pipeline_tx.send(start_msg1).await.unwrap();
-                pipeline_tx.send(start_msg2).await.unwrap();
-                yield_cycles(2).await;
+            pipeline_tx.send(start_msg1).await.unwrap();
+            pipeline_tx.send(start_msg2).await.unwrap();
+            yield_cycles(2).await;
 
-                // Extract receivers for both nodes
-                let mut receiver1 = control_receivers.remove(&node1.index).unwrap();
-                let mut receiver2 = control_receivers.remove(&node2.index).unwrap();
+            // Extract receivers for both nodes
+            let mut receiver1 = control_receivers.remove(&node1.index).unwrap();
+            let mut receiver2 = control_receivers.remove(&node2.index).unwrap();
 
-                clock.advance(Duration::from_millis(79));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver1, "node1");
-                assert_no_control_msg(&mut receiver2, "node2");
+            clock.advance(Duration::from_millis(79));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver1, "node1");
+            assert_no_control_msg(&mut receiver2, "node2");
 
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver1, "node1").await;
-                assert_no_control_msg(&mut receiver2, "node2");
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver1, "node1").await;
+            assert_no_control_msg(&mut receiver2, "node2");
 
-                clock.advance(Duration::from_millis(39));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver2, "node2");
+            clock.advance(Duration::from_millis(39));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver2, "node2");
 
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver2, "node2").await;
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver2, "node2").await;
 
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: clock.now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: clock.now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates that starting a new timer for an existing node properly replaces
@@ -1770,156 +1808,154 @@ mod tests {
     /// 2. Replacement timer is scheduled with shorter duration
     /// 3. The timer fires based on the new (shorter) duration, not the original
     /// 4. This tests the outdated timer detection logic in the run() method
-    #[tokio::test]
+    /// Scenario: a node replaces its existing timer with a new interval.
+    /// Guarantees: the replacement schedule takes effect without retaining a duplicate old timer.
+    #[tokio::test(flavor = "local")]
     async fn test_run_timer_replacement_integration() {
-        let local = LocalSet::new();
         let clock = clock::SimClock::new();
         let _clock_guard = clock.install();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-                let node = nodes.first().expect("ok");
-                let first_duration = Duration::from_millis(150); // Original (longer)
-                let second_duration = Duration::from_millis(80); // Replacement (shorter)
+            let node = nodes.first().expect("ok");
+            let first_duration = Duration::from_millis(150); // Original (longer)
+            let second_duration = Duration::from_millis(80); // Replacement (shorter)
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Schedule initial timer
-                let start_msg1 = RuntimeControlMsg::StartTimer {
-                    node_id: node.index,
-                    duration: first_duration,
-                };
-                pipeline_tx.send(start_msg1).await.unwrap();
-                yield_cycles(2).await;
+            // Schedule initial timer
+            let start_msg1 = RuntimeControlMsg::StartTimer {
+                node_id: node.index,
+                duration: first_duration,
+            };
+            pipeline_tx.send(start_msg1).await.unwrap();
+            yield_cycles(2).await;
 
-                // Wait a bit, then replace with a shorter timer
-                clock.advance(Duration::from_millis(20));
-                yield_cycles(2).await;
-                let start_msg2 = RuntimeControlMsg::StartTimer {
-                    node_id: node.index,
-                    duration: second_duration,
-                };
-                pipeline_tx.send(start_msg2).await.unwrap();
-                yield_cycles(2).await;
+            // Wait a bit, then replace with a shorter timer
+            clock.advance(Duration::from_millis(20));
+            yield_cycles(2).await;
+            let start_msg2 = RuntimeControlMsg::StartTimer {
+                node_id: node.index,
+                duration: second_duration,
+            };
+            pipeline_tx.send(start_msg2).await.unwrap();
+            yield_cycles(2).await;
 
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
 
-                clock.advance(Duration::from_millis(79));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver, "node");
+            clock.advance(Duration::from_millis(79));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver, "node");
 
-                // Should fire after second_duration (80ms), not first_duration (150ms).
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver, "node").await;
+            // Should fire after second_duration (80ms), not first_duration (150ms).
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver, "node").await;
 
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: clock.now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: clock.now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates that the manager responds properly to shutdown requests:
     /// 1. The run() method terminates cleanly when receiving a Shutdown message
     /// 2. No hanging tasks or resource leaks
     /// 3. Shutdown completes within reasonable time
-    #[tokio::test]
+    /// Scenario: the runtime-control manager receives shutdown.
+    /// Guarantees: its run loop terminates and coordinates node shutdown.
+    #[tokio::test(flavor = "local")]
     async fn test_run_shutdown_integration() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, _control_receivers, _, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, _control_receivers, _, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send shutdown message
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send shutdown message
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Drop the sender to allow the manager to exit draining mode.
+            // After shutdown, the manager continues running to allow cleanup messages
+            // until all senders are dropped.
+            drop(pipeline_tx);
 
-                // Drop the sender to allow the manager to exit draining mode.
-                // After shutdown, the manager continues running to allow cleanup messages
-                // until all senders are dropped.
-                drop(pipeline_tx);
-
-                // Manager should terminate cleanly within timeout
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            // Manager should terminate cleanly within timeout
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     /// Validates that a StartTelemetryTimer results in a CollectTelemetry control message delivered to the node.
-    #[tokio::test]
+    /// Scenario: the runtime-control manager starts periodic telemetry collection.
+    /// Guarantees: collection messages are delivered on the configured schedule.
+    #[tokio::test(flavor = "local")]
     async fn test_run_start_telemetry_timer_integration() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            let node = nodes.first().expect("ok");
+            let duration = Duration::from_millis(60);
 
-                let node = nodes.first().expect("ok");
-                let duration = Duration::from_millis(60);
+            // Start the manager in the background using spawn_local (not Send)
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background using spawn_local (not Send)
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send StartTelemetryTimer message to schedule a recurring telemetry timer
+            let start_msg = RuntimeControlMsg::StartTelemetryTimer {
+                node_id: node.index,
+                duration,
+            };
+            pipeline_tx.send(start_msg).await.unwrap();
 
-                // Send StartTelemetryTimer message to schedule a recurring telemetry timer
-                let start_msg = RuntimeControlMsg::StartTelemetryTimer {
-                    node_id: node.index,
-                    duration,
-                };
-                pipeline_tx.send(start_msg).await.unwrap();
+            // Wait for the telemetry timer to expire and verify CollectTelemetry delivery
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let telemetry_result =
+                timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
 
-                // Wait for the telemetry timer to expire and verify CollectTelemetry delivery
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let telemetry_result =
-                    timeout(Duration::from_millis(200), async { receiver.recv().await }).await;
-
-                assert!(
-                    telemetry_result.is_ok(),
-                    "Should receive CollectTelemetry within timeout"
-                );
-                match telemetry_result.unwrap() {
-                    Ok(NodeControlMsg::CollectTelemetry { .. }) => {
-                        // Success - received expected CollectTelemetry
-                    }
-                    Ok(other) => panic!("Expected CollectTelemetry, got {other:?}"),
-                    Err(e) => panic!("Failed to receive message: {e:?}"),
+            assert!(
+                telemetry_result.is_ok(),
+                "Should receive CollectTelemetry within timeout"
+            );
+            match telemetry_result.unwrap() {
+                Ok(NodeControlMsg::CollectTelemetry { .. }) => {
+                    // Success - received expected CollectTelemetry
                 }
+                Ok(other) => panic!("Expected CollectTelemetry, got {other:?}"),
+                Err(e) => panic!("Failed to receive message: {e:?}"),
+            }
 
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates error resilience when the manager tries to send TimerTick
@@ -1928,99 +1964,100 @@ mod tests {
     /// 2. Manager doesn't crash when trying to send to missing sender
     /// 3. Manager continues operating normally after the error
     /// 4. This tests the defensive programming in the timer expiration logic
-    #[tokio::test]
+    /// Scenario: a timer targets a node without a registered control sender.
+    /// Guarantees: the manager handles the missing destination without stopping unrelated control work.
+    #[tokio::test(flavor = "local")]
     async fn test_run_no_control_sender_integration() {
-        let local = LocalSet::new();
+        async {
+            let (pipeline_tx, pipeline_rx) = runtime_ctrl_msg_channel(10);
+            // Create a dummy MetricsReporter for testing
+            let metrics_system = otel_arrow_dfe_telemetry::InternalTelemetrySystem::default();
+            let metrics_reporter = metrics_system.reporter();
+            let observed_state_store = ObservedStateStore::new(
+                &ObservedStateSettings::default(),
+                metrics_system.registry(),
+            );
+            let pipeline_group_id: PipelineGroupId = Default::default();
+            let pipeline_id: PipelineId = Default::default();
+            let core_id = 0;
+            let pipeline_key = DeployedPipelineKey {
+                pipeline_group_id: pipeline_group_id.clone(),
+                pipeline_id: pipeline_id.clone(),
+                core_id,
+                deployment_generation: 0,
+            };
+            let controller_context = ControllerContext::new(metrics_system.registry());
+            let pipeline_context_params = PipelineContextParams {
+                pipeline_group_id: pipeline_group_id.clone(),
+                pipeline_id: pipeline_id.clone(),
+                core_id,
+                num_cores: 1,
+                thread_id: 0,
+                numa_node_id: 0,
+            };
+            let pipeline_context =
+                PipelineContext::new(controller_context, pipeline_context_params);
+            let pipeline_entity_key = pipeline_context.register_pipeline_entity();
+            let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
+                pipeline_context.metrics_registry(),
+                pipeline_entity_key,
+            );
+            let (_memory_pressure_tx, memory_pressure_rx) =
+                watch::channel(MemoryPressureChanged::initial());
 
-        local
-            .run_until(async {
-                let (pipeline_tx, pipeline_rx) = runtime_ctrl_msg_channel(10);
-                // Create a dummy MetricsReporter for testing
-                let metrics_system = otel_arrow_dfe_telemetry::InternalTelemetrySystem::default();
-                let metrics_reporter = metrics_system.reporter();
-                let observed_state_store = ObservedStateStore::new(
-                    &ObservedStateSettings::default(),
-                    metrics_system.registry(),
-                );
-                let pipeline_group_id: PipelineGroupId = Default::default();
-                let pipeline_id: PipelineId = Default::default();
-                let core_id = 0;
-                let pipeline_key = DeployedPipelineKey {
-                    pipeline_group_id: pipeline_group_id.clone(),
-                    pipeline_id: pipeline_id.clone(),
-                    core_id,
-                    deployment_generation: 0,
-                };
-                let controller_context = ControllerContext::new(metrics_system.registry());
-                let pipeline_context_params = PipelineContextParams {
-                    pipeline_group_id: pipeline_group_id.clone(),
-                    pipeline_id: pipeline_id.clone(),
-                    core_id,
-                    num_cores: 1,
-                    thread_id: 0,
-                    numa_node_id: 0,
-                };
-                let pipeline_context =
-                    PipelineContext::new(controller_context, pipeline_context_params);
-                let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-                let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-                    pipeline_context.metrics_registry(),
-                    pipeline_entity_key,
-                );
-                let (_memory_pressure_tx, memory_pressure_rx) =
-                    watch::channel(MemoryPressureChanged::initial());
+            // Create manager with empty control_senders map (no registered nodes)
+            let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
+            let manager = RuntimeCtrlMsgManager::<()>::new(
+                pipeline_key,
+                pipeline_context,
+                pipeline_rx,
+                memory_pressure_rx,
+                ControlSenders::new(),
+                observed_state_store.reporter(SendPolicy::default()),
+                metrics_reporter,
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                TelemetryPolicy::default(),
+                Vec::new(),
+                Vec::new(),
+                empty_node_metric_handles(),
+                TerminalMetricsDeadline::default(),
+                forced_shutdown_trigger,
+            );
+            let duration = Duration::from_millis(50);
 
-                // Create manager with empty control_senders map (no registered nodes)
-                let manager = RuntimeCtrlMsgManager::<()>::new(
-                    pipeline_key,
-                    pipeline_context,
-                    pipeline_rx,
-                    memory_pressure_rx,
-                    ControlSenders::new(),
-                    observed_state_store.reporter(SendPolicy::default()),
-                    metrics_reporter,
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    TelemetryPolicy::default(),
-                    Vec::new(),
-                    Vec::new(),
-                    empty_node_metric_handles(),
-                    TerminalMetricsDeadline::default(),
-                );
-                let duration = Duration::from_millis(50);
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send StartTimer for node with no control sender
+            let start_msg = RuntimeControlMsg::StartTimer {
+                node_id: 1234,
+                duration,
+            };
+            pipeline_tx.send(start_msg).await.unwrap();
 
-                // Send StartTimer for node with no control sender
-                let start_msg = RuntimeControlMsg::StartTimer {
-                    node_id: 1234,
-                    duration,
-                };
-                pipeline_tx.send(start_msg).await.unwrap();
+            // Wait for timer to expire - manager should handle this gracefully
+            // (no way to verify TimerTick delivery since no receiver exists)
+            tokio::time::sleep(Duration::from_millis(100)).await;
 
-                // Wait for timer to expire - manager should handle this gracefully
-                // (no way to verify TimerTick delivery since no receiver exists)
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            // Manager should still be responsive for shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Manager should still be responsive for shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Drop the sender to let the manager exit draining mode
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(pipeline_tx);
-
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(
-                    shutdown_result.is_ok(),
-                    "Manager should handle missing control sender gracefully"
-                );
-            })
-            .await;
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(
+                shutdown_result.is_ok(),
+                "Manager should handle missing control sender gracefully"
+            );
+        }
+        .await;
     }
 
     /// Validates that timers fire in the correct chronological order regardless
@@ -2029,95 +2066,97 @@ mod tests {
     /// 2. They fire in chronological order (shortest duration first)
     /// 3. This tests the BinaryHeap priority queue implementation
     /// 4. Uses simulated time to validate proper sequencing without wall-clock sensitivity
-    #[tokio::test]
+    /// Scenario: multiple runtime-control timers expire at different deadlines.
+    /// Guarantees: due ticks follow deadline order.
+    #[tokio::test(flavor = "local")]
     async fn test_run_timer_ordering_integration() {
-        let local = LocalSet::new();
         let clock = clock::SimClock::new();
         let _clock_guard = clock.install();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-                // Use different durations to test timer ordering
-                let node1 = nodes.first().expect("ok");
-                let node2 = nodes.get(1).expect("ok");
-                let node3 = nodes.get(2).expect("ok");
+            // Use different durations to test timer ordering
+            let node1 = nodes.first().expect("ok");
+            let node2 = nodes.get(1).expect("ok");
+            let node3 = nodes.get(2).expect("ok");
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Send timers in non-chronological order to test priority queue
-                let start_msg1 = RuntimeControlMsg::StartTimer {
-                    node_id: node1.index,
-                    duration: Duration::from_millis(120), // Should fire third
-                };
-                let start_msg2 = RuntimeControlMsg::StartTimer {
-                    node_id: node2.index,
-                    duration: Duration::from_millis(60), // Should fire first
-                };
-                let start_msg3 = RuntimeControlMsg::StartTimer {
-                    node_id: node3.index,
-                    duration: Duration::from_millis(90), // Should fire second
-                };
+            // Send timers in non-chronological order to test priority queue
+            let start_msg1 = RuntimeControlMsg::StartTimer {
+                node_id: node1.index,
+                duration: Duration::from_millis(120), // Should fire third
+            };
+            let start_msg2 = RuntimeControlMsg::StartTimer {
+                node_id: node2.index,
+                duration: Duration::from_millis(60), // Should fire first
+            };
+            let start_msg3 = RuntimeControlMsg::StartTimer {
+                node_id: node3.index,
+                duration: Duration::from_millis(90), // Should fire second
+            };
 
-                pipeline_tx.send(start_msg1).await.unwrap();
-                pipeline_tx.send(start_msg2).await.unwrap();
-                pipeline_tx.send(start_msg3).await.unwrap();
-                yield_cycles(2).await;
+            pipeline_tx.send(start_msg1).await.unwrap();
+            pipeline_tx.send(start_msg2).await.unwrap();
+            pipeline_tx.send(start_msg3).await.unwrap();
+            yield_cycles(2).await;
 
-                let mut receiver1 = control_receivers.remove(&node1.index).unwrap();
-                let mut receiver2 = control_receivers.remove(&node2.index).unwrap();
-                let mut receiver3 = control_receivers.remove(&node3.index).unwrap();
+            let mut receiver1 = control_receivers.remove(&node1.index).unwrap();
+            let mut receiver2 = control_receivers.remove(&node2.index).unwrap();
+            let mut receiver3 = control_receivers.remove(&node3.index).unwrap();
 
-                clock.advance(Duration::from_millis(59));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver1, "node1");
-                assert_no_control_msg(&mut receiver2, "node2");
-                assert_no_control_msg(&mut receiver3, "node3");
+            clock.advance(Duration::from_millis(59));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver1, "node1");
+            assert_no_control_msg(&mut receiver2, "node2");
+            assert_no_control_msg(&mut receiver3, "node3");
 
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver2, "node2").await;
-                assert_no_control_msg(&mut receiver1, "node1");
-                assert_no_control_msg(&mut receiver3, "node3");
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver2, "node2").await;
+            assert_no_control_msg(&mut receiver1, "node1");
+            assert_no_control_msg(&mut receiver3, "node3");
 
-                clock.advance(Duration::from_millis(29));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver1, "node1");
-                assert_no_control_msg(&mut receiver3, "node3");
+            clock.advance(Duration::from_millis(29));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver1, "node1");
+            assert_no_control_msg(&mut receiver3, "node3");
 
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver3, "node3").await;
-                assert_no_control_msg(&mut receiver1, "node1");
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver3, "node3").await;
+            assert_no_control_msg(&mut receiver1, "node1");
 
-                clock.advance(Duration::from_millis(29));
-                yield_cycles(2).await;
-                assert_no_control_msg(&mut receiver1, "node1");
+            clock.advance(Duration::from_millis(29));
+            yield_cycles(2).await;
+            assert_no_control_msg(&mut receiver1, "node1");
 
-                clock.advance(Duration::from_millis(1));
-                yield_cycles(2).await;
-                expect_timer_tick(&mut receiver1, "node1").await;
+            clock.advance(Duration::from_millis(1));
+            yield_cycles(2).await;
+            expect_timer_tick(&mut receiver1, "node1").await;
 
-                // Clean shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: clock.now() + Duration::from_secs(1),
-                        reason: "".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let _ = timeout(Duration::from_millis(100), manager_handle).await;
-            })
-            .await;
+            // Clean shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: clock.now() + Duration::from_secs(1),
+                    reason: "".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let _ = timeout(Duration::from_millis(100), manager_handle).await;
+        }
+        .await;
     }
 
     /// Validates that the RuntimeCtrlMsgManager is created with correct
     /// initial state for all internal data structures.
-    #[tokio::test]
+    /// Scenario: a runtime-control manager is initialized with its node registry.
+    /// Guarantees: the manager preserves the configured channels and initial timer state.
+    #[tokio::test(flavor = "local")]
     async fn test_manager_creation() {
         let (manager, _pipeline_tx, _control_receivers, _, _pipeline_entity_guard) =
             setup_test_manager::<()>();
@@ -2155,7 +2194,9 @@ mod tests {
     /// 3. Multiple timers are ordered correctly regardless of insertion order
     ///
     /// This is a unit test of the data structure, separate from the run() method.
-    #[tokio::test]
+    /// Scenario: timer entries with different deadlines are inserted into the timer heap.
+    /// Guarantees: the next entry popped is the earliest due timer.
+    #[tokio::test(flavor = "local")]
     async fn test_timer_heap_ordering() {
         let (mut manager, _pipeline_tx, _control_receivers, nodes, _pipeline_entity_guard) =
             setup_test_manager::<()>();
@@ -2210,103 +2251,101 @@ mod tests {
     // A due timer tick must still reach its node while the runtime-control lane
     // is busy with unrelated requests. This guards against control traffic
     // starving timer expiry handling inside the manager loop.
-    #[tokio::test]
+    /// Scenario: runtime-control messages remain continuously available while a timer becomes due.
+    /// Guarantees: the due timer tick still reaches its node.
+    #[tokio::test(flavor = "local")]
     async fn test_due_timer_tick_progress_under_runtime_ctrl_burst() {
-        let local = LocalSet::new();
+        async {
+            let (
+                mut manager,
+                pipeline_tx,
+                _control_senders,
+                mut control_receivers,
+                nodes,
+                _pipeline_entity_guard,
+            ) = setup_test_manager_with_capacities::<String>(128, 10);
 
-        local
-            .run_until(async {
-                let (
-                    mut manager,
-                    pipeline_tx,
-                    _control_senders,
-                    mut control_receivers,
-                    nodes,
-                    _pipeline_entity_guard,
-                ) = setup_test_manager_with_capacities::<String>(128, 10);
+            let noisy_node = nodes[0].clone();
+            let target = nodes[1].clone();
+            manager
+                .tick_timers
+                .start(target.index, Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_millis(5)).await;
 
-                let noisy_node = nodes[0].clone();
-                let target = nodes[1].clone();
-                manager
-                    .tick_timers
-                    .start(target.index, Duration::from_millis(1));
-                tokio::time::sleep(Duration::from_millis(5)).await;
-
-                for _ in 0..96 {
-                    pipeline_tx
-                        .send(RuntimeControlMsg::StartTimer {
-                            node_id: noisy_node.index,
-                            duration: Duration::from_secs(60),
-                        })
-                        .await
-                        .unwrap();
-                }
-
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-
-                let mut receiver = control_receivers.remove(&target.index).unwrap();
-                let msg = timeout(Duration::from_millis(500), receiver.recv())
+            for _ in 0..96 {
+                pipeline_tx
+                    .send(RuntimeControlMsg::StartTimer {
+                        node_id: noisy_node.index,
+                        duration: Duration::from_secs(60),
+                    })
                     .await
-                    .expect("TimerTick should make progress under runtime control burst")
-                    .expect("target control channel should stay open");
-                assert!(matches!(msg, NodeControlMsg::TimerTick {}));
+                    .unwrap();
+            }
 
-                drop(pipeline_tx);
-                let shutdown_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+
+            let mut receiver = control_receivers.remove(&target.index).unwrap();
+            let msg = timeout(Duration::from_millis(500), receiver.recv())
+                .await
+                .expect("TimerTick should make progress under runtime control burst")
+                .expect("target control channel should stay open");
+            assert!(matches!(msg, NodeControlMsg::TimerTick {}));
+
+            drop(pipeline_tx);
+            let shutdown_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     // CollectTelemetry shares the same due-work path as timers, so it must also
     // keep making progress under sustained runtime-control pressure instead of
     // being postponed behind a busy control lane.
-    #[tokio::test]
+    /// Scenario: control traffic is busy when telemetry collection becomes due.
+    /// Guarantees: collection still progresses instead of being starved by control messages.
+    #[tokio::test(flavor = "local")]
     async fn test_due_collect_telemetry_progress_under_runtime_ctrl_burst() {
-        let local = LocalSet::new();
+        async {
+            let (
+                mut manager,
+                pipeline_tx,
+                _control_senders,
+                mut control_receivers,
+                nodes,
+                _pipeline_entity_guard,
+            ) = setup_test_manager_with_capacities::<String>(128, 10);
 
-        local
-            .run_until(async {
-                let (
-                    mut manager,
-                    pipeline_tx,
-                    _control_senders,
-                    mut control_receivers,
-                    nodes,
-                    _pipeline_entity_guard,
-                ) = setup_test_manager_with_capacities::<String>(128, 10);
+            let noisy_node = nodes[0].clone();
+            let target = nodes[1].clone();
+            manager
+                .telemetry_timers
+                .start(target.index, Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_millis(5)).await;
 
-                let noisy_node = nodes[0].clone();
-                let target = nodes[1].clone();
-                manager
-                    .telemetry_timers
-                    .start(target.index, Duration::from_millis(1));
-                tokio::time::sleep(Duration::from_millis(5)).await;
-
-                for _ in 0..96 {
-                    pipeline_tx
-                        .send(RuntimeControlMsg::StartTimer {
-                            node_id: noisy_node.index,
-                            duration: Duration::from_secs(60),
-                        })
-                        .await
-                        .unwrap();
-                }
-
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-
-                let mut receiver = control_receivers.remove(&target.index).unwrap();
-                let msg = timeout(Duration::from_millis(500), receiver.recv())
+            for _ in 0..96 {
+                pipeline_tx
+                    .send(RuntimeControlMsg::StartTimer {
+                        node_id: noisy_node.index,
+                        duration: Duration::from_secs(60),
+                    })
                     .await
-                    .expect("CollectTelemetry should make progress under runtime control burst")
-                    .expect("target control channel should stay open");
-                assert!(matches!(msg, NodeControlMsg::CollectTelemetry { .. }));
+                    .unwrap();
+            }
 
-                drop(pipeline_tx);
-                let shutdown_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+
+            let mut receiver = control_receivers.remove(&target.index).unwrap();
+            let msg = timeout(Duration::from_millis(500), receiver.recv())
+                .await
+                .expect("CollectTelemetry should make progress under runtime control burst")
+                .expect("target control channel should stay open");
+            assert!(matches!(msg, NodeControlMsg::CollectTelemetry { .. }));
+
+            drop(pipeline_tx);
+            let shutdown_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     /// Validates that nodes can send cleanup messages (e.g., CancelTimer) after
@@ -2315,281 +2354,321 @@ mod tests {
     /// After receiving a Shutdown message, the manager enters "draining" mode where
     /// it continues to process cleanup messages until all senders drop their channel.
     /// This allows processors and exporters to cancel timers, etc. during cleanup.
-    #[tokio::test]
+    /// Scenario: nodes emit control messages while the pipeline drains for shutdown.
+    /// Guarantees: cleanup traffic remains accepted during the drain phase.
+    #[tokio::test(flavor = "local")]
     async fn test_shutdown_allows_nodes_to_send_cleanup_messages() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            let node = nodes.first().expect("ok");
 
-                let node = nodes.first().expect("ok");
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Simulate a node starting a timer (like processors do for telemetry)
+            let start_msg = RuntimeControlMsg::StartTimer {
+                node_id: node.index,
+                duration: Duration::from_secs(1), // Long duration - won't fire during test
+            };
+            pipeline_tx.send(start_msg).await.unwrap();
 
-                // Simulate a node starting a timer (like processors do for telemetry)
-                let start_msg = RuntimeControlMsg::StartTimer {
+            // Small delay to ensure timer is registered
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // Send shutdown - the manager enters draining mode but continues running
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
+
+            // After shutdown, nodes should still be able to send cleanup messages
+            // (e.g., CancelTelemetryTimer). In a real pipeline, processors try to
+            // cancel their telemetry timers when their message channel closes.
+            // The manager is still running in draining mode, so this should succeed.
+            let cancel_result = pipeline_tx
+                .send(RuntimeControlMsg::CancelTimer {
                     node_id: node.index,
-                    duration: Duration::from_secs(1), // Long duration - won't fire during test
-                };
-                pipeline_tx.send(start_msg).await.unwrap();
+                })
+                .await;
 
-                // Small delay to ensure timer is registered
-                tokio::time::sleep(Duration::from_millis(10)).await;
-
-                // Send shutdown - the manager enters draining mode but continues running
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-
-                // After shutdown, nodes should still be able to send cleanup messages
-                // (e.g., CancelTelemetryTimer). In a real pipeline, processors try to
-                // cancel their telemetry timers when their message channel closes.
-                // The manager is still running in draining mode, so this should succeed.
-                let cancel_result = pipeline_tx
-                    .send(RuntimeControlMsg::CancelTimer {
-                        node_id: node.index,
-                    })
-                    .await;
-
-                // The channel should remain open until all nodes have completed.
-                assert!(
-                    cancel_result.is_ok(),
-                    "Nodes should be able to send control messages during cleanup, \
+            // The channel should remain open until all nodes have completed.
+            assert!(
+                cancel_result.is_ok(),
+                "Nodes should be able to send control messages during cleanup, \
                      but the channel was closed prematurely"
-                );
+            );
 
-                // Drop the sender to let the manager exit draining mode
-                drop(pipeline_tx);
+            // Drop the sender to let the manager exit draining mode
+            drop(pipeline_tx);
 
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(
-                    shutdown_result.is_ok(),
-                    "Manager should shutdown cleanly after cleanup"
-                );
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(
+                shutdown_result.is_ok(),
+                "Manager should shutdown cleanly after cleanup"
+            );
 
-                // Cleanup - drain the control receiver so it doesn't complain
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                while receiver.recv().await.is_ok() {}
-            })
-            .await;
+            // Cleanup - drain the control receiver so it doesn't complain
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            while receiver.recv().await.is_ok() {}
+        }
+        .await;
     }
 
     /// Validates that duplicate shutdown messages are ignored during draining.
     ///
     /// Once the manager enters draining mode, subsequent Shutdown messages should
     /// be silently ignored to prevent re-triggering shutdown logic.
-    #[tokio::test]
+    /// Scenario: another shutdown request arrives after draining starts.
+    /// Guarantees: the original shutdown transition is not restarted or duplicated.
+    #[tokio::test(flavor = "local")]
     async fn test_duplicate_shutdown_ignored_during_draining() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<()>();
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send first shutdown
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "first shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send first shutdown
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "first shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Small delay to ensure first shutdown is processed
+            tokio::time::sleep(Duration::from_millis(10)).await;
 
-                // Small delay to ensure first shutdown is processed
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            // Send duplicate shutdown - should be ignored
+            let duplicate_result = pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "duplicate shutdown".to_owned(),
+                })
+                .await;
 
-                // Send duplicate shutdown - should be ignored
-                let duplicate_result = pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "duplicate shutdown".to_owned(),
-                    })
-                    .await;
+            // Channel should still be open (manager didn't crash)
+            assert!(
+                duplicate_result.is_ok(),
+                "Duplicate shutdown should be accepted (and ignored)"
+            );
 
-                // Channel should still be open (manager didn't crash)
-                assert!(
-                    duplicate_result.is_ok(),
-                    "Duplicate shutdown should be accepted (and ignored)"
-                );
+            // Drop the sender to let the manager exit draining mode
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(pipeline_tx);
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
+    }
 
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+    /// Scenario: A second shutdown request specifies an earlier deadline while the manager drains.
+    /// Guarantees: Duplicate requests cannot shorten forced shutdown or terminal metrics deadlines.
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn duplicate_shutdown_preserves_original_deadline() {
+        async {
+            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+                setup_test_manager::<()>();
+            let deadline = manager.terminal_metrics_deadline.clone();
+            let forced_shutdown_signal = manager.forced_shutdown_trigger.subscribe();
+            let original = tokio::time::Instant::now() + Duration::from_millis(100);
+            let duplicate = original - Duration::from_millis(80);
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: original.into_std(),
+                    reason: "first shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: duplicate.into_std(),
+                    reason: "duplicate shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
+            // Observe the forced-shutdown signal directly so an early trigger
+            // caused by the duplicate request is detected rather than hidden.
+            let observer = tokio::task::spawn_local(async move {
+                let pending_through_duplicate = forced_shutdown_signal.clone();
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(duplicate) => {}
+                    () = pending_through_duplicate.triggered() => {
+                        panic!("forced shutdown fired at the duplicate deadline")
+                    }
+                }
+                forced_shutdown_signal.triggered().await;
+                tokio::time::Instant::now()
+            });
+            manager.run().await.unwrap();
+            drop(pipeline_tx);
+            let fired_at = observer.await.expect("observer completes");
+            assert_eq!(deadline.get(), original.into_std());
+            assert_eq!(fired_at, original);
+            assert_eq!(tokio::time::Instant::now(), original);
+        }
+        .await;
     }
 
     /// Validates that DeliverAck messages are processed during draining.
     ///
     /// Ack messages should still be delivered to nodes during shutdown so that
     /// in-flight acknowledgments can complete.
-    #[tokio::test]
+    /// Scenario: a downstream ACK arrives while the pipeline is draining.
+    /// Guarantees: the ACK is routed to its interested upstream node.
+    #[tokio::test(flavor = "local")]
     async fn test_deliver_ack_during_draining() {
         use crate::control::AckMsg;
 
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+                setup_test_manager::<String>();
+            let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
+            let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
+            let dispatcher = PipelineCompletionMsgDispatcher::new(
+                dispatcher_context,
+                return_rx,
+                ControlSenders::new(),
+                empty_node_metric_handles(),
+                MetricsReporter::create_new_and_receiver(16).1,
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                TelemetryPolicy::default(),
+                TerminalMetricsDeadline::default(),
+            );
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<String>();
-                let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
-                let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
-                let dispatcher = PipelineCompletionMsgDispatcher::new(
-                    dispatcher_context,
-                    return_rx,
-                    ControlSenders::new(),
-                    empty_node_metric_handles(),
-                    MetricsReporter::create_new_and_receiver(16).1,
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    TelemetryPolicy::default(),
-                    TerminalMetricsDeadline::default(),
-                );
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            // Send shutdown first
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send shutdown first
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Small delay to ensure shutdown is processed and we're in draining mode
+            tokio::time::sleep(Duration::from_millis(10)).await;
 
-                // Small delay to ensure shutdown is processed and we're in draining mode
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            // Send DeliverAck during draining - should be processed
+            let ack = AckMsg::new("ack_data".to_owned());
+            return_tx
+                .send(PipelineCompletionMsg::DeliverAck { ack })
+                .await
+                .unwrap();
 
-                // Send DeliverAck during draining - should be processed
-                let ack = AckMsg::new("ack_data".to_owned());
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverAck { ack })
-                    .await
-                    .unwrap();
+            // String PData has no context stack, so unwind_ack is a no-op.
+            // Just verify the controller processes it without crashing.
 
-                // String PData has no context stack, so unwind_ack is a no-op.
-                // Just verify the controller processes it without crashing.
+            // Drop the sender to let the manager exit draining mode
+            drop(return_tx);
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(return_tx);
-                drop(pipeline_tx);
+            let dispatcher_result = timeout(Duration::from_millis(100), dispatcher_handle).await;
+            assert!(
+                dispatcher_result.is_ok(),
+                "Return dispatcher should shutdown cleanly"
+            );
 
-                let dispatcher_result =
-                    timeout(Duration::from_millis(100), dispatcher_handle).await;
-                assert!(
-                    dispatcher_result.is_ok(),
-                    "Return dispatcher should shutdown cleanly"
-                );
-
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-                drop(dispatcher_guard);
-            })
-            .await;
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+            drop(dispatcher_guard);
+        }
+        .await;
     }
 
     /// Validates that DeliverNack messages are processed during draining.
     ///
     /// Nack messages should still be delivered to nodes during shutdown so that
     /// in-flight negative acknowledgments can complete.
-    #[tokio::test]
+    /// Scenario: a downstream NACK arrives while the pipeline is draining.
+    /// Guarantees: the NACK is routed to its interested upstream node.
+    #[tokio::test(flavor = "local")]
     async fn test_deliver_nack_during_draining() {
         use crate::control::NackMsg;
 
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+                setup_test_manager::<String>();
+            let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
+            let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
+            let dispatcher = PipelineCompletionMsgDispatcher::new(
+                dispatcher_context,
+                return_rx,
+                ControlSenders::new(),
+                empty_node_metric_handles(),
+                MetricsReporter::create_new_and_receiver(16).1,
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                TelemetryPolicy::default(),
+                TerminalMetricsDeadline::default(),
+            );
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<String>();
-                let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
-                let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
-                let dispatcher = PipelineCompletionMsgDispatcher::new(
-                    dispatcher_context,
-                    return_rx,
-                    ControlSenders::new(),
-                    empty_node_metric_handles(),
-                    MetricsReporter::create_new_and_receiver(16).1,
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    TelemetryPolicy::default(),
-                    TerminalMetricsDeadline::default(),
-                );
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            // Send shutdown first
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send shutdown first
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Small delay to ensure shutdown is processed and we're in draining mode
+            tokio::time::sleep(Duration::from_millis(10)).await;
 
-                // Small delay to ensure shutdown is processed and we're in draining mode
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            // Send DeliverNack during draining - should be processed
+            let nack = NackMsg::new("test failure", "nack_data".to_owned());
+            return_tx
+                .send(PipelineCompletionMsg::DeliverNack { nack })
+                .await
+                .unwrap();
 
-                // Send DeliverNack during draining - should be processed
-                let nack = NackMsg::new("test failure", "nack_data".to_owned());
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverNack { nack })
-                    .await
-                    .unwrap();
+            // String PData has no context stack, so unwind_nack is a no-op.
+            // Just verify the controller processes it without crashing.
 
-                // String PData has no context stack, so unwind_nack is a no-op.
-                // Just verify the controller processes it without crashing.
+            // Drop the sender to let the manager exit draining mode
+            drop(return_tx);
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(return_tx);
-                drop(pipeline_tx);
+            let dispatcher_result = timeout(Duration::from_millis(100), dispatcher_handle).await;
+            assert!(
+                dispatcher_result.is_ok(),
+                "Return dispatcher should shutdown cleanly"
+            );
 
-                let dispatcher_result =
-                    timeout(Duration::from_millis(100), dispatcher_handle).await;
-                assert!(
-                    dispatcher_result.is_ok(),
-                    "Return dispatcher should shutdown cleanly"
-                );
-
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-                drop(dispatcher_guard);
-            })
-            .await;
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+            drop(dispatcher_guard);
+        }
+        .await;
     }
 
     /// Validates that the draining deadline is respected.
     ///
     /// If the draining deadline is exceeded, the manager should force shutdown
     /// even if there are still active senders.
-    #[tokio::test]
+    /// Scenario: pipeline draining cannot finish before its shutdown deadline.
+    /// Guarantees: the manager forces the remaining shutdown transition at the deadline.
+    #[tokio::test(flavor = "local")]
     async fn test_draining_deadline_forces_shutdown() {
-        let local = LocalSet::new();
-
-        local
-            .run_until(async {
+        async {
                 let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
                     setup_test_manager::<()>();
 
@@ -2613,7 +2692,7 @@ mod tests {
                     shutdown_result.is_ok(),
                     "Manager should shutdown when draining deadline is exceeded, even with active senders"
                 );
-            })
+            }
             .await;
     }
 
@@ -2621,191 +2700,188 @@ mod tests {
     ///
     /// When draining, the manager should not fire any new timer ticks - it should
     /// only process messages that help complete in-flight work (like Ack/Nack).
-    #[tokio::test]
+    /// Scenario: a previously scheduled timer becomes due after draining starts.
+    /// Guarantees: ordinary timer ticks are suppressed during shutdown draining.
+    #[tokio::test(flavor = "local")]
     async fn test_timer_tick_does_not_fire_during_draining() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<String>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<String>();
+            let node = nodes.first().expect("ok");
 
-                let node = nodes.first().expect("ok");
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Start a timer that would fire very soon
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTimer {
+                    node_id: node.index,
+                    duration: Duration::from_millis(10),
+                })
+                .await
+                .unwrap();
 
-                // Start a timer that would fire very soon
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTimer {
-                        node_id: node.index,
-                        duration: Duration::from_millis(10),
-                    })
-                    .await
-                    .unwrap();
+            // Small delay to ensure timer is registered
+            tokio::time::sleep(Duration::from_millis(5)).await;
 
-                // Small delay to ensure timer is registered
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            // Send shutdown before the timer fires
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_millis(500),
+                    reason: "test shutdown before timer fires".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send shutdown before the timer fires
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_millis(500),
-                        reason: "test shutdown before timer fires".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let shutdown = timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .expect("processor should be shut down during draining")
+                .expect("processor control channel should stay open");
+            assert!(
+                matches!(shutdown, NodeControlMsg::Shutdown { .. }),
+                "Processors should receive Shutdown immediately during draining"
+            );
 
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let shutdown = timeout(Duration::from_millis(100), receiver.recv())
-                    .await
-                    .expect("processor should be shut down during draining")
-                    .expect("processor control channel should stay open");
-                assert!(
-                    matches!(shutdown, NodeControlMsg::Shutdown { .. }),
-                    "Processors should receive Shutdown immediately during draining"
-                );
+            // Wait longer than the timer interval - during draining, timer should NOT fire
+            tokio::time::sleep(Duration::from_millis(50)).await;
 
-                // Wait longer than the timer interval - during draining, timer should NOT fire
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            // Verify no TimerTick was received during draining after ingress drain
+            let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
+            assert!(
+                msg.is_err(),
+                "Should NOT receive TimerTick during draining - timer ticks are suppressed"
+            );
 
-                // Verify no TimerTick was received during draining after ingress drain
-                let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
-                assert!(
-                    msg.is_err(),
-                    "Should NOT receive TimerTick during draining - timer ticks are suppressed"
-                );
+            // Drop the sender to let the manager exit draining mode
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(pipeline_tx);
-
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     /// Validates that StartTimer messages are ignored during draining.
     ///
     /// When draining, new timer registration requests should be silently ignored
     /// since we don't want to start new work during shutdown.
-    #[tokio::test]
+    /// Scenario: a node requests a new timer during pipeline draining.
+    /// Guarantees: the manager does not create new ordinary timer work during shutdown.
+    #[tokio::test(flavor = "local")]
     async fn test_start_timer_ignored_during_draining() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<String>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<String>();
+            let node = nodes.first().expect("ok");
 
-                let node = nodes.first().expect("ok");
+            // Start the manager in the background
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                // Start the manager in the background
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            // Send shutdown first to enter draining mode
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                // Send shutdown first to enter draining mode
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            // Small delay to ensure shutdown is processed
+            tokio::time::sleep(Duration::from_millis(10)).await;
 
-                // Small delay to ensure shutdown is processed
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            // Try to start a timer during draining - should be ignored
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTimer {
+                    node_id: node.index,
+                    duration: Duration::from_millis(10),
+                })
+                .await
+                .unwrap();
 
-                // Try to start a timer during draining - should be ignored
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTimer {
-                        node_id: node.index,
-                        duration: Duration::from_millis(10),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let shutdown = timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .expect("processor should be shut down during draining")
+                .expect("processor control channel should stay open");
+            assert!(
+                matches!(shutdown, NodeControlMsg::Shutdown { .. }),
+                "Processors should receive Shutdown immediately during draining"
+            );
 
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let shutdown = timeout(Duration::from_millis(100), receiver.recv())
-                    .await
-                    .expect("processor should be shut down during draining")
-                    .expect("processor control channel should stay open");
-                assert!(
-                    matches!(shutdown, NodeControlMsg::Shutdown { .. }),
-                    "Processors should receive Shutdown immediately during draining"
-                );
+            // Wait longer than the timer interval
+            tokio::time::sleep(Duration::from_millis(50)).await;
 
-                // Wait longer than the timer interval
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            // Verify no TimerTick was received - StartTimer should have been ignored during draining
+            let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
+            assert!(
+                msg.is_err(),
+                "Should NOT receive TimerTick - StartTimer should be ignored during draining"
+            );
 
-                // Verify no TimerTick was received - StartTimer should have been ignored during draining
-                let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
-                assert!(
-                    msg.is_err(),
-                    "Should NOT receive TimerTick - StartTimer should be ignored during draining"
-                );
+            // Drop the sender to let the manager exit draining mode
+            drop(pipeline_tx);
 
-                // Drop the sender to let the manager exit draining mode
-                drop(pipeline_tx);
-
-                // Manager should terminate cleanly
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            // Manager should terminate cleanly
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     // During draining, new telemetry collection work must not be started.
     // A StartTelemetryTimer sent after Shutdown is latched is ignored, and the
     // node only observes its Shutdown control message.
-    #[tokio::test]
+    /// Scenario: a new telemetry timer is requested during draining.
+    /// Guarantees: the manager ignores the request instead of extending periodic work during shutdown.
+    #[tokio::test(flavor = "local")]
     async fn test_start_telemetry_timer_ignored_during_draining() {
-        let local = LocalSet::new();
+        async {
+            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+                setup_test_manager::<String>();
 
-        local
-            .run_until(async {
-                let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
-                    setup_test_manager::<String>();
+            let node = nodes.first().expect("ok");
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let node = nodes.first().expect("ok");
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
 
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTelemetryTimer {
+                    node_id: node.index,
+                    duration: Duration::from_millis(10),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTelemetryTimer {
-                        node_id: node.index,
-                        duration: Duration::from_millis(10),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver = control_receivers.remove(&node.index).unwrap();
+            let shutdown = timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .expect("processor should be shut down during draining")
+                .expect("processor control channel should stay open");
+            assert!(matches!(shutdown, NodeControlMsg::Shutdown { .. }));
 
-                let mut receiver = control_receivers.remove(&node.index).unwrap();
-                let shutdown = timeout(Duration::from_millis(100), receiver.recv())
-                    .await
-                    .expect("processor should be shut down during draining")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(shutdown, NodeControlMsg::Shutdown { .. }));
+            let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
+            assert!(
+                msg.is_err(),
+                "StartTelemetryTimer should be ignored during draining"
+            );
 
-                let msg = timeout(Duration::from_millis(100), receiver.recv()).await;
-                assert!(
-                    msg.is_err(),
-                    "StartTelemetryTimer should be ignored during draining"
-                );
-
-                drop(pipeline_tx);
-                let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
-                assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
-            })
-            .await;
+            drop(pipeline_tx);
+            let shutdown_result = timeout(Duration::from_millis(100), manager_handle).await;
+            assert!(shutdown_result.is_ok(), "Manager should shutdown cleanly");
+        }
+        .await;
     }
 
     /// A test PData type that carries a real frame stack, allowing the
@@ -2849,18 +2925,21 @@ mod tests {
     /// Labels for identifying metric set snapshots by their MetricSetKey.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum MetricLabel {
-        RecvProduced,
-        RecvProducedItems,
-        RecvProducedSize,
-        ProcConsumed,
-        ProcConsumedItems,
-        ProcConsumedSize,
-        ProcProduced,
-        ProcProducedItems,
-        ProcProducedSize,
-        ExpConsumed,
-        ExpConsumedItems,
-        ExpConsumedSize,
+        RecvOutput,
+        RecvCompletion,
+        RecvOutputItems,
+        RecvOutputSize,
+        ProcInput,
+        ProcCompletion,
+        ProcInputItems,
+        ProcInputSize,
+        ProcOutput,
+        ProcOutputItems,
+        ProcOutputSize,
+        ExpInput,
+        ExpCompletion,
+        ExpInputItems,
+        ExpInputSize,
     }
 
     /// Return value from setup_test_manager_with_metrics.
@@ -2953,69 +3032,75 @@ mod tests {
             ChannelImplementation::Internal,
         );
 
-        let recv_produced: MeasurementMetricSet<NodeOutputMetrics> =
+        let recv_output: MeasurementMetricSet<NodeOutputMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
-        let recv_produced_items: MeasurementMetricSet<NodeOutputItemMetrics> =
+        let recv_completion: MeasurementMetricSet<NodeCompletionMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
-        let recv_produced_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
+        let recv_output_items: MeasurementMetricSet<NodeOutputItemMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
-        let proc_consumed: MeasurementMetricSet<NodeInputMetrics> =
+        let recv_output_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
+            registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
+        let proc_input: MeasurementMetricSet<NodeInputMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
-        let proc_consumed_items: MeasurementMetricSet<NodeInputItemMetrics> =
+        let proc_completion: MeasurementMetricSet<NodeCompletionMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
-        let proc_consumed_size: MeasurementMetricSet<NodeInputSizeMetrics> =
+        let proc_input_items: MeasurementMetricSet<NodeInputItemMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
-        let proc_produced: MeasurementMetricSet<NodeOutputMetrics> =
+        let proc_input_size: MeasurementMetricSet<NodeInputSizeMetrics> =
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
+        let proc_output: MeasurementMetricSet<NodeOutputMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
-        let proc_produced_items: MeasurementMetricSet<NodeOutputItemMetrics> =
+        let proc_output_items: MeasurementMetricSet<NodeOutputItemMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
-        let proc_produced_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
+        let proc_output_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
-        let exp_consumed: MeasurementMetricSet<NodeInputMetrics> =
+        let exp_input: MeasurementMetricSet<NodeInputMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
-        let exp_consumed_items: MeasurementMetricSet<NodeInputItemMetrics> =
+        let exp_completion: MeasurementMetricSet<NodeCompletionMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
-        let exp_consumed_size: MeasurementMetricSet<NodeInputSizeMetrics> =
+        let exp_input_items: MeasurementMetricSet<NodeInputItemMetrics> =
+            registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
+        let exp_input_size: MeasurementMetricSet<NodeInputSizeMetrics> =
             registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
 
         // Save metric set keys for snapshot identification.
         let mut key_labels = HashMap::new();
-        let _ = key_labels.insert(recv_produced.metric_set_key(), MetricLabel::RecvProduced);
+        let _ = key_labels.insert(recv_output.metric_set_key(), MetricLabel::RecvOutput);
         let _ = key_labels.insert(
-            recv_produced_items.metric_set_key(),
-            MetricLabel::RecvProducedItems,
+            recv_completion.metric_set_key(),
+            MetricLabel::RecvCompletion,
         );
         let _ = key_labels.insert(
-            recv_produced_size.metric_set_key(),
-            MetricLabel::RecvProducedSize,
-        );
-        let _ = key_labels.insert(proc_consumed.metric_set_key(), MetricLabel::ProcConsumed);
-        let _ = key_labels.insert(
-            proc_consumed_items.metric_set_key(),
-            MetricLabel::ProcConsumedItems,
+            recv_output_items.metric_set_key(),
+            MetricLabel::RecvOutputItems,
         );
         let _ = key_labels.insert(
-            proc_consumed_size.metric_set_key(),
-            MetricLabel::ProcConsumedSize,
+            recv_output_size.metric_set_key(),
+            MetricLabel::RecvOutputSize,
         );
-        let _ = key_labels.insert(proc_produced.metric_set_key(), MetricLabel::ProcProduced);
+        let _ = key_labels.insert(proc_input.metric_set_key(), MetricLabel::ProcInput);
         let _ = key_labels.insert(
-            proc_produced_items.metric_set_key(),
-            MetricLabel::ProcProducedItems,
-        );
-        let _ = key_labels.insert(
-            proc_produced_size.metric_set_key(),
-            MetricLabel::ProcProducedSize,
-        );
-        let _ = key_labels.insert(exp_consumed.metric_set_key(), MetricLabel::ExpConsumed);
-        let _ = key_labels.insert(
-            exp_consumed_items.metric_set_key(),
-            MetricLabel::ExpConsumedItems,
+            proc_completion.metric_set_key(),
+            MetricLabel::ProcCompletion,
         );
         let _ = key_labels.insert(
-            exp_consumed_size.metric_set_key(),
-            MetricLabel::ExpConsumedSize,
+            proc_input_items.metric_set_key(),
+            MetricLabel::ProcInputItems,
         );
+        let _ = key_labels.insert(proc_input_size.metric_set_key(), MetricLabel::ProcInputSize);
+        let _ = key_labels.insert(proc_output.metric_set_key(), MetricLabel::ProcOutput);
+        let _ = key_labels.insert(
+            proc_output_items.metric_set_key(),
+            MetricLabel::ProcOutputItems,
+        );
+        let _ = key_labels.insert(
+            proc_output_size.metric_set_key(),
+            MetricLabel::ProcOutputSize,
+        );
+        let _ = key_labels.insert(exp_input.metric_set_key(), MetricLabel::ExpInput);
+        let _ = key_labels.insert(exp_completion.metric_set_key(), MetricLabel::ExpCompletion);
+        let _ = key_labels.insert(exp_input_items.metric_set_key(), MetricLabel::ExpInputItems);
+        let _ = key_labels.insert(exp_input_size.metric_set_key(), MetricLabel::ExpInputSize);
 
         let mut node_metric_handles: Vec<Option<NodeMetricHandles>> = Vec::new();
         let max_idx = nodes.iter().map(|n| n.index).max().unwrap_or(0);
@@ -3025,29 +3110,35 @@ mod tests {
         node_metric_handles[nodes[0].index] = Some(NodeMetricHandles {
             registry: registry.clone(),
             input: None,
+            input_completion: None,
             input_items: None,
             input_size: None,
-            outputs: vec![recv_produced],
-            output_items: vec![recv_produced_items],
-            output_size: vec![recv_produced_size],
+            outputs: vec![recv_output],
+            output_completion: vec![recv_completion],
+            output_items: vec![recv_output_items],
+            output_size: vec![recv_output_size],
             completion_emission: None,
         });
         node_metric_handles[nodes[1].index] = Some(NodeMetricHandles {
             registry: registry.clone(),
-            input: Some(proc_consumed),
-            input_items: Some(proc_consumed_items),
-            input_size: Some(proc_consumed_size),
-            outputs: vec![proc_produced],
-            output_items: vec![proc_produced_items],
-            output_size: vec![proc_produced_size],
+            input: Some(proc_input),
+            input_completion: Some(proc_completion),
+            input_items: Some(proc_input_items),
+            input_size: Some(proc_input_size),
+            outputs: vec![proc_output],
+            output_completion: Vec::new(),
+            output_items: vec![proc_output_items],
+            output_size: vec![proc_output_size],
             completion_emission: None,
         });
         node_metric_handles[nodes[2].index] = Some(NodeMetricHandles {
             registry: registry.clone(),
-            input: Some(exp_consumed),
-            input_items: Some(exp_consumed_items),
-            input_size: Some(exp_consumed_size),
+            input: Some(exp_input),
+            input_completion: Some(exp_completion),
+            input_items: Some(exp_input_items),
+            input_size: Some(exp_input_size),
             outputs: Vec::new(),
+            output_completion: Vec::new(),
             output_items: Vec::new(),
             output_size: Vec::new(),
             completion_emission: None,
@@ -3062,6 +3153,7 @@ mod tests {
         let (_memory_pressure_tx, memory_pressure_rx) =
             watch::channel(MemoryPressureChanged::initial());
 
+        let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
         let manager = RuntimeCtrlMsgManager::new(
             DeployedPipelineKey {
                 pipeline_group_id,
@@ -3081,6 +3173,7 @@ mod tests {
             Vec::new(),
             node_metric_handles.clone(),
             TerminalMetricsDeadline::default(),
+            forced_shutdown_trigger,
         );
 
         MetricsTestHarness {
@@ -3181,12 +3274,10 @@ mod tests {
         }
     }
 
-    // ConsumedMetrics field indices (defined by #[metric_set] field order):
-    const CONSUMER_DURATION: usize = 0;
-    const CONSUMER_REQUESTS: usize = 1;
-    // ProducedMetrics field indices:
-    const PRODUCER_DURATION: usize = 0;
-    const PRODUCER_REQUESTS: usize = 1;
+    // Metric set field indices:
+    const COMPLETION_DURATION: usize = 0;
+    const INPUT_MESSAGES: usize = 0;
+    const OUTPUT_MESSAGES: usize = 0;
     // Item metric set field index:
     const ITEMS: usize = 0;
     // Size metric set field index:
@@ -3336,6 +3427,7 @@ mod tests {
         let (_memory_pressure_tx, memory_pressure_rx) =
             watch::channel(MemoryPressureChanged::initial());
 
+        let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
         let manager = RuntimeCtrlMsgManager::new(
             DeployedPipelineKey {
                 pipeline_group_id,
@@ -3360,6 +3452,7 @@ mod tests {
             Vec::new(),
             empty_node_metric_handles(),
             TerminalMetricsDeadline::default(),
+            forced_shutdown_trigger,
         );
         let runtime_metrics_key = manager.runtime_control_metrics.metric_set_key();
 
@@ -3417,6 +3510,7 @@ mod tests {
         let (memory_pressure_tx, memory_pressure_rx) =
             watch::channel(MemoryPressureChanged::initial());
 
+        let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
         let manager = RuntimeCtrlMsgManager::new(
             DeployedPipelineKey {
                 pipeline_group_id,
@@ -3441,6 +3535,7 @@ mod tests {
             Vec::new(),
             empty_node_metric_handles(),
             TerminalMetricsDeadline::default(),
+            forced_shutdown_trigger,
         );
 
         MemoryPressureFanoutHarness {
@@ -3574,22 +3669,22 @@ mod tests {
         let mut pdata = TestPData::new();
         pdata.signal = Some(SignalType::Logs);
 
-        // Node 0 (receiver): producer metrics + acks/nacks (receives the ack back)
+        // Node 0 (receiver): output metrics + acks/nacks (receives the ack back)
         pdata.push_frame(Frame {
             node_id: nodes[0].index,
-            interests: Interests::PRODUCER_METRICS | Interests::ACKS | Interests::NACKS,
+            interests: Interests::NODE_OUTPUT_METRICS | Interests::ACKS | Interests::NACKS,
             route: RouteData {
                 calldata: Default::default(),
                 entry_time_ns: 0,
                 output_port_index: 0,
             },
-            produced_items: 10,
-            consumed_items: 0,
-            produced_size: 100,
-            consumed_size: 0,
+            output_items: 10,
+            input_items: 0,
+            output_size: 100,
+            input_size: 0,
         });
 
-        // Node 1 (processor): consumer + producer metrics + acks/nacks
+        // Node 1 (processor): input + output metrics + acks/nacks
         let entry_time_ns = if with_timestamp {
             nanos_since_birth()
         } else {
@@ -3597,9 +3692,9 @@ mod tests {
         };
         pdata.push_frame(Frame {
             node_id: nodes[1].index,
-            interests: Interests::CONSUMER_METRICS
-                | Interests::PRODUCER_METRICS
-                | Interests::ENTRY_TIMESTAMP
+            interests: Interests::NODE_INPUT_METRICS
+                | Interests::NODE_OUTPUT_METRICS
+                | Interests::NODE_COMPLETION_DURATION
                 | Interests::ACKS
                 | Interests::NACKS,
             route: RouteData {
@@ -3607,13 +3702,13 @@ mod tests {
                 entry_time_ns,
                 output_port_index: 0,
             },
-            produced_items: 7,
-            consumed_items: 10,
-            produced_size: 70,
-            consumed_size: 100,
+            output_items: 7,
+            input_items: 10,
+            output_size: 70,
+            input_size: 100,
         });
 
-        // Node 2 (exporter): consumer metrics only (no acks subscription -- terminal node)
+        // Node 2 (exporter): input metrics only (no acks subscription -- terminal node)
         let entry_time_ns = if with_timestamp {
             nanos_since_birth()
         } else {
@@ -3621,16 +3716,16 @@ mod tests {
         };
         pdata.push_frame(Frame {
             node_id: nodes[2].index,
-            interests: Interests::CONSUMER_METRICS | Interests::ENTRY_TIMESTAMP,
+            interests: Interests::NODE_INPUT_METRICS | Interests::NODE_COMPLETION_DURATION,
             route: RouteData {
                 calldata: Default::default(),
                 entry_time_ns,
                 output_port_index: 0,
             },
-            produced_items: 0,
-            consumed_items: 7,
-            produced_size: 0,
-            consumed_size: 70,
+            output_items: 0,
+            input_items: 7,
+            output_size: 0,
+            input_size: 70,
         });
 
         pdata
@@ -3639,12 +3734,12 @@ mod tests {
     /// Build a TestPData with frames simulating a 3-node pipeline where
     /// NO node subscribes to acks/nacks (all frames are metrics-only).
     /// This lets the controller unwind all frames in a single pass,
-    /// including the receiver's producer-only frame.
+    /// including the receiver's output-only frame.
     fn build_3node_pdata_no_subscribers(nodes: &[NodeId], with_timestamp: bool) -> TestPData {
         let mut pdata = TestPData::new();
         pdata.signal = Some(SignalType::Logs);
 
-        // Node 0 (receiver): producer metrics only -- no ACKS/NACKS, no CONSUMER_METRICS.
+        // Node 0 (receiver): output metrics only -- no ACKS/NACKS or input metrics.
         let entry_time_ns = if with_timestamp {
             nanos_since_birth()
         } else {
@@ -3652,19 +3747,19 @@ mod tests {
         };
         pdata.push_frame(Frame {
             node_id: nodes[0].index,
-            interests: Interests::PRODUCER_METRICS | Interests::ENTRY_TIMESTAMP,
+            interests: Interests::NODE_OUTPUT_METRICS | Interests::NODE_COMPLETION_DURATION,
             route: RouteData {
                 calldata: Default::default(),
                 entry_time_ns,
                 output_port_index: 0,
             },
-            produced_items: 10,
-            consumed_items: 0,
-            produced_size: 100,
-            consumed_size: 0,
+            output_items: 10,
+            input_items: 0,
+            output_size: 100,
+            input_size: 0,
         });
 
-        // Node 1 (processor): consumer + producer metrics, no ACKS/NACKS.
+        // Node 1 (processor): input + output metrics, no ACKS/NACKS.
         let entry_time_ns = if with_timestamp {
             nanos_since_birth()
         } else {
@@ -3672,21 +3767,21 @@ mod tests {
         };
         pdata.push_frame(Frame {
             node_id: nodes[1].index,
-            interests: Interests::CONSUMER_METRICS
-                | Interests::PRODUCER_METRICS
-                | Interests::ENTRY_TIMESTAMP,
+            interests: Interests::NODE_INPUT_METRICS
+                | Interests::NODE_OUTPUT_METRICS
+                | Interests::NODE_COMPLETION_DURATION,
             route: RouteData {
                 calldata: Default::default(),
                 entry_time_ns,
                 output_port_index: 0,
             },
-            produced_items: 7,
-            consumed_items: 10,
-            produced_size: 70,
-            consumed_size: 100,
+            output_items: 7,
+            input_items: 10,
+            output_size: 70,
+            input_size: 100,
         });
 
-        // Node 2 (exporter): consumer metrics only.
+        // Node 2 (exporter): input metrics only.
         let entry_time_ns = if with_timestamp {
             nanos_since_birth()
         } else {
@@ -3694,16 +3789,16 @@ mod tests {
         };
         pdata.push_frame(Frame {
             node_id: nodes[2].index,
-            interests: Interests::CONSUMER_METRICS | Interests::ENTRY_TIMESTAMP,
+            interests: Interests::NODE_INPUT_METRICS | Interests::NODE_COMPLETION_DURATION,
             route: RouteData {
                 calldata: Default::default(),
                 entry_time_ns,
                 output_port_index: 0,
             },
-            produced_items: 0,
-            consumed_items: 7,
-            produced_size: 0,
-            consumed_size: 70,
+            output_items: 0,
+            input_items: 7,
+            output_size: 0,
+            input_size: 70,
         });
 
         pdata
@@ -3727,56 +3822,53 @@ mod tests {
             node_metric_handles,
         } = harness;
 
-        let local = LocalSet::new();
-        local
-            .run_until(async {
-                let msgs = send_fn(&nodes);
-                let (return_tx, return_rx) = pipeline_completion_msg_channel(32);
-                let return_dispatcher = PipelineCompletionMsgDispatcher::new(
-                    pipeline_context.clone(),
-                    return_rx,
-                    ControlSenders::new(),
-                    node_metric_handles.clone(),
-                    metrics_reporter.clone(),
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    telemetry_policy.clone(),
-                    TerminalMetricsDeadline::default(),
-                );
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { return_dispatcher.run().await });
+        async {
+            let msgs = send_fn(&nodes);
+            let (return_tx, return_rx) = pipeline_completion_msg_channel(32);
+            let return_dispatcher = PipelineCompletionMsgDispatcher::new(
+                pipeline_context.clone(),
+                return_rx,
+                ControlSenders::new(),
+                node_metric_handles.clone(),
+                metrics_reporter.clone(),
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                telemetry_policy.clone(),
+                TerminalMetricsDeadline::default(),
+            );
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            let dispatcher_handle =
+                tokio::task::spawn_local(async move { return_dispatcher.run().await });
 
-                for msg in msgs {
-                    return_tx.send(msg).await.unwrap();
-                }
+            for msg in msgs {
+                return_tx.send(msg).await.unwrap();
+            }
 
-                drop(return_tx);
-                drop(pipeline_tx);
+            drop(return_tx);
+            drop(pipeline_tx);
 
-                let dispatcher_result =
-                    timeout(Duration::from_millis(500), dispatcher_handle).await;
-                assert!(
-                    dispatcher_result.is_ok(),
-                    "Return dispatcher should shut down cleanly"
-                );
+            let dispatcher_result = timeout(Duration::from_millis(500), dispatcher_handle).await;
+            assert!(
+                dispatcher_result.is_ok(),
+                "Return dispatcher should shut down cleanly"
+            );
 
-                let result = timeout(Duration::from_millis(500), manager_handle).await;
-                assert!(result.is_ok(), "Manager should shut down cleanly");
+            let result = timeout(Duration::from_millis(500), manager_handle).await;
+            assert!(result.is_ok(), "Manager should shut down cleanly");
 
-                report_node_metrics_with_handles(&node_metric_handles, &mut metrics_reporter)
-                    .expect("Final node metrics flush should succeed");
+            report_node_metrics_with_handles(&node_metric_handles, &mut metrics_reporter)
+                .expect("Final node metrics flush should succeed");
 
-                // Keep _guard alive for the scope of this closure
-                drop(_guard);
-                collect_snapshots(&snapshot_rx, &key_labels)
-            })
-            .await
+            // Keep _guard alive for the scope of this closure
+            drop(_guard);
+            collect_snapshots(&snapshot_rx, &key_labels)
+        }
+        .await
     }
 
     /// Scenario: a successful acknowledgment unwinds a receiver, processor, and exporter.
     /// Guarantees: each unwound node records one request in its `outcome=success` bucket.
-    #[tokio::test]
-    async fn test_ack_lifecycle_consumed_produced_metrics() {
+    #[tokio::test(flavor = "local")]
+    async fn test_ack_lifecycle_input_output_metrics() {
         let harness = setup_test_manager_with_metrics();
         let nodes_clone = harness.nodes.clone();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -3787,23 +3879,23 @@ mod tests {
         })
         .await;
 
-        // Exporter consumed one successful request.
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        assert_u64(exp, CONSUMER_REQUESTS, 1, "Exporter consumed requests");
+        // Exporter records one successful input message.
+        let exp = &snapshots[&MetricLabel::ExpInput];
+        assert_u64(exp, INPUT_MESSAGES, 1, "Exporter input messages");
 
-        // Processor consumed one successful request.
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(proc_c, CONSUMER_REQUESTS, 1, "Processor consumed requests");
+        // Processor records one successful input message.
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 1, "Processor input messages");
 
-        // Processor produced one successful request.
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(proc_p, PRODUCER_REQUESTS, 1, "Processor produced requests");
+        // Processor records one successful output message.
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 1, "Processor output messages");
 
-        // Receiver produced: unwind_ack delivers to first ACKS subscriber (processor)
+        // Receiver output: unwind_ack delivers to first ACKS subscriber (processor)
         // so receiver frame is never popped -> no metrics recorded.
         assert!(
-            !snapshots.contains_key(&MetricLabel::RecvProduced),
-            "Receiver produced should have no metrics (ack delivered at processor)"
+            !snapshots.contains_key(&MetricLabel::RecvOutput),
+            "Receiver output should have no metrics (ack delivered at processor)"
         );
 
         drop(nodes_clone);
@@ -3811,7 +3903,7 @@ mod tests {
 
     /// Scenario: a retryable nack unwinds a processor and exporter.
     /// Guarantees: each unwound node records one request in its `outcome=failure` bucket.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn test_nack_lifecycle_failure_metrics() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -3822,19 +3914,19 @@ mod tests {
         })
         .await;
 
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        assert_u64(exp, CONSUMER_REQUESTS, 1, "Exporter consumed requests");
+        let exp = &snapshots[&MetricLabel::ExpInput];
+        assert_u64(exp, INPUT_MESSAGES, 1, "Exporter input messages");
 
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(proc_c, CONSUMER_REQUESTS, 1, "Processor consumed requests");
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 1, "Processor input messages");
 
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(proc_p, PRODUCER_REQUESTS, 1, "Processor produced requests");
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 1, "Processor output messages");
     }
 
     /// Scenario: a permanent nack unwinds a processor and exporter.
     /// Guarantees: each unwound node records one request in its `outcome=refused` bucket.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn test_permanent_nack_lifecycle_refused_metrics() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -3845,19 +3937,19 @@ mod tests {
         })
         .await;
 
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        assert_u64(exp, CONSUMER_REQUESTS, 1, "Exporter consumed requests");
+        let exp = &snapshots[&MetricLabel::ExpInput];
+        assert_u64(exp, INPUT_MESSAGES, 1, "Exporter input messages");
 
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(proc_c, CONSUMER_REQUESTS, 1, "Processor consumed requests");
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 1, "Processor input messages");
 
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(proc_p, PRODUCER_REQUESTS, 1, "Processor produced requests");
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 1, "Processor output messages");
     }
 
     /// Scenario: An acknowledgement unwinds frames with valid entry and return timestamps.
-    /// Guarantees: Consumed durations are recorded as normal-tier histograms in seconds.
-    #[tokio::test]
+    /// Guarantees: completion durations are recorded as normal-tier histograms in seconds.
+    #[tokio::test(flavor = "local")]
     async fn test_ack_lifecycle_duration_histogram() {
         const ENTRY_TIME_NS: u64 = 1_000_000_000;
         const RETURN_TIME_NS: u64 = 1_250_000_000;
@@ -3877,41 +3969,69 @@ mod tests {
         })
         .await;
 
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
+        let exp = &snapshots[&MetricLabel::ExpCompletion];
         assert_duration_seconds(
             exp,
-            CONSUMER_DURATION,
+            COMPLETION_DURATION,
             EXPECTED_DURATION_SECONDS,
-            "Exporter consumed duration",
+            "Exporter completion duration",
         );
 
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
+        let proc_c = &snapshots[&MetricLabel::ProcCompletion];
         assert_duration_seconds(
             proc_c,
-            CONSUMER_DURATION,
+            COMPLETION_DURATION,
             EXPECTED_DURATION_SECONDS,
-            "Processor consumed duration",
+            "Processor completion duration",
         );
 
-        // Processor produced duration: should be 0 observations because the
-        // processor frame has CONSUMER_METRICS, so produced duration is
-        // suppressed.
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        let (count, _, _, _) = assert_dist_is_normal_histogram(
-            proc_p,
-            PRODUCER_DURATION,
-            "Processor produced duration",
+        assert!(!snapshots.contains_key(&MetricLabel::RecvCompletion));
+    }
+
+    /// Scenario: one exporter enables completion duration without message metrics.
+    /// Guarantees: completion timing is recorded without emitting an input message series.
+    #[tokio::test(flavor = "local")]
+    async fn test_completion_duration_records_without_message_metrics() {
+        const ENTRY_TIME_NS: u64 = 1_000_000_000;
+        const RETURN_TIME_NS: u64 = 1_250_000_000;
+        const EXPECTED_DURATION_SECONDS: f64 = 0.25;
+
+        let harness = setup_test_manager_with_metrics();
+        let snapshots = run_and_collect(harness, |nodes| {
+            let mut pdata = TestPData::new();
+            pdata.signal = Some(SignalType::Logs);
+            pdata.push_frame(Frame {
+                node_id: nodes[2].index,
+                interests: Interests::NODE_COMPLETION_DURATION,
+                route: RouteData {
+                    entry_time_ns: ENTRY_TIME_NS,
+                    ..Default::default()
+                },
+                output_items: 0,
+                input_items: 0,
+                output_size: 0,
+                input_size: 0,
+            });
+            let mut ack = AckMsg::new(pdata);
+            ack.unwind.return_time_ns = RETURN_TIME_NS;
+            vec![PipelineCompletionMsg::DeliverAck { ack }]
+        })
+        .await;
+
+        let completion = &snapshots[&MetricLabel::ExpCompletion];
+        assert_duration_seconds(
+            completion,
+            COMPLETION_DURATION,
+            EXPECTED_DURATION_SECONDS,
+            "Exporter completion duration",
         );
-        assert_eq!(
-            count, 0,
-            "Processor should have 0 produced duration observations (suppressed by CONSUMER_METRICS)"
-        );
+        assert!(!snapshots.contains_key(&MetricLabel::ExpInput));
     }
 
     /// Scenario: An acknowledgement unwinds receiver-only and processor frames.
-    /// Guarantees: Produced duration is recorded only when no consumed duration owns the frame.
-    #[tokio::test]
-    async fn test_ack_lifecycle_produced_duration_histogram() {
+    /// Guarantees: receiver completion duration is recorded from its output boundary.
+    #[tokio::test(flavor = "local")]
+    async fn test_ack_lifecycle_receiver_completion_duration() {
         const ENTRY_TIME_NS: u64 = 1_000_000_000;
         const RETURN_TIME_NS: u64 = 1_250_000_000;
         const EXPECTED_DURATION_SECONDS: f64 = 0.25;
@@ -3928,96 +4048,160 @@ mod tests {
         })
         .await;
 
-        let recv_p = &snapshots[&MetricLabel::RecvProduced];
+        let recv_p = &snapshots[&MetricLabel::RecvCompletion];
         assert_duration_seconds(
             recv_p,
-            PRODUCER_DURATION,
+            COMPLETION_DURATION,
             EXPECTED_DURATION_SECONDS,
-            "Receiver produced duration",
+            "Receiver completion duration",
         );
 
-        // Processor produced duration: 0 observations
-        // (merged frame has CONSUMER_METRICS -> produced_duration suppressed)
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        let (count, _, _, _) = assert_dist_is_normal_histogram(
-            proc_p,
-            PRODUCER_DURATION,
-            "Processor produced duration",
-        );
-        assert_eq!(
-            count, 0,
-            "Processor should have 0 produced duration observations"
-        );
-
-        // Processor consumed duration: 1 observation (still works)
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
+        // Processor completion duration is recorded from its input boundary.
+        let proc_c = &snapshots[&MetricLabel::ProcCompletion];
         let (count, _, _, _) = assert_dist_is_normal_histogram(
             proc_c,
-            CONSUMER_DURATION,
-            "Processor consumed duration",
+            COMPLETION_DURATION,
+            "Processor completion duration",
         );
         assert_eq!(
             count, 1,
-            "Processor should have 1 consumed duration observation"
+            "Processor should have 1 completion duration observation"
         );
     }
 
-    /// Scenario: a logs batch flows through receiver, processor, and exporter nodes.
-    /// Guarantees: each node reports its produced or consumed item count in the `signal=logs` bucket.
-    #[tokio::test]
+    /// Scenario: nodes opt into item counts without enabling message or size metrics.
+    /// Guarantees: item-only frames unwind and report each input/output count.
+    #[tokio::test(flavor = "local")]
     async fn test_per_signal_item_counts() {
         let harness = setup_test_manager_with_metrics();
+        for handles in harness
+            .node_metric_handles
+            .borrow_mut()
+            .iter_mut()
+            .flatten()
+        {
+            let _ = handles.input.take();
+            let _ = handles.input_completion.take();
+            let _ = handles.input_size.take();
+            handles.outputs.clear();
+            handles.output_completion.clear();
+            handles.output_size.clear();
+        }
         let snapshots = run_and_collect(harness, |nodes| {
-            let pdata = build_3node_pdata_no_subscribers(nodes, false);
+            let mut pdata = build_3node_pdata_no_subscribers(nodes, false);
+            for frame in &mut pdata.frames {
+                frame.interests = Interests::NODE_ITEM_COUNTS;
+                frame.input_size = 0;
+                frame.output_size = 0;
+            }
             vec![PipelineCompletionMsg::DeliverAck {
                 ack: AckMsg::new(pdata),
             }]
         })
         .await;
 
-        // Receiver produced 10 log records.
-        let recv_p = &snapshots[&MetricLabel::RecvProducedItems];
-        assert_u64(recv_p, ITEMS, 10, "Receiver produced logs");
+        assert!(!snapshots.contains_key(&MetricLabel::RecvOutput));
 
-        // Processor consumed 10, produced 7 (filtering drop of 3).
-        let proc_c = &snapshots[&MetricLabel::ProcConsumedItems];
-        assert_u64(proc_c, ITEMS, 10, "Processor consumed logs");
-        let proc_p = &snapshots[&MetricLabel::ProcProducedItems];
-        assert_u64(proc_p, ITEMS, 7, "Processor produced logs");
+        // Receiver output contains 10 log records.
+        let recv_p = &snapshots[&MetricLabel::RecvOutputItems];
+        assert_u64(recv_p, ITEMS, 10, "Receiver output logs");
 
-        // Exporter consumed 7 log records.
-        let exp = &snapshots[&MetricLabel::ExpConsumedItems];
-        assert_u64(exp, ITEMS, 7, "Exporter consumed logs");
+        // Processor input contains 10 and output contains 7 after filtering.
+        let proc_c = &snapshots[&MetricLabel::ProcInputItems];
+        assert_u64(proc_c, ITEMS, 10, "Processor input logs");
+        let proc_p = &snapshots[&MetricLabel::ProcOutputItems];
+        assert_u64(proc_p, ITEMS, 7, "Processor output logs");
+
+        // Exporter input contains 7 log records.
+        let exp = &snapshots[&MetricLabel::ExpInputItems];
+        assert_u64(exp, ITEMS, 7, "Exporter input logs");
     }
 
-    /// Scenario: a logs batch flows through receiver, processor, and exporter nodes.
-    /// Guarantees: each node reports its produced or consumed logical payload size in the `signal=logs` bucket.
-    #[tokio::test]
+    /// Scenario: per-node metrics are enabled while the runtime metric level is basic.
+    /// Guarantees: periodic reporting exports opted-in node measurements below normal.
+    #[test]
+    fn node_metrics_report_at_basic_runtime_level() {
+        let mut harness = setup_test_manager_with_metrics();
+        harness.manager.telemetry.runtime_metrics = MetricLevel::Basic;
+        let processor_id = harness.nodes[1].index;
+        {
+            let mut handles = harness.node_metric_handles.borrow_mut();
+            let input = handles[processor_id]
+                .as_mut()
+                .and_then(|handles| handles.input.as_mut())
+                .expect("processor input metrics");
+            input
+                .with(SignalOutcomeAttributes {
+                    signal: SignalType::Logs,
+                    outcome: Outcome::Success,
+                })
+                .messages
+                .inc();
+        }
+
+        let mut pipeline_metrics_monitor = None;
+        harness
+            .manager
+            .handle_due_events(Instant::now(), &mut pipeline_metrics_monitor);
+
+        let snapshots = collect_snapshots(&harness.snapshot_rx, &harness.key_labels);
+        let processor_input = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(
+            processor_input,
+            INPUT_MESSAGES,
+            1,
+            "basic-level node opt-in should be reported",
+        );
+    }
+
+    /// Scenario: nodes opt into payload size without enabling message or item metrics.
+    /// Guarantees: size-only frames unwind and report each input/output size.
+    #[tokio::test(flavor = "local")]
     async fn test_per_signal_payload_size() {
         let harness = setup_test_manager_with_metrics();
+        for handles in harness
+            .node_metric_handles
+            .borrow_mut()
+            .iter_mut()
+            .flatten()
+        {
+            let _ = handles.input.take();
+            let _ = handles.input_completion.take();
+            let _ = handles.input_items.take();
+            handles.outputs.clear();
+            handles.output_completion.clear();
+            handles.output_items.clear();
+        }
         let snapshots = run_and_collect(harness, |nodes| {
-            let pdata = build_3node_pdata_no_subscribers(nodes, false);
+            let mut pdata = build_3node_pdata_no_subscribers(nodes, false);
+            for frame in &mut pdata.frames {
+                frame.interests = Interests::NODE_SIZE;
+                frame.input_items = 0;
+                frame.output_items = 0;
+            }
             vec![PipelineCompletionMsg::DeliverAck {
                 ack: AckMsg::new(pdata),
             }]
         })
         .await;
 
-        let recv_p = &snapshots[&MetricLabel::RecvProducedSize];
-        assert_u64(recv_p, SIZE, 100, "Receiver produced size");
+        assert!(!snapshots.contains_key(&MetricLabel::RecvOutput));
 
-        let proc_c = &snapshots[&MetricLabel::ProcConsumedSize];
-        assert_u64(proc_c, SIZE, 100, "Processor consumed size");
-        let proc_p = &snapshots[&MetricLabel::ProcProducedSize];
-        assert_u64(proc_p, SIZE, 70, "Processor produced size");
+        let recv_p = &snapshots[&MetricLabel::RecvOutputSize];
+        assert_u64(recv_p, SIZE, 100, "Receiver output size");
 
-        let exp = &snapshots[&MetricLabel::ExpConsumedSize];
-        assert_u64(exp, SIZE, 70, "Exporter consumed size");
+        let proc_c = &snapshots[&MetricLabel::ProcInputSize];
+        assert_u64(proc_c, SIZE, 100, "Processor input size");
+        let proc_p = &snapshots[&MetricLabel::ProcOutputSize];
+        assert_u64(proc_p, SIZE, 70, "Processor output size");
+
+        let exp = &snapshots[&MetricLabel::ExpInputSize];
+        assert_u64(exp, SIZE, 70, "Exporter input size");
     }
 
     /// Scenario: request metrics are enabled while per-signal item counting is not.
     /// Guarantees: request series are emitted but no zero-valued item series are reported.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn node_metrics_omit_items_without_optin() {
         let harness = setup_test_manager_with_metrics();
         for handles in harness
@@ -4039,21 +4223,21 @@ mod tests {
         .await;
 
         assert!(
-            snapshots.contains_key(&MetricLabel::RecvProduced),
+            snapshots.contains_key(&MetricLabel::RecvOutput),
             "Request metrics should remain enabled"
         );
         assert!(
-            !snapshots.contains_key(&MetricLabel::RecvProducedItems)
-                && !snapshots.contains_key(&MetricLabel::ProcConsumedItems)
-                && !snapshots.contains_key(&MetricLabel::ProcProducedItems)
-                && !snapshots.contains_key(&MetricLabel::ExpConsumedItems),
+            !snapshots.contains_key(&MetricLabel::RecvOutputItems)
+                && !snapshots.contains_key(&MetricLabel::ProcInputItems)
+                && !snapshots.contains_key(&MetricLabel::ProcOutputItems)
+                && !snapshots.contains_key(&MetricLabel::ExpInputItems),
             "Item metrics should be absent when item counting is disabled"
         );
     }
 
     /// Scenario: request metrics are enabled while logical payload sizing is not.
     /// Guarantees: request series are emitted but no zero-valued size series are reported.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn node_metrics_omit_size_without_optin() {
         let harness = setup_test_manager_with_metrics();
         for handles in harness
@@ -4075,25 +4259,25 @@ mod tests {
         .await;
 
         assert!(
-            snapshots.contains_key(&MetricLabel::RecvProduced),
+            snapshots.contains_key(&MetricLabel::RecvOutput),
             "Request metrics should remain enabled"
         );
         assert!(
-            !snapshots.contains_key(&MetricLabel::RecvProducedSize)
-                && !snapshots.contains_key(&MetricLabel::ProcConsumedSize)
-                && !snapshots.contains_key(&MetricLabel::ProcProducedSize)
-                && !snapshots.contains_key(&MetricLabel::ExpConsumedSize),
+            !snapshots.contains_key(&MetricLabel::RecvOutputSize)
+                && !snapshots.contains_key(&MetricLabel::ProcInputSize)
+                && !snapshots.contains_key(&MetricLabel::ProcOutputSize)
+                && !snapshots.contains_key(&MetricLabel::ExpInputSize),
             "Size metrics should be absent when payload sizing is disabled"
         );
     }
 
     /// Scenario: one processor records successful logs and failed traces.
-    /// Guarantees: produced and consumed request and item snapshots retain distinct `signal` and `outcome` datapoint attributes.
+    /// Guarantees: input and output request and item snapshots retain distinct `signal` and `outcome` datapoint attributes.
     #[test]
     fn node_metrics_export_signal_and_outcome_attributes() {
         let mut harness = setup_test_manager_with_metrics();
         let processor_id = harness.nodes[1].index;
-        let interests = Interests::CONSUMER_METRICS | Interests::PRODUCER_METRICS;
+        let interests = Interests::NODE_INPUT_METRICS | Interests::NODE_OUTPUT_METRICS;
         let route = RouteData::default();
         let (_completion_tx, completion_rx) = pipeline_completion_msg_channel::<TestPData>(1);
         let mut dispatcher = PipelineCompletionMsgDispatcher::new(
@@ -4150,10 +4334,10 @@ mod tests {
                 snapshot.get_metrics().to_vec(),
             );
             match label {
-                MetricLabel::ProcConsumed | MetricLabel::ProcProduced => {
+                MetricLabel::ProcInput | MetricLabel::ProcOutput => {
                     request_snapshots.push(snapshot);
                 }
-                MetricLabel::ProcConsumedItems | MetricLabel::ProcProducedItems => {
+                MetricLabel::ProcInputItems | MetricLabel::ProcOutputItems => {
                     item_snapshots.push(snapshot);
                 }
                 _ => {}
@@ -4186,91 +4370,91 @@ mod tests {
                     .expect("expected datapoint attribute bucket")
             };
 
-        let consumed_logs = find(
+        let input_logs = find(
             &request_snapshots,
-            MetricLabel::ProcConsumed,
+            MetricLabel::ProcInput,
             "logs",
             "success",
         );
         assert_u64(
-            &consumed_logs,
-            CONSUMER_REQUESTS,
+            &input_logs,
+            INPUT_MESSAGES,
             1,
-            "logs success consumed requests",
+            "logs success input messages",
         );
 
-        let consumed_traces = find(
+        let input_traces = find(
             &request_snapshots,
-            MetricLabel::ProcConsumed,
+            MetricLabel::ProcInput,
             "traces",
             "failure",
         );
         assert_u64(
-            &consumed_traces,
-            CONSUMER_REQUESTS,
+            &input_traces,
+            INPUT_MESSAGES,
             1,
-            "traces failure consumed requests",
+            "traces failure input messages",
         );
 
-        let produced_logs = find(
+        let output_logs = find(
             &request_snapshots,
-            MetricLabel::ProcProduced,
+            MetricLabel::ProcOutput,
             "logs",
             "success",
         );
         assert_u64(
-            &produced_logs,
-            PRODUCER_REQUESTS,
+            &output_logs,
+            OUTPUT_MESSAGES,
             1,
-            "logs success produced requests",
+            "logs success output messages",
         );
 
-        let produced_traces = find(
+        let output_traces = find(
             &request_snapshots,
-            MetricLabel::ProcProduced,
+            MetricLabel::ProcOutput,
             "traces",
             "failure",
         );
         assert_u64(
-            &produced_traces,
-            PRODUCER_REQUESTS,
+            &output_traces,
+            OUTPUT_MESSAGES,
             1,
-            "traces failure produced requests",
+            "traces failure output messages",
         );
-        let consumed_logs = find(
+        let input_logs = find(
             &item_snapshots,
-            MetricLabel::ProcConsumedItems,
+            MetricLabel::ProcInputItems,
             "logs",
             "success",
         );
-        assert_u64(&consumed_logs, ITEMS, 5, "logs success consumed items");
-        let consumed_traces = find(
+        assert_u64(&input_logs, ITEMS, 5, "logs success input items");
+        let input_traces = find(
             &item_snapshots,
-            MetricLabel::ProcConsumedItems,
+            MetricLabel::ProcInputItems,
             "traces",
             "failure",
         );
-        assert_u64(&consumed_traces, ITEMS, 7, "traces failure consumed items");
-        let produced_logs = find(
+        assert_u64(&input_traces, ITEMS, 7, "traces failure input items");
+        let output_logs = find(
             &item_snapshots,
-            MetricLabel::ProcProducedItems,
+            MetricLabel::ProcOutputItems,
             "logs",
             "success",
         );
-        assert_u64(&produced_logs, ITEMS, 4, "logs success produced items");
-        let produced_traces = find(
+        assert_u64(&output_logs, ITEMS, 4, "logs success output items");
+        let output_traces = find(
             &item_snapshots,
-            MetricLabel::ProcProducedItems,
+            MetricLabel::ProcOutputItems,
             "traces",
             "failure",
         );
-        assert_u64(&produced_traces, ITEMS, 6, "traces failure produced items");
+        assert_u64(&output_traces, ITEMS, 6, "traces failure output items");
     }
 
-    /// Scenario: A producer-only frame has no entry timestamp.
-    /// Guarantees: No produced duration observation is recorded.
-    #[tokio::test]
-    async fn test_produced_duration_not_recorded_without_timestamp() {
+    /// Scenario: an output-only frame has no entry timestamp.
+    /// Guarantees: no completion duration observation is recorded.
+    #[tokio::test(flavor = "local")]
+    async fn test_completion_duration_not_recorded_without_timestamp() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
             let pdata = build_3node_pdata_no_subscribers(nodes, false);
@@ -4280,22 +4464,13 @@ mod tests {
         })
         .await;
 
-        // Receiver produced duration: 0 observations (no timestamp)
-        let recv_p = &snapshots[&MetricLabel::RecvProduced];
-        let (count, _, _, _) = assert_dist_is_normal_histogram(
-            recv_p,
-            PRODUCER_DURATION,
-            "Receiver produced duration",
-        );
-        assert_eq!(
-            count, 0,
-            "No produced duration should be recorded when entry_time_ns == 0"
-        );
+        // Receiver completion duration: 0 observations (no timestamp)
+        assert!(!snapshots.contains_key(&MetricLabel::RecvCompletion));
     }
 
     /// Scenario: An acknowledgement unwinds frames without entry timestamps.
-    /// Guarantees: No consumed duration observations are recorded.
-    #[tokio::test]
+    /// Guarantees: no completion duration observations are recorded.
+    #[tokio::test(flavor = "local")]
     async fn test_ack_lifecycle_no_duration_without_timestamp() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -4306,26 +4481,13 @@ mod tests {
         })
         .await;
 
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        let (count, _, _, _) =
-            assert_dist_is_normal_histogram(exp, CONSUMER_DURATION, "Exporter duration");
-        assert_eq!(
-            count, 0,
-            "No duration should be recorded when entry_time_ns == 0"
-        );
-
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        let (count, _, _, _) =
-            assert_dist_is_normal_histogram(proc_c, CONSUMER_DURATION, "Processor duration");
-        assert_eq!(
-            count, 0,
-            "No duration should be recorded when entry_time_ns == 0"
-        );
+        assert!(!snapshots.contains_key(&MetricLabel::ExpCompletion));
+        assert!(!snapshots.contains_key(&MetricLabel::ProcCompletion));
     }
 
     /// Scenario: three successful acknowledgments unwind the same nodes.
     /// Guarantees: the `outcome=success` request bucket accumulates all three completions.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn test_multiple_acks_lifecycle_accumulate() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -4340,34 +4502,24 @@ mod tests {
         })
         .await;
 
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
+        let exp = &snapshots[&MetricLabel::ExpInput];
         assert_u64(
             exp,
-            CONSUMER_REQUESTS,
+            INPUT_MESSAGES,
             3,
-            "Exporter 3 consumed requests after 3 acks",
+            "Exporter 3 input messages after 3 acks",
         );
 
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(
-            proc_c,
-            CONSUMER_REQUESTS,
-            3,
-            "Processor 3 consumed requests",
-        );
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 3, "Processor 3 input messages");
 
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(
-            proc_p,
-            PRODUCER_REQUESTS,
-            3,
-            "Processor 3 produced requests",
-        );
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 3, "Processor 3 output messages");
     }
 
     /// Scenario: successful, retryable, and permanent completions unwind the same nodes.
     /// Guarantees: request buckets retain all three outcome dimensions without overwriting one another.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn test_mixed_ack_nack_lifecycle() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
@@ -4385,17 +4537,17 @@ mod tests {
         })
         .await;
 
-        // Exporter consumed one request for each outcome.
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        assert_u64(exp, CONSUMER_REQUESTS, 3, "Exporter consumed requests");
+        // Exporter records one input message for each outcome.
+        let exp = &snapshots[&MetricLabel::ExpInput];
+        assert_u64(exp, INPUT_MESSAGES, 3, "Exporter input messages");
 
-        // Processor consumed one request for each outcome.
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(proc_c, CONSUMER_REQUESTS, 3, "Processor consumed requests");
+        // Processor records one input message for each outcome.
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 3, "Processor input messages");
 
-        // Processor produced one request for each outcome.
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(proc_p, PRODUCER_REQUESTS, 3, "Processor produced requests");
+        // Processor records one output message for each outcome.
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 3, "Processor output messages");
     }
 
     /// Scenario: a receiver->processor->exporter acknowledgment requires two unwind passes.
@@ -4404,11 +4556,11 @@ mod tests {
     /// Pass 1: full stack [recv, proc, exp] -- unwinds exp and proc frames,
     ///         delivers ack to processor (first ACKS subscriber).
     /// Pass 2: processor re-notifies with just the receiver frame -- unwinds recv,
-    ///         recording producer duration on the receiver's output.
+    ///         recording completion duration on the receiver's output.
     ///
-    /// This is the scenario where producer.duration must be recorded for the receiver.
-    #[tokio::test]
-    async fn test_two_pass_unwind_receiver_produced_duration() {
+    /// This is the scenario where node completion duration must be recorded for the receiver.
+    #[tokio::test(flavor = "local")]
+    async fn test_two_pass_unwind_receiver_completion_duration() {
         let harness = setup_test_manager_with_metrics();
         let snapshots = run_and_collect(harness, |nodes| {
             // --- Pass 1: full 3-node stack (processor subscribes to ACKS) ---
@@ -4421,16 +4573,16 @@ mod tests {
             pdata_recv_only.signal = Some(SignalType::Logs);
             pdata_recv_only.push_frame(Frame {
                 node_id: nodes[0].index,
-                interests: Interests::PRODUCER_METRICS | Interests::ENTRY_TIMESTAMP,
+                interests: Interests::NODE_OUTPUT_METRICS | Interests::NODE_COMPLETION_DURATION,
                 route: RouteData {
                     calldata: Default::default(),
                     entry_time_ns: nanos_since_birth(),
                     output_port_index: 0,
                 },
-                produced_items: 0,
-                consumed_items: 0,
-                produced_size: 0,
-                consumed_size: 0,
+                output_items: 0,
+                input_items: 0,
+                output_size: 0,
+                input_size: 0,
             });
             let mut ack2 = AckMsg::new(pdata_recv_only);
             ack2.unwind.return_time_ns = nanos_since_birth();
@@ -4442,549 +4594,574 @@ mod tests {
         })
         .await;
 
-        // From pass 1: exporter and processor consumer metrics are recorded.
-        let exp = &snapshots[&MetricLabel::ExpConsumed];
-        assert_u64(exp, CONSUMER_REQUESTS, 1, "Exporter consumed requests");
-        let (count, _, min, _) =
-            assert_dist_is_normal_histogram(exp, CONSUMER_DURATION, "Exporter consumed duration");
-        assert_eq!(count, 1, "Exporter should have 1 consumed duration");
-        assert!(min > 0.0, "Exporter consumed duration > 0");
-
-        let proc_c = &snapshots[&MetricLabel::ProcConsumed];
-        assert_u64(proc_c, CONSUMER_REQUESTS, 1, "Processor consumed requests");
-        let (count, _, _, _) = assert_dist_is_normal_histogram(
-            proc_c,
-            CONSUMER_DURATION,
-            "Processor consumed duration",
-        );
-        assert_eq!(count, 1, "Processor should have 1 consumed duration");
-
-        // From pass 1: processor produced counter recorded.
-        let proc_p = &snapshots[&MetricLabel::ProcProduced];
-        assert_u64(proc_p, PRODUCER_REQUESTS, 1, "Processor produced requests");
-
-        // From pass 2: receiver produced counter AND duration recorded.
-        let recv_p = &snapshots[&MetricLabel::RecvProduced];
-        assert_u64(recv_p, PRODUCER_REQUESTS, 1, "Receiver produced requests");
+        // From pass 1: exporter and processor input metrics are recorded.
+        let exp = &snapshots[&MetricLabel::ExpInput];
+        assert_u64(exp, INPUT_MESSAGES, 1, "Exporter input messages");
+        let exp_completion = &snapshots[&MetricLabel::ExpCompletion];
         let (count, _, min, _) = assert_dist_is_normal_histogram(
-            recv_p,
-            PRODUCER_DURATION,
-            "Receiver produced duration",
+            exp_completion,
+            COMPLETION_DURATION,
+            "Exporter completion duration",
+        );
+        assert_eq!(count, 1, "Exporter should have 1 completion duration");
+        assert!(min > 0.0, "Exporter completion duration > 0");
+
+        let proc_c = &snapshots[&MetricLabel::ProcInput];
+        assert_u64(proc_c, INPUT_MESSAGES, 1, "Processor input messages");
+        let proc_completion = &snapshots[&MetricLabel::ProcCompletion];
+        let (count, _, _, _) = assert_dist_is_normal_histogram(
+            proc_completion,
+            COMPLETION_DURATION,
+            "Processor completion duration",
+        );
+        assert_eq!(count, 1, "Processor should have 1 completion duration");
+
+        // From pass 1: processor output counter recorded.
+        let proc_p = &snapshots[&MetricLabel::ProcOutput];
+        assert_u64(proc_p, OUTPUT_MESSAGES, 1, "Processor output messages");
+
+        // From pass 2: receiver output counter and completion duration recorded.
+        let recv_p = &snapshots[&MetricLabel::RecvOutput];
+        assert_u64(recv_p, OUTPUT_MESSAGES, 1, "Receiver output messages");
+        let recv_completion = &snapshots[&MetricLabel::RecvCompletion];
+        let (count, _, min, _) = assert_dist_is_normal_histogram(
+            recv_completion,
+            COMPLETION_DURATION,
+            "Receiver completion duration",
         );
         assert_eq!(
             count, 1,
-            "Receiver should have 1 produced duration observation from two-pass unwind"
+            "Receiver should have 1 completion duration observation from two-pass unwind"
         );
-        assert!(min > 0.0, "Receiver produced duration should be > 0");
+        assert!(min > 0.0, "Receiver completion duration should be > 0");
     }
 
     // Shutdown of a receiver+processor pipeline should first stop ingress, then
     // wait for the receiver to report drained before sending downstream
     // shutdown. The runtime-control metrics should expose both phases.
-    #[tokio::test]
+    /// Scenario: pipeline memory pressure changes with receivers and other node types registered.
+    /// Guarantees: only receivers receive the ingress memory-pressure updates.
+    #[tokio::test(flavor = "local")]
     async fn test_memory_pressure_updates_are_fanned_out_only_to_receivers() {
-        let local = LocalSet::new();
+        async {
+            let MemoryPressureFanoutHarness {
+                manager,
+                _pipeline_tx,
+                memory_pressure_tx,
+                mut control_receivers,
+                nodes,
+                _guard: _,
+            } = setup_memory_pressure_fanout_harness::<String>(vec![
+                ("receiver", NodeType::Receiver, 16),
+                ("processor", NodeType::Processor, 16),
+            ]);
 
-        local
-            .run_until(async {
-                let MemoryPressureFanoutHarness {
-                    manager,
-                    _pipeline_tx,
-                    memory_pressure_tx,
-                    mut control_receivers,
-                    nodes,
-                    _guard: _,
-                } = setup_memory_pressure_fanout_harness::<String>(vec![
-                    ("receiver", NodeType::Receiver, 16),
-                    ("processor", NodeType::Processor, 16),
-                ]);
+            let receiver = nodes[0].clone();
+            let processor = nodes[1].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let receiver = nodes[0].clone();
-                let processor = nodes[1].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            memory_pressure_tx
+                .send(MemoryPressureChanged {
+                    generation: 1,
+                    level: crate::memory_limiter::MemoryPressureLevel::Hard,
+                    retry_after_secs: 5,
+                    usage_bytes: 123,
+                })
+                .expect("watch send should succeed");
 
-                memory_pressure_tx
-                    .send(MemoryPressureChanged {
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let receiver_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get memory pressure update")
+                .expect("receiver control channel should stay open");
+            assert!(matches!(
+                receiver_msg,
+                NodeControlMsg::MemoryPressureChanged {
+                    update: MemoryPressureChanged {
                         generation: 1,
                         level: crate::memory_limiter::MemoryPressureLevel::Hard,
                         retry_after_secs: 5,
                         usage_bytes: 123,
-                    })
-                    .expect("watch send should succeed");
-
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let receiver_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get memory pressure update")
-                    .expect("receiver control channel should stay open");
-                assert!(matches!(
-                    receiver_msg,
-                    NodeControlMsg::MemoryPressureChanged {
-                        update: MemoryPressureChanged {
-                            generation: 1,
-                            level: crate::memory_limiter::MemoryPressureLevel::Hard,
-                            retry_after_secs: 5,
-                            usage_bytes: 123,
-                        }
                     }
-                ));
+                }
+            ));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                assert!(
-                    timeout(Duration::from_millis(50), processor_ctrl.recv())
-                        .await
-                        .is_err(),
-                    "non-receiver nodes should not get memory pressure updates"
-                );
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), processor_ctrl.recv())
+                    .await
+                    .is_err(),
+                "non-receiver nodes should not get memory pressure updates"
+            );
 
-                manager_handle.abort();
-            })
-            .await;
+            manager_handle.abort();
+        }
+        .await;
     }
 
-    #[tokio::test]
+    /// Scenario: a pipeline follows the receiver-first drain sequence.
+    /// Guarantees: runtime-control metrics reflect the receiver and downstream shutdown phases.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_track_receiver_first_drain() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                engine_rx,
+                _guard: _,
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![
+                    ("receiver", NodeType::Receiver, 16),
+                    ("processor", NodeType::Processor, 16),
+                ],
+                MetricLevel::Detailed,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    engine_rx,
-                    _guard: _,
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![
-                        ("receiver", NodeType::Receiver, 16),
-                        ("processor", NodeType::Processor, 16),
-                    ],
-                    MetricLevel::Detailed,
-                );
+            let receiver = nodes[0].clone();
+            let processor = nodes[1].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let receiver = nodes[0].clone();
-                let processor = nodes[1].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "test shutdown".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get DrainIngress")
+                .expect("receiver control channel should stay open");
+            assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
 
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get DrainIngress")
-                    .expect("receiver control channel should stay open");
-                assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
-
-                let shutdown_start_metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("runtime-control metrics should be exported");
-                assert_u64(
-                    &shutdown_start_metrics,
+            let shutdown_start_metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
                     RUNTIME_DRAIN_ACTIVE,
-                    1,
-                    "drain.active should latch on shutdown",
-                );
-                assert_u64(
-                    &shutdown_start_metrics,
                     RUNTIME_DRAIN_PENDING_RECEIVERS,
-                    1,
-                    "drain.pending_receivers should reflect the single receiver",
-                );
-                assert_u64(
-                    &shutdown_start_metrics,
-                    RUNTIME_SHUTDOWN_RECEIVED,
-                    1,
-                    "shutdown.received should increment once per shutdown request",
-                );
-                assert_u64(
-                    &shutdown_start_metrics,
-                    RUNTIME_DRAIN_INGRESS_SENT,
-                    1,
-                    "drain_ingress.sent should increment once when ingress drain starts",
-                );
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("runtime-control metrics should be exported");
+            assert_u64(
+                &shutdown_start_metrics,
+                RUNTIME_DRAIN_ACTIVE,
+                1,
+                "drain.active should latch on shutdown",
+            );
+            assert_u64(
+                &shutdown_start_metrics,
+                RUNTIME_DRAIN_PENDING_RECEIVERS,
+                1,
+                "drain.pending_receivers should reflect the single receiver",
+            );
+            assert_u64(
+                &shutdown_start_metrics,
+                RUNTIME_SHUTDOWN_RECEIVED,
+                1,
+                "shutdown.received should increment once per shutdown request",
+            );
+            assert_u64(
+                &shutdown_start_metrics,
+                RUNTIME_DRAIN_INGRESS_SENT,
+                1,
+                "drain_ingress.sent should increment once when ingress drain starts",
+            );
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::ReceiverDrained {
-                        node_id: receiver.index,
-                    })
-                    .await
-                    .unwrap();
+            pipeline_tx
+                .send(RuntimeControlMsg::ReceiverDrained {
+                    node_id: receiver.index,
+                })
+                .await
+                .unwrap();
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let shutdown_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should get Shutdown after receivers drain")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(shutdown_msg, NodeControlMsg::Shutdown { .. }));
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let shutdown_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should get Shutdown after receivers drain")
+                .expect("processor control channel should stay open");
+            assert!(matches!(shutdown_msg, NodeControlMsg::Shutdown { .. }));
 
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
 
-                let drain_finish_metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("runtime-control metrics should export receiver-drained transition");
-                assert_u64(
-                    &drain_finish_metrics,
-                    RUNTIME_RECEIVER_DRAINED_RECEIVED,
-                    1,
-                    "receiver_drained.received should increment once",
-                );
-                assert_u64(
-                    &drain_finish_metrics,
-                    RUNTIME_DOWNSTREAM_SHUTDOWN_SENT,
-                    1,
-                    "downstream_shutdown.sent should increment once receivers are drained",
-                );
-                let receiver_phase = assert_dist_is_mmsc(
-                    &drain_finish_metrics,
-                    RUNTIME_DRAIN_RECEIVER_PHASE_DURATION_NS,
-                    "receiver-phase duration",
-                );
-                assert_eq!(
-                    receiver_phase.count, 1,
-                    "receiver phase duration should record once"
-                );
-                let total_drain = assert_dist_is_mmsc(
-                    &drain_finish_metrics,
-                    RUNTIME_DRAIN_TOTAL_DURATION_NS,
-                    "total drain duration",
-                );
-                assert_eq!(
-                    total_drain.count, 1,
-                    "total drain duration should record once"
-                );
+            let drain_finish_metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("runtime-control metrics should export receiver-drained transition");
+            assert_u64(
+                &drain_finish_metrics,
+                RUNTIME_RECEIVER_DRAINED_RECEIVED,
+                1,
+                "receiver_drained.received should increment once",
+            );
+            assert_u64(
+                &drain_finish_metrics,
+                RUNTIME_DOWNSTREAM_SHUTDOWN_SENT,
+                1,
+                "downstream_shutdown.sent should increment once receivers are drained",
+            );
+            let receiver_phase = assert_dist_is_mmsc(
+                &drain_finish_metrics,
+                RUNTIME_DRAIN_RECEIVER_PHASE_DURATION_NS,
+                "receiver-phase duration",
+            );
+            assert_eq!(
+                receiver_phase.count, 1,
+                "receiver phase duration should record once"
+            );
+            let total_drain = assert_dist_is_mmsc(
+                &drain_finish_metrics,
+                RUNTIME_DRAIN_TOTAL_DURATION_NS,
+                "total drain duration",
+            );
+            assert_eq!(
+                total_drain.count, 1,
+                "total drain duration should record once"
+            );
 
-                let event_types = collect_engine_event_types(&engine_rx);
-                assert!(matches!(
-                    event_types.as_slice(),
-                    [
-                        EventType::Request(TelemetryRequestEvent::ShutdownRequested),
-                        EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
-                        EventType::Success(TelemetrySuccessEvent::ReceiversDrained),
-                        EventType::Success(TelemetrySuccessEvent::DownstreamShutdownStarted),
-                    ]
-                ));
-            })
-            .await;
+            let event_types = collect_engine_event_types(&engine_rx);
+            assert!(matches!(
+                event_types.as_slice(),
+                [
+                    EventType::Request(TelemetryRequestEvent::ShutdownRequested),
+                    EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
+                    EventType::Success(TelemetrySuccessEvent::ReceiversDrained),
+                    EventType::Success(TelemetrySuccessEvent::DownstreamShutdownStarted),
+                ]
+            ));
+        }
+        .await;
     }
 
     // A short shutdown deadline should surface both the forced-drain counter
     // and the dedicated DrainDeadlineReached engine event.
-    #[tokio::test]
+    /// Scenario: the runtime-control manager forces shutdown at an expired deadline.
+    /// Guarantees: its metrics record the forced deadline transition.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_record_forced_deadline() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                engine_rx,
+                _guard: _,
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![("receiver", NodeType::Receiver, 16)],
+                MetricLevel::Detailed,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    engine_rx,
-                    _guard: _,
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![("receiver", NodeType::Receiver, 16)],
-                    MetricLevel::Detailed,
-                );
+            let receiver = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let receiver = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_millis(25),
+                    reason: "deadline test".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_millis(25),
-                        reason: "deadline test".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get DrainIngress")
+                .expect("receiver control channel should stay open");
+            assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
 
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get DrainIngress")
-                    .expect("receiver control channel should stay open");
-                assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop on deadline");
 
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop on deadline");
+            let forced_metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("runtime-control metrics should export forced-deadline snapshot");
+            assert_u64(
+                &forced_metrics,
+                RUNTIME_SHUTDOWN_DEADLINE_FORCED,
+                1,
+                "shutdown.deadline_forced should increment once",
+            );
+            let total_drain = assert_dist_is_mmsc(
+                &forced_metrics,
+                RUNTIME_DRAIN_TOTAL_DURATION_NS,
+                "forced drain duration",
+            );
+            assert_eq!(
+                total_drain.count, 1,
+                "forced drain should still record total duration"
+            );
 
-                let forced_metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("runtime-control metrics should export forced-deadline snapshot");
-                assert_u64(
-                    &forced_metrics,
-                    RUNTIME_SHUTDOWN_DEADLINE_FORCED,
-                    1,
-                    "shutdown.deadline_forced should increment once",
-                );
-                let total_drain = assert_dist_is_mmsc(
-                    &forced_metrics,
-                    RUNTIME_DRAIN_TOTAL_DURATION_NS,
-                    "forced drain duration",
-                );
-                assert_eq!(
-                    total_drain.count, 1,
-                    "forced drain should still record total duration"
-                );
-
-                let event_types = collect_engine_event_types(&engine_rx);
-                assert!(matches!(
-                    event_types.as_slice(),
-                    [
-                        EventType::Request(TelemetryRequestEvent::ShutdownRequested),
-                        EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
-                        EventType::Error(TelemetryErrorEvent::DrainDeadlineReached),
-                    ]
-                ));
-            })
-            .await;
+            let event_types = collect_engine_event_types(&engine_rx);
+            assert!(matches!(
+                event_types.as_slice(),
+                [
+                    EventType::Request(TelemetryRequestEvent::ShutdownRequested),
+                    EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
+                    EventType::Error(TelemetryErrorEvent::DrainDeadlineReached),
+                ]
+            ));
+        }
+        .await;
     }
 
     // Pipelines without receivers should send downstream shutdown immediately
     // after shutdown is latched, without waiting for a ReceiversDrained phase.
-    #[tokio::test]
+    /// Scenario: a pipeline without receivers begins shutdown.
+    /// Guarantees: downstream shutdown starts without waiting for a nonexistent receiver drain.
+    #[tokio::test(flavor = "local")]
     async fn test_no_receiver_shutdown_emits_downstream_event_immediately() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                engine_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![("processor", NodeType::Processor, 16)],
+                MetricLevel::Normal,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    engine_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![("processor", NodeType::Processor, 16)],
-                    MetricLevel::Normal,
-                );
+            let processor = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let processor = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "no receiver".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "no receiver".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should get immediate Shutdown")
+                .expect("processor control channel should stay open");
+            assert!(matches!(msg, NodeControlMsg::Shutdown { .. }));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should get immediate Shutdown")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(msg, NodeControlMsg::Shutdown { .. }));
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
 
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-
-                let event_types = collect_engine_event_types(&engine_rx);
-                assert!(matches!(
-                    event_types.as_slice(),
-                    [
-                        EventType::Request(TelemetryRequestEvent::ShutdownRequested),
-                        EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
-                        EventType::Success(TelemetrySuccessEvent::DownstreamShutdownStarted),
-                    ]
-                ));
-            })
-            .await;
+            let event_types = collect_engine_event_types(&engine_rx);
+            assert!(matches!(
+                event_types.as_slice(),
+                [
+                    EventType::Request(TelemetryRequestEvent::ShutdownRequested),
+                    EventType::Success(TelemetrySuccessEvent::IngressDrainStarted),
+                    EventType::Success(TelemetrySuccessEvent::DownstreamShutdownStarted),
+                ]
+            ));
+        }
+        .await;
     }
 
     /// Scenario: due runtime and telemetry timers become ready while the runtime-control manager is running.
     /// Guarantees: runtime-control metrics record at least one timer tick and one telemetry dispatch when they become due.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_track_due_work_dispatch() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                _guard: _,
+                engine_rx: _,
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![("processor", NodeType::Processor, 16)],
+                MetricLevel::Detailed,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                    engine_rx: _,
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![("processor", NodeType::Processor, 16)],
-                    MetricLevel::Detailed,
-                );
+            let processor = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let processor = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTimer {
+                    node_id: processor.index,
+                    duration: Duration::from_millis(5),
+                })
+                .await
+                .unwrap();
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTelemetryTimer {
+                    node_id: processor.index,
+                    duration: Duration::from_millis(5),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTimer {
-                        node_id: processor.index,
-                        duration: Duration::from_millis(5),
-                    })
-                    .await
-                    .unwrap();
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTelemetryTimer {
-                        node_id: processor.index,
-                        duration: Duration::from_millis(5),
-                    })
-                    .await
-                    .unwrap();
-
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let mut timer_tick = false;
-                let mut collect_telemetry = false;
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                while !(timer_tick && collect_telemetry) && tokio::time::Instant::now() < deadline {
-                    match timeout(Duration::from_millis(100), processor_ctrl.recv()).await {
-                        Ok(Ok(NodeControlMsg::TimerTick {})) => timer_tick = true,
-                        Ok(Ok(NodeControlMsg::CollectTelemetry { .. })) => collect_telemetry = true,
-                        Ok(Ok(_)) => {}
-                        Ok(Err(_)) | Err(_) => break,
-                    }
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let mut timer_tick = false;
+            let mut collect_telemetry = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while !(timer_tick && collect_telemetry) && tokio::time::Instant::now() < deadline {
+                match timeout(Duration::from_millis(100), processor_ctrl.recv()).await {
+                    Ok(Ok(NodeControlMsg::TimerTick {})) => timer_tick = true,
+                    Ok(Ok(NodeControlMsg::CollectTelemetry { .. })) => collect_telemetry = true,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => break,
                 }
-                assert!(timer_tick, "due timer should reach the processor");
-                assert!(
-                    collect_telemetry,
-                    "due telemetry timer should reach the processor"
-                );
+            }
+            assert!(timer_tick, "due timer should reach the processor");
+            assert!(
+                collect_telemetry,
+                "due telemetry timer should reach the processor"
+            );
 
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
 
-                let due_metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("runtime-control metrics should export due-work counters");
-                // Inbound request counters are deterministic: the test sends
-                // exactly one of each message type.
-                assert_u64(
-                    &due_metrics,
-                    RUNTIME_START_TIMER_RECEIVED,
-                    1,
-                    "start_timer.received should count timer requests",
-                );
-                assert_u64(
-                    &due_metrics,
-                    RUNTIME_START_TELEMETRY_TIMER_RECEIVED,
-                    1,
-                    "start_telemetry_timer.received should count telemetry timer requests",
-                );
-                // Recurring timers reschedule immediately after firing, so
-                // the 5ms timer may fire more than once before `drop(pipeline_tx)`
-                // closes the manager. These are inherently non-deterministic,
-                // so we only require at least one dispatch was recorded.
-                assert_u64_gte(
-                    &due_metrics,
-                    RUNTIME_TIMER_TICK_SENT,
-                    1,
-                    "timer_tick.sent should count due timer dispatches",
-                );
-                assert_u64_gte(
-                    &due_metrics,
-                    RUNTIME_COLLECT_TELEMETRY_SENT,
-                    1,
-                    "collect_telemetry.sent should count due telemetry dispatches",
-                );
-            })
-            .await;
+            let due_metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("runtime-control metrics should export due-work counters");
+            // Inbound request counters are deterministic: the test sends
+            // exactly one of each message type.
+            assert_u64(
+                &due_metrics,
+                RUNTIME_START_TIMER_RECEIVED,
+                1,
+                "start_timer.received should count timer requests",
+            );
+            assert_u64(
+                &due_metrics,
+                RUNTIME_START_TELEMETRY_TIMER_RECEIVED,
+                1,
+                "start_telemetry_timer.received should count telemetry timer requests",
+            );
+            // Recurring timers reschedule immediately after firing, so
+            // the 5ms timer may fire more than once before `drop(pipeline_tx)`
+            // closes the manager. These are inherently non-deterministic,
+            // so we only require at least one dispatch was recorded.
+            assert_u64_gte(
+                &due_metrics,
+                RUNTIME_TIMER_TICK_SENT,
+                1,
+                "timer_tick.sent should count due timer dispatches",
+            );
+            assert_u64_gte(
+                &due_metrics,
+                RUNTIME_COLLECT_TELEMETRY_SENT,
+                1,
+                "collect_telemetry.sent should count due telemetry dispatches",
+            );
+        }
+        .await;
     }
 
     // Ordinary runtime-control mutations should wait for the configured flush
     // interval, and unchanged state should not emit duplicate snapshots on
     // later intervals.
-    #[tokio::test]
+    /// Scenario: runtime-control activity is followed by multiple telemetry intervals.
+    /// Guarantees: metrics flush once for the activity without duplicating unchanged snapshots.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_flush_on_interval_without_repeated_snapshots() {
-        let local = LocalSet::new();
+        async {
+            let flush_interval = Duration::from_millis(200);
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness_with_flush_interval::<String>(
+                vec![("processor", NodeType::Processor, 16)],
+                MetricLevel::Normal,
+                flush_interval,
+            );
 
-        local
-            .run_until(async {
-                let flush_interval = Duration::from_millis(200);
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness_with_flush_interval::<String>(
-                    vec![("processor", NodeType::Processor, 16)],
-                    MetricLevel::Normal,
-                    flush_interval,
-                );
+            let processor = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let processor = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::StartTimer {
+                    node_id: processor.index,
+                    duration: Duration::from_secs(60),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::StartTimer {
-                        node_id: processor.index,
-                        duration: Duration::from_secs(60),
-                    })
-                    .await
-                    .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                snapshot_rx.try_recv().is_err(),
+                "dirty runtime-control state should not flush before the configured interval"
+            );
 
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert!(
-                    snapshot_rx.try_recv().is_err(),
-                    "dirty runtime-control state should not flush before the configured interval"
-                );
+            tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("dirty runtime-control state should flush on the configured interval");
+            assert_u64(
+                &metrics,
+                RUNTIME_START_TIMER_RECEIVED,
+                1,
+                "periodic flush should include the timer-start counter",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_TIMERS_ACTIVE,
+                1,
+                "periodic flush should include the updated timer gauge",
+            );
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
-                let metrics = collect_metric_set_snapshots(
+            tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
+            assert!(
+                collect_metric_set_snapshots(
                     &snapshot_rx,
                     runtime_metrics_key,
                     &[
@@ -4995,1096 +5172,1049 @@ mod tests {
                         RUNTIME_TELEMETRY_TIMERS_ACTIVE,
                     ],
                 )
-                .expect("dirty runtime-control state should flush on the configured interval");
-                assert_u64(
-                    &metrics,
-                    RUNTIME_START_TIMER_RECEIVED,
-                    1,
-                    "periodic flush should include the timer-start counter",
-                );
-                assert_u64(
-                    &metrics,
-                    RUNTIME_TIMERS_ACTIVE,
-                    1,
-                    "periodic flush should include the updated timer gauge",
-                );
+                .is_none(),
+                "unchanged runtime-control state should not emit on later intervals"
+            );
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
-                assert!(
-                    collect_metric_set_snapshots(
-                        &snapshot_rx,
-                        runtime_metrics_key,
-                        &[
-                            RUNTIME_DRAIN_ACTIVE,
-                            RUNTIME_DRAIN_PENDING_RECEIVERS,
-                            RUNTIME_PENDING_SENDS_BUFFERED,
-                            RUNTIME_TIMERS_ACTIVE,
-                            RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                        ],
-                    )
-                    .is_none(),
-                    "unchanged runtime-control state should not emit on later intervals"
-                );
-
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-            })
-            .await;
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
+        }
+        .await;
     }
 
     // Shutdown phase boundaries are operationally important, so they should be
     // reported immediately instead of waiting for the periodic flush interval.
-    #[tokio::test]
+    /// Scenario: the runtime-control shutdown phase changes.
+    /// Guarantees: the corresponding telemetry is published without waiting for the next periodic flush.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_shutdown_phase_flushes_immediately() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness_with_flush_interval::<String>(
+                vec![
+                    ("receiver", NodeType::Receiver, 16),
+                    ("processor", NodeType::Processor, 16),
+                ],
+                MetricLevel::Normal,
+                Duration::from_secs(1),
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness_with_flush_interval::<String>(
-                    vec![
-                        ("receiver", NodeType::Receiver, 16),
-                        ("processor", NodeType::Processor, 16),
-                    ],
-                    MetricLevel::Normal,
-                    Duration::from_secs(1),
-                );
+            let receiver = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
 
-                let receiver = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reason: "immediate-flush".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(5),
-                        reason: "immediate-flush".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get DrainIngress")
+                .expect("receiver control channel should stay open");
+            assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
 
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let drain_msg = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get DrainIngress")
-                    .expect("receiver control channel should stay open");
-                assert!(matches!(drain_msg, NodeControlMsg::DrainIngress { .. }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("shutdown latch should flush without waiting for the full interval");
+            assert_u64(
+                &metrics,
+                RUNTIME_SHUTDOWN_RECEIVED,
+                1,
+                "shutdown transition should flush immediately",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_DRAIN_INGRESS_SENT,
+                1,
+                "ingress-drain transition should flush immediately",
+            );
 
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("shutdown latch should flush without waiting for the full interval");
-                assert_u64(
-                    &metrics,
-                    RUNTIME_SHUTDOWN_RECEIVED,
-                    1,
-                    "shutdown transition should flush immediately",
-                );
-                assert_u64(
-                    &metrics,
-                    RUNTIME_DRAIN_INGRESS_SENT,
-                    1,
-                    "ingress-drain transition should flush immediately",
-                );
-
-                pipeline_tx
-                    .send(RuntimeControlMsg::ReceiverDrained {
-                        node_id: receiver.index,
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-            })
-            .await;
+            pipeline_tx
+                .send(RuntimeControlMsg::ReceiverDrained {
+                    node_id: receiver.index,
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
+        }
+        .await;
     }
 
     // `runtime_metrics = none` should suppress the pipeline-scoped runtime
     // control metric set entirely.
-    #[tokio::test]
+    /// Scenario: runtime-control telemetry is configured at level none.
+    /// Guarantees: no runtime-control metric snapshots are emitted.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_gated_off_at_none() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                runtime_metrics_key,
+                snapshot_rx,
+                engine_rx: _engine_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![("processor", NodeType::Processor, 16)],
+                MetricLevel::None,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "none".to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
+
+            assert!(
+                runtime_metrics_key.is_none(),
+                "runtime-control metrics should not be registered at level none"
+            );
+            assert!(
+                collect_metric_set_snapshots(
+                    &snapshot_rx,
                     runtime_metrics_key,
-                    snapshot_rx,
-                    engine_rx: _engine_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![("processor", NodeType::Processor, 16)],
-                    MetricLevel::None,
-                );
-
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "none".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-
-                assert!(
-                    runtime_metrics_key.is_none(),
-                    "runtime-control metrics should not be registered at level none"
-                );
-                assert!(
-                    collect_metric_set_snapshots(
-                        &snapshot_rx,
-                        runtime_metrics_key,
-                        &[RUNTIME_DRAIN_ACTIVE]
-                    )
-                    .is_none(),
-                    "no runtime-control snapshots should be emitted at level none"
-                );
-            })
-            .await;
+                    &[RUNTIME_DRAIN_ACTIVE]
+                )
+                .is_none(),
+                "no runtime-control snapshots should be emitted at level none"
+            );
+        }
+        .await;
     }
 
     // `basic` should export state gauges but suppress per-message counters and
     // detailed drain durations.
-    #[tokio::test]
+    /// Scenario: runtime-control telemetry is configured at basic level.
+    /// Guarantees: gauges are exported while per-message counters and detailed durations remain disabled.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_basic_only_exports_gauges() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                engine_rx: _engine_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![
+                    ("receiver", NodeType::Receiver, 16),
+                    ("processor", NodeType::Processor, 16),
+                ],
+                MetricLevel::Basic,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    engine_rx: _engine_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![
-                        ("receiver", NodeType::Receiver, 16),
-                        ("processor", NodeType::Processor, 16),
-                    ],
-                    MetricLevel::Basic,
-                );
+            let receiver = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "basic".to_owned(),
+                })
+                .await
+                .unwrap();
 
-                let receiver = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "basic".to_owned(),
-                    })
-                    .await
-                    .unwrap();
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let _ = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get DrainIngress")
+                .expect("receiver control channel should stay open");
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
 
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let _ = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get DrainIngress")
-                    .expect("receiver control channel should stay open");
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("basic runtime-control metrics should be exported");
-                assert_u64(
-                    &metrics,
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
                     RUNTIME_DRAIN_ACTIVE,
-                    1,
-                    "basic should export gauges",
-                );
-                assert_u64(
-                    &metrics,
                     RUNTIME_DRAIN_PENDING_RECEIVERS,
-                    1,
-                    "basic should export pending receiver gauge",
-                );
-                assert_u64(
-                    &metrics,
-                    RUNTIME_SHUTDOWN_RECEIVED,
-                    0,
-                    "basic should suppress normal counters",
-                );
-                let receiver_phase = assert_dist_is_mmsc(
-                    &metrics,
-                    RUNTIME_DRAIN_RECEIVER_PHASE_DURATION_NS,
-                    "basic receiver-phase duration",
-                );
-                assert_eq!(
-                    receiver_phase.count, 0,
-                    "basic should suppress detailed durations"
-                );
-            })
-            .await;
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("basic runtime-control metrics should be exported");
+            assert_u64(
+                &metrics,
+                RUNTIME_DRAIN_ACTIVE,
+                1,
+                "basic should export gauges",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_DRAIN_PENDING_RECEIVERS,
+                1,
+                "basic should export pending receiver gauge",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_SHUTDOWN_RECEIVED,
+                0,
+                "basic should suppress normal counters",
+            );
+            let receiver_phase = assert_dist_is_mmsc(
+                &metrics,
+                RUNTIME_DRAIN_RECEIVER_PHASE_DURATION_NS,
+                "basic receiver-phase duration",
+            );
+            assert_eq!(
+                receiver_phase.count, 0,
+                "basic should suppress detailed durations"
+            );
+        }
+        .await;
     }
 
     // `normal` should include phase/message counters while still suppressing
     // the detailed drain-duration summaries.
-    #[tokio::test]
+    /// Scenario: runtime-control telemetry is configured at normal level.
+    /// Guarantees: counters are exported without detailed duration distributions.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_control_metrics_normal_exports_counters_without_durations() {
-        let local = LocalSet::new();
+        async {
+            let RuntimeControlTelemetryHarness {
+                manager,
+                pipeline_tx,
+                mut control_receivers,
+                nodes,
+                runtime_metrics_key,
+                snapshot_rx,
+                engine_rx: _engine_rx,
+                ..
+            } = setup_runtime_control_telemetry_harness::<String>(
+                vec![
+                    ("receiver", NodeType::Receiver, 16),
+                    ("processor", NodeType::Processor, 16),
+                ],
+                MetricLevel::Normal,
+            );
 
-        local
-            .run_until(async {
-                let RuntimeControlTelemetryHarness {
-                    manager,
-                    pipeline_tx,
-                    mut control_receivers,
-                    nodes,
-                    runtime_metrics_key,
-                    snapshot_rx,
-                    engine_rx: _engine_rx,
-                    ..
-                } = setup_runtime_control_telemetry_harness::<String>(
-                    vec![
-                        ("receiver", NodeType::Receiver, 16),
-                        ("processor", NodeType::Processor, 16),
-                    ],
-                    MetricLevel::Normal,
-                );
+            let receiver = nodes[0].clone();
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            pipeline_tx
+                .send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "normal".to_owned(),
+                })
+                .await
+                .unwrap();
+            let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
+            let _ = timeout(Duration::from_millis(100), receiver_ctrl.recv())
+                .await
+                .expect("receiver should get DrainIngress")
+                .expect("receiver control channel should stay open");
+            pipeline_tx
+                .send(RuntimeControlMsg::ReceiverDrained {
+                    node_id: receiver.index,
+                })
+                .await
+                .unwrap();
+            drop(pipeline_tx);
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "manager should stop cleanly");
 
-                let receiver = nodes[0].clone();
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                pipeline_tx
-                    .send(RuntimeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "normal".to_owned(),
-                    })
-                    .await
-                    .unwrap();
-                let mut receiver_ctrl = control_receivers.remove(&receiver.index).unwrap();
-                let _ = timeout(Duration::from_millis(100), receiver_ctrl.recv())
-                    .await
-                    .expect("receiver should get DrainIngress")
-                    .expect("receiver control channel should stay open");
-                pipeline_tx
-                    .send(RuntimeControlMsg::ReceiverDrained {
-                        node_id: receiver.index,
-                    })
-                    .await
-                    .unwrap();
-                drop(pipeline_tx);
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "manager should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    runtime_metrics_key,
-                    &[
-                        RUNTIME_DRAIN_ACTIVE,
-                        RUNTIME_DRAIN_PENDING_RECEIVERS,
-                        RUNTIME_PENDING_SENDS_BUFFERED,
-                        RUNTIME_TIMERS_ACTIVE,
-                        RUNTIME_TELEMETRY_TIMERS_ACTIVE,
-                    ],
-                )
-                .expect("normal runtime-control metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    RUNTIME_SHUTDOWN_RECEIVED,
-                    1,
-                    "normal should export shutdown counter",
-                );
-                assert_u64(
-                    &metrics,
-                    RUNTIME_RECEIVER_DRAINED_RECEIVED,
-                    1,
-                    "normal should export receiver_drained counter",
-                );
-                assert_u64(
-                    &metrics,
-                    RUNTIME_DOWNSTREAM_SHUTDOWN_SENT,
-                    1,
-                    "normal should export downstream shutdown counter",
-                );
-                let total_drain = assert_dist_is_mmsc(
-                    &metrics,
-                    RUNTIME_DRAIN_TOTAL_DURATION_NS,
-                    "normal total drain duration",
-                );
-                assert_eq!(
-                    total_drain.count, 0,
-                    "normal should suppress detailed durations"
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                runtime_metrics_key,
+                &[
+                    RUNTIME_DRAIN_ACTIVE,
+                    RUNTIME_DRAIN_PENDING_RECEIVERS,
+                    RUNTIME_PENDING_SENDS_BUFFERED,
+                    RUNTIME_TIMERS_ACTIVE,
+                    RUNTIME_TELEMETRY_TIMERS_ACTIVE,
+                ],
+            )
+            .expect("normal runtime-control metrics should be exported");
+            assert_u64(
+                &metrics,
+                RUNTIME_SHUTDOWN_RECEIVED,
+                1,
+                "normal should export shutdown counter",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_RECEIVER_DRAINED_RECEIVED,
+                1,
+                "normal should export receiver_drained counter",
+            );
+            assert_u64(
+                &metrics,
+                RUNTIME_DOWNSTREAM_SHUTDOWN_SENT,
+                1,
+                "normal should export downstream shutdown counter",
+            );
+            let total_drain = assert_dist_is_mmsc(
+                &metrics,
+                RUNTIME_DRAIN_TOTAL_DURATION_NS,
+                "normal total drain duration",
+            );
+            assert_eq!(
+                total_drain.count, 0,
+                "normal should suppress detailed durations"
+            );
+        }
+        .await;
     }
 
     // Ack delivery with an interested upstream frame should increment the
     // completion receive/attempted/delivered counters and record how many
     // frames were unwound before the dispatcher found the upstream target.
-    #[tokio::test]
+    /// Scenario: an ACK traverses interested completion frames.
+    /// Guarantees: metrics record ACK delivery and the observed unwind depth.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_track_ack_delivery_and_unwind_depth() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                _guard: _,
+            } = setup_completion_telemetry_harness(MetricLevel::Detailed);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                } = setup_completion_telemetry_harness(MetricLevel::Detailed);
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive Ack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    1,
-                    "deliver_ack.received should increment once",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    1,
-                    "ack.attempted should increment once",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    1,
-                    "ack.delivered should increment once for immediate delivery",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DROPPED_NO_INTEREST,
-                    0,
-                    "ack.dropped_no_interest should stay at zero for interested unwind",
-                );
-                let unwind = assert_dist_is_mmsc(
-                    &metrics,
-                    COMPLETION_UNWIND_DEPTH,
-                    "completion unwind depth",
-                );
-                assert_eq!(unwind.count, 1, "unwind depth should record one Ack unwind");
-                assert_eq!(
-                    unwind.min, 2.0,
-                    "Ack should unwind exporter+processor frames"
-                );
-                assert_eq!(unwind.max, 2.0, "single unwind depth should be exact");
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                1,
+                "deliver_ack.received should increment once",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                1,
+                "ack.attempted should increment once",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DELIVERED,
+                1,
+                "ack.delivered should increment once for immediate delivery",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DROPPED_NO_INTEREST,
+                0,
+                "ack.dropped_no_interest should stay at zero for interested unwind",
+            );
+            let unwind =
+                assert_dist_is_mmsc(&metrics, COMPLETION_UNWIND_DEPTH, "completion unwind depth");
+            assert_eq!(unwind.count, 1, "unwind depth should record one Ack unwind");
+            assert_eq!(
+                unwind.min, 2.0,
+                "Ack should unwind exporter+processor frames"
+            );
+            assert_eq!(unwind.max, 2.0, "single unwind depth should be exact");
+        }
+        .await;
     }
 
     // Nack delivery should report the receive/attempted/delivered counters on
     // the completion path in the same way as Ack delivery.
-    #[tokio::test]
+    /// Scenario: a NACK is routed through the completion dispatcher.
+    /// Guarantees: completion metrics record the corresponding NACK delivery.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_track_nack_delivery() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                _guard: _,
+            } = setup_completion_telemetry_harness(MetricLevel::Normal);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                } = setup_completion_telemetry_harness(MetricLevel::Normal);
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverNack {
+                    nack: NackMsg::new("transient", build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverNack {
-                        nack: NackMsg::new("transient", build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let nack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive Nack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(nack_msg, NodeControlMsg::Nack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let nack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive Nack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(nack_msg, NodeControlMsg::Nack(_)));
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_NACK_RECEIVED,
-                    1,
-                    "deliver_nack.received should increment once",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_NACK_ATTEMPTED,
-                    1,
-                    "nack.attempted should increment once",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_NACK_DELIVERED,
-                    1,
-                    "nack.delivered should increment once for immediate delivery",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_NACK_DROPPED_NO_INTEREST,
-                    0,
-                    "nack.dropped_no_interest should stay at zero for interested unwind",
-                );
-                let unwind = assert_dist_is_mmsc(
-                    &metrics,
-                    COMPLETION_UNWIND_DEPTH,
-                    "normal completion unwind depth",
-                );
-                assert_eq!(
-                    unwind.count, 0,
-                    "normal should suppress detailed unwind depth"
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_NACK_RECEIVED,
+                1,
+                "deliver_nack.received should increment once",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_NACK_ATTEMPTED,
+                1,
+                "nack.attempted should increment once",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_NACK_DELIVERED,
+                1,
+                "nack.delivered should increment once for immediate delivery",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_NACK_DROPPED_NO_INTEREST,
+                0,
+                "nack.dropped_no_interest should stay at zero for interested unwind",
+            );
+            let unwind = assert_dist_is_mmsc(
+                &metrics,
+                COMPLETION_UNWIND_DEPTH,
+                "normal completion unwind depth",
+            );
+            assert_eq!(
+                unwind.count, 0,
+                "normal should suppress detailed unwind depth"
+            );
+        }
+        .await;
     }
 
     // If an upstream node-control inbox is temporarily full, the dispatcher
     // should count the completion as attempted immediately, keep it buffered,
     // then count it as delivered once the retry loop succeeds and clear the
     // pending-sends gauge back to zero.
-    #[tokio::test]
+    /// Scenario: a completion initially encounters a full node-control channel.
+    /// Guarantees: metrics distinguish buffering from the eventual successful retry delivery.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_track_buffered_retry_delivery() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                _guard: _,
+            } = setup_completion_telemetry_harness_with_capacity(MetricLevel::Normal, 1);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                } = setup_completion_telemetry_harness_with_capacity(MetricLevel::Normal, 1);
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let first_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive the first Ack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(first_ack, NodeControlMsg::Ack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let first_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive the first Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(first_ack, NodeControlMsg::Ack(_)));
+            let second_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("buffered Ack should be retried and eventually delivered")
+                .expect("processor control channel should stay open");
+            assert!(matches!(second_ack, NodeControlMsg::Ack(_)));
 
-                let second_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("buffered Ack should be retried and eventually delivered")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(second_ack, NodeControlMsg::Ack(_)));
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    2,
-                    "two Ack completions should be received",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    2,
-                    "both Ack completions should be counted as attempted",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    2,
-                    "both Ack completions should be counted as delivered once the retry succeeds",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_PENDING_SENDS_BUFFERED,
-                    0,
-                    "pending_sends.buffered should return to zero after retry delivery",
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                2,
+                "two Ack completions should be received",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                2,
+                "both Ack completions should be counted as attempted",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DELIVERED,
+                2,
+                "both Ack completions should be counted as delivered once the retry succeeds",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_PENDING_SENDS_BUFFERED,
+                0,
+                "pending_sends.buffered should return to zero after retry delivery",
+            );
+        }
+        .await;
     }
 
     // If no upstream frame subscribes to the completion, the dispatcher should
     // count a dropped-no-interest unwind instead of inventing a delivery.
-    #[tokio::test]
+    /// Scenario: a completion has no interested upstream frame.
+    /// Guarantees: metrics record the no-interest drop rather than a successful delivery.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_track_dropped_no_interest() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                completion_metrics_key,
+                snapshot_rx,
+                nodes,
+                _guard: _,
+                control_receivers: _,
+            } = setup_completion_telemetry_harness(MetricLevel::Detailed);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    nodes,
-                    _guard: _,
-                    control_receivers: _,
-                } = setup_completion_telemetry_harness(MetricLevel::Detailed);
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata_no_subscribers(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata_no_subscribers(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    1,
-                    "deliver_ack.received should increment once",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    0,
-                    "ack.attempted should stay at zero when no frame is interested",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    0,
-                    "ack.delivered should stay at zero when no frame is interested",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DROPPED_NO_INTEREST,
-                    1,
-                    "ack.dropped_no_interest should count uninterested unwinds",
-                );
-                let unwind = assert_dist_is_mmsc(
-                    &metrics,
-                    COMPLETION_UNWIND_DEPTH,
-                    "dropped-no-interest unwind depth",
-                );
-                assert_eq!(
-                    unwind.count, 1,
-                    "unwind depth should record dropped completion depth"
-                );
-                assert_eq!(unwind.min, 3.0, "all three frames should be popped");
-                assert_eq!(
-                    unwind.max, 3.0,
-                    "single dropped unwind depth should be exact"
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                1,
+                "deliver_ack.received should increment once",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                0,
+                "ack.attempted should stay at zero when no frame is interested",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DELIVERED,
+                0,
+                "ack.delivered should stay at zero when no frame is interested",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DROPPED_NO_INTEREST,
+                1,
+                "ack.dropped_no_interest should count uninterested unwinds",
+            );
+            let unwind = assert_dist_is_mmsc(
+                &metrics,
+                COMPLETION_UNWIND_DEPTH,
+                "dropped-no-interest unwind depth",
+            );
+            assert_eq!(
+                unwind.count, 1,
+                "unwind depth should record dropped completion depth"
+            );
+            assert_eq!(unwind.min, 3.0, "all three frames should be popped");
+            assert_eq!(
+                unwind.max, 3.0,
+                "single dropped unwind depth should be exact"
+            );
+        }
+        .await;
     }
 
     // `runtime_metrics = none` should suppress the pipeline-scoped completion
     // metric set entirely, even though completion dispatch still works.
-    #[tokio::test]
+    /// Scenario: completion telemetry is configured at level none.
+    /// Guarantees: no completion metric snapshots are emitted.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_gated_off_at_none() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                completion_metrics_key,
+                snapshot_rx,
+                ..
+            } = setup_completion_telemetry_harness(MetricLevel::None);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
+
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(TestPData::new()),
+                })
+                .await
+                .unwrap();
+
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
+
+            assert!(
+                completion_metrics_key.is_none(),
+                "completion metrics should not be registered at level none"
+            );
+            assert!(
+                collect_metric_set_snapshots(
+                    &snapshot_rx,
                     completion_metrics_key,
-                    snapshot_rx,
-                    ..
-                } = setup_completion_telemetry_harness(MetricLevel::None);
-
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
-
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(TestPData::new()),
-                    })
-                    .await
-                    .unwrap();
-
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                assert!(
-                    completion_metrics_key.is_none(),
-                    "completion metrics should not be registered at level none"
-                );
-                assert!(
-                    collect_metric_set_snapshots(
-                        &snapshot_rx,
-                        completion_metrics_key,
-                        &[COMPLETION_PENDING_SENDS_BUFFERED],
-                    )
-                    .is_none(),
-                    "no completion snapshots should be emitted at level none"
-                );
-            })
-            .await;
+                    &[COMPLETION_PENDING_SENDS_BUFFERED],
+                )
+                .is_none(),
+                "no completion snapshots should be emitted at level none"
+            );
+        }
+        .await;
     }
 
     // `basic` should export only the completion backlog gauge while suppressing
     // per-message counters and detailed unwind-depth summaries.
-    #[tokio::test]
+    /// Scenario: completion telemetry is configured at basic level.
+    /// Guarantees: the backlog gauge is exported without per-message counters or detailed unwind depth.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_basic_only_exports_gauge() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                _guard: _,
+            } = setup_completion_telemetry_harness(MetricLevel::Basic);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                } = setup_completion_telemetry_harness(MetricLevel::Basic);
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive Ack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("basic completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_PENDING_SENDS_BUFFERED,
-                    0,
-                    "basic should export the backlog gauge",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    0,
-                    "basic should suppress completion counters",
-                );
-                let unwind = assert_dist_is_mmsc(
-                    &metrics,
-                    COMPLETION_UNWIND_DEPTH,
-                    "basic completion unwind depth",
-                );
-                assert_eq!(
-                    unwind.count, 0,
-                    "basic should suppress unwind-depth details"
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("basic completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_PENDING_SENDS_BUFFERED,
+                0,
+                "basic should export the backlog gauge",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                0,
+                "basic should suppress completion counters",
+            );
+            let unwind = assert_dist_is_mmsc(
+                &metrics,
+                COMPLETION_UNWIND_DEPTH,
+                "basic completion unwind depth",
+            );
+            assert_eq!(
+                unwind.count, 0,
+                "basic should suppress unwind-depth details"
+            );
+        }
+        .await;
     }
 
     // `normal` should add Ack/Nack counters for the completion dispatcher
     // while still suppressing the detailed unwind-depth distribution.
-    #[tokio::test]
+    /// Scenario: completion telemetry is configured at normal level.
+    /// Guarantees: ACK and NACK counters are exported without detailed unwind-depth distributions.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_normal_exports_counters_without_unwind_depth() {
-        let local = LocalSet::new();
+        async {
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                _guard: _,
+            } = setup_completion_telemetry_harness(MetricLevel::Normal);
 
-        local
-            .run_until(async {
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    _guard: _,
-                } = setup_completion_telemetry_harness(MetricLevel::Normal);
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive Ack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-
-                let metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("normal completion metrics should be exported");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    1,
-                    "normal should export completion receive counters",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    1,
-                    "normal should export completion attempted counters",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    1,
-                    "normal should export completion delivered counters",
-                );
-                let unwind = assert_dist_is_mmsc(
-                    &metrics,
-                    COMPLETION_UNWIND_DEPTH,
-                    "normal completion unwind depth",
-                );
-                assert_eq!(
-                    unwind.count, 0,
-                    "normal should suppress unwind-depth details"
-                );
-            })
-            .await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("normal completion metrics should be exported");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                1,
+                "normal should export completion receive counters",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                1,
+                "normal should export completion attempted counters",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DELIVERED,
+                1,
+                "normal should export completion delivered counters",
+            );
+            let unwind = assert_dist_is_mmsc(
+                &metrics,
+                COMPLETION_UNWIND_DEPTH,
+                "normal completion unwind depth",
+            );
+            assert_eq!(
+                unwind.count, 0,
+                "normal should suppress unwind-depth details"
+            );
+        }
+        .await;
     }
 
     // Completion metrics should flush on the configured interval and remain
     // quiet on later intervals when no additional Ack/Nack work arrives.
-    #[tokio::test]
+    /// Scenario: completion activity is followed by repeated collection intervals.
+    /// Guarantees: the activity is flushed without duplicating its counters on later idle intervals.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_flush_on_interval_without_repeated_snapshots() {
-        let local = LocalSet::new();
+        async {
+            let flush_interval = Duration::from_millis(200);
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                ..
+            } = setup_completion_telemetry_harness_with_capacity_and_flush_interval(
+                MetricLevel::Normal,
+                16,
+                flush_interval,
+            );
 
-        local
-            .run_until(async {
-                let flush_interval = Duration::from_millis(200);
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    ..
-                } = setup_completion_telemetry_harness_with_capacity_and_flush_interval(
-                    MetricLevel::Normal,
-                    16,
-                    flush_interval,
-                );
+            let processor = nodes[1].clone();
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
+                .await
+                .expect("processor should receive Ack")
+                .expect("processor control channel should stay open");
+            assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let ack_msg = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(ack_msg, NodeControlMsg::Ack(_)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                snapshot_rx.try_recv().is_err(),
+                "completion metrics should not flush before the configured interval"
+            );
 
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert!(
-                    snapshot_rx.try_recv().is_err(),
-                    "completion metrics should not flush before the configured interval"
-                );
+            tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
+            let metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("completion metrics should flush on the configured interval");
+            assert_u64(
+                &metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                1,
+                "deliver_ack.received should flush on interval",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                1,
+                "ack.attempted should flush on interval",
+            );
+            assert_u64(
+                &metrics,
+                COMPLETION_ACK_DELIVERED,
+                1,
+                "ack.delivered should flush on interval",
+            );
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
-                let metrics = collect_metric_set_snapshots(
+            tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
+            assert!(
+                collect_metric_set_snapshots(
                     &snapshot_rx,
                     completion_metrics_key,
                     &[COMPLETION_PENDING_SENDS_BUFFERED],
                 )
-                .expect("completion metrics should flush on the configured interval");
-                assert_u64(
-                    &metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    1,
-                    "deliver_ack.received should flush on interval",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    1,
-                    "ack.attempted should flush on interval",
-                );
-                assert_u64(
-                    &metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    1,
-                    "ack.delivered should flush on interval",
-                );
+                .is_none(),
+                "unchanged completion state should not emit on later intervals"
+            );
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(50)).await;
-                assert!(
-                    collect_metric_set_snapshots(
-                        &snapshot_rx,
-                        completion_metrics_key,
-                        &[COMPLETION_PENDING_SENDS_BUFFERED],
-                    )
-                    .is_none(),
-                    "unchanged completion state should not emit on later intervals"
-                );
-
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-            })
-            .await;
+            drop(completion_tx);
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
+        }
+        .await;
     }
 
-    // If the metrics reporter channel is full, the completion dispatcher should
-    // keep the state dirty and retry on the next flush interval.
-    #[tokio::test]
+    /// Scenario: Periodic completion telemetry encounters a full single-slot reporter channel.
+    /// Guarantees: A deferred flush retains the second Ack delta and retries it after capacity returns,
+    /// independent of wall-clock progress or task scheduling.
+    #[tokio::test(flavor = "local")]
     async fn test_completion_metrics_retry_after_deferred_flush() {
-        let local = LocalSet::new();
+        let clock = clock::SimClock::new();
+        let _clock_guard = clock.install();
 
-        local
-            .run_until(async {
-                let flush_interval = Duration::from_millis(60);
-                let CompletionTelemetryHarness {
-                    dispatcher,
-                    completion_tx,
-                    mut control_receivers,
-                    nodes,
-                    completion_metrics_key,
-                    snapshot_rx,
-                    ..
-                } = setup_completion_telemetry_harness_with_options(
-                    MetricLevel::Normal,
-                    16,
-                    flush_interval,
-                    1,
-                );
+        async {
+            let flush_interval = Duration::from_millis(60);
+            let CompletionTelemetryHarness {
+                dispatcher,
+                completion_tx,
+                mut control_receivers,
+                nodes,
+                completion_metrics_key,
+                snapshot_rx,
+                ..
+            } = setup_completion_telemetry_harness_with_options(
+                MetricLevel::Normal,
+                16,
+                flush_interval,
+                1,
+            );
 
-                let processor = nodes[1].clone();
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            let processor = nodes[1].clone();
+            let mut dispatcher = std::pin::pin!(dispatcher.run());
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
-                let first_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive first Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(first_ack, NodeControlMsg::Ack(_)));
+            // Poll to quiescence so the Ack is delivered and its flush timer is armed
+            // before simulated time advances; no background task ordering is assumed.
+            assert!(futures::poll!(dispatcher.as_mut()).is_pending());
+            let mut processor_ctrl = control_receivers.remove(&processor.index).unwrap();
+            let first_ack = processor_ctrl
+                .try_recv()
+                .expect("processor should receive first Ack");
+            assert!(matches!(first_ack, NodeControlMsg::Ack(_)));
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(30)).await;
-                assert_eq!(
-                    snapshot_rx.len(),
-                    1,
-                    "first periodic flush should occupy the single-slot reporter channel"
-                );
+            clock.advance(flush_interval);
+            assert!(futures::poll!(dispatcher.as_mut()).is_pending());
+            assert_eq!(
+                snapshot_rx.len(),
+                1,
+                "first periodic flush should occupy the single-slot reporter channel"
+            );
 
-                completion_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(build_3node_pdata(&nodes, false)),
-                    })
-                    .await
-                    .unwrap();
+            completion_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(build_3node_pdata(&nodes, false)),
+                })
+                .await
+                .unwrap();
 
-                let second_ack = timeout(Duration::from_millis(100), processor_ctrl.recv())
-                    .await
-                    .expect("processor should receive second Ack")
-                    .expect("processor control channel should stay open");
-                assert!(matches!(second_ack, NodeControlMsg::Ack(_)));
+            assert!(futures::poll!(dispatcher.as_mut()).is_pending());
+            let second_ack = processor_ctrl
+                .try_recv()
+                .expect("processor should receive second Ack");
+            assert!(matches!(second_ack, NodeControlMsg::Ack(_)));
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(30)).await;
-                assert_eq!(
-                    snapshot_rx.len(),
-                    1,
-                    "deferred flush should keep the dirty snapshot pending instead of dropping it"
-                );
+            clock.advance(flush_interval);
+            assert!(futures::poll!(dispatcher.as_mut()).is_pending());
+            assert_eq!(
+                snapshot_rx.len(),
+                1,
+                "deferred flush should keep the dirty snapshot pending instead of dropping it"
+            );
 
-                let _first_snapshot = snapshot_rx
-                    .try_recv()
-                    .expect("first snapshot should be buffered");
+            let _first_snapshot = snapshot_rx
+                .try_recv()
+                .expect("first snapshot should be buffered");
 
-                tokio::time::sleep(flush_interval + Duration::from_millis(30)).await;
-                let retried_metrics = collect_metric_set_snapshots(
-                    &snapshot_rx,
-                    completion_metrics_key,
-                    &[COMPLETION_PENDING_SENDS_BUFFERED],
-                )
-                .expect("dirty completion state should retry on the next interval");
-                assert_u64(
-                    &retried_metrics,
-                    COMPLETION_DELIVER_ACK_RECEIVED,
-                    1,
-                    "retried snapshot should preserve the second ack delta",
-                );
-                assert_u64(
-                    &retried_metrics,
-                    COMPLETION_ACK_ATTEMPTED,
-                    1,
-                    "retried snapshot should preserve the second attempted delta",
-                );
-                assert_u64(
-                    &retried_metrics,
-                    COMPLETION_ACK_DELIVERED,
-                    1,
-                    "retried snapshot should preserve the second delivered delta",
-                );
+            clock.advance(flush_interval);
+            assert!(futures::poll!(dispatcher.as_mut()).is_pending());
+            let retried_metrics = collect_metric_set_snapshots(
+                &snapshot_rx,
+                completion_metrics_key,
+                &[COMPLETION_PENDING_SENDS_BUFFERED],
+            )
+            .expect("dirty completion state should retry on the next interval");
+            assert_u64(
+                &retried_metrics,
+                COMPLETION_DELIVER_ACK_RECEIVED,
+                1,
+                "retried snapshot should preserve the second ack delta",
+            );
+            assert_u64(
+                &retried_metrics,
+                COMPLETION_ACK_ATTEMPTED,
+                1,
+                "retried snapshot should preserve the second attempted delta",
+            );
+            assert_u64(
+                &retried_metrics,
+                COMPLETION_ACK_DELIVERED,
+                1,
+                "retried snapshot should preserve the second delivered delta",
+            );
 
-                drop(completion_tx);
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(dispatcher_result.is_ok(), "dispatcher should stop cleanly");
-            })
-            .await;
+            drop(completion_tx);
+            assert!(
+                matches!(
+                    futures::poll!(dispatcher.as_mut()),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "dispatcher should stop cleanly after its completion channel closes"
+            );
+        }
+        .await;
     }
 
     // Completion traffic must remain live even when the runtime-control lane is
     // saturated with unrelated work. An Ack routed through the completion lane
     // should still reach its node promptly.
-    #[tokio::test]
+    /// Scenario: the runtime-control lane is saturated while an ACK is pending.
+    /// Guarantees: the independent completion lane still delivers the ACK.
+    #[tokio::test(flavor = "local")]
     async fn test_return_lane_progress_while_runtime_ctrl_lane_is_busy() {
         use crate::control::AckMsg;
 
@@ -6098,84 +6228,79 @@ mod tests {
                     entry_time_ns: 0,
                     output_port_index: 0,
                 },
-                produced_items: 0,
-                consumed_items: 0,
-                produced_size: 0,
-                consumed_size: 0,
+                output_items: 0,
+                input_items: 0,
+                output_size: 0,
+                input_size: 0,
             });
             pdata
         }
 
-        let local = LocalSet::new();
+        async {
+            let (
+                manager,
+                pipeline_tx,
+                control_senders,
+                mut control_receivers,
+                nodes,
+                _pipeline_entity_guard,
+            ) = setup_test_manager_with_capacities::<TestPData>(128, 10);
+            let noisy_node = nodes[0].clone();
+            let target = nodes[1].clone();
 
-        local
-            .run_until(async {
-                let (
-                    manager,
-                    pipeline_tx,
-                    control_senders,
-                    mut control_receivers,
-                    nodes,
-                    _pipeline_entity_guard,
-                ) = setup_test_manager_with_capacities::<TestPData>(128, 10);
-                let noisy_node = nodes[0].clone();
-                let target = nodes[1].clone();
-
-                for _ in 0..96 {
-                    pipeline_tx
-                        .send(RuntimeControlMsg::StartTimer {
-                            node_id: noisy_node.index,
-                            duration: Duration::from_secs(60),
-                        })
-                        .await
-                        .unwrap();
-                }
-
-                let (return_tx, return_rx) = pipeline_completion_msg_channel(8);
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(pdata_for_node(target.index)),
+            for _ in 0..96 {
+                pipeline_tx
+                    .send(RuntimeControlMsg::StartTimer {
+                        node_id: noisy_node.index,
+                        duration: Duration::from_secs(60),
                     })
                     .await
                     .unwrap();
+            }
 
-                let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
-                let dispatcher = PipelineCompletionMsgDispatcher::new(
-                    dispatcher_context,
-                    return_rx,
-                    control_senders,
-                    empty_node_metric_handles(),
-                    MetricsReporter::create_new_and_receiver(16).1,
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    TelemetryPolicy::default(),
-                    TerminalMetricsDeadline::default(),
-                );
+            let (return_tx, return_rx) = pipeline_completion_msg_channel(8);
+            return_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(pdata_for_node(target.index)),
+                })
+                .await
+                .unwrap();
 
-                let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
+            let dispatcher = PipelineCompletionMsgDispatcher::new(
+                dispatcher_context,
+                return_rx,
+                control_senders,
+                empty_node_metric_handles(),
+                MetricsReporter::create_new_and_receiver(16).1,
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                TelemetryPolicy::default(),
+                TerminalMetricsDeadline::default(),
+            );
 
-                let mut receiver = control_receivers.remove(&target.index).unwrap();
-                let msg = timeout(Duration::from_millis(500), receiver.recv())
-                    .await
-                    .expect("Ack should make progress while the runtime control lane is busy")
-                    .expect("target control channel should stay open");
-                assert!(matches!(msg, NodeControlMsg::Ack(_)));
+            let manager_handle = tokio::task::spawn_local(async move { manager.run().await });
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                drop(return_tx);
-                drop(pipeline_tx);
+            let mut receiver = control_receivers.remove(&target.index).unwrap();
+            let msg = timeout(Duration::from_millis(500), receiver.recv())
+                .await
+                .expect("Ack should make progress while the runtime control lane is busy")
+                .expect("target control channel should stay open");
+            assert!(matches!(msg, NodeControlMsg::Ack(_)));
 
-                let dispatcher_result =
-                    timeout(Duration::from_millis(200), dispatcher_handle).await;
-                assert!(
-                    dispatcher_result.is_ok(),
-                    "Return dispatcher should shut down cleanly"
-                );
-                let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
-                assert!(manager_result.is_ok(), "Manager should shut down cleanly");
-                drop(dispatcher_guard);
-            })
-            .await;
+            drop(return_tx);
+            drop(pipeline_tx);
+
+            let dispatcher_result = timeout(Duration::from_millis(200), dispatcher_handle).await;
+            assert!(
+                dispatcher_result.is_ok(),
+                "Return dispatcher should shut down cleanly"
+            );
+            let manager_result = timeout(Duration::from_millis(200), manager_handle).await;
+            assert!(manager_result.is_ok(), "Manager should shut down cleanly");
+            drop(dispatcher_guard);
+        }
+        .await;
     }
 
     /// Demonstrates a realistic circular wait between the manager and an active
@@ -6217,7 +6342,9 @@ mod tests {
     /// `try_send` + `pending_sends` buffering in `send()` prevents the manager
     /// from blocking on Node A's full control channel, so Node B's ack is
     /// delivered promptly.
-    #[tokio::test]
+    /// Scenario: one full node-control channel blocks completion delivery while another node awaits an ACK.
+    /// Guarantees: buffering prevents circular wait and lets the unrelated ACK progress.
+    #[tokio::test(flavor = "local")]
     async fn test_circular_wait_between_node_and_manager() {
         use crate::control::AckMsg;
 
@@ -6232,132 +6359,130 @@ mod tests {
                     entry_time_ns: 0,
                     output_port_index: 0,
                 },
-                produced_items: 0,
-                consumed_items: 0,
-                produced_size: 0,
-                consumed_size: 0,
+                output_items: 0,
+                input_items: 0,
+                output_size: 0,
+                input_size: 0,
             });
             pdata
         }
 
-        let local = LocalSet::new();
+        async {
+            // --- Custom setup with specific channel capacities ---
+            let (return_tx, return_rx) = pipeline_completion_msg_channel(3);
+            let mut control_senders = ControlSenders::new();
 
-        local
-            .run_until(async {
-                // --- Custom setup with specific channel capacities ---
-                let (return_tx, return_rx) = pipeline_completion_msg_channel(3);
-                let mut control_senders = ControlSenders::new();
+            let nodes = test_nodes(vec!["node_a", "node_b"]);
+            let node_a = nodes[0].clone();
+            let node_b = nodes[1].clone();
 
-                let nodes = test_nodes(vec!["node_a", "node_b"]);
-                let node_a = nodes[0].clone();
-                let node_b = nodes[1].clone();
+            // Node A: control channel capacity 1 -- fills up after one message
+            let (tx_a, rx_a) = tokio::sync::mpsc::channel::<NodeControlMsg<TestPData>>(1);
+            control_senders.register(
+                node_a.clone(),
+                NodeType::Processor,
+                Sender::Shared(SharedSender::mpsc(tx_a)),
+            );
 
-                // Node A: control channel capacity 1 -- fills up after one message
-                let (tx_a, rx_a) = tokio::sync::mpsc::channel::<NodeControlMsg<TestPData>>(1);
-                control_senders.register(
-                    node_a.clone(),
-                    NodeType::Processor,
-                    Sender::Shared(SharedSender::mpsc(tx_a)),
-                );
+            // Node B: control channel capacity 10 -- plenty of room
+            let (tx_b, rx_b) = tokio::sync::mpsc::channel::<NodeControlMsg<TestPData>>(10);
+            control_senders.register(
+                node_b.clone(),
+                NodeType::Processor,
+                Sender::Shared(SharedSender::mpsc(tx_b)),
+            );
 
-                // Node B: control channel capacity 10 -- plenty of room
-                let (tx_b, rx_b) = tokio::sync::mpsc::channel::<NodeControlMsg<TestPData>>(10);
-                control_senders.register(
-                    node_b.clone(),
-                    NodeType::Processor,
-                    Sender::Shared(SharedSender::mpsc(tx_b)),
-                );
+            let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
+            let dispatcher = PipelineCompletionMsgDispatcher::new(
+                dispatcher_context,
+                return_rx,
+                control_senders,
+                empty_node_metric_handles(),
+                MetricsReporter::create_new_and_receiver(16).1,
+                TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+                TelemetryPolicy::default(),
+                TerminalMetricsDeadline::default(),
+            );
 
-                let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
-                let dispatcher = PipelineCompletionMsgDispatcher::new(
-                    dispatcher_context,
-                    return_rx,
-                    control_senders,
-                    empty_node_metric_handles(),
-                    MetricsReporter::create_new_and_receiver(16).1,
-                    TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
-                    TelemetryPolicy::default(),
-                    TerminalMetricsDeadline::default(),
-                );
+            // Pre-load the shared return channel: [DeliverAck{A}, DeliverAck{A}, DeliverAck{B}]
+            // This fills the channel (cap=3) before anyone starts consuming.
+            return_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(pdata_for_node(node_a.index)),
+                })
+                .await
+                .unwrap();
+            return_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(pdata_for_node(node_a.index)),
+                })
+                .await
+                .unwrap();
+            return_tx
+                .send(PipelineCompletionMsg::DeliverAck {
+                    ack: AckMsg::new(pdata_for_node(node_b.index)),
+                })
+                .await
+                .unwrap();
 
-                // Pre-load the shared return channel: [DeliverAck{A}, DeliverAck{A}, DeliverAck{B}]
-                // This fills the channel (cap=3) before anyone starts consuming.
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(pdata_for_node(node_a.index)),
-                    })
-                    .await
-                    .unwrap();
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(pdata_for_node(node_a.index)),
-                    })
-                    .await
-                    .unwrap();
-                return_tx
-                    .send(PipelineCompletionMsg::DeliverAck {
-                        ack: AckMsg::new(pdata_for_node(node_b.index)),
-                    })
-                    .await
-                    .unwrap();
-
-                // Spawn Node A: simulates an exporter that's acking a batch of
-                // messages in a tight loop (just like AzureMonitorExporter's
-                // `for msg in completed_messages { notify_ack(..).await; }` loop).
-                //
-                // Node A keeps sending DeliverAck to the shared return channel.
-                // When the channel is full, Node A blocks -- and since it never
-                // drains its own control channel (rx_a), the dispatcher can't
-                // deliver acks to it either.
-                let node_a_tx = return_tx.clone();
-                let node_a_index = node_a.index;
-                let _node_a_handle = tokio::task::spawn_local(async move {
-                    let _rx_a = rx_a; // keep A's ctrl channel open (not closed)
-                    loop {
-                        if node_a_tx
-                            .send(PipelineCompletionMsg::DeliverAck {
-                                ack: AckMsg::new(pdata_for_node(node_a_index)),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+            // Spawn Node A: simulates an exporter that's acking a batch of
+            // messages in a tight loop (just like AzureMonitorExporter's
+            // `for msg in completed_messages { notify_ack(..).await; }` loop).
+            //
+            // Node A keeps sending DeliverAck to the shared return channel.
+            // When the channel is full, Node A blocks -- and since it never
+            // drains its own control channel (rx_a), the dispatcher can't
+            // deliver acks to it either.
+            let node_a_tx = return_tx.clone();
+            let node_a_index = node_a.index;
+            let _node_a_handle = tokio::task::spawn_local(async move {
+                let _rx_a = rx_a; // keep A's ctrl channel open (not closed)
+                loop {
+                    if node_a_tx
+                        .send(PipelineCompletionMsg::DeliverAck {
+                            ack: AckMsg::new(pdata_for_node(node_a_index)),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
-                });
+                }
+            });
 
-                // Start the dispatcher
-                let dispatcher_handle =
-                    tokio::task::spawn_local(async move { dispatcher.run().await });
+            // Start the dispatcher
+            let dispatcher_handle = tokio::task::spawn_local(async move { dispatcher.run().await });
 
-                // Assert Node B receives its ack within 500 ms.
-                // With the non-blocking try_send fix, the dispatcher buffers
-                // messages for Node A's full channel and keeps processing,
-                // so Node B's ack arrives promptly.
-                let mut receiver_b = Receiver::Shared(SharedReceiver::mpsc(rx_b));
-                let received = timeout(Duration::from_millis(500), receiver_b.recv()).await;
+            // Assert Node B receives its ack within 500 ms.
+            // With the non-blocking try_send fix, the dispatcher buffers
+            // messages for Node A's full channel and keeps processing,
+            // so Node B's ack arrives promptly.
+            let mut receiver_b = Receiver::Shared(SharedReceiver::mpsc(rx_b));
+            let received = timeout(Duration::from_millis(500), receiver_b.recv()).await;
 
-                assert!(
-                    received.is_ok(),
-                    "Node B should receive its Ack within 500 ms, but the \
+            assert!(
+                received.is_ok(),
+                "Node B should receive its Ack within 500 ms, but the \
                      dispatcher is stuck in a circular wait with Node A: the \
                      dispatcher is blocked sending to Node A's full control \
                      channel, while Node A is blocked sending to the full \
                      shared return channel"
-                );
+            );
 
-                // Cleanup
-                drop(return_tx);
-                dispatcher_handle.abort();
-                drop(dispatcher_guard);
-            })
-            .await;
+            // Cleanup
+            drop(return_tx);
+            dispatcher_handle.abort();
+            drop(dispatcher_guard);
+        }
+        .await;
     }
 
     // The converse isolation should also hold: a busy completion lane must not
     // prevent the runtime-control manager from dispatching due work such as a
     // timer tick to another node.
-    #[tokio::test]
+    /// Scenario: completion traffic remains busy while runtime-control work is due.
+    /// Guarantees: the runtime-control manager still delivers its due work.
+    #[tokio::test(flavor = "local")]
     async fn test_runtime_ctrl_progress_while_return_lane_is_busy() {
         use crate::control::AckMsg;
 
@@ -6371,18 +6496,15 @@ mod tests {
                     entry_time_ns: 0,
                     output_port_index: 0,
                 },
-                produced_items: 0,
-                consumed_items: 0,
-                produced_size: 0,
-                consumed_size: 0,
+                output_items: 0,
+                input_items: 0,
+                output_size: 0,
+                input_size: 0,
             });
             pdata
         }
 
-        let local = LocalSet::new();
-
-        local
-            .run_until(async {
+        async {
                 let mut control_senders = ControlSenders::new();
                 let nodes = test_nodes(vec!["node_a", "node_timer"]);
                 let node_a = nodes[0].clone();
@@ -6473,7 +6595,7 @@ mod tests {
                 let manager_result = timeout(Duration::from_millis(500), manager_handle).await;
                 assert!(manager_result.is_ok(), "Manager should shut down cleanly");
                 drop(dispatcher_guard);
-            })
+            }
             .await;
     }
 }

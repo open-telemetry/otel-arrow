@@ -5,16 +5,20 @@
 
 mod io;
 mod resolve;
+pub mod state_dir;
 mod validate;
 
 use crate::ExtensionId;
 use crate::PipelineGroupId;
+use crate::PipelineId;
 use crate::TopicName;
+use crate::codecs::CodecsConfig;
+use crate::context::policy::ContextPolicy;
 use crate::extension::ExtensionUserConfig;
 use crate::health::HealthPolicy;
 use crate::observed_state::ObservedStateSettings;
 use crate::pipeline::telemetry::TelemetryConfig;
-use crate::pipeline::{PipelineConfig, PipelineConnection, PipelineNodes};
+use crate::pipeline::{PipelineConfig, PipelineConnection, PipelineExtensions, PipelineNodes};
 use crate::pipeline_group::PipelineGroupConfig;
 use crate::policy::{ChannelCapacityPolicy, Policies, TelemetryPolicy};
 use crate::topic::{TopicImplSelectionPolicy, TopicSpec};
@@ -47,6 +51,10 @@ pub struct OtelDataflowSpec {
     #[serde(default)]
     pub policies: Policies,
 
+    /// Codec bindings and named configurations inherited by pipelines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<CodecsConfig>,
+
     /// Global topic declarations visible to all pipeline groups.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub topics: HashMap<TopicName, TopicSpec>,
@@ -78,12 +86,70 @@ impl OtelDataflowSpec {
         }
         redacted
     }
+
+    /// Returns layers ordered broadest-to-narrowest: engine, then group, then pipeline.
+    /// When`pipeline_id` is `None`, only engine and group layers are returned
+    fn context_policy_layers<'a>(
+        &'a self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: Option<&PipelineId>,
+    ) -> Vec<ContextPolicyLayer<'a>> {
+        let pipeline_group = self
+            .groups
+            .get(pipeline_group_id)
+            .expect("requested context policy group must exist");
+        let mut layers = vec![ContextPolicyLayer {
+            path: "policies".to_owned(),
+            context: self.policies.context.as_ref(),
+        }];
+        layers.push(ContextPolicyLayer {
+            path: format!("groups.{pipeline_group_id}.policies"),
+            context: pipeline_group
+                .policies
+                .as_ref()
+                .and_then(|policies| policies.context.as_ref()),
+        });
+        if let Some(pipeline_id) = pipeline_id {
+            let pipeline = pipeline_group
+                .pipelines
+                .get(pipeline_id)
+                .expect("requested context policy pipeline must exist");
+            layers.push(ContextPolicyLayer {
+                path: format!("groups.{pipeline_group_id}.pipelines.{pipeline_id}.policies"),
+                context: pipeline
+                    .policies()
+                    .and_then(|policies| policies.context.as_ref()),
+            });
+        }
+        layers
+    }
+}
+
+/// A single tier in the context-policy inheritance chain.
+///
+/// Context policies are declared at three nesting levels in the config:
+/// - engine-wide (`policies.context`)
+/// - per-group (`groups.<id>.policies.context`)
+/// - per-pipeline (`groups.<id>.pipelines.<id>.policies.context`).
+///
+/// This captures one of these levels together with its config `path`.
+struct ContextPolicyLayer<'a> {
+    /// Dot-delimited path to this layer's policy section in the user config
+    /// (e.g. `"groups.default.policies"`), included in validation error messages to identify the
+    /// declaration site.
+    path: String,
+    context: Option<&'a ContextPolicy>,
 }
 
 /// Top-level engine configuration section.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
+    /// Optional absolute state root. Linux only; immutable until engine restart.
+    /// No default or implicit environment lookup. Legacy checkpoints are not migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<std::path::PathBuf>,
+
     /// Optional HTTP admin server configuration.
     pub http_admin: Option<HttpAdminSettings>,
 
@@ -98,6 +164,10 @@ pub struct EngineConfig {
     /// Engine-wide topic runtime settings.
     #[serde(default)]
     pub topics: EngineTopicsConfig,
+
+    /// Engine-wide runtime settings.
+    #[serde(default)]
+    pub runtime: EngineRuntimeConfig,
 
     /// Controller-owned runtime extensions.
     #[serde(default, skip_serializing_if = "EngineControllerConfig::is_empty")]
@@ -127,12 +197,12 @@ impl EngineConfig {
     /// - `controller.extensions` -- controller-owned extensions whose `config`
     ///   is the same opaque [`Value`] as a node's. See
     ///   [`ControllerExtensions::redacted_for_snapshot`].
-    /// - `observability.pipeline.nodes` -- the engine observability pipeline's
-    ///   node set. See [`PipelineNodes::redacted_for_snapshot`].
+    /// - `observability.pipeline.nodes` and `observability.pipeline.extensions`
+    ///   -- the engine observability pipeline's components.
     /// - `custom` -- opaque, freeform metadata the engine never interprets, but
     ///   the most likely place an embedder stashes arbitrary config (including
     ///   auth `headers`). The whole map is walked with the same
-    ///   [`redact_secret_headers`](crate::node::redact_secret_headers) helper
+    ///   `redact_secret_headers` helper
     ///   used by the structured arms, so any value under a `headers` key -- map
     ///   or `[{key, value}]` list form, at any depth, including a top-level
     ///   `custom.headers` -- is masked. Matching is on the conventional
@@ -156,6 +226,11 @@ impl EngineConfig {
             .observability
             .pipeline
             .nodes
+            .redacted_for_snapshot();
+        redacted.observability.pipeline.extensions = redacted
+            .observability
+            .pipeline
+            .extensions
             .redacted_for_snapshot();
         // Redact `headers` anywhere in the freeform `custom` metadata. Wrap the
         // whole map into one `Value::Object` so a top-level key literally named
@@ -324,6 +399,88 @@ pub struct EngineTopicsConfig {
     pub impl_selection: TopicImplSelectionPolicy,
 }
 
+/// Engine-wide runtime settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineRuntimeConfig {
+    /// Advanced startup-only Tokio settings shared by all pipeline instances.
+    /// Omit to keep Tokio's scheduler defaults with task poll timing disabled.
+    #[serde(default)]
+    pub tokio: TokioRuntimeSettings,
+}
+
+/// Maximum entries per Tokio I/O event buffer. Each pipeline instance reserves its own buffers.
+pub const MAX_LOCAL_RUNTIME_IO_EVENTS: usize = 4096;
+
+/// Settings for pipeline-local Tokio `LocalRuntime` instances.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TokioRuntimeSettings {
+    /// Scheduler ticks (not milliseconds) between timer and I/O checks while tasks are runnable.
+    ///
+    /// Smaller values favor I/O and timer responsiveness under load; larger values
+    /// reduce driver checks but may delay wakeups. Omit to use Tokio's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_interval: Option<u32>,
+
+    /// Maximum I/O readiness events returned by one driver poll, not pipeline records.
+    ///
+    /// Larger batches drain bursts in fewer passes; smaller ones return to runnable
+    /// tasks sooner. Omit to use Tokio's default.
+    /// Valid overrides are 1 through 4096, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = MAX_LOCAL_RUNTIME_IO_EVENTS))]
+    pub max_io_events_per_tick: Option<usize>,
+
+    /// Maximum I/O readiness events processed by a nonblocking driver poll.
+    ///
+    /// A smaller busy batch can improve ready-task responsiveness under I/O
+    /// bursts without reducing idle-poll batching. Too small a value can
+    /// increase driver polls and reduce throughput; tune against real traffic.
+    /// When omitted, Tokio uses `max_io_events_per_tick` for both cases.
+    /// Valid overrides are 1 through 4096, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = MAX_LOCAL_RUNTIME_IO_EVENTS))]
+    pub max_io_events_per_busy_tick: Option<usize>,
+
+    /// Times individual task polls, not I/O waits or end-to-end pipeline latency.
+    ///
+    /// Disabled by default. Enabling timing adds two clock reads per poll, even
+    /// when `policies.telemetry.tokio_metrics` disables reporting. Requires a
+    /// binary built with `RUSTFLAGS="--cfg tokio_unstable"`.
+    #[serde(default)]
+    pub task_poll_time_histogram: bool,
+}
+
+impl TokioRuntimeSettings {
+    /// Checks numeric overrides without constructing a runtime or allocating I/O buffers.
+    #[must_use]
+    pub fn validation_errors(&self, path_prefix: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        if matches!(self.event_interval, Some(0)) {
+            errors.push(format!(
+                "{path_prefix}.event_interval must be greater than 0"
+            ));
+        }
+        for (field, value) in [
+            ("max_io_events_per_tick", self.max_io_events_per_tick),
+            (
+                "max_io_events_per_busy_tick",
+                self.max_io_events_per_busy_tick,
+            ),
+        ] {
+            match value {
+                Some(0) => errors.push(format!("{path_prefix}.{field} must be greater than 0")),
+                Some(n) if n > MAX_LOCAL_RUNTIME_IO_EVENTS => errors.push(format!(
+                    "{path_prefix}.{field} must not exceed {MAX_LOCAL_RUNTIME_IO_EVENTS} (got {n})"
+                )),
+                _ => {}
+            }
+        }
+        errors
+    }
+}
+
 /// Engine observability declarations.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -349,6 +506,9 @@ pub const INTERNAL_TELEMETRY_RECEIVER_URN: &str = "urn:otel:receiver:internal_te
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineObservabilityPipelineConfig {
+    /// Codec bindings and definitions overriding the root scope for observability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<CodecsConfig>,
     /// Optional policy set for this observability pipeline.
     ///
     /// Note: resources policy is intentionally unsupported for observability for now.
@@ -358,6 +518,10 @@ pub struct EngineObservabilityPipelineConfig {
     /// Nodes of the observability pipeline.
     #[serde(default)]
     pub nodes: PipelineNodes,
+
+    /// Extensions scoped to the observability pipeline.
+    #[serde(default, skip_serializing_if = "PipelineExtensions::is_empty")]
+    pub extensions: PipelineExtensions,
 
     /// Explicit graph connections for observability nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -403,7 +567,9 @@ impl EngineObservabilityPipelineConfig {
         PipelineConfig::for_observability_pipeline(
             self.policies
                 .map(EngineObservabilityPolicies::into_policies),
+            self.codecs,
             self.nodes,
+            self.extensions,
             self.connections,
         )
     }
@@ -436,6 +602,8 @@ impl EngineObservabilityPolicies {
             resources: None,
             runtime_recovery: None,
             transport_headers: None,
+            authorized_identity: None,
+            context: None,
         }
     }
 
@@ -470,6 +638,7 @@ fn default_bind_address() -> String {
 mod tests {
     use super::*;
     use kube::{CustomResource, CustomResourceExt};
+    use std::fmt::Write;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -498,6 +667,42 @@ groups:
             to: exporter
 "#
         )
+    }
+
+    fn context_engine_yaml(
+        engine_entries: Option<&str>,
+        group_entries: Option<&str>,
+        pipeline_entries: Option<&str>,
+    ) -> String {
+        let mut yaml = format!("version: {ENGINE_CONFIG_VERSION_V1}\n");
+        if let Some(entries) = engine_entries {
+            writeln!(yaml, "policies:\n  context:\n    entries: {entries}")
+                .expect("writing to a String cannot fail");
+        }
+        yaml.push_str("engine: {}\ngroups:\n  default:\n");
+        if let Some(entries) = group_entries {
+            writeln!(
+                yaml,
+                "    policies:\n      context:\n        entries: {entries}"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        yaml.push_str("    pipelines:\n      main:\n");
+        if let Some(entries) = pipeline_entries {
+            writeln!(
+                yaml,
+                "        policies:\n          context:\n            entries: {entries}"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        yaml.push_str(
+            r#"        nodes:
+          receiver: {type: "urn:test:receiver:example", config: null}
+          exporter: {type: "urn:test:exporter:example", config: null}
+        connections: [{from: receiver, to: exporter}]
+"#,
+        );
+        yaml
     }
 
     #[test]
@@ -564,6 +769,12 @@ engine:
             authorization: "Bearer controller-super-secret"
   observability:
     pipeline:
+      extensions:
+        obs_auth:
+          type: "urn:otel:extension:headers_setter"
+          config:
+            headers:
+              authorization: "Bearer observability-extension-super-secret"
       nodes:
         obs_exporter:
           type: "urn:otel:exporter:otlp"
@@ -584,6 +795,10 @@ engine:
             "observability node credential must not survive redaction: {redacted_json}"
         );
         assert!(
+            !redacted_json.contains("observability-extension-super-secret"),
+            "observability extension credential must not survive redaction: {redacted_json}"
+        );
+        assert!(
             redacted_json.contains(crate::node::REDACTED_HEADER_VALUE),
             "redaction placeholder should be present: {redacted_json}"
         );
@@ -593,7 +808,8 @@ engine:
         let original_json = serde_json::to_string(&spec).expect("spec serializes");
         assert!(
             original_json.contains("controller-super-secret")
-                && original_json.contains("observability-super-secret"),
+                && original_json.contains("observability-super-secret")
+                && original_json.contains("observability-extension-super-secret"),
             "original spec must retain the cleartext credentials: {original_json}"
         );
     }
@@ -905,6 +1121,88 @@ groups: {}
 "#;
 
         let _config = OtelDataflowSpec::from_yaml(yaml).expect("ITS metrics config should parse");
+    }
+
+    /// Scenario: an observability pipeline declares an extension and binds its capability.
+    /// Guarantees: parsing and conversion retain the pipeline-scoped extension.
+    #[test]
+    fn from_yaml_accepts_observability_pipeline_extensions_and_capability_bindings() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine:
+  observability:
+    pipeline:
+      nodes:
+        itr:
+          type: "receiver:internal_telemetry"
+          config:
+            metrics: {}
+        sink:
+          type: "exporter:otlp_grpc"
+          capabilities:
+            bearer_token_provider: auth
+          config:
+            grpc_endpoint: "https://example.com:4317"
+      extensions:
+        auth:
+          type: "urn:microsoft:extension:azure_identity_auth"
+          config:
+            method: managed_identity
+            scope: "https://example.com/.default"
+      connections:
+        - from: itr
+          to: sink
+groups: {}
+"#;
+
+        let config = OtelDataflowSpec::from_yaml(yaml)
+            .expect("observability extension and capability binding should be valid");
+        let pipeline = config.engine.observability.pipeline.into_pipeline_config();
+
+        assert_eq!(pipeline.extensions().len(), 1);
+        assert!(pipeline.extensions().contains_key("auth"));
+    }
+
+    /// Scenario: a regular pipeline binds an extension declared by the observability pipeline.
+    /// Guarantees: validation rejects cross-pipeline capability binding.
+    #[test]
+    fn from_yaml_does_not_expose_observability_extensions_to_regular_pipelines() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine:
+  observability:
+    pipeline:
+      extensions:
+        auth:
+          type: "urn:microsoft:extension:azure_identity_auth"
+          config: {}
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          receiver:
+            type: "receiver:otlp"
+            config: {}
+          exporter:
+            type: "exporter:otlp_grpc"
+            capabilities:
+              bearer_token_provider: auth
+            config:
+              grpc_endpoint: "https://example.com:4317"
+        connections:
+          - from: receiver
+            to: exporter
+"#;
+
+        let error = OtelDataflowSpec::from_yaml(yaml)
+            .expect_err("regular pipeline must not see observability extension");
+        assert!(
+            error.to_string().contains(
+                "binds capability 'bearer_token_provider' to extension 'auth', but no extension"
+            ),
+            "unexpected validation error: {error}"
+        );
     }
 
     /// Scenario: a configuration uses the removed engine telemetry metrics field.
@@ -1253,6 +1551,172 @@ groups:
         let yaml = valid_engine_yaml(ENGINE_CONFIG_VERSION_V1);
         let config = OtelDataflowSpec::from_yaml(&yaml).expect("should parse");
         assert!(config.engine.custom.is_empty());
+    }
+
+    /// Scenario: engine configuration omits all pipeline-local runtime settings.
+    /// Guarantees: no scheduler override or diagnostic histogram is enabled by default.
+    #[test]
+    fn local_runtime_event_interval_defaults_to_tokio_default() {
+        let yaml = valid_engine_yaml(ENGINE_CONFIG_VERSION_V1);
+        let config = OtelDataflowSpec::from_yaml(&yaml).expect("should parse");
+        assert_eq!(config.engine.runtime.tokio.event_interval, None);
+        assert_eq!(config.engine.runtime.tokio.max_io_events_per_tick, None);
+        assert_eq!(
+            config.engine.runtime.tokio.max_io_events_per_busy_tick,
+            None
+        );
+        assert!(!config.engine.runtime.tokio.task_poll_time_histogram);
+    }
+
+    /// Scenario: YAML configures every supported Tokio runtime setting and is serialized to JSON.
+    /// Guarantees: the scheduler values and task timing switch retain their public names and values.
+    #[test]
+    fn from_yaml_accepts_local_runtime_settings() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine:
+  runtime:
+    tokio:
+      event_interval: 127
+      max_io_events_per_tick: 512
+      max_io_events_per_busy_tick: 32
+      task_poll_time_histogram: true
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#;
+
+        let config = OtelDataflowSpec::from_yaml(yaml).expect("should parse");
+        assert_eq!(
+            serde_json::to_value(&config.engine.runtime).unwrap(),
+            serde_json::json!({"tokio": {
+                "event_interval": 127,
+                "max_io_events_per_tick": 512,
+                "max_io_events_per_busy_tick": 32,
+                "task_poll_time_histogram": true
+            }})
+        );
+    }
+
+    /// Scenario: YAML uses an obsolete runtime key or the benchmark-only global queue interval.
+    /// Guarantees: production config rejects these keys instead of silently ignoring them.
+    #[test]
+    fn local_runtime_rejects_unsupported_config_keys() {
+        for (block, key) in [
+            ("local_runtime: {event_interval: 127}", "local_runtime"),
+            ("tokio: {poll_time_histogram: true}", "poll_time_histogram"),
+            ("tokio: {global_queue_interval: 7}", "global_queue_interval"),
+        ] {
+            let yaml = format!(
+                "version: otel_dataflow/v1\ngroups: {{}}\nengine:\n  runtime:\n    {block}"
+            );
+            let error = OtelDataflowSpec::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
+    }
+
+    /// Scenario: YAML sets all numeric pipeline-local runtime settings to zero.
+    /// Guarantees: validation rejects the config and identifies every invalid setting path.
+    #[test]
+    fn from_yaml_rejects_zero_local_runtime_intervals() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine:
+  runtime:
+    tokio:
+      event_interval: 0
+      max_io_events_per_tick: 0
+      max_io_events_per_busy_tick: 0
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#;
+
+        let err = OtelDataflowSpec::from_yaml(yaml).expect_err("should reject zero interval");
+        assert!(
+            err.to_string()
+                .contains("engine.runtime.tokio.event_interval must be greater than 0")
+        );
+        assert!(
+            err.to_string()
+                .contains("engine.runtime.tokio.max_io_events_per_tick must be greater than 0")
+        );
+        assert!(
+            err.to_string().contains(
+                "engine.runtime.tokio.max_io_events_per_busy_tick must be greater than 0"
+            )
+        );
+    }
+
+    /// Scenario: both I/O buffers request the largest supported capacity or one more entry.
+    /// Guarantees: the boundary is inclusive and preflight names each oversized buffer without allocating it.
+    #[test]
+    fn local_runtime_io_capacity_boundaries() {
+        for (size, valid) in [
+            (MAX_LOCAL_RUNTIME_IO_EVENTS, true),
+            (MAX_LOCAL_RUNTIME_IO_EVENTS + 1, false),
+        ] {
+            let yaml = format!(
+                "version: otel_dataflow/v1\ngroups: {{}}\nengine:\n  runtime:\n    tokio:\n      max_io_events_per_tick: {size}\n      max_io_events_per_busy_tick: {size}"
+            );
+            let result = OtelDataflowSpec::from_yaml(&yaml);
+            if valid {
+                let settings = result.unwrap().engine.runtime.tokio;
+                assert_eq!(settings.max_io_events_per_tick, Some(size));
+                assert_eq!(settings.max_io_events_per_busy_tick, Some(size));
+            } else {
+                let error = result.unwrap_err().to_string();
+                for field in ["max_io_events_per_tick", "max_io_events_per_busy_tick"] {
+                    assert!(error.contains(&format!("engine.runtime.tokio.{field} must not exceed {MAX_LOCAL_RUNTIME_IO_EVENTS}")), "{error}");
+                }
+            }
+        }
+    }
+
+    /// Scenario: runtime settings with omitted or explicit busy I/O limits are serialized to JSON.
+    /// Guarantees: defaults omit the override and explicit values survive serialization and parsing.
+    #[test]
+    fn local_runtime_busy_io_limit_roundtrips() {
+        let defaults = serde_json::to_value(TokioRuntimeSettings::default()).unwrap();
+        assert!(defaults.get("max_io_events_per_busy_tick").is_none());
+        let settings: TokioRuntimeSettings = serde_json::from_value(serde_json::json!({
+            "max_io_events_per_busy_tick": 8
+        }))
+        .unwrap();
+        assert!(
+            settings
+                .validation_errors("engine.runtime.tokio")
+                .is_empty()
+        );
+        assert_eq!(settings.max_io_events_per_tick, None);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["max_io_events_per_busy_tick"], 8);
+        assert_eq!(
+            serde_json::from_value::<TokioRuntimeSettings>(json).unwrap(),
+            settings
+        );
     }
 
     #[test]
@@ -2741,12 +3205,16 @@ groups:
         );
         assert_eq!(
             policy.header_propagation.default.selector.selector_type,
-            crate::transport_headers_policy::PropagationSelectorType::AllCaptured
+            crate::context::transport_policy::PropagationSelectorType::AllCaptured
         );
     }
 
+    /// Scenario: top-level transport-header and authorized-identity policies
+    /// are resolved with the internal observability pipeline.
+    /// Guarantees: internal observability excludes user-facing receiver
+    /// policies while regular pipelines continue to inherit them.
     #[test]
-    fn resolve_observability_pipeline_has_no_transport_headers() {
+    fn resolve_observability_pipeline_has_no_user_facing_receiver_policies() {
         let yaml = r#"
 version: otel_dataflow/v1
 policies:
@@ -2754,6 +3222,9 @@ policies:
     header_capture:
       headers:
         - match_names: ["x-engine-header"]
+  authorized_identity:
+    - claim: sub
+      store_as: customer_id
 engine:
   observability:
     pipeline:
@@ -2785,8 +3256,6 @@ groups:
         let config = OtelDataflowSpec::from_yaml(yaml).expect("should parse");
         let resolved = config.resolve();
 
-        // The observability pipeline should NOT inherit transport_headers from
-        // the engine level (it's explicitly set to None during resolution).
         let obs = resolved
             .pipelines
             .iter()
@@ -2796,8 +3265,11 @@ groups:
             obs.policies.transport_headers.is_none(),
             "observability pipeline should not have transport_headers"
         );
+        assert!(
+            obs.policies.authorized_identity.is_none(),
+            "observability pipeline should not have authorized_identity"
+        );
 
-        // Regular pipelines should still inherit engine-level transport_headers.
         let main = resolved
             .pipelines
             .iter()
@@ -2806,6 +3278,10 @@ groups:
         assert!(
             main.policies.transport_headers.is_some(),
             "regular pipelines should inherit transport_headers from engine level"
+        );
+        assert!(
+            main.policies.authorized_identity.is_some(),
+            "regular pipelines should inherit authorized_identity from engine level"
         );
     }
 
@@ -2877,7 +3353,7 @@ groups:
             pipeline.policies.rate_limiter_scope,
             Some(crate::policy::RateLimiterDeclarationScope::Pipeline(
                 PipelineGroupId::from("default"),
-                crate::PipelineId::from("main"),
+                PipelineId::from("main"),
             ))
         );
     }
@@ -2953,6 +3429,238 @@ groups:
             !main.policies.rate_limiters.is_empty(),
             "regular pipelines should inherit the engine-level rate limiter"
         );
+    }
+
+    /// Scenario: engine, group, and pipeline scopes each declare context entries.
+    /// Guarantees: resolution merges every visible scope into one map ordered by entry name.
+    #[test]
+    fn resolves_context_entries_deterministically_across_scopes() {
+        let yaml = context_engine_yaml(
+            Some(
+                "{z_engine: [{type: transport_header, name: z}], a_engine: [{type: transport_header, name: a}]}",
+            ),
+            Some("{group_entry: [{type: authorized_identity, name: customer_id}]}"),
+            Some("{pipeline_entry: [{type: transport_header, name: request_id}]}"),
+        );
+        let config: OtelDataflowSpec =
+            serde_yaml::from_str(&yaml).expect("context declarations deserialize");
+        let resolved = config.resolve();
+        let main = resolved
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.role == ResolvedPipelineRole::Regular)
+            .expect("regular pipeline is resolved");
+        let names = main
+            .policies
+            .context
+            .entries
+            .keys()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            ["a_engine", "group_entry", "pipeline_entry", "z_engine"]
+        );
+
+        let observability = resolved
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.role == ResolvedPipelineRole::ObservabilityInternal)
+            .expect("observability pipeline is resolved");
+        assert!(observability.policies.context.entries.is_empty());
+    }
+
+    /// Scenario: sibling pipeline groups reuse a context entry name.
+    /// Guarantees: declarations that are never jointly visible do not conflict.
+    #[test]
+    fn accepts_context_entry_name_reuse_in_sibling_groups() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine: {}
+groups:
+  first:
+    policies:
+      context:
+        entries:
+          tenant: [{type: transport_header, name: first_tenant}]
+    pipelines: {}
+  second:
+    policies:
+      context:
+        entries:
+          tenant: [{type: transport_header, name: second_tenant}]
+    pipelines: {}
+"#;
+
+        let _config =
+            OtelDataflowSpec::from_yaml(yaml).expect("sibling declarations are independent");
+    }
+
+    /// Scenario: a group shadows an engine context entry visible to the same pipeline.
+    /// Guarantees: validation rejects ambiguous names rather than selecting a nearest scope.
+    #[test]
+    fn rejects_context_entry_shadowing_across_visible_scopes() {
+        let yaml = context_engine_yaml(
+            Some("{tenant: [{type: transport_header, name: engine_tenant}]}"),
+            Some("{tenant: [{type: transport_header, name: group_tenant}]}"),
+            None,
+        );
+        let error = OtelDataflowSpec::from_yaml(&yaml).expect_err("shadowing must fail");
+
+        assert!(error.to_string().contains("cannot shadow one another"));
+        assert!(
+            error
+                .to_string()
+                .contains("policies.context.entries.tenant")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("groups.default.policies.context.entries.tenant")
+        );
+    }
+
+    /// Scenario: a pipeline shadows a context entry visible from its group.
+    /// Guarantees: validation reports the exact conflicting pipeline and group paths.
+    #[test]
+    fn rejects_pipeline_context_entry_shadowing() {
+        let yaml = context_engine_yaml(
+            None,
+            Some("{tenant: [{type: transport_header, name: group_tenant}]}"),
+            Some("{tenant: [{type: transport_header, name: pipeline_tenant}]}"),
+        );
+        let error = OtelDataflowSpec::from_yaml(&yaml).expect_err("shadowing must fail");
+        let message = error.to_string();
+
+        assert!(
+            message.contains("groups.default.policies.context.entries.tenant"),
+            "{message}"
+        );
+        assert!(
+            message.contains("groups.default.pipelines.main.policies.context.entries.tenant"),
+            "{message}"
+        );
+    }
+
+    /// Scenario: a pipeline group without pipelines shadows an engine context entry.
+    /// Guarantees: group-scope validation rejects shadowing independently of pipeline count.
+    #[test]
+    fn rejects_context_entry_shadowing_in_empty_group() {
+        let yaml = r#"
+version: otel_dataflow/v1
+policies:
+  context:
+    entries:
+      tenant: [{type: transport_header, name: engine_tenant}]
+engine: {}
+groups:
+  default:
+    policies:
+      context:
+        entries:
+          tenant: [{type: transport_header, name: group_tenant}]
+    pipelines: {}
+"#;
+
+        let error = OtelDataflowSpec::from_yaml(yaml).expect_err("shadowing must fail");
+
+        assert!(error.to_string().contains("cannot shadow one another"));
+        assert!(
+            error
+                .to_string()
+                .contains("groups.default.policies.context.entries.tenant")
+        );
+    }
+
+    /// Scenario: a context declaration moves from engine to group scope, with its condition
+    /// parts written in a different order.
+    /// Guarantees: the resolved context policy is identical, so neither the declaring scope nor
+    /// part order distinguishes the pipelines.
+    #[test]
+    fn resolved_context_policy_ignores_declaring_scope_and_part_order() {
+        let entries = "{tenant: [{type: transport_header, name: tenant_id}, \
+            {type: transport_header_match, name: env, value: prod}, \
+            {type: transport_header_match, name: region, value: east}]}";
+        let reordered = "{tenant: [{type: transport_header_match, name: region, value: east}, \
+            {type: transport_header, name: tenant_id}, \
+            {type: transport_header_match, name: env, value: prod}]}";
+        let engine = serde_yaml::from_str::<OtelDataflowSpec>(&context_engine_yaml(
+            Some(entries),
+            None,
+            None,
+        ))
+        .expect("engine declaration deserializes")
+        .resolve()
+        .pipelines
+        .into_iter()
+        .find(|pipeline| pipeline.role == ResolvedPipelineRole::Regular)
+        .expect("engine-scoped pipeline");
+        let group = serde_yaml::from_str::<OtelDataflowSpec>(&context_engine_yaml(
+            None,
+            Some(reordered),
+            None,
+        ))
+        .expect("group declaration deserializes")
+        .resolve()
+        .pipelines
+        .into_iter()
+        .find(|pipeline| pipeline.role == ResolvedPipelineRole::Regular)
+        .expect("group-scoped pipeline");
+
+        assert_eq!(engine.policies.context, group.policies.context);
+        assert!(engine.runtime_matches(&group));
+        assert!(engine.runtime_shape_matches_ignoring_resources(&group));
+    }
+
+    /// Scenario: a regular pipeline resolves a declared context entry with no runtime consumer.
+    /// Guarantees: declaration-only context policy is retained without invalidating the pipeline.
+    #[test]
+    fn accepts_unused_context_entries_in_runtime_pipelines() {
+        let yaml = context_engine_yaml(
+            Some("{tenant: [{type: transport_header, name: tenant_id}]}"),
+            None,
+            None,
+        );
+        let config = OtelDataflowSpec::from_yaml(&yaml).expect("unused declarations remain valid");
+        let regular = config
+            .resolve()
+            .pipelines
+            .into_iter()
+            .find(|pipeline| pipeline.role == ResolvedPipelineRole::Regular)
+            .expect("regular pipeline is resolved");
+
+        assert_eq!(regular.policies.context.entries.len(), 1);
+        assert!(
+            regular
+                .policies
+                .context
+                .entries
+                .keys()
+                .any(|name| name.as_str() == "tenant")
+        );
+    }
+
+    /// Scenario: context declarations are configured on the internal observability pipeline.
+    /// Guarantees: the restricted observability policy schema rejects the unsupported family.
+    #[test]
+    fn rejects_context_policy_on_observability_pipeline() {
+        let yaml = r#"
+version: otel_dataflow/v1
+engine:
+  observability:
+    pipeline:
+      policies:
+        context:
+          entries:
+            tenant: [{type: transport_header, name: tenant_id}]
+groups: {}
+"#;
+
+        let error =
+            OtelDataflowSpec::from_yaml(yaml).expect_err("observability context is unsupported");
+
+        assert!(error.to_string().contains("context"));
     }
 
     #[test]
@@ -3051,6 +3759,55 @@ groups:
         let json = serde_json::to_value(&crd).expect("serialize");
         let _parsed: CustomResourceDefinition =
             serde_json::from_value(json).expect("CRD should be valid according to k8s-openapi");
+    }
+
+    /// Scenario: context entry variants use CEL rules for their variant-specific fields.
+    /// Guarantees: kube-rs preserves the rules in the generated Kubernetes CRD.
+    #[test]
+    fn context_entry_part_validation_rules_survive_crd_generation() {
+        let rendered =
+            serde_json::to_string(&OtelDataflow::crd()).expect("CRD should serialize to JSON");
+
+        assert!(rendered.contains(
+            "self.type in ['constant', 'randomness', 'transport_header_match'] ? has(self.value) : !has(self.value)"
+        ));
+        assert!(rendered.contains(
+            "self.type in ['transport_header', 'authorized_identity'] || !has(self.store_as)"
+        ));
+        assert!(rendered.contains("self.name.matches('^[!-9;-~]+$')"));
+        assert!(rendered.contains("!has(self.store_as) || self.store_as.matches('^[!-9;-~]+$')"));
+        assert!(
+            rendered.contains(
+                "self.type != 'randomness' || (has(self.value) && self.value == 'uuid7')"
+            )
+        );
+    }
+
+    /// Scenario: the generated CRD includes named context entry selectors.
+    /// Guarantees: Kubernetes admission accepts the string references consumed by serde.
+    #[test]
+    fn context_entry_references_are_strings_in_crd() {
+        fn contains_named_string_items(value: &Value) -> bool {
+            match value {
+                Value::Object(object) => {
+                    object
+                        .get("named")
+                        .and_then(|named| named.get("items"))
+                        .and_then(|items| items.get("type"))
+                        .is_some_and(|schema_type| schema_type == "string")
+                        || object.values().any(contains_named_string_items)
+                }
+                Value::Array(values) => values.iter().any(contains_named_string_items),
+                _ => false,
+            }
+        }
+
+        let crd = serde_json::to_value(OtelDataflow::crd()).expect("CRD should serialize to JSON");
+
+        assert!(
+            contains_named_string_items(&crd),
+            "named context entry references should be string items"
+        );
     }
 
     #[test]

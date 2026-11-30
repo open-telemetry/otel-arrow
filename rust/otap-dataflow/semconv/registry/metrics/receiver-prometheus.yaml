@@ -1,0 +1,114 @@
+file_format: definition/2
+metrics:
+- name: receiver.prometheus.batches.sent
+  brief: Number of OTAP batches sent downstream.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.data.points.decoded
+  brief: Total number of metric data points decoded across all scrapes.
+  instrument: counter
+  unit: '{data_point}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.scrape.duration.ns
+  brief: Per-target wall-clock scrape + decode duration.
+  instrument: histogram
+  unit: ns
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.scrapes.completed
+  brief: Number of target scrapes that succeeded.
+  instrument: counter
+  unit: '{scrape}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.scrapes.failed
+  brief: Number of target scrapes that failed HTTP fetch or exposition decoding.
+  instrument: counter
+  unit: '{scrape}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.scrapes.started
+  brief: Number of target scrapes started.
+  instrument: counter
+  unit: '{scrape}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"
+- name: receiver.prometheus.send.failures
+  brief: Number of downstream send failures.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.prometheus
+      availability: feature = "prometheus"

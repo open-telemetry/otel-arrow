@@ -15,67 +15,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
-- name: receiver.user_events.dropped.memory.pressure
-  brief: Number of samples dropped due to process-wide memory pressure.
-  instrument: counter
-  unit: '{item}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      metric_set: receiver.user_events
-- name: receiver.user_events.dropped.no.subscription
-  brief: Number of samples dropped because no matching subscription was found.
-  instrument: counter
-  unit: '{item}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      metric_set: receiver.user_events
-- name: receiver.user_events.dropped.pending.overflow
-  brief: Number of samples dropped before allocation because the adapter pending queue reached its configured
-    event or byte cap.
-  instrument: counter
-  unit: '{item}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      metric_set: receiver.user_events
-- name: receiver.user_events.dropped.send.error
-  brief: Number of records dropped because a downstream send failed.
-  instrument: counter
-  unit: '{item}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - one_of:
-    - otap.node
-    - otap.node.custom
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.flushed.batches
   brief: Number of Arrow batches flushed downstream.
   instrument: counter
@@ -91,6 +31,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.forwarded.samples
   brief: Number of perf samples forwarded downstream.
   instrument: counter
@@ -106,6 +47,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.late.registration.retries
   brief: Number of late-registration retries attempted while waiting for tracepoints.
   instrument: counter
@@ -121,6 +63,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.lost.perf.samples
   brief: Number of lost samples reported by the perf ring.
   instrument: counter
@@ -136,6 +79,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.received.samples
   brief: Number of perf samples received from the kernel ring.
   instrument: counter
@@ -151,6 +95,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.sessions.started
   brief: Number of receiver sessions successfully started.
   instrument: counter
@@ -166,3 +111,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.user_events
+      availability: all (feature = "user-events" , target_os = "linux")

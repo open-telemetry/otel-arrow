@@ -1,0 +1,21 @@
+file_format: definition/2
+metrics:
+- name: exporter.clickhouse.batches.transformed
+  brief: Total number of log batches transformed by the given path.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: path
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.clickhouse.batches
+      availability: feature = "clickhouse"

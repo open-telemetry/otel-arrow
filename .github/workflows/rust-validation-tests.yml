@@ -39,6 +39,7 @@ jobs:
           ref: refs/pull/${{ inputs.pr_number }}/merge
           submodules: true
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
           toolchain: stable
@@ -63,7 +64,7 @@ jobs:
           df -h
 
       - name: Install nextest
-        uses: taiki-e/install-action@67729d5c413db75907f0ad1e39bb04b9c868ff60 # v2.85.7
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
         with:
           tool: cargo-nextest
 

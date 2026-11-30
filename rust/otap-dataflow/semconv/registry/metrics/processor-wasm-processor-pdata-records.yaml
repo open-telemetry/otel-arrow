@@ -18,6 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata.records
+      availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.records.records.out
   brief: Records leaving the guest after filtering.
   instrument: counter
@@ -36,3 +37,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.wasm_processor.pdata.records
+      availability: feature = "wasm"

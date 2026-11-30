@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: exporter.geneva.skipped.messages
+  brief: Number of skipped PData messages.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.geneva.skipped
+      availability: feature = "geneva"

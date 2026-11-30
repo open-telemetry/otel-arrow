@@ -1,12 +1,16 @@
 file_format: definition/2
 metrics:
-- name: exporter.azure_monitor.batch.size
-  brief: Compressed batch size in bytes (min/max/sum/count). Recorded once per batch; HTTP retries do
-    not produce additional observations.
+- name: exporter.azure_monitor.batch_size
+  brief: Compressed batch size in bytes.
   instrument: histogram
   unit: By
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
   entity_associations:
   - one_of:
     - otap.node
@@ -16,12 +20,18 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: exporter.azure_monitor
-- name: exporter.azure_monitor.batch.uncompressed.size
-  brief: Uncompressed batch size in bytes (min/max/sum/count). Recorded once per batch, before compression.
+      availability: feature = "azure-monitor"
+- name: exporter.azure_monitor.batch_uncompressed_size
+  brief: Uncompressed batch size in bytes.
   instrument: histogram
   unit: By
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
   entity_associations:
   - one_of:
     - otap.node
@@ -31,7 +41,29 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: exporter.azure_monitor
-- name: exporter.azure_monitor.in.flight.exports
+      availability: feature = "azure-monitor"
+- name: exporter.azure_monitor.batches
+  brief: Number of completed batches.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.azure_monitor
+      availability: feature = "azure-monitor"
+- name: exporter.azure_monitor.in_flight_exports
   brief: Current number of in-flight export requests.
   instrument: gauge
   unit: '{export}'
@@ -46,7 +78,8 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.azure_monitor
-- name: exporter.azure_monitor.in.flight.log.records
+      availability: feature = "azure-monitor"
+- name: exporter.azure_monitor.in_flight_log_records
   brief: Current number of log records in-flight at the exporter (enqueued export requests awaiting completion,
     including records being retried).
   instrument: gauge
@@ -62,7 +95,8 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.azure_monitor
-- name: exporter.azure_monitor.log.entries.too.large
+      availability: feature = "azure-monitor"
+- name: exporter.azure_monitor.log_entries_too_large
   brief: Number of log entries rejected for exceeding the batch size limit.
   instrument: counter
   unit: '{entry}'
@@ -77,3 +111,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.azure_monitor
+      availability: feature = "azure-monitor"

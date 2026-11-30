@@ -18,6 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.file
+      availability: feature = "file"
 - name: exporter.file.failures
   brief: Open, write, sync, or rollback failures.
   instrument: counter
@@ -38,6 +39,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.file
+      availability: feature = "file"
 - name: exporter.file.items
   brief: Signal items in frames successfully written before ACK routing.
   instrument: counter
@@ -56,6 +58,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.file
+      availability: feature = "file"
 - name: exporter.file.tail.recovered.bytes
   brief: Bytes removed by successful append-tail recovery.
   instrument: counter
@@ -74,6 +77,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.file
+      availability: feature = "file"
 - name: exporter.file.tail.recoveries
   brief: Append-mode partial tails successfully repaired.
   instrument: counter
@@ -92,3 +96,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.file
+      availability: feature = "file"

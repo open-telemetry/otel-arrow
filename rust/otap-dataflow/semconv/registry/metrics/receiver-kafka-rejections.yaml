@@ -22,3 +22,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.kafka.rejections
+      availability: feature = "kafka"

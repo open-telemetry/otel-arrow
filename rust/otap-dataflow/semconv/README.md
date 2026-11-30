@@ -55,6 +55,9 @@ The `semconv-live-check/` manifests describe the signals that a particular CI
 runtime scenario must exercise. They are coverage expectations, not
 semantic-convention definitions. Weaver still validates every telemetry sample
 received during the scenario against the complete registry.
+Use a trigger script for events that need external traffic. For an event the
+scenario cannot drive, document the reason in its scenario entry's `exempt`
+field. The gate still checks any samples received for that event.
 
 Metrics and events use `entity_associations` to identify the entity carrying
 their scope attributes. When a signal can originate from several alternative
@@ -72,7 +75,7 @@ weaver registry check --v2 --registry semconv
 ```
 
 The command validates the v2 registry and imported references. CI pins Weaver
-to v0.25.1, runs the static check with `--v2`, and live-checks telemetry emitted
+to v0.28.0, runs the static check with `--v2`, and live-checks telemetry emitted
 by an exercised engine scenario against the same registry.
 
 ## Updating the contract
@@ -81,4 +84,4 @@ When a production telemetry declaration changes, update the corresponding v2
 definition in the same change. Run the Weaver registry check before submitting
 the change.
 
-[definition-v2]: https://github.com/open-telemetry/weaver/blob/v0.25.1/schemas/semconv-syntax.v2.md
+[definition-v2]: https://github.com/open-telemetry/weaver/blob/v0.28.0/schemas/semconv-syntax.v2.md

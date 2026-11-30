@@ -15,6 +15,20 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: engine
+- name: engine.memory.commit
+  brief: Process-wide private committed memory, including paged-out private memory.
+  instrument: updowncounter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine
+      availability: windows
 - name: engine.memory.pressure.state
   brief: Process-wide memory limiter state encoded as `0=normal`, `1=soft`, `2=hard`.
   instrument: gauge

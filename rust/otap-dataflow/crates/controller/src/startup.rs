@@ -4,9 +4,9 @@
 //! Reusable startup helpers for binaries that embed the OTAP dataflow engine.
 //!
 //! These functions encapsulate common bootstrapping tasks - CLI override
-//! application, component validation, and system diagnostics - so that custom
-//! distributions can share the same logic without copying code from the
-//! default binary entry point.
+//! application, component validation, system diagnostics, and the final console
+//! shutdown and exit - so that custom distributions can share the same logic
+//! without copying code from the default binary entry point.
 //!
 //! # Example
 //!
@@ -18,17 +18,33 @@
 //! startup::validate_engine_components(&cfg, &MY_PIPELINE_FACTORY)?;
 //! startup::validate_controller_extensions(&cfg, &ControllerRunOptions::default().extensions)?;
 //! println!("{}", startup::system_info(&MY_PIPELINE_FACTORY, "system"));
+//! let result = Controller::new(&MY_PIPELINE_FACTORY).run_forever(cfg);
+//! startup::shutdown_console_and_exit(&result);
 //! ```
 
 use crate::{CONTROLLER_EXTENSION_FACTORIES, ControllerExtensionRegistry};
-use otel_arrow_dfe_config::engine::{HttpAdminSettings, OtelDataflowSpec};
+use otel_arrow_dfe_config::codecs::{CodecsConfig, ResolvedCodecsConfig};
+use otel_arrow_dfe_config::engine::{
+    HttpAdminSettings, OtelDataflowSpec, ResolvedOtelDataflowSpec,
+};
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::PipelineConfig;
+use otel_arrow_dfe_config::pipeline_group::PipelineGroupConfig;
 use otel_arrow_dfe_config::policy::{CoreAllocation, ResolvedPolicies, ResourcesPolicy};
 use otel_arrow_dfe_config::{PipelineGroupId, PipelineId};
 use otel_arrow_dfe_engine::PipelineFactory;
-use std::fmt::Debug;
+use otel_arrow_dfe_pdata_codec::{CodecError, CodecServiceBuilder};
+use otel_arrow_dfe_telemetry::output_service::{
+    OutputService, OutputServiceConfig, ShutdownOutcome,
+};
+use std::fmt::{Debug, Display};
+use std::io::Write as _;
+use std::sync::mpsc;
+use std::time::Duration;
 use sysinfo::System;
+
+/// Upper bound on the final status write, so a stalled stderr reader cannot keep the process alive.
+const EXIT_STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Resolves `num_cores` / `core_id_range` CLI flags into a single
 /// [`CoreAllocation`] value, if any override was provided.
@@ -234,12 +250,60 @@ fn validate_rate_limiter_bindings(
 ///
 /// This is the top-level validation entry point that iterates over all
 /// pipeline groups, all pipelines within each group, and the observability
-/// pipeline.
+/// pipeline. It also validates visible codec declarations, including unused
+/// named definitions, without creating mutable codec instances.
 pub fn validate_engine_components<PData: 'static + Clone + Debug>(
     engine_cfg: &OtelDataflowSpec,
     factory: &PipelineFactory<PData>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for resolved in engine_cfg.resolve().pipelines {
+    resolve_and_validate_engine_components(engine_cfg, factory).map(|_| ())
+}
+
+/// Validates codec declarations and resolves registered defaults without instances.
+pub(crate) fn canonical_codec_configuration(
+    configuration: &ResolvedCodecsConfig,
+) -> Result<ResolvedCodecsConfig, CodecError> {
+    CodecServiceBuilder::from_global_registry()?
+        .with_configuration(configuration.clone())
+        .canonical_configuration()
+}
+
+/// Validates declarations visible to an empty group before it gains pipelines.
+/// Preparation callbacks run without holding controller state or creating instances.
+pub(crate) fn validate_empty_group_codecs(
+    group_id: &PipelineGroupId,
+    group: &PipelineGroupConfig,
+    inherited: Option<&CodecsConfig>,
+) -> Result<(), CodecError> {
+    let configuration =
+        CodecsConfig::resolve([group.codecs.as_ref(), inherited].into_iter().flatten());
+    canonical_codec_configuration(&configuration)
+        .map(|_| ())
+        .map_err(|error| {
+            CodecError::configuration(format!(
+                "Invalid codecs for empty group={group_id}: {error}"
+            ))
+        })
+}
+
+/// Returns a validated snapshot with canonical codec settings for rollout comparisons.
+///
+/// Validate even unused definitions and no-op updates. Codec preparation is
+/// immutable; runtime-local decoder, encoder, and batcher instances remain lazy.
+pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + Debug>(
+    engine_cfg: &OtelDataflowSpec,
+    factory: &PipelineFactory<PData>,
+) -> Result<ResolvedOtelDataflowSpec, Box<dyn std::error::Error>> {
+    otel_arrow_dfe_engine::validate_local_runtime_settings(&engine_cfg.engine.runtime.tokio)?;
+    // Empty groups have no resolved pipeline, but unused definitions and bindings
+    // still need startup validation, including inherited root declarations.
+    for (group_id, group) in &engine_cfg.groups {
+        if group.pipelines.is_empty() {
+            validate_empty_group_codecs(group_id, group, engine_cfg.codecs.as_ref())?;
+        }
+    }
+    let mut configuration = engine_cfg.resolve();
+    for resolved in &mut configuration.pipelines {
         validate_pipeline_components(
             &resolved.pipeline_group_id,
             &resolved.pipeline_id,
@@ -252,9 +316,16 @@ pub fn validate_engine_components<PData: 'static + Clone + Debug>(
             &resolved.pipeline,
             &resolved.policies,
         )?;
+        resolved.codecs = canonical_codec_configuration(&resolved.codecs).map_err(|error| {
+            std::io::Error::other(format!(
+                "Invalid codecs for pipeline group={} pipeline={}: {error}",
+                resolved.pipeline_group_id.as_ref(),
+                resolved.pipeline_id.as_ref(),
+            ))
+        })?;
     }
 
-    Ok(())
+    Ok(configuration)
 }
 
 /// Validates configured controller extensions against the supplied registry.
@@ -319,10 +390,19 @@ pub fn system_info<PData: 'static + Clone + Debug>(
         "release"
     };
 
-    let mut sys = System::new_all();
-    sys.refresh_memory();
-    let total_memory_gb = sys.total_memory() as f64 / 1_073_741_824.0;
-    let available_memory_gb = sys.available_memory() as f64 / 1_073_741_824.0;
+    // The startup banner only needs memory data. Avoid scanning every process
+    // and CPU when generating CLI help or starting the engine.
+    let memory_info = match System::new() {
+        Ok(mut sys) => {
+            sys.refresh_memory();
+            format!(
+                "{:.2} GB / {:.2} GB",
+                sys.available_memory() as f64 / 1_073_741_824.0,
+                sys.total_memory() as f64 / 1_073_741_824.0
+            )
+        }
+        Err(error) => format!("unavailable ({error})"),
+    };
 
     let debug_warning = if cfg!(debug_assertions) {
         "\n\n\u{26A0}\u{FE0F}  WARNING: This binary was compiled in debug mode.
@@ -353,7 +433,7 @@ pub fn system_info<PData: 'static + Clone + Debug>(
     format!(
         "System Information:
   Available CPU cores: {}
-  Available memory: {:.2} GB / {:.2} GB
+  Available memory: {}
   Build mode: {}
   Memory allocator: {}
 
@@ -365,8 +445,7 @@ Available Component URNs:
 
 Example configuration files can be found in the configs/ directory.{}",
         available_cores,
-        available_memory_gb,
-        total_memory_gb,
+        memory_info,
         build_mode,
         memory_allocator,
         receivers_sorted.join(", "),
@@ -375,6 +454,71 @@ Example configuration files can be found in the configs/ directory.{}",
         controller_extensions_sorted.join(", "),
         debug_warning
     )
+}
+
+/// Stops the console writers after an engine run, reports its final status, and exits.
+///
+/// Only a process host may call this, because the console streams accept no
+/// frames afterwards. The status is written only once both writers stopped: a
+/// writer that missed its deadline may still hold its stream lock. The write
+/// gives up after a short bound and ignores errors, so a stalled or closed
+/// stderr can neither hang the exit nor turn it into a panic.
+pub fn shutdown_console_and_exit<E: Display>(result: &Result<(), E>) -> ! {
+    let output = OutputService::shutdown(OutputServiceConfig::default().shutdown_drain_deadline);
+    let (exit_code, status) = terminal_status(result, output);
+    exit_with_status(exit_code, status.as_deref())
+}
+
+/// Chooses a process exit code and an optional status that is safe to write.
+fn terminal_status<E: Display>(
+    result: &Result<(), E>,
+    output: ShutdownOutcome,
+) -> (i32, Option<String>) {
+    if output.deadline_expired {
+        // At least one writer may still hold its stream lock.
+        return (1, None);
+    }
+    if !output.drained {
+        let status = match result {
+            Ok(()) => format!(
+                "Console output was incomplete: {} frame(s) were not written",
+                output.frames_pending
+            ),
+            Err(error) => format!("Pipeline failed to run: {error}"),
+        };
+        return (1, Some(status));
+    }
+    match result {
+        Ok(()) => (0, Some("Pipeline ran successfully".to_owned())),
+        Err(error) => (1, Some(format!("Pipeline failed to run: {error}"))),
+    }
+}
+
+/// Writes `status` to stderr within [`EXIT_STATUS_WRITE_TIMEOUT`], then exits with `exit_code`.
+fn exit_with_status(exit_code: i32, status: Option<&str>) -> ! {
+    if let Some(status) = status {
+        write_status_bounded(status, EXIT_STATUS_WRITE_TIMEOUT);
+    }
+    std::process::exit(exit_code)
+}
+
+/// Writes one status line on a helper thread, waiting for it at most `timeout`.
+///
+/// A write blocked on a full pipe then holds only the helper thread, which
+/// process exit ends. The result is ignored, because `eprintln!` would panic
+/// when stderr is closed.
+fn write_status_bounded(status: &str, timeout: Duration) {
+    let line = format!("{status}\n");
+    let (done_tx, done_rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("otap-exit-status".to_owned())
+        .spawn(move || {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            let _ = done_tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = done_rx.recv_timeout(timeout);
+    }
 }
 
 #[cfg(test)]
@@ -389,7 +533,10 @@ mod tests {
     use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
     use otel_arrow_dfe_engine::wiring_contract::WiringContract;
     use otel_arrow_dfe_engine::{ExporterFactory, ProcessorFactory, ReceiverFactory};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     fn test_receiver_create(
         _pipeline_ctx: PipelineContext,
@@ -426,12 +573,14 @@ mod tests {
             ReceiverFactory {
                 name: "urn:test:receiver:example",
                 create: test_receiver_create,
+                context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
             },
             ReceiverFactory {
                 name: "urn:otel:receiver:internal_telemetry",
                 create: test_receiver_create,
+                context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
             },
@@ -439,6 +588,7 @@ mod tests {
         let processor_factories = Box::leak(Box::new([ProcessorFactory {
             name: "urn:otel:processor:type_router",
             create: test_processor_create,
+            context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: otel_arrow_dfe_config::validation::no_config,
         }]));
@@ -446,18 +596,21 @@ mod tests {
             ExporterFactory {
                 name: "urn:test:exporter:example",
                 create: test_exporter_create,
+                context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
             },
             ExporterFactory {
                 name: "urn:otel:exporter:console",
                 create: test_exporter_create,
+                context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
             },
             ExporterFactory {
                 name: "urn:otel:exporter:noop",
                 create: test_exporter_create,
+                context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
             },
@@ -600,6 +753,24 @@ extensions:
             "unexpected error: {msg}"
         );
         assert!(msg.contains("not-registered"), "unexpected error: {msg}");
+    }
+
+    /// Scenario: validation-only and startup preflight see a request for task poll timing.
+    /// Guarantees: this binary accepts the request only if it can actually enable Tokio histograms.
+    #[test]
+    fn preflight_checks_local_runtime_histogram_capability() {
+        let mut cfg = OtelDataflowSpec::from_yaml("version: otel_dataflow/v1\ngroups: {}").unwrap();
+        cfg.engine.runtime.tokio.task_poll_time_histogram = true;
+        let result = validate_engine_components(&cfg, &test_factory());
+        if cfg!(tokio_unstable) {
+            result.unwrap();
+        } else {
+            assert!(
+                result.unwrap_err().to_string().contains(
+                    "engine.runtime.tokio.task_poll_time_histogram requires tokio_unstable"
+                )
+            );
+        }
     }
 
     /// Scenario: a custom receiver is registered while a rate limiter is configured.
@@ -870,5 +1041,160 @@ groups:
             CoreAllocation::core_count(4),
             "--num-cores 4 must not be shadowed by an implicit group-level resources default"
         );
+    }
+
+    /// Scenario: the process host maps run and writer outcomes to its final status.
+    /// Guarantees: success is reported only after a complete drain, joined failures
+    /// remain visible, and any possibly running writer suppresses direct output.
+    #[test]
+    fn terminal_status_respects_writer_lifetime() {
+        let drained = ShutdownOutcome::default();
+        assert_eq!(
+            terminal_status::<&str>(&Ok(()), drained),
+            (0, Some("Pipeline ran successfully".to_owned()))
+        );
+        assert_eq!(
+            terminal_status(&Err("engine failed"), drained),
+            (1, Some("Pipeline failed to run: engine failed".to_owned()))
+        );
+
+        let writer_failed = ShutdownOutcome {
+            drained: false,
+            writer_failed: true,
+            deadline_expired: false,
+            frames_pending: 3,
+        };
+        assert_eq!(
+            terminal_status::<&str>(&Ok(()), writer_failed),
+            (
+                1,
+                Some("Console output was incomplete: 3 frame(s) were not written".to_owned())
+            )
+        );
+        assert_eq!(
+            terminal_status(&Err("engine failed"), writer_failed),
+            (1, Some("Pipeline failed to run: engine failed".to_owned()))
+        );
+
+        let timed_out = ShutdownOutcome {
+            drained: false,
+            writer_failed: false,
+            deadline_expired: true,
+            frames_pending: 2,
+        };
+        assert_eq!(terminal_status::<&str>(&Ok(()), timed_out), (1, None));
+
+        let mixed = ShutdownOutcome {
+            writer_failed: true,
+            ..timed_out
+        };
+        assert_eq!(terminal_status(&Err("engine failed"), mixed), (1, None));
+    }
+
+    /// Environment variable that turns `exit_status_child_process` into the child under test.
+    const EXIT_STATUS_CHILD_ENV: &str = "OTAP_EXIT_STATUS_CHILD";
+
+    /// Exit code the child reports, distinct from success, panics, and test failures.
+    const CHILD_EXIT_CODE: i32 = 3;
+
+    /// Scenario: runs as the child process that the exit-status tests below spawn.
+    /// Guarantees: when spawned, it reports a status on its inherited stderr and exits
+    /// through the same path as the process host; as an ordinary test it does nothing.
+    #[test]
+    fn exit_status_child_process() {
+        if std::env::var_os(EXIT_STATUS_CHILD_ENV).is_some() {
+            exit_with_status(CHILD_EXIT_CODE, Some("final status that nobody reads"));
+        }
+    }
+
+    /// Runs `exit_status_child_process` in a new process whose stderr is `stderr`.
+    ///
+    /// Returns the child's exit code, and fails if the child does not exit in time.
+    fn run_exit_status_child(stderr: std::io::PipeWriter) -> Option<i32> {
+        let mut child = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "startup::tests::exit_status_child_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(EXIT_STATUS_CHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .expect("child process starts");
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("child status is readable") {
+                return status.code();
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child never exited, so its final status write is unbounded");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Writes single bytes until the pipe is full, since one byte also fills the last free space.
+    fn fill_pipe(mut writer: std::io::PipeWriter, written: &AtomicU64) {
+        while writer.write_all(b"x").is_ok() {
+            let _ = written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until the filler has made no progress for a while, which means the pipe is full.
+    fn wait_until_pipe_full(written: &AtomicU64) {
+        let started = Instant::now();
+        let mut last = written.load(Ordering::Relaxed);
+        let mut unchanged_since = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let current = written.load(Ordering::Relaxed);
+            if current != last {
+                last = current;
+                unchanged_since = Instant::now();
+            } else if current > 0 && unchanged_since.elapsed() >= Duration::from_millis(300) {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the pipe never filled up"
+            );
+        }
+    }
+
+    /// Scenario: the process host writes its final status while stderr is a pipe that is
+    /// full and never read.
+    /// Guarantees: the status write gives up after its bound and the process still exits
+    /// with the run's exit code, instead of hanging on stderr forever.
+    #[test]
+    fn exit_status_write_does_not_wait_on_a_full_stderr_pipe() {
+        let (reader, writer) = std::io::pipe().expect("pipe is created");
+        let filler_writer = writer.try_clone().expect("pipe writer is cloned");
+        let written = Arc::new(AtomicU64::new(0));
+        // Detached: its last write stays blocked until the reader below is dropped.
+        let _filler = std::thread::spawn({
+            let written = Arc::clone(&written);
+            move || fill_pipe(filler_writer, &written)
+        });
+        wait_until_pipe_full(&written);
+
+        assert_eq!(run_exit_status_child(writer), Some(CHILD_EXIT_CODE));
+        drop(reader);
+    }
+
+    /// Scenario: the process host writes its final status while stderr is a pipe whose
+    /// reader has already closed.
+    /// Guarantees: the failed write is ignored instead of panicking, so the process still
+    /// exits with the run's exit code.
+    #[test]
+    fn exit_status_write_survives_a_closed_stderr_pipe() {
+        let (reader, writer) = std::io::pipe().expect("pipe is created");
+        drop(reader);
+
+        assert_eq!(run_exit_status_child(writer), Some(CHILD_EXIT_CODE));
     }
 }

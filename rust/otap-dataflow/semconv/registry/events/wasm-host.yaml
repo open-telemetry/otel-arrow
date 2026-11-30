@@ -1,0 +1,120 @@
+file_format: definition/2
+events:
+- name: wasm_processor.guest_counter
+  brief: Emitted by OTAP Dataflow as `wasm_processor.guest_counter`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: name
+    requirement_level: required
+  - ref: node
+    requirement_level: required
+  - ref: value
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.processor.wasm_processor
+        severity_levels:
+        - info
+        sources:
+        - crates/wasm-host/src/host.rs
+        availability:
+        - feature = "wasm"
+- name: wasm_processor.guest_log
+  brief: Emitted by OTAP Dataflow as `wasm_processor.guest_log`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: node
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.processor.wasm_processor
+        severity_levels:
+        - debug
+        - dynamic
+        - error
+        - info
+        - warn
+        sources:
+        - crates/wasm-host/src/host.rs
+        availability:
+        - feature = "wasm"
+- name: wasm_processor.initialize_failed
+  brief: Emitted by OTAP Dataflow as `wasm_processor.initialize_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.processor.wasm_processor
+        severity_levels:
+        - warn
+        sources:
+        - crates/wasm-host/src/processor.rs
+        availability:
+        - feature = "wasm"
+- name: wasm_processor.initialize_timeout
+  brief: Emitted by OTAP Dataflow as `wasm_processor.initialize_timeout`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.processor.wasm_processor
+        severity_levels:
+        - warn
+        sources:
+        - crates/wasm-host/src/processor.rs
+        availability:
+        - feature = "wasm"
+- name: wasm_processor.initialize_trap
+  brief: Emitted by OTAP Dataflow as `wasm_processor.initialize_trap`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.processor.wasm_processor
+        severity_levels:
+        - warn
+        sources:
+        - crates/wasm-host/src/processor.rs
+        availability:
+        - feature = "wasm"

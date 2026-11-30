@@ -22,3 +22,4 @@ metrics:
       metric_set: exporter.kafka.exports
       rust:
         instrument: HistogramNormal
+      availability: feature = "kafka"

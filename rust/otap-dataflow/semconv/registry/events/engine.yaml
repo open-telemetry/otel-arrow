@@ -19,7 +19,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - info
         sources:
@@ -42,7 +42,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -60,12 +60,13 @@ events:
   entity_associations:
   - one_of:
     - otap.node.channel
+    - otap.node.channel.custom
     - otap.extension.channel
   annotations:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -81,16 +82,40 @@ events:
   entity_associations:
   - one_of:
     - otap.node.channel
+    - otap.node.channel.custom
     - otap.extension.channel
   annotations:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
         - crates/engine/src/pipeline_ctrl.rs
+        availability: []
+- name: context.propagation.materialized_mismatch
+  brief: Emitted by OTAP Dataflow as `context.propagation.materialized_mismatch`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.engine
+    - otap.pipeline
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - error
+        sources:
+        - crates/engine/src/pdata_context/propagation.rs
         availability: []
 - name: exporter.create.complete
   brief: The exporter.create.complete internal telemetry event occurred.
@@ -115,7 +140,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -144,7 +169,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -167,7 +192,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -188,7 +213,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -207,7 +232,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -228,7 +253,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -249,7 +274,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -272,7 +297,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - info
         sources:
@@ -291,7 +316,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -310,7 +335,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -333,7 +358,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -354,7 +379,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -373,7 +398,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -392,7 +417,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -413,7 +438,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -436,7 +461,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -461,7 +486,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -486,7 +511,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -511,7 +536,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -534,7 +559,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -559,7 +584,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -582,7 +607,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -611,7 +636,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -642,7 +667,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -669,7 +694,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - info
         sources:
@@ -694,7 +719,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -713,7 +738,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -732,7 +757,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -751,7 +776,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -770,7 +795,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -789,7 +814,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -808,7 +833,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -827,7 +852,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -846,7 +871,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -865,7 +890,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -884,7 +909,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -903,7 +928,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -932,7 +957,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -961,7 +986,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -984,7 +1009,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -1007,7 +1032,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -1036,7 +1061,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -1065,7 +1090,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - debug
         sources:
@@ -1084,7 +1109,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -1103,7 +1128,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:
@@ -1124,7 +1149,7 @@ events:
     otap_dataflow:
       wire:
         scope_names:
-        - otap-df-engine
+        - otel-arrow-dfe-engine
         severity_levels:
         - warn
         sources:

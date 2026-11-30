@@ -1,0 +1,21 @@
+file_format: definition/2
+metrics:
+- name: receiver.user_events.drops.samples
+  brief: Number of dropped samples.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.user_events.drops
+      availability: all (feature = "user-events" , target_os = "linux")

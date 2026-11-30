@@ -55,9 +55,9 @@ struct FlowState {
 async fn run_backpressure_interblock_seed(seed: u64) {
     let clock = SimClock::new();
     let _clock_guard = clock.install();
-    let (rt, local_tasks) = setup_dst_runtime();
+    let rt = setup_dst_runtime();
 
-    rt.block_on(local_tasks.run_until(async move {
+    rt.block_on(async move {
         let mut rng = DstRng::new(seed);
         let nodes = test_nodes(vec!["receiver", "processor", "exporter"]);
         let receiver_id = nodes[0].clone();
@@ -138,7 +138,7 @@ async fn run_backpressure_interblock_seed(seed: u64) {
                         vec![
                             frame(
                                 receiver_id.index,
-                                Interests::PRODUCER_METRICS,
+                                Interests::NODE_OUTPUT_METRICS,
                                 msg_id * 10 + 1,
                             ),
                             frame(
@@ -154,7 +154,7 @@ async fn run_backpressure_interblock_seed(seed: u64) {
                             ),
                             frame(
                                 exporter_id.index,
-                                Interests::CONSUMER_METRICS,
+                                Interests::NODE_INPUT_METRICS,
                                 msg_id * 10 + 3,
                             ),
                         ],
@@ -293,10 +293,10 @@ async fn run_backpressure_interblock_seed(seed: u64) {
                     biased;
 
                     _ = async {
-                        if let Some(when) = next_due {
-                            if when > clock::now() {
-                                clock::sleep_until(when).await;
-                            }
+                        if let Some(when) = next_due
+                            && when > clock::now()
+                        {
+                            clock::sleep_until(when).await;
                         }
                     }, if next_due.is_some() => {
                         let now = clock::now();
@@ -498,7 +498,7 @@ async fn run_backpressure_interblock_seed(seed: u64) {
             snapshot.runtime_noise_sent > 0,
             "seed={seed}: runtime noise was not generated"
         );
-    }));
+    });
 }
 
 // Drive a seeded heavy-ingress scenario with bounded pdata channels, processor

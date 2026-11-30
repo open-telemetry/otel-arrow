@@ -5,7 +5,8 @@
 //! ACK/NACK handling.  Retry state is stored in the Context. Retries are
 //! issued using exponential backoff.
 //!
-//! The processor is configured via [`retry_processor::RetryConfig`] with
+//! The processor is configured via
+//! [`RetryConfig`](crate::processors::retry_processor::RetryConfig) with
 //! parameters for:
 //! - Initial and maximum retry delays
 //! - Maximum elapsed time
@@ -49,6 +50,18 @@ use std::time::{Duration, Instant, SystemTime};
 /// URN for the RetryProcessor processor
 pub const RETRY_PROCESSOR_URN: &str = "urn:otel:processor:retry";
 
+/// Action taken on the final NACK when the retry processor stops retrying a
+/// PData message (retries exhausted or otherwise terminated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExhaustionAction {
+    /// Leave the final NACK's permanent flag unchanged (default).
+    #[default]
+    PropagateTransient,
+    /// Force the final NACK to be permanent so upstream nodes do not retry it.
+    MarkPermanent,
+}
+
 /// Configuration for the retry processor. Modeled exactly on
 /// https://github.com/open-telemetry/opentelemetry-collector/blob/main/exporter/exporterhelper/README.md#retry-on-failure.
 ///
@@ -85,6 +98,12 @@ pub struct RetryConfig {
     /// Multiplier for the retry interval.
     #[serde(default = "default_multiplier")]
     pub multiplier: f64,
+
+    /// Action applied to the final NACK when the processor stops retrying.
+    /// Defaults to `propagate_transient`, which leaves the NACK unchanged.
+    /// `mark_permanent` forces the final NACK to be permanent.
+    #[serde(default)]
+    pub exhaustion_action: ExhaustionAction,
 }
 
 // These defaults are copied from the Collector (exporterhelper) retry sender.
@@ -119,6 +138,7 @@ impl Default for RetryConfig {
             initial_interval: default_initial_interval(),
             max_elapsed_time: default_max_elapsed_time(),
             multiplier: default_multiplier(),
+            exhaustion_action: ExhaustionAction::default(),
         }
     }
 }
@@ -234,6 +254,8 @@ pub enum RetryTerminationReason {
     Deadline,
     /// The processor could not send the PData message or convert the failure into a NACK.
     SendFailure,
+    /// The processor-local scheduler could not accept the next retry.
+    SchedulingFailure,
 }
 
 /// Signal and terminal reason for a PData message the processor stopped retrying.
@@ -310,6 +332,7 @@ impl RetryMetrics {
 pub static RETRY_PROCESSOR_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFactory {
     name: RETRY_PROCESSOR_URN,
     create: create_retry_processor,
+    context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<RetryConfig>,
 };
@@ -449,13 +472,23 @@ impl RetryProcessor {
         Ok(())
     }
 
+    /// Applies the configured exhaustion action to a final NACK before it is
+    /// handed back to the engine. `mark_permanent` forces the NACK to be
+    /// permanent; `propagate_transient` leaves it unchanged.
+    fn apply_exhaustion_action(&self, nack: &mut NackMsg<OtapPdata>) {
+        if self.config.exhaustion_action == ExhaustionAction::MarkPermanent {
+            nack.permanent = true;
+        }
+    }
+
     async fn terminate_nack(
         &mut self,
-        nack: NackMsg<OtapPdata>,
+        mut nack: NackMsg<OtapPdata>,
         signal: SignalType,
         reason: RetryTerminationReason,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
+        self.apply_exhaustion_action(&mut nack);
         // Count only after the terminal NACK is handed back to the engine.
         effect_handler.notify_nack(nack).await?;
         self.metrics.record_message_terminated(signal, reason);
@@ -568,11 +601,21 @@ impl RetryProcessor {
                 self.metrics.record_retry_scheduled(signal);
                 Ok(())
             }
-            Err(refused) => {
-                effect_handler
-                    .notify_nack(NackMsg::new("cannot requeue", refused))
-                    .await?;
-                Ok(())
+            Err(mut refused) => {
+                // The local scheduler refused ownership, so this retry will
+                // never run. Remove the frame subscribed above so the
+                // terminal NACK unwinds to the upstream subscriber instead of
+                // re-entering this processor.
+                let _ = refused.context_mut().pop_frame();
+                nack.refused = Box::new(refused);
+                nack.reason = format!("cannot requeue: {}", nack.reason);
+                self.terminate_nack(
+                    nack,
+                    signal,
+                    RetryTerminationReason::SchedulingFailure,
+                    effect_handler,
+                )
+                .await
             }
         }
     }
@@ -645,7 +688,7 @@ impl Processor<OtapPdata> for RetryProcessor {
             Message::Control(control_msg) => match control_msg {
                 NodeControlMsg::Ack(ack) => self.handle_ack(ack, effect_handler).await,
                 NodeControlMsg::Nack(nack) => self.handle_nack(nack, effect_handler).await,
-                NodeControlMsg::ResumeData { when, data } => {
+                NodeControlMsg::ResumeData { when, data, .. } => {
                     if let Some(calldata) = data.source_route() {
                         let _rstate: RetryState = calldata.calldata.try_into()?;
                         self.handle_resumed(when, data, effect_handler).await?;
@@ -702,8 +745,9 @@ impl RetryProcessor {
 #[cfg(test)]
 mod test {
     use super::{
-        RETRY_PROCESSOR_URN, RetryConfig, RetryMessageMetrics, RetryOperationalMetrics,
-        RetryTerminationAttributes, RetryTerminationReason, SignalAttributes,
+        ExhaustionAction, RETRY_PROCESSOR_URN, RetryConfig, RetryMessageMetrics,
+        RetryOperationalMetrics, RetryTerminationAttributes, RetryTerminationReason,
+        SignalAttributes,
     };
     use otel_arrow_dfe_channel::mpsc::Channel;
     use otel_arrow_dfe_config::{SignalType, node::NodeUserConfig};
@@ -797,6 +841,7 @@ mod test {
             RetryTerminationReason::RetryLimit,
             RetryTerminationReason::Deadline,
             RetryTerminationReason::SendFailure,
+            RetryTerminationReason::SchedulingFailure,
         ] {
             messages
                 .with(RetryTerminationAttributes {
@@ -823,7 +868,7 @@ mod test {
             operational_snapshots[0].descriptor().metrics[1].unit,
             "{message}"
         );
-        assert_eq!(message_snapshots.len(), 6);
+        assert_eq!(message_snapshots.len(), 7);
         assert!(
             message_snapshots
                 .iter()
@@ -856,6 +901,7 @@ mod test {
                 "retry_limit",
                 "deadline",
                 "send_failure",
+                "scheduling_failure",
             ]
         );
     }
@@ -866,6 +912,34 @@ mod test {
     fn test_default_config() {
         let cfg: RetryConfig = serde_json::from_value(json!({})).unwrap();
         assert_eq!(cfg, RetryConfig::default());
+    }
+
+    /// Scenario: A configuration omits the `exhaustion_action` field.
+    /// Guarantees: The processor defaults to `propagate_transient`.
+    #[test]
+    fn test_exhaustion_action_defaults_to_propagate_transient() {
+        let cfg: RetryConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(cfg.exhaustion_action, ExhaustionAction::PropagateTransient);
+        assert_eq!(
+            ExhaustionAction::default(),
+            ExhaustionAction::PropagateTransient
+        );
+    }
+
+    /// Scenario: Both `exhaustion_action` variants are parsed from their wire names.
+    /// Guarantees: `propagate_transient` and `mark_permanent` map to the matching enum values.
+    #[test]
+    fn test_exhaustion_action_deserializes_both_variants() {
+        let propagate: RetryConfig =
+            serde_json::from_value(json!({ "exhaustion_action": "propagate_transient" })).unwrap();
+        assert_eq!(
+            propagate.exhaustion_action,
+            ExhaustionAction::PropagateTransient
+        );
+
+        let permanent: RetryConfig =
+            serde_json::from_value(json!({ "exhaustion_action": "mark_permanent" })).unwrap();
+        assert_eq!(permanent.exhaustion_action, ExhaustionAction::MarkPermanent);
     }
 
     /// Scenario: Retry intervals contain valid fractional-second values.
@@ -886,6 +960,7 @@ mod test {
                 max_interval: Duration::new(1, 750000000),
                 max_elapsed_time: Duration::new(9, 900000000),
                 multiplier: 1.999,
+                exhaustion_action: ExhaustionAction::PropagateTransient,
             }
         );
     }
@@ -961,6 +1036,12 @@ mod test {
         })
     }
 
+    fn create_test_config_mark_permanent() -> serde_json::Value {
+        let mut cfg = create_test_config();
+        cfg["exhaustion_action"] = json!("mark_permanent");
+        cfg
+    }
+
     #[derive(Debug, Default, PartialEq, Eq)]
     struct RetryMetricSummary {
         retries_scheduled: u64,
@@ -1008,10 +1089,10 @@ mod test {
         // For the success case, we expect success with or without a
         // working clock.  Test both ways.
         for i in 0..3 {
-            test_retry_processor(create_test_config(), i, None, true, false, None)
+            test_retry_processor(create_test_config(), i, None, true, false, None, None)
         }
         for i in 0..3 {
-            test_retry_processor(create_test_config(), i, None, false, false, None)
+            test_retry_processor(create_test_config(), i, None, false, false, None, None)
         }
     }
 
@@ -1026,6 +1107,8 @@ mod test {
             true,  // working clock
             false, // retryable
             Some("deadline"),
+            // Default exhaustion action leaves the final NACK transient.
+            Some(false),
         )
     }
 
@@ -1040,6 +1123,8 @@ mod test {
             true,
             true, // permanent error
             Some("permanent_refusal"),
+            // Permanent downstream refusals stay permanent.
+            Some(true),
         )
     }
 
@@ -1056,6 +1141,40 @@ mod test {
             false, // broken clock
             false, // retryable
             Some("retry_limit"),
+            // Default exhaustion action leaves the final NACK transient.
+            Some(false),
+        )
+    }
+
+    /// Scenario: The deadline is exhausted while `exhaustion_action` is `mark_permanent`.
+    /// Guarantees: The final NACK returned upstream is marked permanent.
+    #[test]
+    fn test_retry_processor_mark_permanent_on_deadline() {
+        test_retry_processor(
+            create_test_config_mark_permanent(),
+            4,
+            Some("final retry: simulated downstream".into()),
+            true,  // working clock
+            false, // retryable
+            Some("deadline"),
+            // mark_permanent converts the final transient NACK to permanent.
+            Some(true),
+        )
+    }
+
+    /// Scenario: The retry-count limit is reached while `exhaustion_action` is `mark_permanent`.
+    /// Guarantees: The final NACK returned upstream is marked permanent.
+    #[test]
+    fn test_retry_processor_mark_permanent_on_limit() {
+        test_retry_processor(
+            create_test_config_mark_permanent(),
+            4,
+            Some("final retry: simulated".into()),
+            false, // broken clock
+            false, // retryable
+            Some("retry_limit"),
+            // mark_permanent converts the final transient NACK to permanent.
+            Some(true),
         )
     }
 
@@ -1239,11 +1358,15 @@ mod test {
             .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpsc(input_rx)))
             .expect("set input receiver");
 
-        let (runtime, local_tasks) = setup_test_runtime();
+        let runtime = setup_test_runtime();
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(16);
-        runtime.block_on(local_tasks.run_until(async move {
+        runtime.block_on(async move {
             let processor_runtime = processor
-                .prepare_runtime(metrics_reporter, Interests::empty())
+                .prepare_runtime(
+                    metrics_reporter,
+                    Interests::empty(),
+                    otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                )
                 .await
                 .expect("prepare processor runtime");
             let mut ctx = TestContext::new(processor_runtime);
@@ -1263,7 +1386,115 @@ mod test {
                     ..RetryMetricSummary::default()
                 }
             );
-        }));
+        });
+    }
+
+    /// Scenario: The processor-local delayed-resume queue is full when a second transient
+    /// downstream NACK arrives.
+    /// Guarantees: The rejected retry is NACKed once to its upstream subscriber with the payload
+    /// preserved, does not re-enter the retry processor, and is counted as a scheduling failure.
+    #[test]
+    fn test_retry_processor_scheduling_failure_nacks_upstream() {
+        let pipeline_ctx = create_test_pipeline_context();
+        let node = test_node("retry-processor-scheduling-failure");
+        // The delayed-resume queue is bounded by the pdata channel capacity,
+        // so a capacity of one leaves room for exactly one pending retry.
+        let rt: TestRuntime<OtapPdata> = TestRuntime::with_channel_capacities(100, 1);
+
+        // A long retry budget keeps the wall-clock deadline check from firing
+        // on a slow machine, so only the queue capacity decides the outcome.
+        let mut config = create_test_config();
+        config["max_elapsed_time"] = json!("1h");
+        let mut node_config = NodeUserConfig::new_processor_config(RETRY_PROCESSOR_URN);
+        node_config.config = config;
+
+        let proc = crate::processors::retry_processor::create_retry_processor(
+            pipeline_ctx,
+            node,
+            Arc::new(node_config),
+            rt.config(),
+            &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+        )
+        .expect("create processor");
+
+        rt.set_processor(proc)
+            .run_test(move |mut ctx| async move {
+                let (pipeline_completion_tx, mut pipeline_completion_rx) =
+                    pipeline_completion_msg_channel(10);
+                ctx.set_pipeline_completion_sender(pipeline_completion_tx);
+
+                let queued_calldata = TestCallData::new_with(1, 1);
+                let rejected_calldata = TestCallData::new_with(2, 2);
+
+                let mut attempts = Vec::new();
+                for calldata in [&queued_calldata, &rejected_calldata] {
+                    let pdata_in = create_test_pdata().test_subscribe_to(
+                        Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
+                        calldata.clone().into(),
+                        4444,
+                    );
+                    ctx.process(Message::PData(pdata_in))
+                        .await
+                        .expect("process initial message");
+                    let mut output = ctx.drain_pdata().await;
+                    assert_eq!(output.len(), 1);
+                    attempts.push(output.remove(0));
+                }
+
+                for attempt in attempts {
+                    let (_, nack_msg) =
+                        next_nack(NackMsg::new("simulated downstream failure", attempt))
+                            .expect("expected nack subscriber");
+                    ctx.process(Message::nack_ctrl_msg(nack_msg))
+                        .await
+                        .expect("process nack");
+                }
+
+                // The first retry still owns the only delayed-resume slot.
+                assert!(ctx.next_local_control_deadline().is_some());
+
+                match next_completion(
+                    &mut pipeline_completion_rx,
+                    Duration::from_secs(1),
+                    "retry processor terminal nack for scheduling failure",
+                )
+                .await
+                {
+                    PipelineCompletionMsg::DeliverNack { nack } => {
+                        let (node_id, mut nack) =
+                            next_nack(nack).expect("expected nack subscriber");
+                        assert_eq!(node_id, 4444);
+                        assert!(
+                            nack.reason
+                                .contains("cannot requeue: simulated downstream failure"),
+                            "unexpected reason: {}",
+                            nack.reason
+                        );
+                        assert!(!nack.permanent);
+                        assert_eq!(create_test_pdata().num_items(), nack.refused.num_items());
+                        let calldata: TestCallData =
+                            nack.unwind.route.calldata.try_into().expect("my calldata");
+                        assert_eq!(rejected_calldata, calldata);
+                    }
+                    other => panic!("expected terminal nack, got {other:?}"),
+                }
+                assert!(
+                    pipeline_completion_rx.try_recv().is_err(),
+                    "the rejected retry must be NACKed exactly once"
+                );
+
+                assert_eq!(
+                    collect_retry_metrics(&mut ctx).await,
+                    RetryMetricSummary {
+                        retries_scheduled: 1,
+                        messages_terminated: vec![("scheduling_failure".to_owned(), 1)],
+                        ..RetryMetricSummary::default()
+                    }
+                );
+            })
+            .validate(|ctx| async move {
+                ctx.counters().assert(0, 0, 0, 0);
+            });
     }
 
     fn test_retry_processor(
@@ -1273,6 +1504,7 @@ mod test {
         working_clock: bool,
         permanent_error: bool,
         expected_termination: Option<&'static str>,
+        expected_final_permanent: Option<bool>,
     ) {
         let pipeline_ctx = create_test_pipeline_context();
         let node = test_node("retry-processor-full-test");
@@ -1415,6 +1647,13 @@ mod test {
                                 .contains(outcome_failure.as_deref().expect("expecting nack"))
                         );
                         assert_eq!(node_id, 4444);
+
+                        if let Some(expected_permanent) = expected_final_permanent {
+                            assert_eq!(
+                                nack.permanent, expected_permanent,
+                                "final nack permanent flag mismatch"
+                            );
+                        }
 
                         let nackdata: TestCallData =
                             nack.unwind.route.calldata.try_into().expect("my calldata");

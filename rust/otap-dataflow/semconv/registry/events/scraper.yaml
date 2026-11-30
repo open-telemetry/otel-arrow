@@ -1,0 +1,406 @@
+file_format: definition/2
+events:
+- name: database_receiver.cancellation_failed
+  brief: Emitted by OTAP Dataflow as `database_receiver.cancellation_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.checkpoint_cleanup_failed
+  brief: Emitted by OTAP Dataflow as `database_receiver.checkpoint_cleanup_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: failures
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.checkpoint_committed
+  brief: Emitted by OTAP Dataflow as `database_receiver.checkpoint_committed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: batch_id
+    requirement_level: required
+  - ref: revision
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - debug
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.checkpoint_failed
+  brief: Emitted by OTAP Dataflow as `database_receiver.checkpoint_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: required
+  - ref: batch_id
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.drain_wait_expired
+  brief: Emitted by OTAP Dataflow as `database_receiver.drain_wait_expired`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source_id
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.event_time_fallback
+  brief: Emitted by OTAP Dataflow as `database_receiver.event_time_fallback`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: records
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.page_nacked
+  brief: Emitted by OTAP Dataflow as `database_receiver.page_nacked`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: backoff_millis
+    requirement_level: required
+  - ref: batch_id
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.page_sent
+  brief: Emitted by OTAP Dataflow as `database_receiver.page_sent`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: batch_id
+    requirement_level: required
+  - ref: deferred_rows
+    requirement_level: required
+  - ref: encoded_bytes
+    requirement_level: required
+  - ref: rows
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - debug
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.recovered
+  brief: Emitted by OTAP Dataflow as `database_receiver.recovered`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: consecutive_failures
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - info
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.rejection_recovered
+  brief: Emitted by OTAP Dataflow as `database_receiver.rejection_recovered`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - info
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.rejection_retry_scheduled
+  brief: Emitted by OTAP Dataflow as `database_receiver.rejection_retry_scheduled`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: backoff_millis
+    requirement_level: required
+  - ref: batch_id
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.retry_scheduled
+  brief: Emitted by OTAP Dataflow as `database_receiver.retry_scheduled`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: backoff_millis
+    requirement_level: required
+  - ref: consecutive_failures
+    requirement_level: required
+  - ref: phase
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.source_paused
+  brief: Emitted by OTAP Dataflow as `database_receiver.source_paused`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: batch_id
+    requirement_level: recommended
+  - ref: error
+    requirement_level: recommended
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.start
+  brief: Emitted by OTAP Dataflow as `database_receiver.start`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: checkpoint_revision
+    requirement_level: required
+  - ref: db_system
+    requirement_level: required
+  - ref: ownership_generation
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - info
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.telemetry_failed
+  brief: Emitted by OTAP Dataflow as `database_receiver.telemetry_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.terminal_metrics_failed
+  brief: Emitted by OTAP Dataflow as `database_receiver.terminal_metrics_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.worker_abandoned
+  brief: Emitted by OTAP Dataflow as `database_receiver.worker_abandoned`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []

@@ -18,3 +18,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: exporter.azure_monitor.heartbeats
+      availability: feature = "azure-monitor"

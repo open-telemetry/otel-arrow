@@ -1,0 +1,21 @@
+file_format: definition/2
+metrics:
+- name: receiver.topic.lag.events
+  brief: Number of lag events.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: event.type
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: receiver.topic.lag
+      availability: feature = "topic"

@@ -1,0 +1,58 @@
+file_format: definition/2
+metrics:
+- name: extension.flat_file_api_key_auth.auth.failures
+  brief: Number of failed API key acquisitions.
+  instrument: counter
+  unit: '{acquisition}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.extension
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: extension.flat_file_api_key_auth
+      availability: feature = "flat-file-api-key-auth"
+- name: extension.flat_file_api_key_auth.auth.publishes
+  brief: Number of API keys published to consumers.
+  instrument: counter
+  unit: '{credential}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.extension
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: extension.flat_file_api_key_auth
+      availability: feature = "flat-file-api-key-auth"
+- name: extension.flat_file_api_key_auth.auth.success.latency
+  brief: Latency of successful acquisitions in milliseconds.
+  instrument: histogram
+  unit: ms
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.extension
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: extension.flat_file_api_key_auth
+      availability: feature = "flat-file-api-key-auth"
+- name: extension.flat_file_api_key_auth.auth.successes
+  brief: Number of successful API key acquisitions.
+  instrument: counter
+  unit: '{acquisition}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.extension
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: extension.flat_file_api_key_auth
+      availability: feature = "flat-file-api-key-auth"

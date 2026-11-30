@@ -9,6 +9,7 @@ metrics:
   entity_associations:
   - one_of:
     - otap.node.channel
+    - otap.node.channel.custom
     - otap.extension.channel
   annotations:
     code_generation:
@@ -27,6 +28,7 @@ metrics:
   entity_associations:
   - one_of:
     - otap.node.channel
+    - otap.node.channel.custom
     - otap.extension.channel
   annotations:
     code_generation:
@@ -42,6 +44,7 @@ metrics:
   entity_associations:
   - one_of:
     - otap.node.channel
+    - otap.node.channel.custom
     - otap.extension.channel
   annotations:
     code_generation:

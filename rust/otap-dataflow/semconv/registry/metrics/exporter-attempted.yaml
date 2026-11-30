@@ -1,0 +1,91 @@
+file_format: definition/2
+metrics:
+- name: exporter.attempted.duration
+  brief: Time spent performing export attempts, including backend latency.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      metric_set: exporter.attempted
+- name: exporter.attempted.items
+  brief: Number of signal items handled across export attempts.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.attempted
+- name: exporter.attempted.messages
+  brief: Number of node-local delivery attempts. Retries represented as shared attempts count again. This
+    differs from `node.input.messages`, which counts PData messages entering the exporter.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.attempted
+- name: exporter.attempted.payload.size
+  brief: Encoded application payload size produced or submitted across export attempts.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - one_of:
+    - otap.node
+    - otap.node.custom
+    - otap.node.topic
+    - otap.node.custom.topic
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: exporter.attempted

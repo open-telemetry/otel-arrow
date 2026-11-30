@@ -98,19 +98,41 @@ traffic flip across the whole pipeline.
 - Empty pipeline groups can be created through the group lifecycle endpoint.
   The first endpoint version allows group-level settings but rejects create
   payloads that already contain pipelines or group-local topic declarations.
-- Runtime topic broker mutation is rejected. In practice this means:
-  - no new or removed declared topics;
-  - no change to the selected topic mode;
-  - no change to topic backend or topic policies.
 - Full-engine reconciliation rejects desired configs that would change runtime
   topic profiles. Deleting or restoring pipelines that use `receiver:topic` or
   `exporter:topic` can therefore be rejected even when the YAML is otherwise
   valid.
-- Per-pipeline reconfiguration does not mutate group-level or engine-level
-  policy. Full-engine reconciliation can update those fields after all
-  requested pipeline rollouts and deletions succeed.
+- Full-engine reconciliation uses fail-closed capability admission. Runtime log
+  level and `engine.custom` metadata are mutable. All other current and future
+  `engine` fields require restart until they gain an explicit live-apply path.
+  If one request combines supported changes with any unsupported change, the
+  complete request is rejected before rollout planning starts.
+- With `delete_missing: false`, omitted groups and pipelines remain in the
+  effective target.
 - There is no dedicated scale endpoint. Scale-only changes use the same `PUT`
   endpoint as topology changes.
+
+### Full-Config Reconciliation Capabilities
+
+| Configuration area | Live behavior | Rejection kind or action |
+| --- | --- | --- |
+| Regular pipeline topology, node config, and pipeline-level policies | Applied through create, replace, resize, or no-op rollout | Accepted when validation and planning succeed |
+| `engine.telemetry.logs.level` | Applied to running log subscribers | Accepted |
+| `engine.custom` | Committed as application-owned metadata | Accepted |
+| Other current or future `engine` fields | Startup-owned unless an explicit live-apply path is added | `unsupported_mutation`; restart required |
+| Process memory limiter | Process-wide sampler is created at startup | `unsupported_mutation`; restart required |
+| Topic declaration description | Committed as metadata; broker behavior is unchanged | Accepted |
+| Topic additions, removals, backend, selected mode, policies, or inferred runtime profile | Topic broker registry is created at startup | `unsupported_mutation`; restart required |
+| System observability pipeline | Created at startup | `unsupported_mutation`; restart required |
+| Top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot be committed atomically across several pipeline rollouts | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
+
+Policies on empty groups are metadata-only and may be reconciled. Admission
+rejects a group policy change when either the current or requested group
+contains pipelines.
+
+`unsupported_mutation` means the submitted configuration cannot be applied by
+this live operation. The message and table identify whether the caller should
+restart the process or rewrite the request into a supported scope before retrying.
 
 ## Consistency Model
 
@@ -124,6 +146,13 @@ an engine-scoped consistency guard. While one of those operations is active,
 other config-mutating lifecycle operations return `409 Conflict`. This prevents
 full-config reconciliation, group creation, group deletion, and pipeline
 deletion from interleaving with each other or with per-pipeline rollouts.
+
+Capability admission completes before full-engine reconciliation enters rollout
+planning. This prevents an unsupported field from being silently committed or
+from partially applying an otherwise supported request. It does not make
+planning or execution across several pipelines atomic: a valid request can
+still fail during planning, and a later rollout can fail after an earlier
+rollout has succeeded. The response reports that partial progress.
 
 Rollout planning validates a candidate by patching one pipeline into the
 controller's current in-memory `OtelDataflowSpec` snapshot and running full
@@ -194,9 +223,15 @@ The query string also supports an overall client wait timeout:
 - `resize`: if added or removed cores fail during the operation, the controller
   rolls the resize back by draining newly added cores and relaunching retired
   cores when possible.
-- If rollback cannot restore a healthy serving set, the rollout ends in
-  `rollback_failed` and the mixed state remains visible through status
-  endpoints.
+- Rollback succeeds when every restored runtime reaches readiness before its
+  startup deadline and every undesired runtime thread is confirmed stopped by
+  the end of its shutdown completion window. That window includes the
+  configured drain timeout followed by an additional grace period after forced
+  shutdown begins. A runtime error after either boundary does not retroactively
+  fail rollback.
+- If rollback cannot reach that target state within the readiness deadline or
+  shutdown completion window, the rollout ends in `rollback_failed`. Remaining
+  instances may be in a mixed state visible through status endpoints.
 
 ### Runtime Recovery Flow
 
@@ -458,9 +493,24 @@ Behavior:
 - When `deleteMissing=false`, omitted live pipelines and groups are preserved.
 - Engine-level and group-level metadata is committed only after the
   reconciliation succeeds.
+- Up to four pipeline rollouts run concurrently. Shared-topic rollouts keep
+  their plan order: CPU placement (`core_set`, `core_count`, then `all_cores`),
+  then group ID and pipeline ID, not YAML declaration order. If a consumer is
+  first, its rollout must succeed before the publisher starts.
+- If a rollout fails, later rollouts waiting on it directly or through a chain
+  of shared topics never start. Their `changes` entries report `skipped`
+  without a rollout ID. This also applies to two publishers sharing a topic.
+  Unrelated rollouts continue.
+- If one rollout gives up a known listener address and another takes that
+  same address and protocol, reconcile rejects the request before either
+  starts. Move the original listener first, then deploy the receiving pipeline.
+- Each rollout commits or rolls back its own pipeline. If a worker cannot
+  start, reconcile waits for workers already started and returns an error
+  without their individual outcomes.
 - Reconciliation is not atomic across pipelines. Pipeline rollouts that
-  succeeded before a later rollout failure remain applied and are reflected in
-  the committed live config.
+  succeeded remain applied and are reflected in the committed live config even
+  when another rollout fails. If any rollout fails, `deleteMissing` deletions
+  and engine/group metadata commits are skipped.
 - Runtime topic profile mutation is rejected with `422 Unprocessable Entity`.
 - Runtime memory limiter mutation is rejected with `422 Unprocessable Entity`.
 
@@ -846,8 +896,34 @@ original state.
 - Full-config reconciliation, group creation, group deletion, and pipeline
   deletion use an engine-scoped lifecycle guard and return `409 Conflict` when
   another guarded operation is active.
+- Full-config reconciliation also returns `409 Conflict` when any logical
+  pipeline has an active rollout, even one omitted from the desired config.
+  This prevents a reconcile request from committing a stale live-config
+  snapshot that reverts the in-flight rollout's eventual update once it
+  commits.
 - `GET /groups/{group}/pipelines/{id}` always returns the committed
   live config, not an uncommitted candidate.
 - `GET /groups/{group}/pipelines/{id}/status` is the best endpoint
   for watching serving generations and per-instance phase changes during a
   rollout.
+
+## Transport Header Context Limitation
+
+Live updates may add, remove, or change nodes with context declarations and
+may change transport-header capture or propagation policy. Each pipeline
+generation runs on its own compiled context bindings, so old and new
+generations that overlap during a rollout keep their own behavior. A change
+to a composite context definition that a pipeline uses, at any policy scope,
+replaces that pipeline even when its node configuration is unchanged. Changes
+to unused definitions, moving a definition between scopes, and reordering a
+definition's parts do not.
+
+The one engine-wide restriction is original transport-header name retention.
+The engine decides at startup whether captured headers keep their original
+wire names, which header propagation with `name: preserve` requires. A live
+update that would require original names the running engine does not retain is
+rejected and requires a full engine restart. Removing the last consumer of
+original names is accepted, and the engine keeps retaining them until restart.
+
+Dependency-aware live context-policy updates remain follow-up work tracked in
+[issue #3917](https://github.com/open-telemetry/otel-arrow/issues/3917).

@@ -1,7 +1,7 @@
 file_format: definition/2
 metrics:
 - name: processor.attributes.modified.entries
-  brief: Number of telemetry attribute entries modified by the processor.
+  brief: ''
   instrument: counter
   unit: '{attr}'
   stability: development

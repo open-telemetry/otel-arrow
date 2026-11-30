@@ -15,6 +15,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.in.flight
   brief: Current number of bundles in flight to downstream.
   instrument: gauge
@@ -30,6 +31,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.read.errors
   brief: Number of read errors.
   instrument: counter
@@ -45,6 +47,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.retries.scheduled
   brief: Number of retry attempts scheduled.
   instrument: counter
@@ -60,6 +63,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.bytes.cap
   brief: Configured storage capacity cap.
   instrument: gauge
@@ -75,6 +79,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.bytes.used
   brief: Current bytes used by persistent storage.
   instrument: gauge
@@ -90,6 +95,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.utilization
   brief: Current storage utilization ratio.
   instrument: gauge
@@ -105,3 +111,4 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       metric_set: processor.durable_buffer
+      availability: feature = "durable-buffer"

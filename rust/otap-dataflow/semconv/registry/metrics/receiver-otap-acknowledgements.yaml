@@ -20,3 +20,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: receiver.otap.acknowledgements
+      availability: feature = "otap"

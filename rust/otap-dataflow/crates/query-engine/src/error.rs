@@ -4,8 +4,8 @@
 //! Errors for the columnar query engine.
 
 use arrow::error::ArrowError;
-use data_engine_expressions::QueryLocation;
 use datafusion::error::DataFusionError;
+use otel_arrow_contrib_data_engine_expressions::QueryLocation;
 
 /// Result type for methods returned from query engine
 pub type Result<T> = std::result::Result<T, Error>;
@@ -41,6 +41,14 @@ impl From<DataFusionError> for Error {
     fn from(error: DataFusionError) -> Self {
         Self::ExecutionError {
             cause: format!("DataFusionError: {error:?}"),
+        }
+    }
+}
+
+impl From<otel_arrow_dfe_engine::pdata_context::ContextError> for Error {
+    fn from(error: otel_arrow_dfe_engine::pdata_context::ContextError) -> Self {
+        Self::ExecutionError {
+            cause: format!("PdataContextError: {error:?}"),
         }
     }
 }

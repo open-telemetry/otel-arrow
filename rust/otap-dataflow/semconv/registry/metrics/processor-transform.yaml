@@ -22,6 +22,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.transform
+      availability: feature = "transform"
 - name: processor.transform.operations
   brief: Number of matching input messages whose local transform operation terminated.
   instrument: counter
@@ -44,3 +45,4 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       metric_set: processor.transform
+      availability: feature = "transform"

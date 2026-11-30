@@ -160,19 +160,35 @@ impl ObservedStateStore {
     }
 
     /// Registers or updates the health policy for a specific pipeline.
+    ///
+    /// An already tracked pipeline switches to the new policy immediately.
     pub fn register_pipeline_health_policy(
         &self,
         pipeline_key: PipelineKey,
         health_policy: HealthPolicy,
     ) {
-        let mut policies = self.health_policies.lock().unwrap_or_else(|poisoned| {
+        {
+            let mut policies = self.health_policies.lock().unwrap_or_else(|poisoned| {
+                otel_error!(
+                    "state.mutex_poisoned",
+                    action = "continuing with stale health policy"
+                );
+                poisoned.into_inner()
+            });
+            _ = policies.insert(pipeline_key.clone(), health_policy.clone());
+        }
+        // Released before taking `pipelines`: other paths lock `pipelines`
+        // first and then `health_policies`.
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|poisoned| {
             otel_error!(
                 "state.mutex_poisoned",
-                action = "continuing with stale health policy"
+                action = "continuing with possibly inconsistent state"
             );
             poisoned.into_inner()
         });
-        _ = policies.insert(pipeline_key, health_policy);
+        if let Some(status) = pipelines.get_mut(&pipeline_key) {
+            status.set_health_policy(health_policy);
+        }
     }
 
     /// Returns the health policy currently configured for one logical pipeline.
@@ -309,9 +325,12 @@ impl ObservedStateStore {
         let _ = policies.remove(pipeline_key);
     }
 
-    /// Compacts retained observed instances for one logical pipeline to the
-    /// generations currently selected for status aggregation.
-    pub fn compact_pipeline_instances(&self, pipeline_key: &PipelineKey) {
+    /// Retains serving instances and any still-active overlaps for diagnostics.
+    pub fn compact_pipeline_instances(
+        &self,
+        pipeline_key: &PipelineKey,
+        active_instances: impl IntoIterator<Item = RuntimeInstanceKey>,
+    ) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|poisoned| {
             otel_error!(
                 "state.mutex_poisoned",
@@ -320,7 +339,7 @@ impl ObservedStateStore {
             poisoned.into_inner()
         });
         if let Some(status) = pipelines.get_mut(pipeline_key) {
-            status.compact_instances_to_selected();
+            status.compact_instances_to_selected(active_instances);
         }
     }
 
@@ -373,7 +392,7 @@ impl ObservedStateStore {
                 (
                     attrs
                         .iter_attributes()
-                        .map(|(a, b)| (a, b.clone()))
+                        .map(|(a, b)| (a, b.into_owned()))
                         .collect::<Vec<_>>(),
                     attrs.schema_name(),
                 )
@@ -601,7 +620,7 @@ mod tests {
     use otel_arrow_dfe_telemetry::otel_info;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use otel_arrow_dfe_telemetry::self_tracing::{
-        LOG_ARGUMENTS_ENCODE_INLINE, LogContext, LogRecord,
+        LOG_ARGUMENTS_ENCODE_LIMIT, LogContext, LogRecord,
     };
     use std::time::Duration;
     use std::time::SystemTime;
@@ -662,6 +681,38 @@ mod tests {
         });
     }
 
+    /// Scenario: a pipeline is already tracked with the default health policy when a
+    /// live deployment registers a different policy for it.
+    /// Guarantees: the tracked pipeline's readiness switches to the new policy
+    /// immediately instead of keeping the policy captured when it was first seen.
+    #[test]
+    fn registering_health_policy_updates_tracked_pipeline() {
+        let store = ObservedStateStore::new(
+            &ObservedStateSettings::default(),
+            TelemetryRegistryHandle::new(),
+        );
+        let key = make_key(0);
+        let pipeline_key = PipelineKey::new(key.pipeline_group_id.clone(), key.pipeline_id.clone());
+        store.set_pipeline_active_generation(pipeline_key.clone(), 0);
+        _ = store
+            .report_engine(EngineEvent::admitted(key.clone(), None))
+            .expect("admitted should apply");
+        _ = store
+            .report_engine(EngineEvent::ready(key, None))
+            .expect("ready should apply");
+        assert!(store.handle().readiness(&pipeline_key));
+
+        store.register_pipeline_health_policy(
+            pipeline_key.clone(),
+            HealthPolicy {
+                ready_if: Vec::new(),
+                ..HealthPolicy::default()
+            },
+        );
+
+        assert!(!store.handle().readiness(&pipeline_key));
+    }
+
     /// Scenario: a terminal pipeline error exceeds the bounded record budget.
     /// Guarantees: identity, classification, and a marked error prefix remain visible.
     #[test]
@@ -682,7 +733,7 @@ mod tests {
         };
         let error = format!(
             "Pipeline runtime error: {}",
-            "x".repeat(LOG_ARGUMENTS_ENCODE_INLINE * 2)
+            "x".repeat(LOG_ARGUMENTS_ENCODE_LIMIT * 2)
         );
 
         tracing::dispatcher::with_default(&dispatch, || {
@@ -832,10 +883,11 @@ mod tests {
         // Wait until all cores appear in the state map.
         let pipeline_key = PipelineKey::new(Cow::Borrowed("group"), Cow::Borrowed("pipeline"));
         for _ in 0..200 {
-            if let Some(status) = handle.pipeline_status(&pipeline_key) {
-                if status.total_cores() == num_cores && status.running_cores() == num_cores {
-                    break;
-                }
+            if let Some(status) = handle.pipeline_status(&pipeline_key)
+                && status.total_cores() == num_cores
+                && status.running_cores() == num_cores
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -929,10 +981,11 @@ mod tests {
         // Wait until all cores reach Running.
         let pipeline_key = PipelineKey::new(Cow::Borrowed("group"), Cow::Borrowed("pipeline"));
         for _ in 0..200 {
-            if let Some(status) = handle.pipeline_status(&pipeline_key) {
-                if status.total_cores() == num_cores && status.running_cores() == num_cores {
-                    break;
-                }
+            if let Some(status) = handle.pipeline_status(&pipeline_key)
+                && status.total_cores() == num_cores
+                && status.running_cores() == num_cores
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
