@@ -80,6 +80,7 @@ pub struct DeliveryContext<'a> {
 struct Pending {
     batch: PendingBatch,
     deadline: Instant,
+    forwarding: bool,
     feedback: Option<oneshot::Sender<Result<(), DeliveryError>>>,
 }
 
@@ -148,8 +149,9 @@ impl Delivery {
     ///
     /// Dropping this future rejects its admission and preserves the old bookmark.
     /// A timed-out request releases local capacity, not downstream-owned buffers.
-    /// Conversion is synchronous and byte/node-bounded; the deadline is checked
-    /// afterwards, not a preemption guarantee for parsing or Arrow encoding.
+    /// Conversion yields between events and before finalization, so timeout,
+    /// shutdown, and cancellation can discard partial work. One event parse/map
+    /// and Arrow finalization remain synchronous and cannot be preempted.
     ///
     /// # Errors
     ///
@@ -185,25 +187,40 @@ impl Delivery {
         let response = request.encode_ack(Uuid::new_v4())?;
         let batch = request.event_batch(&self.limits)?;
         let (guard, mut feedback) = self.begin(context.source.clone(), batch.bookmark, deadline)?;
-        let records = encode_events(
+        let mapping = MappingContext {
+            source: context.source,
+            peer: context.peer,
+            subscription_name: &self.subscription_name,
+            subscription_id: self.subscription_id,
+            version,
+        };
+        let conversion = encode_events(
             &batch.events,
-            &MappingContext {
-                source: context.source,
-                peer: context.peer,
-                subscription_name: &self.subscription_name,
-                subscription_id: self.subscription_id,
-                version,
-            },
+            &mapping,
             &self.limits,
             self.include_event_original,
             context.observed_time_unix_nano,
-        )
-        .map_err(DeliveryError::Conversion)?;
+        );
+        let records = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => return Err(DeliveryError::Timeout),
+            result = &mut feedback => {
+                result.map_err(|_| DeliveryError::FeedbackClosed)??;
+                return Err(DeliveryError::InvalidFeedback);
+            }
+            result = conversion => result.map_err(DeliveryError::Conversion)?,
+        };
         drop(batch.events);
         if Instant::now() >= deadline {
             return Err(DeliveryError::Timeout);
         }
         if let Some(records) = records {
+            self.state
+                .borrow_mut()
+                .pending
+                .get_mut(guard.key)
+                .ok_or(DeliveryError::Shutdown)?
+                .forwarding = true;
             let mut pdata = OtapPdata::new_todo_context(records.into());
             let mut calldata: CallData = guard.key.into();
             calldata.push(self.instance.0.into());
@@ -260,6 +277,7 @@ impl Delivery {
         let key = slot.insert(Pending {
             batch,
             deadline,
+            forwarding: false,
             feedback: Some(sender),
         });
         Ok((
@@ -304,6 +322,9 @@ impl Delivery {
         let Some(pending) = state.pending.get_mut(key) else {
             return Ok(false);
         };
+        if !pending.forwarding {
+            return Err(DeliveryError::InvalidFeedback);
+        }
         let Some(sender) = pending.feedback.take() else {
             return Ok(false);
         };

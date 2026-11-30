@@ -53,12 +53,17 @@ pub struct MappingContext<'a> {
 /// This does not authorize local progress; the delivery coordinator must apply
 /// ordering, capacity, bookmark validation, and downstream acceptance rules.
 ///
+/// Yields before each event and before Arrow finalization, allowing the caller
+/// to enforce a deadline or cancel without publishing partial output. One event
+/// parse/map (bounded by bytes/nodes) and finalization remain synchronous; this
+/// is cooperative cancellation, not a hard wall-clock preemption guarantee.
+///
 /// # Errors
 ///
 /// Rejects empty/oversized batches, malformed XML or Windows fields, malformed
 /// recognized markers, negative observation times, and mapping failures. Any
 /// failure rejects the complete batch, including previously decoded events.
-pub fn encode_events(
+pub async fn encode_events(
     events: &[String],
     context: &MappingContext<'_>,
     limits: &Limits,
@@ -80,28 +85,6 @@ pub fn encode_events(
         }
         total_bytes += xml.len();
     }
-    let mut decoded = Vec::new();
-    let mut originals = Vec::new();
-    for xml in events {
-        let document =
-            Document::parse_bounded(xml, MAX_EVENT_NODES).map_err(|error| error.to_string())?;
-        let event = parse::from_document(&document)?;
-        if is_bookmark_event(&event)? {
-            if document.root_element().children().any(|node| {
-                node.is_text()
-                    && node.text().is_some_and(|text| {
-                        !text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-                    })
-            }) {
-                return Err("unexpected text in subscription bookmark event".into());
-            }
-            continue;
-        }
-        decoded.push(event);
-        if include_event_original {
-            originals.push(xml.as_str());
-        }
-    }
     let subscription_id = context.subscription_id.to_string();
     let mapping = map::MappingContext {
         scope_name: "windows_event_forwarding",
@@ -115,9 +98,34 @@ pub fn encode_events(
             ("wef.subscription.uuid", AttrValue::Str(&subscription_id)),
             ("wef.subscription.version", AttrValue::Str(context.version)),
         ],
-        event_originals: include_event_original.then_some(originals.as_slice()),
+        event_originals: None,
     };
-    map::encode(&decoded, &mapping, observed_time_unix_nano)
+    let mut encoder = map::EventEncoder::new();
+    for xml in events {
+        tokio::task::yield_now().await;
+        let document =
+            Document::parse_bounded(xml, MAX_EVENT_NODES).map_err(|error| error.to_string())?;
+        let event = parse::from_document(&document)?;
+        if is_bookmark_event(&event)? {
+            if document.root_element().children().any(|node| {
+                node.is_text()
+                    && node.text().is_some_and(|text| {
+                        !text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                    })
+            }) {
+                return Err("unexpected text in subscription bookmark event".into());
+            }
+        } else {
+            encoder.append(
+                &event,
+                &mapping,
+                include_event_original.then_some(xml.as_str()),
+                observed_time_unix_nano,
+            )?;
+        }
+    }
+    tokio::task::yield_now().await;
+    encoder.finish(mapping.scope_name)
 }
 
 /// Event ID 111 alone must never suppress an ordinary event.
@@ -233,8 +241,8 @@ mod tests {
 
     /// Scenario: SOAP delivers rendered and fallback events separated by a synthetic marker.
     /// Guarantees: shared mapping, source identity, order, original XML, and one observation time survive atomic conversion.
-    #[test]
-    fn maps_extracted_delivery_with_trusted_context() {
+    #[tokio::test]
+    async fn maps_extracted_delivery_with_trusted_context() {
         let source = source();
         let context = context(&source);
         let first = event(
@@ -263,6 +271,7 @@ mod tests {
         for include_original in [false, true] {
             let records =
                 encode_events(&events, &context, &Limits::default(), include_original, 123)
+                    .await
                     .unwrap()
                     .unwrap();
             let logs = records.get(ArrowPayloadType::Logs).unwrap();
@@ -351,12 +360,13 @@ mod tests {
 
     /// Scenario: marker-only batches, lookalike ordinary events, and malformed markers arrive.
     /// Guarantees: only validated marker shapes are omitted; malformed markers reject the whole batch.
-    #[test]
-    fn filters_only_validated_markers() {
+    #[tokio::test]
+    async fn filters_only_validated_markers() {
         let source = source();
         let context = context(&source);
         assert!(
             encode_events(&[marker()], &context, &Limits::default(), true, 0)
+                .await
                 .unwrap()
                 .is_none()
         );
@@ -373,6 +383,7 @@ mod tests {
         ] {
             assert!(
                 encode_events(&[ordinary], &context, &Limits::default(), false, 0)
+                    .await
                     .unwrap()
                     .is_some()
             );
@@ -387,6 +398,7 @@ mod tests {
             let invalid = marker().replace("<SubscriptionId/>", content);
             assert!(
                 encode_events(&[event(""), invalid], &context, &Limits::default(), true, 0)
+                    .await
                     .is_err()
             );
         }
@@ -394,8 +406,8 @@ mod tests {
 
     /// Scenario: a valid prefix is followed by malformed XML or invalid Windows metadata.
     /// Guarantees: conversion returns an error, never a partial OTAP batch or a marker-only success.
-    #[test]
-    fn rejects_whole_batch_on_invalid_event() {
+    #[tokio::test]
+    async fn rejects_whole_batch_on_invalid_event() {
         let source = source();
         let context = context(&source);
         for invalid in [
@@ -415,6 +427,7 @@ mod tests {
                     false,
                     0
                 )
+                .await
                 .is_err()
             );
         }
@@ -422,8 +435,8 @@ mod tests {
 
     /// Scenario: batches reach byte/node bounds or violate count and observation-time requirements.
     /// Guarantees: exact byte/node limits succeed; one-unit overflow and invalid batch metadata fail explicitly.
-    #[test]
-    fn bounds_conversion_inputs() {
+    #[tokio::test]
+    async fn bounds_conversion_inputs() {
         let source = source();
         let context = context(&source);
         let events = vec![event(""), event("")];
@@ -434,12 +447,14 @@ mod tests {
         };
         assert!(
             encode_events(&events, &context, &limits, false, 0)
+                .await
                 .unwrap()
                 .is_some()
         );
         limits.max_event_bytes -= 1;
         assert!(
             encode_events(&events, &context, &limits, false, 0)
+                .await
                 .unwrap_err()
                 .contains("byte limits")
         );
@@ -447,18 +462,21 @@ mod tests {
         limits.max_decompressed_bytes -= 1;
         assert!(
             encode_events(&events, &context, &limits, false, 0)
+                .await
                 .unwrap_err()
                 .contains("byte limits")
         );
         for events in [vec![], vec![String::new(); MAX_EVENTS + 1]] {
             assert!(
                 encode_events(&events, &context, &Limits::default(), false, 0)
+                    .await
                     .unwrap_err()
                     .contains("batch size")
             );
         }
         assert!(
             encode_events(&[event("")], &context, &Limits::default(), false, -1)
+                .await
                 .unwrap_err()
                 .contains("observation")
         );
@@ -473,10 +491,15 @@ mod tests {
                 false,
                 0
             )
+            .await
             .unwrap()
             .is_some()
         );
         let oversized = padded.replace("</Event>", "<!--x--></Event>");
-        assert!(encode_events(&[oversized], &context, &Limits::default(), false, 0).is_err());
+        assert!(
+            encode_events(&[oversized], &context, &Limits::default(), false, 0)
+                .await
+                .is_err()
+        );
     }
 }

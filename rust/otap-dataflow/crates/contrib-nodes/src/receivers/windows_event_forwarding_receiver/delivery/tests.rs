@@ -130,6 +130,29 @@ fn saved(delivery: &Delivery, source: &SourceIdentity) -> Option<String> {
     delivery.bookmark(source).map(|b| b.as_xml().to_owned())
 }
 
+async fn reach_forwarding<F>(future: &mut std::pin::Pin<Box<F>>, delivery: &Delivery)
+where
+    F: Future<Output = Result<Vec<u8>, DeliveryError>>,
+{
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| {
+            assert!(
+                future.as_mut().poll(cx).is_pending(),
+                "expected pending delivery"
+            );
+            let state = delivery.state.borrow();
+            if !state.pending.is_empty() && state.pending.iter().all(|(_, p)| p.forwarding) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("conversion should reach forwarding");
+}
+
 /// Scenario: a multi-event request is enqueued, then receives whole-batch Ack.
 /// Guarantees: enqueue and feedback routing alone do not commit; success bytes follow commit and admission remains held until then.
 #[tokio::test(start_paused = true)]
@@ -142,7 +165,7 @@ async fn commits_before_returning_soap_ack() {
     let marker_envelope = envelope(&marker);
     let envelope = envelope(&xml);
     let mut delivery = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut delivery).is_pending());
+    reach_forwarding(&mut delivery, &h.delivery).await;
     let mut pdata = output(&mut h.output);
     assert_eq!(pdata.num_items(), 2);
     assert!(saved(&h.delivery, &source).is_none());
@@ -199,7 +222,7 @@ async fn preserves_progress_on_nack_and_missing_bookmark() {
         let xml = soap(&h, &[event(false)], Some("rejected"), true);
         let envelope = envelope(&xml);
         let mut delivery = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-        assert!(poll!(&mut delivery).is_pending());
+        reach_forwarding(&mut delivery, &h.delivery).await;
         let pdata = output(&mut h.output);
         let nack = if permanent {
             NackMsg::new_permanent("refused", pdata)
@@ -216,7 +239,7 @@ async fn preserves_progress_on_nack_and_missing_bookmark() {
     let xml = soap(&h, &[event(false)], None, true);
     let envelope = envelope(&xml);
     let mut delivery = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut delivery).is_pending());
+    reach_forwarding(&mut delivery, &h.delivery).await;
     assert!(h.delivery.handle_ack(ack(output(&mut h.output))).unwrap());
     assert!(delivery.await.is_ok());
     assert_eq!(saved(&h.delivery, &source).unwrap(), committed);
@@ -281,22 +304,22 @@ async fn rejects_late_and_foreign_feedback() {
     let xml = soap(&h, &[event(false)], Some("cursor"), true);
     let envelope = envelope(&xml);
     let mut expired = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut expired).is_pending());
+    reach_forwarding(&mut expired, &h.delivery).await;
     let late = ack(output(&mut h.output));
     tokio::time::advance(h.delivery.limits.feedback_timeout).await;
     assert!(matches!(expired.await, Err(DeliveryError::Timeout)));
     let mut cancelled = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut cancelled).is_pending());
+    reach_forwarding(&mut cancelled, &h.delivery).await;
     let stale = ack(output(&mut h.output));
     drop(cancelled);
     assert!(h.delivery.state.borrow().pending.is_empty());
     let mut cancelled_ack = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut cancelled_ack).is_pending());
+    reach_forwarding(&mut cancelled_ack, &h.delivery).await;
     assert!(h.delivery.handle_ack(ack(output(&mut h.output))).unwrap());
     drop(cancelled_ack);
     assert!(saved(&h.delivery, &source).is_none());
     let mut retry = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut retry).is_pending());
+    reach_forwarding(&mut retry, &h.delivery).await;
     let current = ack(output(&mut h.output));
     assert!(!h.delivery.handle_ack(late).unwrap());
     assert!(!h.delivery.handle_ack(stale).unwrap());
@@ -332,9 +355,9 @@ async fn bounds_backpressured_enqueue() {
     let xml = soap(&h, &[event(false)], Some("cursor"), true);
     let envelope = envelope(&xml);
     let mut first = Box::pin(h.delivery.deliver(&envelope, &ca, &h.handler));
-    assert!(poll!(&mut first).is_pending());
+    reach_forwarding(&mut first, &h.delivery).await;
     let mut blocked = Box::pin(h.delivery.deliver(&envelope, &cb, &h.handler));
-    assert!(poll!(&mut blocked).is_pending());
+    reach_forwarding(&mut blocked, &h.delivery).await;
     assert!(matches!(
         h.delivery.deliver(&envelope, &cc, &h.handler).await,
         Err(DeliveryError::Admission(_))
@@ -362,9 +385,9 @@ async fn shares_one_deadline_across_enqueue_and_feedback() {
     let xml = soap(&h, &[event(false)], Some("cursor"), true);
     let envelope = envelope(&xml);
     let mut first = Box::pin(h.delivery.deliver(&envelope, &ca, &h.handler));
-    assert!(poll!(&mut first).is_pending());
+    reach_forwarding(&mut first, &h.delivery).await;
     let mut second = Box::pin(h.delivery.deliver(&envelope, &cb, &h.handler));
-    assert!(poll!(&mut second).is_pending());
+    reach_forwarding(&mut second, &h.delivery).await;
     tokio::time::advance(Duration::from_secs(20)).await;
     assert!(h.delivery.handle_ack(ack(output(&mut h.output))).unwrap());
     assert!(first.await.is_ok());
@@ -389,7 +412,7 @@ async fn queued_ack_cannot_commit_after_deadline() {
     let xml = soap(&h, &[event(false)], Some("cursor"), true);
     let envelope = envelope(&xml);
     let mut delivery = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
-    assert!(poll!(&mut delivery).is_pending());
+    reach_forwarding(&mut delivery, &h.delivery).await;
     assert!(h.delivery.handle_ack(ack(output(&mut h.output))).unwrap());
     tokio::time::advance(h.delivery.limits.feedback_timeout).await;
     assert!(matches!(delivery.await, Err(DeliveryError::Timeout)));
@@ -410,9 +433,9 @@ async fn shutdown_rejects_pending_work() {
         let xml = soap(&h, &[event(false)], Some("cursor"), true);
         let envelope = envelope(&xml);
         let mut first = Box::pin(h.delivery.deliver(&envelope, &ca, &h.handler));
-        assert!(poll!(&mut first).is_pending());
+        reach_forwarding(&mut first, &h.delivery).await;
         let mut second = Box::pin(h.delivery.deliver(&envelope, &cb, &h.handler));
-        assert!(poll!(&mut second).is_pending());
+        reach_forwarding(&mut second, &h.delivery).await;
         if queued_ack {
             assert!(h.delivery.handle_ack(ack(output(&mut h.output))).unwrap());
         }
@@ -459,4 +482,63 @@ async fn closed_output_preserves_source_admission() {
     }
     assert!(h.delivery.state.borrow().pending.is_empty());
     assert!(saved(&h.delivery, &a).is_none());
+}
+
+/// Scenario: timeout, shutdown, or cancellation interrupts conversion after one valid event, before another event or finalization.
+/// Guarantees: the unprocessed malformed tail is never parsed, no partial batch escapes, committed progress survives, and admission is released.
+#[tokio::test(start_paused = true)]
+async fn interrupts_conversion_without_publishing_partial_output() {
+    for malformed_tail in [false, true] {
+        for stop in 0..3 {
+            let h = harness(1, 1);
+            let source = source("host.example.com");
+            let context = context(&source, &h.path);
+            let initial = soap(&h, &[event(true)], Some("committed"), true);
+            let _ = h
+                .delivery
+                .deliver(&envelope(&initial), &context, &h.handler)
+                .await
+                .unwrap();
+            let committed = saved(&h.delivery, &source);
+            let mut events = vec![event(false)];
+            if malformed_tail {
+                events.push("<Event/>".into());
+            }
+            let xml = soap(&h, &events, Some("uncommitted"), true);
+            let envelope = envelope(&xml);
+            let mut delivery = Box::pin(h.delivery.deliver(&envelope, &context, &h.handler));
+            // The conversion contract yields before each event and finalization.
+            assert!(poll!(&mut delivery).is_pending());
+            assert!(poll!(&mut delivery).is_pending());
+            assert!(
+                h.delivery
+                    .state
+                    .borrow()
+                    .pending
+                    .iter()
+                    .all(|(_, p)| !p.forwarding)
+            );
+            assert!(h.output.recv().now_or_never().is_none());
+            match stop {
+                0 => {
+                    tokio::time::advance(h.delivery.limits.feedback_timeout).await;
+                    assert!(matches!(
+                        delivery.now_or_never(),
+                        Some(Err(DeliveryError::Timeout))
+                    ));
+                }
+                1 => {
+                    h.delivery.shutdown().unwrap();
+                    assert!(matches!(
+                        delivery.now_or_never(),
+                        Some(Err(DeliveryError::Shutdown))
+                    ));
+                }
+                _ => drop(delivery),
+            }
+            assert!(h.output.recv().now_or_never().is_none());
+            assert!(h.delivery.state.borrow().pending.is_empty());
+            assert_eq!(saved(&h.delivery, &source), committed);
+        }
+    }
 }
