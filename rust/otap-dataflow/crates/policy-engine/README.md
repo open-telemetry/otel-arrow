@@ -34,6 +34,12 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   unknown wire field/enum rejection, and `google.protobuf.Any` unpacking) is
   handled by the caller/config layer; this crate consumes typed Rust `Policy`
   structs directly.
+- **Deferred model & table codegen (tracked in [#4726][i4726])**: Policy model
+  structs (including `Policy.labels`, currently limited to scalar values rather
+  than structured `AnyValue`) are hand-written until
+  [open-telemetry/opentelemetry-proto#865][proto865] merges and `xtask`
+  proto codegen replaces them; `RE2_UNICODE_GROUPS` is also maintained statically
+  until codegen from a pinned RE2 revision is added.
 
 [i4726]: https://github.com/open-telemetry/otel-arrow/issues/4726
 [i4718]: https://github.com/open-telemetry/otel-arrow/issues/4718
