@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796003410953,
+  "lastUpdate": 1796060506598,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -3724,6 +3724,82 @@ window.BENCHMARK_DATA = {
             "value": 40.88,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=41.2 MiB, error=0.7%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Drew Relmas",
+            "username": "drewrelmas",
+            "email": "drewrelmas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d5f73513647111ca5f04d9fabf829db00b3f2e89",
+          "message": "chore(release): Avoid full lockfile generation during prepare phase (#4957)\n\n# Chore Summary\n\nPreserve third-party dependency versions during Rust release\npreparation.\n\nUpdate only workspace packages instead of regenerating the lockfile.\n\n## Related issue\n\n- Closes #4892.",
+          "timestamp": "2026-11-30T16:40:49Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d5f73513647111ca5f04d9fabf829db00b3f2e89"
+        },
+        "date": 1796060505362,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.98,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.82,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9987,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.35,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.8 MiB, error=3.1%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.59,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.6 MiB, error=0.1%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.32,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.64,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=0.7%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.57,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.0 MiB, error=2.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 39.78,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.1 MiB, error=0.8%"
           }
         ]
       }
