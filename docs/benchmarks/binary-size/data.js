@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796029235011,
+  "lastUpdate": 1796070125577,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -100120,6 +100120,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-amd64-binary-size",
             "value": 124.19,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.15,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "289780372+otelbot-arrow[bot]@users.noreply.github.com",
+            "name": "otelbot-arrow[bot]",
+            "username": "otelbot-arrow[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "501b87481e63775e59e6dfe8b5daf3deb7fbab04",
+          "message": "chore(release): Prepare Rust v0.68.0 (#4959)\n\n## Rust v0.68.0\n\nThis PR contains the automatically calculated release plan.\n\n```json\n{\n  \"schema_version\": 1,\n  \"base_sha\": \"d5f73513647111ca5f04d9fabf829db00b3f2e89\",\n  \"branch\": \"otelbot/release-rust-v0.68.0\",\n  \"summary\": \"Rust v0.68.0\",\n  \"go\": {\n    \"target\": \"go\",\n    \"has_changes\": false,\n    \"impact\": null,\n    \"entry_count\": 0,\n    \"last_tag\": \"go/v0.60.4\",\n    \"last_version\": \"0.60.4\",\n    \"next_version\": null\n  },\n  \"rust\": {\n    \"target\": \"rust\",\n    \"has_changes\": true,\n    \"impact\": \"minor\",\n    \"entry_count\": 19,\n    \"last_tag\": \"rust/otap-dataflow/v0.67.0\",\n    \"last_version\": \"0.67.0\",\n    \"next_version\": \"0.68.0\"\n  }\n}\n```\n\n## What's Changed (Rust :crab:)\n\n### :stop_sign: Breaking changes :stop_sign:\n\n- `observability`: Qualify default OTLP internal `Metric.name` values\nwith their metric-set name as `<metric_set>.<field>`.\n([#4737](https://github.com/open-telemetry/otel-arrow/issues/4737),\n[#4741](https://github.com/open-telemetry/otel-arrow/issues/4741))\n\n### :bulb: Enhancements :bulb:\n\n- `observability`: Change a running engine's log filter with `dfctl\ntelemetry logs set-level`, or use `--reset` to restore the startup\nfallback.\n([#4939](https://github.com/open-telemetry/otel-arrow/issues/4939))\n- `pdata`: Preserve attribute and child-record ordering when encoding\nOTAP batches to OTLP.\n([#4688](https://github.com/open-telemetry/otel-arrow/issues/4688))\n\n- `pdata`: Reuse a payload's record batch during concatenation when a\nsingle input supplies it unchanged.\n([#4918](https://github.com/open-telemetry/otel-arrow/issues/4918))\n\n- `pipeline`: The Kafka exporter permanently nacks messages whose\ncontext does not meet its propagation requirements and counts them under\n`error.type=context`.\n([#4541](https://github.com/open-telemetry/otel-arrow/issues/4541))\n- `pipeline`: ETW receiver: events from process-isolated containers now\ncarry the source container ID in the `etw.container.id` log attribute\nwhen `enable_in_containers` is true.\n([#4752](https://github.com/open-telemetry/otel-arrow/issues/4752))\n\n- `pipeline`: The OTLP gRPC exporter supports opt-in hot reload of\nfile-backed client TLS material without restarting.\n([#4160](https://github.com/open-telemetry/otel-arrow/issues/4160),\n[#4165](https://github.com/open-telemetry/otel-arrow/issues/4165))\n\n- `pipeline`: GUID-only ETW subscriptions now emit etw.provider.name\neven for unregistered providers when the event supplies a name. The\nevent's provider name takes precedence over configured or registered\nnames.\n([#4325](https://github.com/open-telemetry/otel-arrow/issues/4325))\n\n- `pipeline`: ClickHouse exporter: add `auth: ssl_certificate` to log in\nto ClickHouse with the mTLS client certificate instead of a password.\n([#4909](https://github.com/open-telemetry/otel-arrow/issues/4909))\n\n- `pipeline`: PostgreSQL receivers can trust only a private CA bundle by\nsetting connection.tls.include_system_ca_certs_pool to false with\nca_file.\n([#4434](https://github.com/open-telemetry/otel-arrow/issues/4434))\n- `query-engine`: Reduce processing overhead for conditional pipelines\nwithout an else branch.\n([#3208](https://github.com/open-telemetry/otel-arrow/issues/3208))\n\n### :toolbox: Bug fixes :toolbox:\n\n- `observability`: OTLP/gRPC receivers count requests rejected during\ncontext formation in receiver.received.messages with outcome=failure,\nmatching OTLP/HTTP.\n([#4541](https://github.com/open-telemetry/otel-arrow/issues/4541))\n- `pdata`: OTAP to OTLP protobuf conversion no longer moves log records,\nspans and metrics to the previous resource when resources in one batch\nshare a scope id.\n([#4781](https://github.com/open-telemetry/otel-arrow/issues/4781))\n\n- `pipeline`: PostgreSQL configuration errors now identify invalid query\nand checkpoint limits without exposing SQL, cursor values, paths, or\ncredentials.\n([#4374](https://github.com/open-telemetry/otel-arrow/issues/4374))\n- `pipeline`: PostgreSQL polling avoids redundant timestamp parsing\nwhile preserving cursor ordering checks before row or byte limit\ndeferral.\n([#4862](https://github.com/open-telemetry/otel-arrow/issues/4862))\n- `pipeline`: SQL receivers avoid repeated page reallocations near\nnormalized byte ceilings and reject overflowing memory accounting\nsafely.\n([#4374](https://github.com/open-telemetry/otel-arrow/issues/4374))\n- `pipeline`: Oracle and SQL Server retain fitting SQL query rows\nwithout rejecting them for speculative spare capacity, while enforcing\nnormalized row and byte ceilings.\n([#4374](https://github.com/open-telemetry/otel-arrow/issues/4374))\n- `pipeline`: In-process topic subscribers now receive the records\nselected by the publishing pipeline even when their codec settings\ndiffer.\n([#4901](https://github.com/open-telemetry/otel-arrow/issues/4901))\n- `query-engine`: fix query-engine planning error when batch metadata\nfunction used in one side of and/or logical binary expression.\n([#4715](https://github.com/open-telemetry/otel-arrow/issues/4715))\n\n\nAfter this PR merges, Push Release starts automatically and waits for\napproval from the protected `release` environment.\n\nCo-authored-by: otelbot-arrow[bot] <289780372+otelbot-arrow[bot]@users.noreply.github.com>",
+          "timestamp": "2026-11-30T19:35:32Z",
+          "tree_id": "ba36b134a55e4834ce08fd82162525a3c1b543bc",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/501b87481e63775e59e6dfe8b5daf3deb7fbab04"
+        },
+        "date": 1796070100645,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.61,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.21,
             "unit": "MB"
           },
           {
