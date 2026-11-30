@@ -5,11 +5,11 @@ use std::cmp::Ordering;
 
 use crate::model::{
     Action, AttributePath, LogFieldSelector, LogMatcher, LogRecordField, LogRedact,
-    LogTargetSelector, LogTransformPolicy, MAX_REGEX_NESTING, MAX_REGEX_PATTERN_BYTES,
-    NumericValue, Policy, PolicyCompileError, PolicyDefinition, PolicyError, Predicate,
-    RE2_UNICODE_GROUPS, ScalarValue, apply_regex_redaction, apply_regex_redaction_with_caps,
-    cmp_i64_with_f64, compile_matcher_regex, compile_redact_regex, eq_i64_f64, matches_glob,
-    parse_re2_hir,
+    LogTargetSelector, LogTransformPolicy, MAX_REDACTION_EXPANSION_BYTES, MAX_REGEX_NESTING,
+    MAX_REGEX_PATTERN_BYTES, NumericValue, Policy, PolicyCompileError, PolicyDefinition,
+    PolicyError, Predicate, RE2_UNICODE_GROUPS, ScalarValue, apply_regex_redaction,
+    apply_regex_redaction_with_caps, apply_regex_redaction_with_limit, cmp_i64_with_f64,
+    compile_matcher_regex, compile_redact_regex, eq_i64_f64, matches_glob, parse_re2_hir,
 };
 
 /// Scenario: Compare `i64` against special `f64` values (`NaN`, `+/-inf`, `+/-0.0`), `2^63`/`-2^63` boundaries, fractional remainders, and integers above `2^53`.
@@ -183,25 +183,25 @@ fn test_predicate_matches_ordering() {
 /// Guarantees: Non-matching inputs return `None`, valid numbered and named captures expand accurately, malformed braced keys stay literal without consuming later `$1` captures, and unset replacement defaults to `"[REDACTED]"`.
 #[test]
 fn test_regex_redaction_and_capture_templates() {
-    // No match returns None; verify both capture-enabled and capture-free (`WhichCaptures::Implicit`) paths.
+    // No match returns Ok(None); verify both capture-enabled and capture-free (`WhichCaptures::Implicit`) paths.
     let re_user_caps = compile_redact_regex(r"user=(?P<name>[a-z]+)", true).unwrap();
     let re_user_lit = compile_redact_regex(r"user=(?P<name>[a-z]+)", false).unwrap();
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "no match here", "X"),
+        apply_regex_redaction(&re_user_caps, "no match here", "X").unwrap(),
         None
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_lit, "no match here", "X"),
+        apply_regex_redaction(&re_user_lit, "no match here", "X").unwrap(),
         None
     );
 
     // Literal replacement across multiple matches (including empty replacement string `""`)
     assert_eq!(
-        apply_regex_redaction(&re_user_lit, "a user=alice and user=bob!", "REDACTED"),
+        apply_regex_redaction(&re_user_lit, "a user=alice and user=bob!", "REDACTED").unwrap(),
         Some("a REDACTED and REDACTED!".into())
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_lit, "a user=alice and user=bob!", ""),
+        apply_regex_redaction(&re_user_lit, "a user=alice and user=bob!", "").unwrap(),
         Some("a  and !".into())
     );
 
@@ -211,41 +211,45 @@ fn test_regex_redaction_and_capture_templates() {
             &re_user_caps,
             "user=alice",
             "$$0=$0,${1},${name},${99},${missing}"
-        ),
+        )
+        .unwrap(),
         Some("$0=user=alice,alice,alice,,".into())
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "user=alice", "tail$"),
+        apply_regex_redaction(&re_user_caps, "user=alice", "tail$").unwrap(),
         Some("tail$".into())
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "user=alice", "open${unclosed"),
+        apply_regex_redaction(&re_user_caps, "user=alice", "open${unclosed").unwrap(),
         Some("open${unclosed".into())
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "user=alice", "$_keep$x"),
+        apply_regex_redaction(&re_user_caps, "user=alice", "$_keep$x").unwrap(),
         Some("$_keep$x".into())
     );
     // Invalid braced capture identifiers must not eat later literal text/captures or accept `${+1}`
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "user=alice", r#"{"a": "${raw", "b": "$1"}"#),
+        apply_regex_redaction(&re_user_caps, "user=alice", r#"{"a": "${raw", "b": "$1"}"#).unwrap(),
         Some(r#"{"a": "${raw", "b": "alice"}"#.into())
     );
     assert_eq!(
-        apply_regex_redaction(&re_user_caps, "user=alice", "${+1},${}"),
+        apply_regex_redaction(&re_user_caps, "user=alice", "${+1},${}").unwrap(),
         Some("${+1},${}".into())
     );
 
     // Without (?m), `$` must NOT match before a trailing newline; with (?m), it matches line end.
     let re_end = compile_redact_regex(r"^ERROR$", false).unwrap();
-    assert_eq!(apply_regex_redaction(&re_end, "ERROR\n", "X"), None);
     assert_eq!(
-        apply_regex_redaction(&re_end, "ERROR", "X"),
+        apply_regex_redaction(&re_end, "ERROR\n", "X").unwrap(),
+        None
+    );
+    assert_eq!(
+        apply_regex_redaction(&re_end, "ERROR", "X").unwrap(),
         Some("X".into())
     );
     let re_end_multiline = compile_redact_regex(r"(?m)^ERROR$", false).unwrap();
     assert_eq!(
-        apply_regex_redaction(&re_end_multiline, "ERROR\nINFO", "X"),
+        apply_regex_redaction(&re_end_multiline, "ERROR\nINFO", "X").unwrap(),
         Some("X\nINFO".into())
     );
 
@@ -253,7 +257,7 @@ fn test_regex_redaction_and_capture_templates() {
     let re_twelve =
         compile_redact_regex(r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)?", true).unwrap();
     assert_eq!(
-        apply_regex_redaction(&re_twelve, "abcdefghijkl", "$10-$12-$13-$20-${11}"),
+        apply_regex_redaction(&re_twelve, "abcdefghijkl", "$10-$12-$13-$20-${11}").unwrap(),
         Some("j-l---k".into())
     );
 
@@ -279,17 +283,66 @@ fn test_regex_redaction_and_capture_templates() {
     let re_alt = compile_redact_regex(r"(a)|(b)", true).unwrap();
     let mut caps = re_alt.create_captures();
     assert_eq!(
-        apply_regex_redaction_with_caps(&re_alt, "ab", "[$1:$2]", Some(&mut caps)),
+        apply_regex_redaction_with_caps(&re_alt, "ab", "[$1:$2]", Some(&mut caps)).unwrap(),
         Some("[a:][:b]".into())
     );
     assert_eq!(
-        apply_regex_redaction_with_caps(&re_alt, "b", "[$1:$2]", Some(&mut caps)),
+        apply_regex_redaction_with_caps(&re_alt, "b", "[$1:$2]", Some(&mut caps)).unwrap(),
         Some("[:b]".into())
     );
     assert_eq!(
-        apply_regex_redaction_with_caps(&re_alt, "z", "[$1:$2]", Some(&mut caps)),
+        apply_regex_redaction_with_caps(&re_alt, "z", "[$1:$2]", Some(&mut caps)).unwrap(),
         None
     );
+
+    // Bounded output limit in both literal and capture paths returns PolicyError::Evaluation on overflow.
+    let re_char = compile_redact_regex(r"(a)", true).unwrap();
+    assert_eq!(
+        apply_regex_redaction_with_limit(&re_char, "aa!", "XXXX", None, 9).unwrap(),
+        Some("XXXXXXXX!".into())
+    );
+    assert!(matches!(
+        apply_regex_redaction_with_limit(&re_char, "aa!", "XXXX", None, 8),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert_eq!(
+        apply_regex_redaction_with_limit(&re_char, "aa!", "$1$1$1$1", None, 9).unwrap(),
+        Some("aaaaaaaa!".into())
+    );
+    assert!(matches!(
+        apply_regex_redaction_with_limit(&re_char, "aa!", "$1$1$1$1", None, 8),
+        Err(PolicyError::Evaluation(_))
+    ));
+    // Trailing suffix overflow after matches fit inside limit.
+    assert!(matches!(
+        apply_regex_redaction_with_limit(&re_char, "a12345", "XX", None, 6),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert!(matches!(
+        apply_regex_redaction_with_limit(&re_char, "a12345", "$1X", None, 6),
+        Err(PolicyError::Evaluation(_))
+    ));
+    // Non-matching input returns Ok(None) even when haystack exceeds max_output_bytes.
+    assert_eq!(
+        apply_regex_redaction_with_limit(&re_char, "bbbbbbbbbb", "XXXX", None, 4).unwrap(),
+        None
+    );
+    assert_eq!(
+        apply_regex_redaction_with_limit(&re_char, "bbbbbbbbbb", "$1$1", None, 4).unwrap(),
+        None
+    );
+    // Default expansion cap (`MAX_REDACTION_EXPANSION_BYTES`) rejects runaway repeated expansion.
+    let expanded_haystack = "a".repeat(256);
+    let expanded_replacement = "X".repeat((MAX_REDACTION_EXPANSION_BYTES / 128) + 1);
+    assert!(matches!(
+        apply_regex_redaction(&re_char, &expanded_haystack, &expanded_replacement),
+        Err(PolicyError::Evaluation(_))
+    ));
+    let expanded_cap_replacement = format!("$1{}", expanded_replacement);
+    assert!(matches!(
+        apply_regex_redaction(&re_char, &expanded_haystack, &expanded_cap_replacement),
+        Err(PolicyError::Evaluation(_))
+    ));
 
     // PolicyError and PolicyCompileError Display formatting
     let compile_err = PolicyError::Compile("bad".into());
@@ -513,10 +566,13 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         );
         let re_redact = compile_redact_regex(pat, false).expect("compile redact literal brace");
         assert_eq!(
-            apply_regex_redaction(&re_redact, literal_match, "X"),
+            apply_regex_redaction(&re_redact, literal_match, "X").unwrap(),
             Some("X".into())
         );
-        assert_eq!(apply_regex_redaction(&re_redact, non_match, "X"), None);
+        assert_eq!(
+            apply_regex_redaction(&re_redact, non_match, "X").unwrap(),
+            None
+        );
     }
     // Quantifier after literal `{2, 3}` applies to `}` just as in RE2.
     let (_, re_lit_brace_opt) =
@@ -561,15 +617,18 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         );
         let re_redact = compile_redact_regex(pat, false).expect("compile RE2 \\Q/octal redact");
         assert_eq!(
-            apply_regex_redaction(&re_redact, expected_match, "X"),
+            apply_regex_redaction(&re_redact, expected_match, "X").unwrap(),
             Some("X".into())
         );
-        assert_eq!(apply_regex_redaction(&re_redact, non_match, "X"), None);
+        assert_eq!(
+            apply_regex_redaction(&re_redact, non_match, "X").unwrap(),
+            None
+        );
     }
     // Capture redaction with `\Q...\E` and octal escape `\141`.
     let re_q_cap = compile_redact_regex(r"\Qservice.name=\E(\141+)", true).unwrap();
     assert_eq!(
-        apply_regex_redaction(&re_q_cap, "service.name=aaa", "svc=$1"),
+        apply_regex_redaction(&re_q_cap, "service.name=aaa", "svc=$1").unwrap(),
         Some("svc=aaa".into())
     );
     let deep_valid = format!("{}ok{}", "(".repeat(60), ")".repeat(60));
@@ -646,9 +705,12 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
             assert!(re_c.is_match(sample), "{pat} must match {sample:?}");
         }
         let re_redact = compile_redact_regex(pat, false).expect("compile redact RE2 C class");
-        assert_eq!(apply_regex_redaction(&re_redact, unassigned, "X"), None);
         assert_eq!(
-            apply_regex_redaction(&re_redact, "\u{200b}", "X"),
+            apply_regex_redaction(&re_redact, unassigned, "X").unwrap(),
+            None
+        );
+        assert_eq!(
+            apply_regex_redaction(&re_redact, "\u{200b}", "X").unwrap(),
             Some("X".into())
         );
     }
@@ -676,10 +738,13 @@ fn test_re2_validation_rejects_non_re2_and_accepts_deep_valid_re2() {
         let re_redact =
             compile_redact_regex(pat, false).expect("compile redact negated RE2 C class");
         assert_eq!(
-            apply_regex_redaction(&re_redact, unassigned, "X"),
+            apply_regex_redaction(&re_redact, unassigned, "X").unwrap(),
             Some("X".into())
         );
-        assert_eq!(apply_regex_redaction(&re_redact, "\u{200b}", "X"), None);
+        assert_eq!(
+            apply_regex_redaction(&re_redact, "\u{200b}", "X").unwrap(),
+            None
+        );
     }
 
     let (_, re_word) = compile_matcher_regex(r"^\w+$").expect("compile \\w");

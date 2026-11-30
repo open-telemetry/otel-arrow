@@ -34,6 +34,8 @@ pub(crate) const MAX_RE2_REPEAT_COUNT: u32 = 1000;
 pub(crate) const MAX_REGEX_NFA_BYTES: usize = 256 * 1024;
 /// Maximum lazy-DFA hybrid cache capacity per compiled pattern (64 KiB).
 pub(crate) const MAX_REGEX_HYBRID_CACHE_BYTES: usize = 64 * 1024;
+/// Maximum net byte expansion permitted for a single regex redaction output beyond the input length (64 KiB).
+pub(crate) const MAX_REDACTION_EXPANSION_BYTES: usize = 64 * 1024;
 
 /// Errors returned during policy compilation or evaluation.
 #[derive(Debug, Error)]
@@ -1572,33 +1574,65 @@ fn rewrite_re2_ast(ast: &mut Ast, repeat_budget: u32) -> Result<(), PolicyError>
     }
 }
 
+#[inline]
+fn push_bounded(dst: &mut String, slice: &str, max_output_bytes: usize) -> Result<(), PolicyError> {
+    if slice.len() > max_output_bytes.saturating_sub(dst.len()) {
+        return Err(PolicyError::Evaluation(format!(
+            "regex redaction output exceeds maximum size of {max_output_bytes} bytes"
+        )));
+    }
+    dst.push_str(slice);
+    Ok(())
+}
+
 /// Expands RE2 / Rust regex replacement template syntax (`$0`, `$1`..`$99`, `${1}`..`${99}`, `${name}`, `$$`)
 /// against a `regex_automata::meta::Regex` match per `policy.md` ("Redact").
 ///
-/// Uses a single-pass `find_iter` fast path when `replacement_template` contains no `$`, and
+/// Uses a single-pass `find_iter` fast path when `replacement_template` contains no `$`,
 /// reuses a caller-supplied `Captures` buffer (allocating one only if `None`) when capture
-/// expansion is needed.
-#[must_use]
+/// expansion is needed, and enforces a bounded output size (`haystack.len() + MAX_REDACTION_EXPANSION_BYTES`)
+/// before appending so repeated matches cannot cause unbounded allocation.
 pub(crate) fn apply_regex_redaction_with_caps(
     re: &MetaRegex,
     haystack: &str,
     replacement_template: &str,
     caps: Option<&mut regex_automata::util::captures::Captures>,
-) -> Option<String> {
+) -> Result<Option<String>, PolicyError> {
+    apply_regex_redaction_with_limit(
+        re,
+        haystack,
+        replacement_template,
+        caps,
+        haystack.len().saturating_add(MAX_REDACTION_EXPANSION_BYTES),
+    )
+}
+
+/// Applies regex redaction enforcing an explicit `max_output_bytes` ceiling before appending in
+/// both the literal and capture paths. Returns `PolicyError::Evaluation` on overflow so the caller
+/// can preserve the original record.
+pub(crate) fn apply_regex_redaction_with_limit(
+    re: &MetaRegex,
+    haystack: &str,
+    replacement_template: &str,
+    caps: Option<&mut regex_automata::util::captures::Captures>,
+    max_output_bytes: usize,
+) -> Result<Option<String>, PolicyError> {
     if !replacement_template.contains('$') {
         let mut iter = re.find_iter(haystack);
-        let first = iter.next()?;
-        let mut out = String::with_capacity(haystack.len());
-        out.push_str(&haystack[..first.start()]);
-        out.push_str(replacement_template);
+        let Some(first) = iter.next() else {
+            return Ok(None);
+        };
+        let mut out = String::with_capacity(haystack.len().min(max_output_bytes));
+        push_bounded(&mut out, &haystack[..first.start()], max_output_bytes)?;
+        push_bounded(&mut out, replacement_template, max_output_bytes)?;
         let mut last_end = first.end();
         for m in iter {
-            out.push_str(&haystack[last_end..m.start()]);
-            out.push_str(replacement_template);
+            push_bounded(&mut out, &haystack[last_end..m.start()], max_output_bytes)?;
+            push_bounded(&mut out, replacement_template, max_output_bytes)?;
             last_end = m.end();
         }
-        out.push_str(&haystack[last_end..]);
-        return Some(out);
+        push_bounded(&mut out, &haystack[last_end..], max_output_bytes)?;
+        return Ok(Some(out));
     }
 
     let group_info = re.group_info();
@@ -1618,24 +1652,33 @@ pub(crate) fn apply_regex_redaction_with_caps(
         re.search_captures(input, caps);
         Ok(caps.get_match())
     }) {
-        let dst = out.get_or_insert_with(|| String::with_capacity(haystack.len()));
-        dst.push_str(&haystack[last_end..m0.start()]);
-        expand_capture_template(replacement_template, haystack, caps, group_info, dst);
+        let dst =
+            out.get_or_insert_with(|| String::with_capacity(haystack.len().min(max_output_bytes)));
+        push_bounded(dst, &haystack[last_end..m0.start()], max_output_bytes)?;
+        expand_capture_template(
+            replacement_template,
+            haystack,
+            caps,
+            group_info,
+            dst,
+            max_output_bytes,
+        )?;
         last_end = m0.end();
     }
 
-    let mut out = out?;
-    out.push_str(&haystack[last_end..]);
-    Some(out)
+    let Some(mut out) = out else {
+        return Ok(None);
+    };
+    push_bounded(&mut out, &haystack[last_end..], max_output_bytes)?;
+    Ok(Some(out))
 }
 
 #[cfg(test)]
-#[must_use]
 pub(crate) fn apply_regex_redaction(
     re: &MetaRegex,
     haystack: &str,
     replacement_template: &str,
-) -> Option<String> {
+) -> Result<Option<String>, PolicyError> {
     apply_regex_redaction_with_caps(re, haystack, replacement_template, None)
 }
 
@@ -1645,7 +1688,8 @@ fn expand_capture_template(
     caps: &regex_automata::util::captures::Captures,
     group_info: &regex_automata::util::captures::GroupInfo,
     dst: &mut String,
-) {
+    max_output_bytes: usize,
+) -> Result<(), PolicyError> {
     let bytes = template.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1653,17 +1697,17 @@ fn expand_capture_template(
             let next_dollar = memchr::memchr(b'$', &bytes[i..])
                 .map(|off| i + off)
                 .unwrap_or(bytes.len());
-            dst.push_str(&template[i..next_dollar]);
+            push_bounded(dst, &template[i..next_dollar], max_output_bytes)?;
             i = next_dollar;
             continue;
         }
         if i + 1 >= bytes.len() {
-            dst.push('$');
+            push_bounded(dst, "$", max_output_bytes)?;
             break;
         }
         match bytes[i + 1] {
             b'$' => {
-                dst.push('$');
+                push_bounded(dst, "$", max_output_bytes)?;
                 i += 2;
             }
             b'{' => {
@@ -1677,20 +1721,20 @@ fn expand_capture_template(
                             if let Ok(idx) = key.parse::<usize>()
                                 && let Some(span) = caps.get_group(idx)
                             {
-                                dst.push_str(&haystack[span.range()]);
+                                push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
                             }
                         } else if let Some(idx) = group_info.to_index(PatternID::ZERO, key)
                             && let Some(span) = caps.get_group(idx)
                         {
-                            dst.push_str(&haystack[span.range()]);
+                            push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
                         }
                         i = close + 1;
                     } else {
-                        dst.push('$');
+                        push_bounded(dst, "$", max_output_bytes)?;
                         i += 1;
                     }
                 } else {
-                    dst.push('$');
+                    push_bounded(dst, "$", max_output_bytes)?;
                     i += 1;
                 }
             }
@@ -1703,14 +1747,15 @@ fn expand_capture_template(
                     (d1, 2)
                 };
                 if let Some(span) = caps.get_group(idx) {
-                    dst.push_str(&haystack[span.range()]);
+                    push_bounded(dst, &haystack[span.range()], max_output_bytes)?;
                 }
                 i += consumed;
             }
             _ => {
-                dst.push('$');
+                push_bounded(dst, "$", max_output_bytes)?;
                 i += 1;
             }
         }
     }
+    Ok(())
 }
