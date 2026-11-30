@@ -25,6 +25,18 @@ AttributeValue
     | replace("\\u003e", ">") -}}
 {%- endmacro -%}
 
+{# The standard event name is also the wire name unless compatibility requires an override. #}
+{%- macro event_wire_name(event) -%}
+{%- if event.annotations is defined
+    and event.annotations.otap_dataflow is defined
+    and event.annotations.otap_dataflow.wire is defined
+    and event.annotations.otap_dataflow.wire.event_name is defined -%}
+{{- event.annotations.otap_dataflow.wire.event_name -}}
+{%- else -%}
+{{- event.name -}}
+{%- endif -%}
+{%- endmacro -%}
+
 {# Imported OTel attributes do not carry the project-owned wire annotation. #}
 {%- macro attribute_wire_key(attribute) -%}
 {%- if attribute.annotations is defined
@@ -144,5 +156,103 @@ None
 MetricValueType::U64
 {%- else -%}
 MetricValueType::F64
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro rust_field_name(attribute) -%}
+{%- if attribute.key | snake_case == "type" -%}
+r#type
+{%- else -%}
+{{- attribute.key | snake_case -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_attribute_base_type(attribute) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+String
+{%- elif attribute.type == "int" -%}
+i64
+{%- elif attribute.type == "double" -%}
+f64
+{%- elif attribute.type == "boolean" -%}
+bool
+{%- else -%}
+otel_arrow_dfe_telemetry::attributes::AttributeValue
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_attribute_type(attribute) -%}
+{%- if attribute.requirement_level == "required" -%}
+{{- event_attribute_base_type(attribute) -}}
+{%- else -%}
+Option<{{ event_attribute_base_type(attribute) }}>
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_attribute_value_type(attribute) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String
+{%- elif attribute.type == "int" -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int
+{%- elif attribute.type == "double" -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Double
+{%- elif attribute.type == "boolean" -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Boolean
+{%- elif attribute.type == "map" -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Map
+{%- else -%}
+otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Any
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_requirement_level(requirement_level) -%}
+{%- if requirement_level == "required" -%}
+EventRequirementLevel::Required
+{%- elif requirement_level == "conditionally_required" -%}
+EventRequirementLevel::ConditionallyRequired
+{%- elif requirement_level == "opt_in" -%}
+EventRequirementLevel::OptIn
+{%- else -%}
+EventRequirementLevel::Recommended
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_severity(severity) -%}
+{%- if severity == "debug" -%}
+EventSeverity::Debug
+{%- elif severity == "info" -%}
+EventSeverity::Info
+{%- elif severity == "warn" -%}
+EventSeverity::Warn
+{%- elif severity == "error" -%}
+EventSeverity::Error
+{%- else -%}
+EventSeverity::Dynamic
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_level(severity) -%}
+{%- if severity == "debug" -%}
+EventLevel::Debug
+{%- elif severity == "info" -%}
+EventLevel::Info
+{%- elif severity == "warn" -%}
+EventLevel::Warn
+{%- else -%}
+EventLevel::Error
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro event_value_ref(attribute, value, borrowed) -%}
+{%- if attribute.type == "string" or attribute.type.members is defined -%}
+EventAttributeValueRef::String({{ value }}.as_str())
+{%- elif attribute.type == "int" -%}
+EventAttributeValueRef::Int({% if borrowed %}*{% endif %}{{ value }})
+{%- elif attribute.type == "double" -%}
+EventAttributeValueRef::Double({% if borrowed %}*{% endif %}{{ value }})
+{%- elif attribute.type == "boolean" -%}
+EventAttributeValueRef::Boolean({% if borrowed %}*{% endif %}{{ value }})
+{%- else -%}
+EventAttributeValueRef::Any({% if not borrowed %}&{% endif %}{{ value }})
 {%- endif -%}
 {%- endmacro -%}

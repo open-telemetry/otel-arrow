@@ -4,8 +4,7 @@ This experimental crate is a reviewable prototype of a type-safe OTAP Dataflow
 telemetry client generated from the project's semantic-convention v2 registry.
 It is intentionally not integrated into existing instrumentation yet.
 
-The generated surface covers all entity identity types and metric sets in the
-registry.
+The generated surface covers entity identity types, metric sets, and events.
 
 ## API shape
 
@@ -40,6 +39,16 @@ catalog binds the existing shared Rust `Outcome` enum; the registry supplies
 the signal-specific `Attempt` enum. Engine resource identity is supplied by
 the exporter, not by a node or engine scope constructor. See the
 [registry annotation reference](../../semconv/annotations.md).
+
+Each event has a typed payload and a static descriptor distinguishing its
+OTLP resource from its producing scope. Required attributes are fields and
+recommended attributes are optional. Known enum values use their string wire
+type; `any` stays dynamic. Emit methods take a compatible scope and pass the
+payload to a backend-independent sink. Run the example with:
+
+```bash
+cargo run -p otel-arrow-dfe-telemetry-sdk --example event_sink
+```
 
 ## Generate
 
