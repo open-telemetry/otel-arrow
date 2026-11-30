@@ -450,7 +450,7 @@ impl BatchEval for TransportHeaderStringValue {
             Some(declared_metadata_read) => {
                 let metadata = eval_ctx.state().get_metadata();
                 read_scalar_string_value(metadata, declared_metadata_read)?
-                    .map(|string_value| ScalarValue::Utf8(Some(string_value)))
+                    .map(|string_value| ScalarValue::Utf8(Some(string_value.to_owned())))
             }
             None => None,
         })
@@ -477,11 +477,11 @@ fn value_exists(metadata: &Metadata, declared_metadata_read: &ValueRead) -> Resu
 ///
 /// The [`ValueRead`] should have been compiled with [`ContextEntryTake::All`] so that this
 /// function can detect duplicate headers by checking whether more than one value is yielded.
-fn read_scalar_string_value(
-    metadata: &Metadata,
-    declared_metadata_read: &ValueRead,
-) -> Result<Option<String>> {
-    let mut result: Option<String> = None;
+fn read_scalar_string_value<'a>(
+    metadata: &'a Metadata,
+    declared_metadata_read: &'a ValueRead,
+) -> Result<Option<&'a str>> {
+    let mut result: Option<_> = None;
 
     if let Some(read) = declared_metadata_read.read(metadata)? {
         read.visit_members(|read_member| {
@@ -501,7 +501,7 @@ fn read_scalar_string_value(
             if first.kind == ContextValueKind::Text {
                 // ReadValue.bytes contains UTF-8 text when kind is Text.
                 if let Ok(s) = std::str::from_utf8(first.bytes) {
-                    result = Some(s.to_owned());
+                    result = Some(s)
                 }
             }
         });
