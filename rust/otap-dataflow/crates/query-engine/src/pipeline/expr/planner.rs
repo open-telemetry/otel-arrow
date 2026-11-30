@@ -1367,13 +1367,29 @@ impl<'a> ExprPlanner<'a> {
         // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
         let value = self.plan_scalar(value_expr, functions)?;
         if !value.expr.is_df_eval_expr() {
-            return Ok(Some(ScopedExpr::JoinAndEval {
-                children: vec![value.expr],
-                default_null_children: true,
-                align_children_to_record: false,
-                short_circuit: None,
-                eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
-            }));
+            return match value
+                .expr
+                .effective_value_scope(&self.record_type)?
+                .as_ref()
+            {
+                DataScope::Attribute(attrs_id, key, path) => {
+                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
+                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
+                        eval: LeafEval::new_df_expr_with_key_case(
+                            lit(true),
+                            false,
+                            self.attr_key_case_sensitive,
+                        )?,
+                    }))))
+                }
+                _ => Ok(Some(ScopedExpr::JoinAndEval {
+                    children: vec![value.expr],
+                    default_null_children: true,
+                    align_children_to_record: true,
+                    short_circuit: None,
+                    eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
+                })),
+            };
         }
 
         Ok(None)

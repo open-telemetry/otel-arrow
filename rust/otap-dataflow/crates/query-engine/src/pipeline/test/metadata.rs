@@ -809,7 +809,64 @@ async fn test_transport_header_string_value_null_when_duplicate_headers() {
     assert!(result.is_empty());
 }
 
-/// Scenario: transport_header_string_value used in a filter comparison predicate
+/// Scenario: transport header value function call result is used as an argument to a function
+/// has another arg with a different scope of attributes where some attributes are missing. This
+/// will cause the function to get evaluated but null will be propagated for the row with the
+/// missing attribute which will get compared with == null deciding the row should be retained.
+/// Guarantees: this type of expression is correctly evaluated
+#[tokio::test]
+async fn test_filter_result_of_function_call_with_func_result_as_arg_is_null_as_filter_predicate() {
+    let header_name = "foo";
+    let pipeline_options = PipelineOptions {
+        node_bindings: Arc::new(node_bindings_for_transport_header(
+            header_name,
+            ContextEntryTake::All,
+        )),
+        ..Default::default()
+    };
+
+    let query = "signals | where replace(attributes[\"k\"], transport_header_string_value(\"foo\"), \"z\") == null";
+
+    let input_logs = vec![
+        LogRecord::build()
+            .event_name("log1")
+            .attributes(vec![
+                KeyValue::new("k", AnyValue::new_string("foo.bar.foo")),
+                KeyValue::new("v", AnyValue::new_string("foo")),
+            ])
+            .finish(),
+        LogRecord::build()
+            .event_name("log2")
+            .attributes(vec![
+                KeyValue::new("l", AnyValue::new_string("foo.bar.foo")),
+                KeyValue::new("v", AnyValue::new_string("foo")),
+            ])
+            .finish(),
+    ];
+    let input_batch = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(input_logs)));
+
+    // matching header value -- should keep rows
+    let mut metadata = Metadata::default();
+    add_text_transport_header(&mut metadata, header_name, "bar");
+    let result = execute_pipeline(
+        query,
+        pipeline_options.clone(),
+        input_batch.clone(),
+        metadata,
+    )
+    .await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("invalid signal type");
+    };
+
+    assert_eq!(
+        result.resource_logs[0].scope_logs[0].log_records[0].event_name,
+        "log2"
+    );
+}
+
+// Scenario: transport_header_string_value used in a filter comparison predicate
 /// Guarantees: the string value can be compared against a literal in a where clause
 #[tokio::test]
 async fn test_filter_by_transport_header_string_value() {
