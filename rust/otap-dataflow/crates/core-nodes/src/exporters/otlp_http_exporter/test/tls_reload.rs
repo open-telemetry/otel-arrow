@@ -5,7 +5,6 @@ use super::*;
 use std::io::Read;
 use std::path::Path;
 
-use futures::FutureExt;
 use http_body_util::BodyExt;
 use otel_arrow_dfe_engine::control::pipeline_completion_msg_channel;
 use otel_arrow_dfe_engine::message::Receiver;
@@ -185,6 +184,8 @@ impl TlsFixture {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_installation_retries_without_another_publication() {
+    use futures::FutureExt;
+
     if std::env::var_os("OTEL_HTTP_NATIVE_ROOT_RETRY_CHILD").is_none() {
         let roots = TempDir::new().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
