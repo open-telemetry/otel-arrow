@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,17 +42,38 @@ def write_sample(
     (iter_dir / "benchmark.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+def benchmark_payload(value: float) -> str:
+    return json.dumps([{"name": variance.METRIC_NAME, "value": value, "unit": "MiB"}])
+
+
+def saved_samples(output_dir: Path) -> dict[str, list[tuple[str, float]]]:
+    """Map each iter_NN directory to its (file name, idle memory) pairs."""
+    return {
+        iter_dir.name: [
+            (f.name, json.loads(f.read_text(encoding="utf-8"))[0]["value"])
+            for f in sorted(iter_dir.glob("*.json"))
+        ]
+        for iter_dir in sorted(output_dir.glob("iter_*"))
+    }
+
+
 class FakeOrchestrator:
     """Stands in for run_orchestrator.py by writing one benchmark JSON per run.
 
     `values` holds the idle memory reported by each call, in order. A value of
     None simulates a run that exits cleanly but writes no benchmark JSON.
+
+    By default each run writes a uniquely named file, like the orchestrator's
+    timestamped report names. With `fixed_name`, every run rewrites that one
+    file and stamps it with a distinct modification time, like a suite whose
+    report destination sets an explicit file name.
     """
 
-    def __init__(self, results_dir: Path, values, exit_codes=None):
+    def __init__(self, results_dir: Path, values, exit_codes=None, fixed_name=None):
         self.results_dir = results_dir
         self.values = list(values)
         self.exit_codes = list(exit_codes or [])
+        self.fixed_name = fixed_name
         self.calls = []
 
     def __call__(self, command, cwd):
@@ -62,10 +84,11 @@ class FakeOrchestrator:
         value = self.values[index]
         if value is not None:
             self.results_dir.mkdir(parents=True, exist_ok=True)
-            payload = [{"name": variance.METRIC_NAME, "value": value, "unit": "MiB"}]
-            (self.results_dir / f"run_{index:02d}.json").write_text(
-                json.dumps(payload), encoding="utf-8"
-            )
+            path = self.results_dir / (self.fixed_name or f"run_{index:02d}.json")
+            path.write_text(benchmark_payload(value), encoding="utf-8")
+            if self.fixed_name:
+                stamp_ns = (index + 1) * 1_000_000_000
+                os.utime(path, ns=(stamp_ns, stamp_ns))
         return 0
 
 
@@ -153,19 +176,31 @@ class VarianceAnalysisTests(unittest.TestCase):
         self.assertIn("idle_cpu_percentage_stddev", names)
         self.assertNotIn("idle_cpu_percentage_cv_percent", names)
 
-    # Scenario: iterations report idle memory but no CPU or window metrics.
-    # Guarantees: the memory analysis still succeeds, and the report states
-    # that CPU has no samples instead of failing or inventing values.
-    def test_missing_cpu_and_window_do_not_fail_analysis(self):
-        for i, value in enumerate([100.0, 101.0], start=1):
-            write_sample(self.tmp, i, value)
+    # Scenario: two memory samples are valid but zero or one iteration
+    # reports idle CPU, and none reports the observation window.
+    # Guarantees: the memory analysis still succeeds, and the report gives the
+    # CPU sample count instead of a CPU spread, so a single CPU value is never
+    # shown as a 0% CV.
+    def test_too_few_cpu_samples_do_not_fail_analysis(self):
+        cases = {"no_cpu": (None, None), "one_cpu": (0.5, None)}
+        for name, cpu_values in cases.items():
+            with self.subTest(case=name):
+                case_dir = self.tmp / name
+                for i, (value, cpu) in enumerate(zip([100.0, 101.0], cpu_values), start=1):
+                    write_sample(case_dir, i, value, cpu=cpu)
+                count = sum(cpu is not None for cpu in cpu_values)
 
-        result = variance.analyze(self.tmp, expected_sample_count=2)
+                result = variance.analyze(case_dir, expected_sample_count=2)
 
-        self.assertIsNone(result.cpu_stats)
-        self.assertIsNone(result.window_stats)
-        self.assertIn("CPU (idle_cpu_percentage_avg): no samples", result.report)
-        self.assertNotIn("Observation window", result.report)
+                self.assertIsNone(result.cpu_stats)
+                self.assertIsNone(result.window_stats)
+                self.assertIn(
+                    f"CPU (idle_cpu_percentage_avg): {count} valid sample(s);"
+                    " at least 2 needed to report variance",
+                    result.report,
+                )
+                self.assertNotIn("Observation window", result.report)
+                self.assertIn("[MEMORY STABLE]", result.report)
 
     # Scenario: some iterations report negative, NaN, or infinite idle CPU.
     # Guarantees: invalid CPU values are dropped while 0% CPU is kept, because
@@ -215,18 +250,41 @@ class VarianceAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(variance.VarianceAnalysisError, "no idle-state samples"):
             variance.analyze(self.tmp)
 
-    # Scenario: p95 is computed for an unordered five-sample run and a
-    # single-sample run.
-    # Guarantees: values between ranks are linearly interpolated after sorting,
-    # and a single sample is its own p95.
+    # Scenario: p95 is computed for an unordered five-sample run and for the
+    # smallest accepted run of two samples.
+    # Guarantees: values between ranks are linearly interpolated after sorting.
     def test_p95_interpolates_between_ranks(self):
-        five, one = self.tmp / "five", self.tmp / "one"
+        five, two = self.tmp / "five", self.tmp / "two"
         for i, value in enumerate([3.0, 1.0, 5.0, 2.0, 4.0], start=1):
             write_sample(five, i, value)
-        write_sample(one, 1, 10.0)
+        for i, value in enumerate([20.0, 10.0], start=1):
+            write_sample(two, i, value)
 
         self.assertAlmostEqual(variance.analyze(five).stats["p95"], 4.8)
-        self.assertEqual(variance.analyze(one).stats["p95"], 10.0)
+        self.assertAlmostEqual(variance.analyze(two).stats["p95"], 19.5)
+
+    # Scenario: the analyzer runs standalone (no expected count) on a
+    # directory with a single iteration, or with two iterations of which only
+    # one holds a valid memory value.
+    # Guarantees: analyze() raises and the CLI exits non-zero without printing
+    # a stability verdict, because one measurement cannot show variability.
+    def test_single_valid_sample_is_rejected_without_expected_count(self):
+        cases = {"one_iteration": [100.0], "one_valid_of_two": [100.0, 0.0]}
+        for name, values in cases.items():
+            with self.subTest(case=name):
+                case_dir = self.tmp / name
+                for i, value in enumerate(values, start=1):
+                    write_sample(case_dir, i, value)
+
+                with self.assertRaisesRegex(
+                    variance.VarianceAnalysisError, "at least 2 valid idle-state samples"
+                ):
+                    variance.analyze(case_dir)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    exit_code = variance.main([str(case_dir)])
+
+                self.assertEqual(exit_code, 1)
+                self.assertNotIn("[MEMORY", out.getvalue())
 
     # Scenario: the CLI is given an output path for the summary JSON, and each
     # run reports idle memory, idle CPU, and a jittered observation window.
@@ -289,31 +347,79 @@ class RunIterationsTests(unittest.TestCase):
                 CONFIG, self.results_dir, self.output_dir, 1, 3, orchestrator, self.tmp
             )
 
-        saved = {
-            iter_dir.name: json.loads(
-                next(iter_dir.glob("*.json")).read_text(encoding="utf-8")
-            )[0]["value"]
-            for iter_dir in sorted(self.output_dir.iterdir())
-        }
-        self.assertEqual(saved, {"iter_01": 10.0, "iter_02": 20.0, "iter_03": 30.0})
+        self.assertEqual(
+            saved_samples(self.output_dir),
+            {
+                "iter_01": [("run_01.json", 10.0)],
+                "iter_02": [("run_02.json", 20.0)],
+                "iter_03": [("run_03.json", 30.0)],
+            },
+        )
         self.assertEqual(len(orchestrator.calls), 4)
         for command, cwd in orchestrator.calls:
             self.assertEqual(command[1:], [runner.ORCHESTRATOR_SCRIPT, "--config", CONFIG])
             self.assertEqual(cwd, self.tmp)
 
     # Scenario: a stale benchmark JSON exists and the next measured run writes none.
-    # Guarantees: results are cleared before each measured run, so the run fails
-    # instead of silently reusing the stale sample.
+    # Guarantees: the run fails instead of silently reusing the stale sample,
+    # and the stale file is left untouched.
     def test_stale_results_are_not_reused(self):
         self.results_dir.mkdir(parents=True)
-        (self.results_dir / "stale.json").write_text("[]", encoding="utf-8")
+        stale = self.results_dir / "stale.json"
+        stale.write_text(benchmark_payload(500.0), encoding="utf-8")
         orchestrator = FakeOrchestrator(self.results_dir, [None])
 
         with contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(runner.RunnerError, "Measured iteration 1 produced no"):
+            with self.assertRaisesRegex(
+                runner.RunnerError, "Measured iteration 1 wrote no new benchmark JSON"
+            ):
                 runner._run_iterations(
                     CONFIG, self.results_dir, self.output_dir, 0, 2, orchestrator, self.tmp
                 )
+        self.assertEqual(stale.read_text(encoding="utf-8"), benchmark_payload(500.0))
+
+    # Scenario: the results directory already holds unrelated JSON and other
+    # files when two measured runs execute.
+    # Guarantees: the runner deletes nothing from the results directory, and
+    # each iter_NN holds only the file its own run wrote.
+    def test_existing_results_files_are_preserved_and_ignored(self):
+        self.results_dir.mkdir(parents=True)
+        (self.results_dir / "unrelated.json").write_text(benchmark_payload(500.0), encoding="utf-8")
+        (self.results_dir / "notes.txt").write_text("keep me", encoding="utf-8")
+        orchestrator = FakeOrchestrator(self.results_dir, [10.0, 20.0])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner._run_iterations(
+                CONFIG, self.results_dir, self.output_dir, 0, 2, orchestrator, self.tmp
+            )
+
+        self.assertEqual(
+            sorted(p.name for p in self.results_dir.iterdir()),
+            ["notes.txt", "run_00.json", "run_01.json", "unrelated.json"],
+        )
+        self.assertEqual(
+            saved_samples(self.output_dir),
+            {"iter_01": [("run_00.json", 10.0)], "iter_02": [("run_01.json", 20.0)]},
+        )
+
+    # Scenario: the suite writes its report to one fixed file name, which
+    # already exists from an earlier run, and each measured run rewrites it.
+    # Guarantees: a rewritten file counts as that run's output, so each
+    # iter_NN holds the value from its own run rather than the earlier file.
+    def test_rewritten_fixed_name_report_is_collected_each_run(self):
+        self.results_dir.mkdir(parents=True)
+        (self.results_dir / "report.json").write_text(benchmark_payload(500.0), encoding="utf-8")
+        orchestrator = FakeOrchestrator(self.results_dir, [10.0, 20.0], fixed_name="report.json")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner._run_iterations(
+                CONFIG, self.results_dir, self.output_dir, 0, 2, orchestrator, self.tmp
+            )
+
+        self.assertEqual(
+            saved_samples(self.output_dir),
+            {"iter_01": [("report.json", 10.0)], "iter_02": [("report.json", 20.0)]},
+        )
 
     # Scenario: the orchestrator exits non-zero during warm-up.
     # Guarantees: the run stops immediately with the failing iteration and exit
@@ -351,6 +457,9 @@ class RunnerMainTests(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "GITHUB_SHA": "abc123",
         }
+        self.config_path = self.tmp / CONFIG
+        self.config_path.parent.mkdir(parents=True)
+        self.config_path.write_text("name: fake suite\n", encoding="utf-8")
         patcher = patch.object(runner, "_command_output", return_value="rustc 1.0.0")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -358,9 +467,11 @@ class RunnerMainTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_main(self, orchestrator):
+    def run_main(self, orchestrator, output_dir: str = "results/variance"):
+        args = list(self.args)
+        args[args.index("--output-dir") + 1] = output_dir
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return runner.main(self.args, self.env, orchestrator, self.tmp)
+            return runner.main(args, self.env, orchestrator, self.tmp)
 
     # Scenario: a full run with iteration settings passed as flags succeeds.
     # Guarantees: relative paths resolve against the perf test directory, the
@@ -399,18 +510,45 @@ class RunnerMainTests(unittest.TestCase):
         self.assertTrue((self.output_dir / runner.METADATA_FILE).is_file())
         self.assertFalse((self.output_dir / runner.VARIANCE_FILE).exists())
 
-    # Scenario: an output directory from an earlier run contains extra samples.
-    # Guarantees: the directory is cleared first, so old samples never inflate
-    # the sample count or affect the statistics.
-    def test_previous_output_is_cleared(self):
+    # Scenario: the output directory is the perf test directory itself
+    # (`--output-dir .`), or a directory left over from an earlier run.
+    # Guarantees: main exits non-zero before running the orchestrator or
+    # writing anything, and every existing file in that directory survives.
+    def test_non_empty_output_dir_is_rejected_without_deleting(self):
+        leftover = self.output_dir / "iter_09" / "benchmark.json"
         write_sample(self.output_dir, 9, 500.0)
+        for output_dir in [".", "results/variance"]:
+            with self.subTest(output_dir=output_dir):
+                orchestrator = FakeOrchestrator(self.results_dir, [100.0] * 4)
+
+                self.assertEqual(self.run_main(orchestrator, output_dir), 1)
+
+                self.assertEqual(orchestrator.calls, [])
+                self.assertTrue(self.config_path.is_file())
+                self.assertTrue(leftover.is_file())
+                self.assertFalse((self.tmp / output_dir / runner.METADATA_FILE).exists())
+
+    # Scenario: the output directory exists but is empty.
+    # Guarantees: an empty directory is accepted as a fresh output directory.
+    def test_empty_output_dir_is_accepted(self):
+        self.output_dir.mkdir(parents=True)
         orchestrator = FakeOrchestrator(self.results_dir, [999.0, 100.0, 101.0, 99.0])
 
         self.assertEqual(self.run_main(orchestrator), 0)
 
-        self.assertFalse((self.output_dir / "iter_09").exists())
-        entries = json.loads((self.output_dir / runner.VARIANCE_FILE).read_text(encoding="utf-8"))
-        self.assertEqual(entries[0]["value"], 100.0)
+        self.assertTrue((self.output_dir / runner.VARIANCE_FILE).is_file())
+
+    # Scenario: the config path does not exist.
+    # Guarantees: main exits non-zero before creating the output directory or
+    # running the orchestrator.
+    def test_missing_config_is_rejected_before_any_changes(self):
+        self.config_path.unlink()
+        orchestrator = FakeOrchestrator(self.results_dir, [100.0] * 4)
+
+        self.assertEqual(self.run_main(orchestrator), 1)
+
+        self.assertEqual(orchestrator.calls, [])
+        self.assertFalse(self.output_dir.exists())
 
 
 class ParseArgsTests(unittest.TestCase):

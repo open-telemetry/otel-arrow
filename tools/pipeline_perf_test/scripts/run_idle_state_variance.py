@@ -8,10 +8,13 @@ runner:
 1. Records runner metadata (OS, CPU, memory, toolchain, run settings) to
    <output-dir>/runner-metadata.json.
 2. Runs the orchestrator for the warm-up iterations and discards the results.
-3. Runs the measured iterations, copying each run's benchmark JSON from
+3. Runs the measured iterations, copying the benchmark JSON each run writes to
    --results-dir into <output-dir>/iter_NN.
 4. Analyzes the samples with analyze_idle_state_variance and writes
    <output-dir>/variance.json.
+
+The runner never deletes files. --output-dir must be new or empty, and files
+already in --results-dir are left in place and ignored.
 
 When GITHUB_STEP_SUMMARY is set, the metadata table and the variance report are
 appended to the job summary.
@@ -23,9 +26,10 @@ Usage (relative paths are resolved against tools/pipeline_perf_test):
         --output-dir results/windows_idle_variance \\
         [--warmup-iterations 1] [--measured-iterations 5] [--max-cv-percent 15]
 
-Exits non-zero if an orchestrator run fails, a measured run produces no
-benchmark JSON, or the analysis inputs are invalid. A noisy memory CV is
-reported but does not fail the run, and CPU CV is reported for context only.
+Exits non-zero if the config is missing, --output-dir is not empty, an
+orchestrator run fails, a measured run writes no new benchmark JSON, or the
+analysis inputs are invalid. A noisy memory CV is reported but does not fail
+the run, and CPU CV is reported for context only.
 """
 
 import argparse
@@ -41,6 +45,7 @@ from typing import Callable, Mapping, Optional
 
 from analyze_idle_state_variance import (
     DEFAULT_MAX_CV_PERCENT,
+    MIN_SAMPLE_COUNT,
     VarianceAnalysisError,
     VarianceResult,
     analyze,
@@ -57,7 +62,7 @@ RunCommand = Callable[[list[str], Path], int]
 
 
 class RunnerError(Exception):
-    """Raised when an iteration cannot produce a usable sample."""
+    """Raised when the runner cannot produce a usable set of samples."""
 
 
 def _run_subprocess(command: list[str], cwd: Path) -> int:
@@ -175,6 +180,17 @@ def _run_orchestrator(
         raise RunnerError(f"{label} failed with exit code {exit_code}")
 
 
+def _json_snapshot(directory: Path) -> dict[str, tuple[int, int]]:
+    """Map each benchmark JSON in `directory` to its modification time and size."""
+    if not directory.is_dir():
+        return {}
+    snapshot = {}
+    for path in directory.glob("*.json"):
+        stat = path.stat()
+        snapshot[path.name] = (stat.st_mtime_ns, stat.st_size)
+    return snapshot
+
+
 def _run_iterations(
     config: str,
     results_dir: Path,
@@ -186,8 +202,9 @@ def _run_iterations(
 ) -> None:
     """Run warm-up and measured iterations, saving each measured sample.
 
-    Each measured run starts with an empty `results_dir`, so a run that writes
-    nothing cannot reuse an earlier run's benchmark JSON.
+    Only JSON that a measured run creates or rewrites in `results_dir` is
+    copied. Files already there are left in place and ignored, so a run that
+    writes nothing cannot reuse an earlier run's benchmark JSON.
     """
     for i in range(1, warmup_iterations + 1):
         print(f"=== Warmup iteration {i}/{warmup_iterations} (discarded) ===", flush=True)
@@ -195,19 +212,21 @@ def _run_iterations(
 
     for i in range(1, measured_iterations + 1):
         print(f"=== Measured iteration {i}/{measured_iterations} ===", flush=True)
-        if results_dir.exists():
-            shutil.rmtree(results_dir)
+        before = _json_snapshot(results_dir)
         _run_orchestrator(config, f"Measured iteration {i}", run_command, perf_test_dir)
 
-        json_files = sorted(results_dir.glob("*.json")) if results_dir.is_dir() else []
-        if not json_files:
+        written = sorted(
+            name for name, state in _json_snapshot(results_dir).items()
+            if before.get(name) != state
+        )
+        if not written:
             raise RunnerError(
-                f"Measured iteration {i} produced no benchmark JSON in {results_dir}"
+                f"Measured iteration {i} wrote no new benchmark JSON to {results_dir}"
             )
         iter_dir = output_dir / f"iter_{i:02d}"
         iter_dir.mkdir(parents=True)
-        for json_file in json_files:
-            shutil.copy2(json_file, iter_dir / json_file.name)
+        for name in written:
+            shutil.copy2(results_dir / name, iter_dir / name)
 
 
 def _non_negative_int(value: str) -> int:
@@ -219,9 +238,10 @@ def _non_negative_int(value: str) -> int:
 
 def _sample_count(value: str) -> int:
     number = int(value)
-    if number < 2:
+    if number < MIN_SAMPLE_COUNT:
         raise argparse.ArgumentTypeError(
-            f"at least 2 measured iterations are needed to estimate variance, got {number}"
+            f"at least {MIN_SAMPLE_COUNT} measured iterations are needed to"
+            f" estimate variance, got {number}"
         )
     return number
 
@@ -242,13 +262,13 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--results-dir",
         required=True,
         type=Path,
-        help="Directory where the config writes its benchmark JSON.",
+        help="Directory where the config writes its benchmark JSON. Existing files are left in place.",
     )
     parser.add_argument(
         "--output-dir",
         required=True,
         type=Path,
-        help="Directory for iteration samples, metadata, and the variance summary.",
+        help="New or empty directory for iteration samples, metadata, and the variance summary.",
     )
     parser.add_argument(
         "--warmup-iterations",
@@ -283,6 +303,18 @@ def _resolve(path: Path, base: Path) -> Path:
     return path if path.is_absolute() else base / path
 
 
+def _create_output_dir(output_dir: Path) -> None:
+    """Create `output_dir`, refusing one that already holds files."""
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise RunnerError(f"output path is not a directory: {output_dir}")
+        if any(output_dir.iterdir()):
+            raise RunnerError(
+                f"output directory is not empty: {output_dir}; pass a new or empty directory"
+            )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
 def main(
     argv: Optional[list[str]] = None,
     env: Mapping[str, str] = os.environ,
@@ -290,12 +322,17 @@ def main(
     perf_test_dir: Path = PERF_TEST_DIR,
 ) -> int:
     args = _parse_args(argv)
+    config_path = _resolve(Path(args.config), perf_test_dir)
     results_dir = _resolve(args.results_dir, perf_test_dir)
     output_dir = _resolve(args.output_dir, perf_test_dir)
 
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
+    try:
+        if not config_path.is_file():
+            raise RunnerError(f"config not found: {config_path}")
+        _create_output_dir(output_dir)
+    except RunnerError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     metadata = _collect_runner_metadata(
         {

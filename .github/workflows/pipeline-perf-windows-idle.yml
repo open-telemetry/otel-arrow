@@ -111,18 +111,26 @@ jobs:
           --max-cv-percent 15
           --summary-title "Windows idle state variance (1 core)"
 
-      - name: Upload runner metadata
-        if: ${{ !cancelled() }}
+      # The runner writes variance.json only when every measured run succeeds
+      # and the analysis is valid. It is uploaded alone, by exact path, so a
+      # successful run without a summary fails here instead of passing with
+      # only metadata or iteration files.
+      - name: Upload idle state variance summary
+        if: ${{ success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-runner-metadata
-          path: tools/pipeline_perf_test/results/windows_idle_variance/runner-metadata.json
+          name: windows-idle-state-variance
+          path: tools/pipeline_perf_test/results/windows_idle_variance/variance.json
+          if-no-files-found: error
 
-      - name: Upload idle state results
+      # Runner metadata, per-iteration samples, and raw reports, uploaded even
+      # when an earlier step fails so partial runs can be diagnosed.
+      - name: Upload idle state diagnostics
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-idle-state-results
+          name: windows-idle-state-diagnostics
           path: |
+            tools/pipeline_perf_test/results/windows_idle_variance/runner-metadata.json
+            tools/pipeline_perf_test/results/windows_idle_variance/iter_*/*.json
             tools/pipeline_perf_test/results/windows_idle_state_*/gh-actions-benchmark/*.json
-            tools/pipeline_perf_test/results/windows_idle_variance/**/*.json

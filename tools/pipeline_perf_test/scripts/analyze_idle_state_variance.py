@@ -33,10 +33,14 @@ Where:
     [expected_sample_count]
                      Optional exact number of valid iteration samples required.
 
+At least two valid memory samples are always required, because a single
+measurement cannot show variability. Idle CPU spread is reported only when at
+least two iterations report CPU.
+
 Exit code is always 0 (non-gating) unless the inputs are structurally invalid
-(e.g. no measurements found or fewer samples than expected), which returns a
-non-zero code so the workflow surfaces a genuine misconfiguration rather than
-silently passing.
+(e.g. fewer than two valid memory samples, or fewer samples than expected),
+which returns a non-zero code so the workflow surfaces a genuine
+misconfiguration rather than silently passing.
 """
 
 import json
@@ -51,6 +55,7 @@ METRIC_NAME = "idle_ram_mib_avg"
 CPU_METRIC_NAME = "idle_cpu_percentage_avg"
 WINDOW_METRIC_NAME = "idle_test_duration"
 DEFAULT_MAX_CV_PERCENT = 15.0
+MIN_SAMPLE_COUNT = 2
 
 Stats = dict[str, Optional[float]]
 
@@ -194,7 +199,11 @@ def _format_report(result: VarianceResult) -> str:
     ]
     cpu = result.cpu_stats
     if cpu is None:
-        lines += [f"  CPU ({CPU_METRIC_NAME}): no samples", ""]
+        lines += [
+            f"  CPU ({CPU_METRIC_NAME}): {len(result.cpu_samples)} valid sample(s);"
+            f" at least {MIN_SAMPLE_COUNT} needed to report variance",
+            "",
+        ]
     else:
         cv = cpu["cv_percent"]
         cv_text = "n/a (mean is 0)" if cv is None else f"{cv:.2f}%"
@@ -267,10 +276,12 @@ def analyze(
 ) -> VarianceResult:
     """Analyze the iteration samples under `variance_dir`.
 
-    Raises VarianceAnalysisError when the directory is missing, holds no
-    valid memory samples, or holds a different number of valid memory samples
-    than `expected_sample_count`. A noisy result is not an error. CPU and
-    window samples are summarized when present but are never required.
+    Raises VarianceAnalysisError when the directory is missing, holds fewer
+    than MIN_SAMPLE_COUNT valid memory samples, or holds a different number
+    of valid memory samples than `expected_sample_count`. A noisy result is
+    not an error. CPU spread is summarized only when at least
+    MIN_SAMPLE_COUNT iterations report CPU, and window samples when present;
+    neither is required.
     """
     if not variance_dir.exists():
         raise VarianceAnalysisError(f"variance directory not found: {variance_dir}")
@@ -278,6 +289,11 @@ def analyze(
     samples = _collect_samples(variance_dir)
     if not samples:
         raise VarianceAnalysisError("no idle-state samples collected")
+    if len(samples) < MIN_SAMPLE_COUNT:
+        raise VarianceAnalysisError(
+            f"at least {MIN_SAMPLE_COUNT} valid idle-state samples are needed to"
+            f" estimate variance, collected {len(samples)}"
+        )
     if expected_sample_count is not None and len(samples) != expected_sample_count:
         raise VarianceAnalysisError(
             f"expected {expected_sample_count} idle-state samples, collected {len(samples)}"
@@ -291,7 +307,7 @@ def analyze(
         max_cv_percent=max_cv_percent,
         stable=stats["cv_percent"] <= max_cv_percent,
         cpu_samples=tuple(cpu_samples),
-        cpu_stats=_summarize(cpu_samples) if cpu_samples else None,
+        cpu_stats=_summarize(cpu_samples) if len(cpu_samples) >= MIN_SAMPLE_COUNT else None,
         window_stats=_summarize(window_samples) if window_samples else None,
     )
 
