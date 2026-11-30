@@ -1513,8 +1513,7 @@ fn rewrite_re2_ast(ast: &mut Ast, repeat_budget: u32) -> Result<(), PolicyError>
                         )));
                     }
                     let factor = max.unwrap_or(min);
-                    if factor > 0 {
-                        let remaining = repeat_budget / factor;
+                    if let Some(remaining) = repeat_budget.checked_div(factor) {
                         if remaining == 0 {
                             return Err(PolicyError::Compile(format!(
                                 "nested regex repetition count exceeds RE2 maximum of {MAX_RE2_REPEAT_COUNT}"

@@ -8214,7 +8214,7 @@ version = "0.54.1"
 
 [[package]]
 name = "otel-arrow-dfe-policy-engine"
-version = "0.67.0"
+version = "0.68.0"
 dependencies = [
  "memchr",
  "regex-automata",
