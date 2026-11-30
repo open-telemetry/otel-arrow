@@ -1,8 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::hash_map::Entry;
-
 use ahash::AHashMap;
 use arrow::array::*;
 use otel_arrow_contrib_data_engine_expressions::*;
@@ -452,9 +450,6 @@ where
     let right_keys = right.keys();
     let right_values = right.values();
 
-    let mut value_lookup =
-        AHashMap::with_capacity(std::cmp::max(left_values.len(), right_values.len()));
-
     let mut builder = BooleanBuilder::with_capacity(key_len);
 
     // Keep conversion lazy and avoid counts that depend on distinct comparison pairs.
@@ -467,28 +462,36 @@ where
         })
     };
 
-    for key_index in 0..key_len {
-        let value_indicies = (
+    let value_indices = (0..key_len).map(|key_index| {
+        (
             left_keys.get_value_index_for_key_index(key_index),
             right_keys.get_value_index_for_key_index(key_index),
+        )
+    });
+    let mut compare_pair = |(left_value_index, right_value_index)| {
+        let left_value = get_value(left_values, left_value_index);
+        let right_value = get_value(right_values, right_value_index);
+
+        compare(&left_value.to_value(), &right_value.to_value())
+    };
+
+    if matches!(left_keys, DictionaryKeyArray::UniqueValues(_))
+        || matches!(right_keys, DictionaryKeyArray::UniqueValues(_))
+    {
+        // An implicit row index makes every pair unique, so caching cannot produce a hit.
+        for indices in value_indices {
+            builder.append_value(compare_pair(indices));
+        }
+    } else {
+        let mut value_lookup = AHashMap::with_capacity(
+            key_len.min(std::cmp::max(left_values.len(), right_values.len())),
         );
-
-        let value = match value_lookup.entry(value_indicies) {
-            Entry::Occupied(occupied) => *occupied.get(),
-            Entry::Vacant(vacant) => {
-                let (left_value_index, right_value_index) = vacant.key();
-
-                let left_value = get_value(left_values, *left_value_index);
-                let right_value = get_value(right_values, *right_value_index);
-
-                let value = compare(&left_value.to_value(), &right_value.to_value());
-
-                vacant.insert(value);
-                value
-            }
-        };
-
-        builder.append_value(value);
+        for indices in value_indices {
+            let value = *value_lookup
+                .entry(indices)
+                .or_insert_with(|| compare_pair(indices));
+            builder.append_value(value);
+        }
     }
 
     if conversion_failed {
@@ -525,9 +528,14 @@ fn convert_to_resolved(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+    };
 
-    use crate::test_helpers::{TestRecords, run_scalar_expression_test};
+    use crate::test_helpers::{
+        TestRecords, run_bound_diagnostic_test_with_level, run_scalar_expression_test,
+    };
 
     use super::*;
 
@@ -591,6 +599,161 @@ mod tests {
                 expected.is_none(),
                 "row {row} validity",
             );
+        }
+    }
+
+    /// Scenario: Implicit keys occur on either or both sides of comparisons with repeated values, null keys, stored nulls, and overflowing UInt64 entries.
+    /// Guarantees: Streaming preserves row results and one conversion warning, while explicit repeated index pairs still invoke comparison only once.
+    #[test]
+    fn dictionary_comparison_preserves_unique_and_repeated_pairs() {
+        for (left_unique, right_unique) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Warn,
+                |receiver| {
+                    let left = if left_unique {
+                        Dictionary::new_unique_values(
+                            DictionaryKeyType::Int8,
+                            DictionaryValueArray::from(&UInt64Array::from(vec![
+                                Some(2),
+                                None,
+                                Some(3),
+                                Some(u64::MAX),
+                                Some(2),
+                                None,
+                            ])),
+                        )
+                    } else {
+                        Dictionary::new(
+                            Int8Array::from(vec![Some(0), None, Some(1), Some(2), Some(0), None])
+                                .into(),
+                            DictionaryValueArray::from(&UInt64Array::from(vec![2, 3, u64::MAX])),
+                        )
+                        .expect("valid left dictionary")
+                    };
+                    let right = if right_unique {
+                        Dictionary::new_unique_values(
+                            DictionaryKeyType::UInt8,
+                            DictionaryValueArray::from(&UInt64Array::from(vec![
+                                Some(1),
+                                Some(2),
+                                None,
+                                Some(1),
+                                Some(1),
+                                Some(u64::MAX),
+                            ])),
+                        )
+                    } else {
+                        Dictionary::new(
+                            UInt8Array::from(vec![
+                                Some(0),
+                                Some(1),
+                                None,
+                                Some(0),
+                                Some(0),
+                                Some(2),
+                            ])
+                            .into(),
+                            DictionaryValueArray::from(&UInt64Array::from(vec![1, 2, u64::MAX])),
+                        )
+                        .expect("valid right dictionary")
+                    };
+                    let comparison_count = Cell::new(0);
+                    let result = compare_dictionary_to_dictionary(receiver, left, right, |l, r| {
+                        comparison_count.set(comparison_count.get() + 1);
+                        match (l, r) {
+                            (Value::Null, _) | (_, Value::Null) => false,
+                            _ => {
+                                Value::compare_values(&QueryLocation::new_fake(), l, r)
+                                    .expect("converted integer operands")
+                                    >= 0
+                            }
+                        }
+                    });
+                    assert_eq!(
+                        result.iter().collect::<Vec<_>>(),
+                        [
+                            Some(true),
+                            Some(false),
+                            Some(false),
+                            Some(false),
+                            Some(true),
+                            Some(false),
+                        ],
+                    );
+                    assert_eq!(
+                        comparison_count.get(),
+                        if left_unique || right_unique { 6 } else { 5 },
+                    );
+                },
+                |diagnostics| {
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn,
+                    );
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Encountered value conversion failures while comparing dictionaries",
+                    );
+                },
+            );
+        }
+    }
+
+    /// Scenario: Empty or two-row sliced key arrays retain a large value table containing unused overflowing UInt64 values on either side.
+    /// Guarantees: Comparison visits only referenced pairs, preserves operand orientation and row counts, and emits no warnings for unused values.
+    #[test]
+    fn dictionary_comparison_preserves_sparse_sliced_value_tables() {
+        let mut stored_values = vec![u64::MAX; 16_384];
+        stored_values[0] = 3;
+        stored_values[1] = 1;
+        let values = DictionaryValueArray::from(&UInt64Array::from(stored_values));
+        for length in [0, 2] {
+            for reversed in [false, true] {
+                run_bound_diagnostic_test_with_level(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    |receiver| {
+                        let large = Dictionary::new(
+                            Int8Array::from(vec![None, Some(0), Some(1), None])
+                                .slice(1, length)
+                                .into(),
+                            values.clone(),
+                        )
+                        .expect("valid large value table");
+                        let small = Dictionary::new(
+                            UInt8Array::from(vec![None, None, Some(0), Some(1)])
+                                .slice(2, length)
+                                .into(),
+                            DictionaryValueArray::from(&UInt64Array::from(vec![1, 2])),
+                        )
+                        .expect("valid small value table");
+                        let (left, right) = if reversed {
+                            (small, large)
+                        } else {
+                            (large, small)
+                        };
+                        let comparison_count = Cell::new(0);
+                        let result =
+                            compare_dictionary_to_dictionary(receiver, left, right, |l, r| {
+                                comparison_count.set(comparison_count.get() + 1);
+                                Value::compare_values(&QueryLocation::new_fake(), l, r)
+                                    .expect("referenced integer operands")
+                                    >= 0
+                            });
+                        let expected = if reversed {
+                            [Some(false), Some(true)]
+                        } else {
+                            [Some(true), Some(false)]
+                        };
+                        assert_eq!(result.iter().collect::<Vec<_>>(), &expected[..length],);
+                        assert_eq!(result.len(), length);
+                        assert_eq!(comparison_count.get(), length);
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+                );
+            }
         }
     }
 
