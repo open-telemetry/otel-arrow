@@ -62,7 +62,7 @@ config:
 | `resource_attrs_from_headers` | map | `{}` | Rules for extracting Kafka message headers into resource attributes. |
 | `enable_idempotency` | bool | `false` | Skip duplicate messages by offset (manual commit mode only). |
 | `rebalance_strategy` | string | *none* | Partition assignment strategy: `range`, `round_robin`, or `cooperative_sticky`. When omitted, librdkafka uses its default (`range,roundrobin`). |
-| `message_format_header` | string | `"MessageFormat"` | Kafka header key for per-message format detection. The receiver checks each message for a header with this key and value `otlp`, `otap`, `plaintext`, `syslog`, or `json` to override the per-signal encoding. Plaintext, Syslog, and JSON are valid only for logs. |
+| `message_format_header` | string | `"MessageFormat"` | Kafka header key for per-message format detection. Recognized values are `otlp`, `otap`, `plaintext`, `syslog`, and `syslog_in_json`. Plaintext, Syslog, and syslog-in-JSON are valid only for logs. An absent or unrecognized value, including `json`, falls back to the per-signal encoding. |
 | `debug` | list | *none* | List of librdkafka debug contexts: `generic`, `broker`, `topic`, `metadata`, `feature`, `queue`, `msg`, `protocol`, `cgrp`, `security`, `fetch`, `interceptor`, `plugin`, `consumer`, `admin`, `eos`, `mock`, `assignor`, `conf`, `telemetry`, `all`. |
 | `log_level` | string | *none* | Librdkafka log level: `emerg`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`. When omitted, inferred from the application's log configuration. |
 | `consumer_config` | map | `{}` | Additional librdkafka consumer settings as key-value string pairs. |
@@ -75,7 +75,7 @@ Each signal type (`traces`, `metrics`, `logs`) accepts a nested configuration:
 | --- | --- | --- | --- |
 | `topics` | list | `[]` | Topics to subscribe to. Entries starting with `^` are regex patterns. |
 | `exclude_topics` | list | `[]` | Regex patterns for topics to exclude (requires at least one regex in `topics`). |
-| `encoding` | string | `otlp_proto` | Default encoding format: `otlp_proto`, `otap_proto`, `plaintext`, `syslog`, or `json`. Plaintext, Syslog, and JSON are valid only for logs. |
+| `encoding` | string | `otlp_proto` | Default encoding format: `otlp_proto`, `otap_proto`, `plaintext`, `syslog`, or `syslog_in_json`. Plaintext, Syslog, and syslog-in-JSON are valid only for logs. `syslog_in_json` resolves the pipeline's `syslog-in-json` codec binding. |
 
 At least one signal must have non-empty `topics` for the receiver to consume any data. Topic names must be **disjoint across signal types** -- the receiver rejects configurations where the same topic appears in more than one signal type.
 
@@ -458,7 +458,7 @@ the Go Kafka receiver:
 Out of scope for error handling, but worth noting as general differences: the Go
 receiver supports additional encodings (e.g. `jaeger_proto`, `zipkin_json`,
 `raw`, `text`, `json`) whereas this receiver supports `otlp_proto`,
-`otap_proto`, `plaintext`, and `syslog`; available authentication mechanisms
+`otap_proto`, `plaintext`, `syslog`, and `syslog_in_json`; available authentication mechanisms
 may also differ.
 
 #### Auto Mode (`commit.mode: auto`)
