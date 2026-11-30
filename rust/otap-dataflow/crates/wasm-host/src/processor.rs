@@ -697,7 +697,8 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                 if records.root_record_batch().is_none() {
                     // Empty input carries nothing to route; Ack it locally without
                     // invoking the guest or depending on a default port.
-                    let mut pdata = delivery.with_payload(records.into());
+                    // Preserve the retained RETURN_DATA payload instead of replacing it with decoded records.
+                    let mut pdata = delivery.into_pdata();
                     if let Some(ns) = flow_compute {
                         pdata.start_flow_metric();
                         pdata.add_flow_compute(ns);
@@ -1001,7 +1002,9 @@ mod tests {
     use otel_arrow_dfe_engine::testing::node::test_node;
     use otel_arrow_dfe_engine::testing::processor::TestRuntime;
     use otel_arrow_dfe_otap::pdata::Context;
-    use otel_arrow_dfe_pdata_codec::OtapPayload;
+    use otel_arrow_dfe_pdata::OtlpProtoBytes;
+    use otel_arrow_dfe_pdata::otap::Logs;
+    use otel_arrow_dfe_pdata_codec::{OtapPayload, PdataEncoding};
     use tokio::time::timeout;
 
     struct OutputHarness {
@@ -1528,35 +1531,66 @@ mod tests {
         }
     }
 
-    /// Scenario: A rootless native input reaches a guest that would wait forever if invoked, with and without a default port.
-    /// Guarantees: The host bypasses the guest and Acks locally without output, poisoning, or guest-error accounting.
+    /// Scenario: Encoded empty OTLP or rootless native OTAP reaches a guest that would wait forever if invoked.
+    /// Guarantees: The host bypasses the guest and Acks with the original payload representation, without output or guest errors.
     #[tokio::test]
     async fn output_rootless_input_bypasses_guest() {
-        for ports in [&["a"][..], &["a", "b"]] {
-            let mut h = output_harness(ports, None);
-            let (context, _) = tracked_input().into_parts();
-            h.processor
-                .process(
-                    Message::PData(OtapPdata::new(
-                        context,
-                        OtapPayload::empty(SignalType::Logs),
-                    )),
-                    &mut h.effect,
-                )
-                .await
-                .unwrap();
-            assert!(matches!(
-                h.completions.try_recv().unwrap(),
-                PipelineCompletionMsg::DeliverAck { .. }
-            ));
-            for port in ports {
-                assert!(h.outputs.get_mut(*port).unwrap().try_recv().is_err());
+        for bytes in [vec![], vec![0x0a, 0x00]] {
+            for ports in [&["a"][..], &["a", "b"]] {
+                let mut h = output_harness(ports, None);
+                let payload =
+                    OtapPayload::from_otlp(OtlpProtoBytes::ExportLogsRequest(bytes.clone().into()));
+                let original_bytes = payload.encoded_bytes().unwrap().clone();
+                let (context, _) = tracked_input().into_parts();
+                h.processor
+                    .process(
+                        Message::PData(OtapPdata::new(context, payload)),
+                        &mut h.effect,
+                    )
+                    .await
+                    .unwrap();
+                let PipelineCompletionMsg::DeliverAck { ack } = h.completions.try_recv().unwrap()
+                else {
+                    panic!("rootless input should be acknowledged");
+                };
+                assert_eq!(
+                    ack.accepted.payload_ref().encoding(),
+                    Some(&PdataEncoding::OTLP)
+                );
+                assert_eq!(
+                    ack.accepted.payload_ref().encoded_bytes(),
+                    Some(&original_bytes)
+                );
+                for port in ports {
+                    assert!(h.outputs.get_mut(*port).unwrap().try_recv().is_err());
+                }
+                assert!(!h.processor.poisoned);
+                assert!(h.processor.accept_pdata());
+                assert_eq!(h.processor.metrics.pdata.guest_process_calls.get(), 0);
+                assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
             }
-            assert!(!h.processor.poisoned);
-            assert!(h.processor.accept_pdata());
-            assert_eq!(h.processor.metrics.pdata.guest_process_calls.get(), 0);
-            assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
         }
+
+        let mut h = output_harness(&["a"], None);
+        let records = OtapArrowRecords::Logs(Logs::default());
+        let (context, _) = tracked_input().into_parts();
+        h.processor
+            .process(
+                Message::PData(OtapPdata::new(context, records.clone().into())),
+                &mut h.effect,
+            )
+            .await
+            .unwrap();
+        let PipelineCompletionMsg::DeliverAck { ack } = h.completions.try_recv().unwrap() else {
+            panic!("rootless native input should be acknowledged");
+        };
+        assert_eq!(ack.accepted.payload_ref().otap_ref(), Some(&records));
+        assert!(ack.accepted.payload_ref().encoded_bytes().is_none());
+        assert!(h.outputs.get_mut("a").unwrap().try_recv().is_err());
+        assert!(!h.processor.poisoned);
+        assert!(h.processor.accept_pdata());
+        assert_eq!(h.processor.metrics.pdata.guest_process_calls.get(), 0);
+        assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
     }
 
     /// Scenario: A real guest returns a list or port string exceeding the canonical lifting budget.
