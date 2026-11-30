@@ -260,7 +260,8 @@ jobs:
 
       - name: Update Rust lockfile
         if: steps.plan.outputs.rust_release == 'true'
-        run: cargo generate-lockfile --manifest-path rust/otap-dataflow/Cargo.toml
+        # Preserve third-party versions when bumping workspace crates.
+        run: cargo update --workspace --manifest-path rust/otap-dataflow/Cargo.toml
 
       - name: Validate Rust crates.io publish plan
         if: steps.plan.outputs.rust_release == 'true'
