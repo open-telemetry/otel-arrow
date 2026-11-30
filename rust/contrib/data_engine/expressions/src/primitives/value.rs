@@ -20,6 +20,7 @@ use crate::{
 };
 
 const REGEX_CACHE_CAPACITY: usize = 64;
+const REGEX_CACHE_MAX_PATTERN_BYTES: usize = 16 * 1024;
 type RegexCache = LruCache<String, Result<Arc<Regex>, regex::Error>>;
 
 thread_local! {
@@ -62,6 +63,7 @@ impl<'a> Value<'a> {
     /// Borrows regex values; other values use a 64-entry per-thread LRU compilation cache.
     /// Both successful compilations and errors are cached by converted pattern text.
     /// Cached successes share compiled and search state instead of cloning the regex.
+    /// Patterns over 16 KiB are compiled without caching either success or failure.
     pub fn convert_to_regex(&self) -> Result<ValueRegex<'a>, regex::Error> {
         match self {
             Value::Regex(r) => Ok(ValueRegex::Ref(r.get_value())),
@@ -81,6 +83,10 @@ fn get_or_compile_regex(
     pattern: ValueString<'_>,
     compile: impl FnOnce(&str) -> Result<Regex, regex::Error>,
 ) -> Result<Arc<Regex>, regex::Error> {
+    if pattern.as_ref().len() > REGEX_CACHE_MAX_PATTERN_BYTES {
+        return compile(pattern.as_ref()).map(Arc::new);
+    }
+
     if let Some(compiled) = cache.get(pattern.as_ref()) {
         return compiled.clone();
     }
@@ -1856,6 +1862,62 @@ mod tests {
         }
         assert_eq!(compiled_patterns, ["^one$", "["]);
         assert_eq!(errors[0], errors[1]);
+    }
+
+    /// Scenario: Valid and invalid ASCII and multibyte patterns fall below, at, and above the 16 KiB cacheability limit.
+    /// Guarantees: Only eligible patterns are retained and compiled once; oversized patterns preserve results and errors without disturbing existing entries.
+    #[test]
+    fn regex_cache_limits_retained_pattern_bytes() {
+        for padding in [" ", "\u{00e9}"] {
+            for length in [16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1] {
+                for (prefix, valid) in [("(?x)^a$#", true), ("[", false)] {
+                    let mut cache = RegexCache::new(NonZeroUsize::new(2).unwrap());
+                    let retained =
+                        get_or_compile_regex(&mut cache, ValueString::Ref("^keep$"), Regex::new)
+                            .expect("valid retained pattern");
+                    let mut pattern = prefix.to_owned();
+                    pattern.push_str(&padding.repeat((length - pattern.len()) / padding.len()));
+                    pattern.push_str(&" ".repeat(length - pattern.len()));
+
+                    let mut compilation_count = 0;
+                    let mut compile = |pattern: &str| {
+                        compilation_count += 1;
+                        Regex::new(pattern)
+                    };
+                    let first =
+                        get_or_compile_regex(&mut cache, ValueString::Ref(&pattern), &mut compile);
+                    let second =
+                        get_or_compile_regex(&mut cache, ValueString::Ref(&pattern), &mut compile);
+                    let cacheable = length <= 16 * 1024;
+                    assert_eq!(compilation_count, if cacheable { 1 } else { 2 });
+                    assert_eq!(cache.len(), if cacheable { 2 } else { 1 });
+                    assert_eq!(cache.peek(pattern.as_str()).is_some(), cacheable);
+                    assert!(Arc::ptr_eq(
+                        cache
+                            .peek("^keep$")
+                            .expect("existing entry retained")
+                            .as_ref()
+                            .expect("successful existing compilation"),
+                        &retained,
+                    ));
+
+                    if valid {
+                        let first = first.expect("valid pattern");
+                        let second = second.expect("valid pattern");
+                        assert!(first.is_match("a"));
+                        assert!(!first.is_match("b"));
+                        assert!(second.is_match("a"));
+                        assert!(!second.is_match("b"));
+                        assert_eq!(Arc::ptr_eq(&first, &second), cacheable);
+                    } else {
+                        assert_eq!(
+                            first.expect_err("invalid pattern").to_string(),
+                            second.expect_err("invalid pattern").to_string(),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Scenario: A two-entry cache receives more distinct patterns, with intervening hits on an older entry.
