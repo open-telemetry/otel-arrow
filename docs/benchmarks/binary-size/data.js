@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796148611093,
+  "lastUpdate": 1796163810606,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -101275,6 +101275,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.09,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mblanchard@macrosssoftware.com",
+            "name": "Mikel Blanchard",
+            "username": "CodeBlanch"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "38c70892d27d8b977b2a9d9fabe706e777805d35",
+          "message": " JSON-wrapped syslog codec (#4694)\n\n# Change summary\n\n<!--Replace with a brief summary of the change in this PR-->\n\nAdds JSON-wrapped syslog/CEF decoding and explicit Kafka receiver\nsupport, reusing the existing syslog/CEF parser and Arrow mapping.\n\n- Kafka encoding and header value: `syslog_in_json`\n- Codec encoding: `syslog-in-json`\n- Codec implementation: `otel.syslog_cef_json`\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\n* Closes open-telemetry/otel-arrow#4635\n\n## User-facing changes\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->\n\n### Configuration\n\nConfigure how the codec selects records and their syslog/CEF strings:\n\n```yaml\ncodecs:\n  configurations:\n    syslog_from_json:\n      implementation: otel.syslog_cef_json\n      options:\n        records_path: \"$.events[*]\"\n        message_path: \"$.message\"\n  bindings:\n    syslog-in-json:\n      configuration: syslog_from_json\n```\n\nIn the Kafka receiver configuration:\n\n```yaml\nlogs:\n  topics: [\"application-logs\"]\n  encoding: syslog_in_json\n```\n\nAlternatively, individual messages can opt in using a\n`MessageFormat: syslog_in_json` header.\n\n**`MessageFormat: json` does not enable this codec.** It remains\nunrecognized\nand falls back to the topic's configured encoding. On a plaintext topic,\nthe\nwhole JSON document therefore remains one log body.\n\n| Codec option | Default | Behavior |\n| --- | --- | --- |\n| `records_path` | `$` | Selects records relative to the document root.\n|\n| `message_path` | `$.message` | Selects one syslog/CEF string relative\nto each selected record. |\n\nBoth options default independently. Selecting `otel.syslog_cef_json`\nalready\nselects the parser; no `record_decoder` block is needed.\n\n### Supported document shapes\n\n| JSON document | `records_path` | `message_path` |\n| --- | --- | --- |\n| `{\"message\":\"...\"}` | `$` | `$.message` |\n| `[{\"message\":\"...\"},{\"message\":\"...\"}]` | `$[*]` | `$.message` |\n| `{\"events\":[{\"message\":\"...\"}]}` | `$.events[*]` | `$.message` |\n| `[\"...\",\"...\"]` | `$[*]` | `$` |\n\nFor example, the default options support:\n\n```json\n{\n  \"message\": \"<34>Oct 11 22:14:15 mymachine su: 'su root' failed for user john\"\n}\n```\n\nSelectors support `$`, nested dot-separated fields, and `[*]` array\niteration,\nnot the full JSONPath language. Array iteration belongs in\n`records_path`;\n`message_path` must select one string. Selectors are compiled at\nstartup.\n\n### Behavior\n\n- Each selected string produces one log using the existing syslog/CEF\nmapping.\n- JSON remains encoded until native records are needed. Matching\n  header-to-resource extraction rules materialize it in the receiver.\n- Topic publication preserves the publisher's selected records, even\nwhen\n  subscribers use different codec settings.\n- Array-iteration selectors always decode cooperatively, including small\narrays.\n- Malformed JSON, invalid selections, syslog parse errors, and limit\nviolations\nfail the whole document without emitting partial logs. Empty selected\narrays\n  produce zero logs.\n- Both validation modes check the complete JSON document, including\nunselected\n  values.\n- Derived logs share their Kafka offset's delivery ownership. Record\ncounts stay\nunknown until materialization rather than counting a document as one\nlog.\n- Kafka preserves the exact receipt timestamp and local year from the\nsame\n  instant through deferred decoding and clones.\n- Limits include 2 MiB per document, 8,192 selected records, 32 nesting\nlevels,\n  and 16 KiB per decoded JSON string or scalar token.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-01T21:39:03Z",
+          "tree_id": "1c7b4e400f21155db49c7d875f9e17babdf056a1",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/38c70892d27d8b977b2a9d9fabe706e777805d35"
+        },
+        "date": 1796163793944,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.3,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.15,
             "unit": "MB"
           }
         ]
