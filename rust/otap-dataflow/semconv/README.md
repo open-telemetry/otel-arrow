@@ -110,7 +110,29 @@ to use the signal inspector offline:
 - On narrow screens, Up/Down browse the outline and Left/Right go to the
   parent or first child. Press Enter to inspect and Escape to return to the map.
 
-Regenerate the standalone diagram with `cargo xtask semconv-graph`.
+To regenerate the standalone SVG, install **Weaver v0.28.0** on your `PATH`
+and run `cargo xtask semconv-graph` from `rust/otap-dataflow`. The command is a
+thin wrapper around `weaver registry generate entity-map --v2`: it supplies
+the embedded UI logo and output path. Pass an optional filename to write a
+preview without replacing the checked-in diagram.
+
+Equivalently, to generate it without Rust:
+
+```bash
+logo=$(base64 < crates/admin/ui/opentelemetry-logo.svg | tr -d '\r\n')
+weaver registry generate entity-map semconv --v2 --registry semconv \
+  --templates semconv-codegen/templates \
+  --params semconv-codegen/entity-map-layout.yaml --param "logo_base64=$logo"
+```
+
+The [Weaver target](../semconv-codegen/templates/registry/entity-map/) derives
+the cards, relationships, signal lists and inspector metadata from the resolved
+registry. The [layout parameters](../semconv-codegen/entity-map-layout.yaml)
+hold only the card positions, accents and reading order. Add a layout entry
+when adding an entity; changing a signal needs no layout change. The template
+inlines the CSS and JavaScript, so the browser needs neither Weaver nor network
+access. Run `python3 semconv-codegen/tests/test_entity_map.py` to exercise the
+target against a small offline registry.
 
 Run the check from `rust/otap-dataflow`:
 

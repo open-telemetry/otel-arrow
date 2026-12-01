@@ -103,7 +103,7 @@ Tasks:
   - structure-check: Validate the entire structure of the project.
   - semconv-check: Check the v2 semantic-convention registry against production Rust telemetry declarations.
   - semconv-inventory: Print the discovered production Rust telemetry inventory as JSON.
-  - semconv-graph [output.svg]: Render the observable entity and signal architecture as SVG.
+  - semconv-graph [output.svg]: Generate the interactive SVG with Weaver v0.28.0 (requires weaver on PATH).
   - compile-proto: Compile the protobufs files
   - component-inventory [--check <baseline>] [--update-baseline] [--format <table|json|yaml>]: Manage and verify the component inventory baseline.
   - crates-publish <plan|check|preflight VERSION [FORECAST_PATH]|publish VERSION>: Plan, validate, preflight, or publish crates.io packages.

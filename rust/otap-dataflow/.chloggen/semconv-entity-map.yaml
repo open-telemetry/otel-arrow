@@ -18,4 +18,4 @@ issues: [1613]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Search all entities or just the selected entity by signal name, metric set, or signal attribute key. Find keyboard shortcuts on the map and switch between Day and Night in the title band.
+subtext: Search all entities or just the selected entity by signal name, metric set, or signal attribute key. Find keyboard shortcuts on the map and switch between Day and Night in the title band. To regenerate the diagram, install Weaver v0.28.0 on PATH and run cargo xtask semconv-graph.

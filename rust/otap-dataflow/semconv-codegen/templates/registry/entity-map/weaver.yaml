@@ -1,0 +1,17 @@
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true
+  keep_trailing_newline: true
+
+jq_modules:
+  - entity-map.jq
+params:
+  output_file: entity-signal-graph.svg
+templates:
+  - template: entity-map.svg.j2
+    filter: >-
+      if ($params.logo_base64 // "") == "" then error("pass the embedded UI logo as logo_base64")
+      else .registry | entity_map($params.nodes) end
+    application_mode: single
+    file_name: "{{ params.output_file }}"
+    auto_escape: none
