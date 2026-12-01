@@ -85,11 +85,24 @@ consumers, defaults, and validation limits.
 
 ## Validation
 
-The [interactive entity type diagram](entity-signal-graph.svg) shows the
-registry, not a running topology. Solid arrows lead from parent scopes to
-enclosed scopes; dashed arrows lead from base scopes to variants. Open the SVG
-in a browser and select a type to see its events and metrics, grouped by metric
-set. Regenerate it with `cargo xtask semconv-graph`.
+The [entity type map](entity-signal-graph.svg) shows registry types, not a
+running topology. Solid arrows connect parent and enclosed scopes; dashed
+arrows connect base scopes and variants.
+
+GitHub's image preview is static. **Download the SVG and open it in a browser**
+to use the signal inspector offline:
+
+- Select an entity to see its events and metric sets. Expand **Shared context**
+  for its identifying and descriptive attributes and the separate resource.
+- Filter by signal name, metric set, or signal attribute key. Expand an event
+  or an individual metric to see its own attributes, including enum values.
+- On wide screens the inspector takes one third of the window. Drag the
+  divider to resize it; double-click to reset. With a map card focused, use
+  Up/Down to follow a branch, Left/Right to move across a row, or `/` to search.
+- On narrow screens, Up/Down browse the outline and Left/Right go to the
+  parent or first child. Press Enter to inspect and Escape to return to the map.
+
+Regenerate the standalone diagram with `cargo xtask semconv-graph`.
 
 Run the check from `rust/otap-dataflow`:
 

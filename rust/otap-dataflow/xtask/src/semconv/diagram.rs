@@ -10,22 +10,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use super::Registry;
+use super::{AttributeType, Registry, RegistryAttributeRef};
 
 pub(super) const DEFAULT_OUTPUT: &str = "semconv/entity-signal-graph.svg";
 
-const CANVAS_WIDTH: i32 = 2_400;
-const GRAPH_HEIGHT: i32 = 1_020;
-const PAGE_MARGIN: i32 = 58;
-const DETAIL_Y: i32 = 1_035;
-const DETAIL_CONTENT_TOP: i32 = 160;
-const DETAIL_FOOTER: i32 = 55;
-const DETAIL_DIVIDER_X: i32 = 1_200;
-const SIGNAL_LINE_HEIGHT: i32 = 21;
-const METRIC_SET_HEADER_HEIGHT: i32 = 27;
-const METRIC_SET_GAP: i32 = 13;
-const EVENT_COLUMNS: usize = 2;
-const METRIC_COLUMNS: usize = 2;
+const CANVAS_WIDTH: i32 = 1280;
+const GRAPH_HEIGHT: i32 = 760;
+const CARD_WIDTH: i32 = 232;
+const CARD_HEIGHT: i32 = 64;
 
 #[derive(Clone, Debug, Default)]
 struct EntitySignals {
@@ -47,105 +39,103 @@ struct NodePosition {
     y: i32,
 }
 
-const NODE_WIDTH: i32 = 370;
-const NODE_HEIGHT: i32 = 88;
-
+// Reading/tab order on the wide map. The narrow outline follows the actual edges.
 const NODE_POSITIONS: &[NodePosition] = &[
     NodePosition {
-        entity: "otap.node.protocol",
-        class: "entity-node-kind",
-        x: 1660,
-        y: 745,
-    },
-    NodePosition {
-        entity: "otap.node.channel.custom",
-        class: "entity-node-kind",
-        x: 1270,
-        y: 880,
-    },
-    NodePosition {
-        entity: "otap.node.custom.protocol",
-        class: "entity-node-kind",
-        x: 880,
-        y: 880,
-    },
-    NodePosition {
         entity: "otap.engine",
-        class: "entity-core",
-        x: 1_015,
-        y: 205,
+        class: "core",
+        x: 524,
+        y: 166,
     },
     NodePosition {
         entity: "otap.controller",
-        class: "entity-core",
-        x: 620,
-        y: 340,
+        class: "core",
+        x: 402,
+        y: 269,
     },
     NodePosition {
         entity: "otap.controller.monitor",
-        class: "entity-context",
-        x: 1_540,
-        y: 340,
+        class: "context",
+        x: 890,
+        y: 269,
     },
     NodePosition {
         entity: "otap.pipeline",
-        class: "entity-core",
-        x: 620,
-        y: 475,
+        class: "core",
+        x: 402,
+        y: 372,
     },
     NodePosition {
         entity: "otap.extension.scope",
-        class: "entity-extension",
-        x: 100,
-        y: 610,
+        class: "extension",
+        x: 36,
+        y: 475,
     },
     NodePosition {
         entity: "otap.node",
-        class: "entity-node-kind",
-        x: 620,
-        y: 610,
+        class: "node",
+        x: 524,
+        y: 475,
     },
     NodePosition {
         entity: "otap.flow",
-        class: "entity-context",
-        x: 1_140,
-        y: 610,
+        class: "context",
+        x: 1012,
+        y: 475,
     },
     NodePosition {
         entity: "otap.extension",
-        class: "entity-extension",
-        x: 100,
-        y: 745,
+        class: "extension",
+        x: 36,
+        y: 578,
     },
     NodePosition {
         entity: "otap.node.custom",
-        class: "entity-node-kind",
-        x: 490,
-        y: 745,
+        class: "node",
+        x: 280,
+        y: 578,
     },
     NodePosition {
         entity: "otap.node.topic",
-        class: "entity-node-kind",
-        x: 880,
-        y: 745,
+        class: "node",
+        x: 524,
+        y: 578,
     },
     NodePosition {
         entity: "otap.node.channel",
-        class: "entity-node-kind",
-        x: 1_270,
-        y: 745,
+        class: "node",
+        x: 768,
+        y: 578,
+    },
+    NodePosition {
+        entity: "otap.node.protocol",
+        class: "node",
+        x: 1012,
+        y: 578,
     },
     NodePosition {
         entity: "otap.extension.channel",
-        class: "entity-extension",
-        x: 100,
-        y: 880,
+        class: "extension",
+        x: 36,
+        y: 681,
     },
     NodePosition {
         entity: "otap.node.custom.topic",
-        class: "entity-node-kind",
-        x: 490,
-        y: 880,
+        class: "node",
+        x: 280,
+        y: 681,
+    },
+    NodePosition {
+        entity: "otap.node.custom.protocol",
+        class: "node",
+        x: 524,
+        y: 681,
+    },
+    NodePosition {
+        entity: "otap.node.channel.custom",
+        class: "node",
+        x: 768,
+        y: 681,
     },
 ];
 
@@ -177,98 +167,19 @@ fn render_svg(registry: &Registry) -> Result<String> {
     let mut svg = String::new();
     writeln!(
         svg,
-        r#"<svg id="entity-signal-graph" xmlns="http://www.w3.org/2000/svg" width="{CANVAS_WIDTH}" height="{GRAPH_HEIGHT}" viewBox="0 0 {CANVAS_WIDTH} {GRAPH_HEIGHT}" preserveAspectRatio="xMinYMin meet" role="group" aria-labelledby="diagram-title diagram-description" data-base-height="{GRAPH_HEIGHT}">"#
-    )?;
-    svg.push_str(
-        r#"<title id="diagram-title">OTel Arrow Dataflow observable entity type diagram</title>
-<desc id="diagram-description">Registry scope types, not a running topology. Solid arrows show enclosing scopes; dashed arrows lead from a base scope to a variant. Select a type to inspect events and metrics, grouped by metric set.</desc>
-<style>
-  #entity-signal-graph { width: 100%; height: auto; display: block; }
-  :root {
-    --bg: #f4f7f6;
-    --surface: #ffffff;
-    --surface-soft: #eef3f1;
-    --ink: #14201d;
-    --muted: #53645f;
-    --line: #c9d4d0;
-    --line-strong: #879b94;
-    --core: #16745f;
-    --node: #256b9c;
-    --extension: #7251a6;
-    --context: #a65c20;
-    --event: #c65128;
-    --metric: #2167b2;
-    --selected: #e4f2ed;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0e1513;
-      --surface: #151f1c;
-      --surface-soft: #1b2824;
-      --ink: #eef6f3;
-      --muted: #a7bbb4;
-      --line: #30413b;
-      --line-strong: #71877f;
-      --core: #69c9ad;
-      --node: #7dbbe5;
-      --extension: #b99be6;
-      --context: #e4a56e;
-      --event: #ef936f;
-      --metric: #83b9ee;
-      --selected: #203b34;
-    }
-  }
-  text { fill: var(--ink); font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
-  .canvas { fill: var(--bg); }
-  .eyebrow { fill: var(--core); font-size: 14px; font-weight: 500; letter-spacing: 2.2px; }
-  .title { font-size: 42px; font-weight: 500; letter-spacing: -1px; }
-  .subtitle, .summary, .hint, .detail-subtitle, .empty { fill: var(--muted); }
-  .subtitle { font-size: 18px; }
-  .summary { font-size: 15px; font-weight: 500; }
-  .hint { font-size: 13px; }
-  .topology-label { fill: var(--muted); font-size: 12px; font-weight: 500; letter-spacing: 1.5px; }
-  .entity-edge { fill: none; stroke: var(--line-strong); stroke-width: 2; }
-  .scope-variant { stroke-dasharray: 7 5; }
-  .entity-node { cursor: pointer; outline: none; }
-  .entity-card { fill: var(--surface); stroke-width: 2; rx: 16; transition: fill 120ms ease, stroke-width 120ms ease; }
-  .entity-core .entity-card { stroke: var(--core); }
-  .entity-node-kind .entity-card { stroke: var(--node); }
-  .entity-extension .entity-card { stroke: var(--extension); }
-  .entity-context .entity-card { stroke: var(--context); }
-  .entity-core .entity-accent { fill: var(--core); }
-  .entity-node-kind .entity-accent { fill: var(--node); }
-  .entity-extension .entity-accent { fill: var(--extension); }
-  .entity-context .entity-accent { fill: var(--context); }
-  .entity-node:hover .entity-card, .entity-node:focus .entity-card, .entity-node.is-selected .entity-card { fill: var(--selected); stroke-width: 4; }
-  .entity-name { font-size: 18px; font-weight: 500; }
-  .entity-counts { fill: var(--muted); font-size: 14px; }
-  .detail-panel[hidden] { display: none; }
-  .detail-surface { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; rx: 20; }
-  .detail-divider { stroke: var(--line); stroke-width: 1; }
-  .detail-title { font-size: 30px; font-weight: 500; }
-  .detail-subtitle { font-size: 15px; }
-  .signal-heading { font-size: 19px; font-weight: 500; }
-  .signal-count { fill: var(--muted); font-size: 13px; }
-  .event-dot { fill: var(--event); }
-  .event-name, .metric-name { font-size: 12px; }
-  .metric-set-bar { fill: var(--metric); }
-  .metric-set-name { fill: var(--metric); font-size: 13px; font-weight: 500; }
-  .metric-branch { stroke: var(--line-strong); stroke-width: 1; }
-  .empty { font-size: 13px; font-style: italic; }
-  .close-control { cursor: pointer; outline: none; }
-  .close-hit { fill: var(--surface-soft); stroke: var(--line); stroke-width: 1.5; }
-  .close-control:hover .close-hit, .close-control:focus .close-hit { stroke: var(--core); stroke-width: 3; }
-  .close-mark { fill: none; stroke: var(--ink); stroke-width: 2.5; stroke-linecap: round; }
-</style>
+        r#"<svg xmlns="http://www.w3.org/2000/svg" id="entity-signal-graph" width="{CANVAS_WIDTH}" height="{GRAPH_HEIGHT}" viewBox="0 0 {CANVAS_WIDTH} {GRAPH_HEIGHT}" role="group" aria-labelledby="diagram-title diagram-description">
+<metadata><meta xmlns="http://www.w3.org/1999/xhtml" name="viewport" content="width=device-width, initial-scale=1"/></metadata>
+<title id="diagram-title">OTel Arrow Dataflow Engine: observable entity type map</title>
+<desc id="diagram-description">Registry types, not a running topology. Solid arrows show enclosing scopes; dashed arrows show scope variants. Select a type to explore its events and metrics.</desc>
+<style><![CDATA[{}]]></style>
 <defs>
-  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-    <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--line-strong)"/>
-  </marker>
+  <pattern id="grid" patternUnits="userSpaceOnUse" width="18" height="18"><circle cx="1" cy="1" r="0.8" class="grid-dot"/></pattern>
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M1 1 L9 5 L1 9 L3 5 Z" fill="context-stroke"/></marker>
 </defs>
 <rect class="canvas" width="100%" height="100%"/>
-"#,
-    );
+<svg id="overview" width="100%" height="{GRAPH_HEIGHT}" viewBox="0 0 {CANVAS_WIDTH} {GRAPH_HEIGHT}">"#,
+        include_str!("diagram.css")
+    )?;
     render_header(
         &mut svg,
         registry.entities.len(),
@@ -277,15 +188,116 @@ fn render_svg(registry: &Registry) -> Result<String> {
         registry.metrics.len(),
     )?;
     render_entity_topology(&mut svg, registry, &signals)?;
-    for position in NODE_POSITIONS {
-        let entity_signals = signals
-            .get(position.entity)
-            .ok_or_else(|| anyhow::anyhow!("missing signals for entity {}", position.entity))?;
-        render_detail_panel(&mut svg, position.entity, entity_signals)?;
-    }
-    render_interaction_script(&mut svg);
     svg.push_str("</svg>\n");
+    render_inspector(&mut svg, registry, &signals)?;
+    writeln!(
+        svg,
+        r#"<metadata id="signal-schema"><![CDATA[{}]]></metadata>"#,
+        inspector_schema(registry)?
+            .to_string()
+            .replace("]]>", "]]]]><![CDATA[>")
+    )?;
+    writeln!(
+        svg,
+        "<script><![CDATA[{}]]></script>\n</svg>",
+        include_str!("diagram.js")
+    )?;
     Ok(svg)
+}
+
+// Signal references and entity roles are kept separate: an enclosing scope or
+// variant edge is not an instruction to inherit another entity's attributes.
+fn inspector_schema(registry: &Registry) -> Result<serde_json::Value> {
+    use serde_json::json;
+
+    fn refs(attributes: &[RegistryAttributeRef]) -> Vec<(&str, Option<&str>)> {
+        attributes
+            .iter()
+            .map(|a| (a.r#ref.as_str(), a.requirement_level.as_deref()))
+            .collect()
+    }
+    let events: BTreeMap<_, _> = registry
+        .events
+        .values()
+        .map(|e| (&e.name, refs(&e.attributes)))
+        .collect();
+    let metrics: BTreeMap<_, _> = registry
+        .metrics
+        .values()
+        .map(|m| (&m.name, refs(&m.attributes)))
+        .collect();
+    let entities: BTreeMap<_, _> = registry
+        .entities
+        .values()
+        .map(|e| {
+            (
+                &e.r#type,
+                json!({
+                    "identity": refs(&e.identity), "description": refs(&e.description),
+                    "dynamic": e.annotations.otap_dataflow.dynamic_identity,
+                }),
+            )
+        })
+        .collect();
+
+    let mut attributes = BTreeMap::new();
+    let used: BTreeSet<_> = events
+        .values()
+        .chain(metrics.values())
+        .flatten()
+        .map(|(key, _)| *key)
+        .collect();
+    for key in used {
+        let attr = registry.attributes.get(key).with_context(|| {
+            format!("signal attribute {key} has no local definition for the inspector")
+        })?;
+        let descriptor = match &attr.r#type {
+            AttributeType::Primitive(ty) => json!({"type": ty, "brief": attr.brief}),
+            AttributeType::Enum { members } => json!({
+                "type": "enum", "brief": attr.brief,
+                "values": members.iter().map(|m| &m.value).collect::<Vec<_>>(),
+            }),
+        };
+        attributes.insert(key, descriptor);
+    }
+
+    // The inspector presents a common resource context; never turn a future
+    // alternative or differing association into an unconditional resource.
+    let mut resources = None;
+    for (name, associations) in registry
+        .events
+        .values()
+        .map(|e| (&e.name, &e.entity_associations))
+        .chain(
+            registry
+                .metrics
+                .values()
+                .map(|m| (&m.name, &m.entity_associations)),
+        )
+    {
+        let contract = associations
+            .iter()
+            .map(|a| {
+                let resource = a
+                    .as_str()
+                    .with_context(|| format!("unsupported resource association on {name}"))?;
+                anyhow::ensure!(
+                    registry.entities.contains_key(resource),
+                    "{name} references unknown resource {resource}"
+                );
+                Ok(resource)
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        anyhow::ensure!(!contract.is_empty(), "{name} has no resource association");
+        anyhow::ensure!(
+            resources.get_or_insert_with(|| contract.clone()) == &contract,
+            "signals do not share a common resource context: {name}"
+        );
+    }
+    Ok(
+        json!({"attributes": attributes, "entities": entities, "events": events,
+        "metrics": metrics, "resources": resources.unwrap_or_default()}),
+    )
 }
 
 fn validate_positions(registry: &Registry) -> Result<()> {
@@ -356,22 +368,25 @@ fn render_header(
     metric_sets: usize,
     metrics: usize,
 ) -> Result<()> {
-    svg.push_str(
-        r#"<text class="eyebrow" x="58" y="50">OTEL ARROW DATAFLOW ENGINE &#xB7; SEMANTIC CONVENTIONS</text>
-<text class="title" x="58" y="99">Observable entity type diagram</text>
-<text class="subtitle" x="58" y="133">Registry types, not a running topology. Select a type to inspect its events and metric sets.</text>
-"#,
-    );
     writeln!(
         svg,
-        r#"<text class="summary" x="2342" y="52" text-anchor="end">{entities} entities &#xB7; {events} events &#xB7; {metric_sets} metric sets &#xB7; {metrics} metrics</text>
-<g aria-label="Relationship legend">
-  <path class="entity-edge" d="M 2030 81 h 44" marker-end="url(#arrow)"/>
-  <text class="hint" x="2090" y="86">Parent scope &#x2192; enclosed scope</text>
-  <path class="entity-edge scope-variant" d="M 2030 109 h 44" marker-end="url(#arrow)"/>
-  <text class="hint" x="2090" y="114">Base scope &#x2192; variant (not ownership)</text>
+        r#"<g class="masthead">
+  <rect class="brand" x="36" y="23" width="22" height="4" rx="2"/>
+  <text class="kicker" x="67" y="29"><tspan class="wide">OTEL ARROW  /  </tspan>DATAFLOW ENGINE  /  Namespace: otap</text>
+  <text class="headline" x="36" y="74">Entity type map</text>
+  <text class="deck static-hint" x="36" y="103">Registry types, not a running topology. Download and open this SVG to explore its signals.</text>
+  <text class="deck wide interactive-hint" x="36" y="103">Arrow keys navigate the map. Enter inspects a scope.</text>
+  <text class="deck compact" x="36" y="101">&#8593; &#8595; browse &#183; &#8592; parent &#183; &#8594; child &#183; Enter inspects</text>
 </g>
-<text class="topology-label" x="58" y="181">SCOPE TYPES</text>"#
+<g id="map-key" transform="translate(842 42)">
+  <text class="totals" x="0" y="0">{entities} types  &#183;  {events} events  &#183;  {metric_sets} metric sets  &#183;  {metrics} metrics</text>
+  <path class="key-line" d="M0 25h26" marker-end="url(#arrow)"/><text class="key-label" x="36" y="29">Parent scope</text>
+  <path class="key-line scope-variant" d="M146 25h26" marker-end="url(#arrow)"/><text class="key-label" x="182" y="29">Scope variant</text>
+</g>
+<g id="map-field" transform="translate(0 126)">
+  <rect class="map-fill" width="100%" height="100%"/><rect width="100%" height="100%" fill="url(#grid)"/>
+  <path class="rule" d="M0 0h2000"/>
+</g>"#
     )?;
     Ok(())
 }
@@ -385,6 +400,7 @@ fn render_entity_topology(
         .iter()
         .map(|position| (position.entity, *position))
         .collect::<BTreeMap<_, _>>();
+    let mut edges = Vec::new();
     for entity in registry.entities.values() {
         let scope = &entity.annotations.otap_dataflow;
         let parents = scope
@@ -402,18 +418,54 @@ fn render_entity_topology(
             let parent = positions
                 .get(parent.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing diagram position for parent {parent}"))?;
-            let start_x = parent.x + NODE_WIDTH / 2;
-            let start_y = parent.y + NODE_HEIGHT;
-            let end_x = child.x + NODE_WIDTH / 2;
-            let end_y = child.y;
-            let mid_y = (start_y + end_y) / 2;
-            writeln!(
-                svg,
-                r#"<path class="entity-edge {relation}" data-from="{}" data-to="{}" marker-end="url(#arrow)" d="M {start_x} {start_y} C {start_x} {mid_y}, {end_x} {mid_y}, {end_x} {end_y}"/>"#,
-                xml_escape(parent.entity),
-                xml_escape(child.entity)
-            )?;
+            edges.push((parent, child, relation));
         }
+    }
+    // The script-free map also fans out from separate ports, with longer
+    // branches turning nearer the source. The JS adapts this to resized cards.
+    for &(parent, child, relation) in &edges {
+        let delta = child.x - parent.x;
+        let rank = edges
+            .iter()
+            .filter(|(p, c, _)| {
+                let sibling_delta = c.x - p.x;
+                p.entity == parent.entity
+                    && sibling_delta.signum() == delta.signum()
+                    && sibling_delta.abs() <= delta.abs()
+            })
+            .count() as i32;
+        let x = parent.x
+            + CARD_WIDTH / 2
+            + delta.signum() * (18 * rank).min(CARD_WIDTH / 3).min(delta.abs());
+        let end_x = child.x + CARD_WIDTH / 2;
+        let y = parent.y + CARD_HEIGHT;
+        let end_y = child.y - 2;
+        let path = if end_x == x {
+            format!("M{x} {y} V{end_y}")
+        } else {
+            let dx = end_x - x;
+            let gap = end_y - y;
+            let lane = y + gap * 2 / 3 - gap * dx.abs().min(2 * CARD_WIDTH) / (6 * CARD_WIDTH);
+            let r = 9
+                .min(dx.abs() / 2)
+                .min(lane - y)
+                .min(end_y - lane - 2)
+                .max(0);
+            let bend = dx.signum() * r;
+            format!(
+                "M{x} {y} V{} Q{x} {lane} {} {lane} H{} Q{end_x} {lane} {end_x} {} V{end_y}",
+                lane - r,
+                x + bend,
+                end_x - bend,
+                lane + r
+            )
+        };
+        writeln!(
+            svg,
+            r#"<path class="entity-edge {relation}" data-from="{}" data-to="{}" marker-end="url(#arrow)" d="{path}"/>"#,
+            xml_escape(parent.entity),
+            xml_escape(child.entity)
+        )?;
     }
     for position in NODE_POSITIONS {
         let entity_signals = signals
@@ -433,314 +485,117 @@ fn render_entity_node(
     signals: &EntitySignals,
 ) -> Result<()> {
     let id = svg_id(position.entity);
-    let x = position.x;
-    let y = position.y;
-    writeln!(
-        svg,
-        r#"<g id="entity-{id}" class="entity-node {}" data-entity="{}" role="button" tabindex="0" aria-label="Open signals for {}" aria-controls="detail-{id}" aria-expanded="false">
-  <title>Open signals for {}</title>
-  <rect class="entity-card" x="{x}" y="{y}" width="{NODE_WIDTH}" height="{NODE_HEIGHT}"/>
-  <rect class="entity-accent" x="{x}" y="{y}" width="7" height="{NODE_HEIGHT}" rx="3.5"/>
-  <text class="entity-name mono" x="{}" y="{}">{}</text>
-  <text class="entity-counts" x="{}" y="{}">{} events &#xB7; {} metrics</text>
-</g>"#,
-        position.class,
-        xml_escape(position.entity),
-        xml_escape(position.entity),
-        xml_escape(position.entity),
-        x + 22,
-        y + 33,
-        xml_escape(position.entity),
-        x + 22,
-        y + 64,
-        signals.events.len(),
-        signals.metric_count()
-    )?;
-    Ok(())
-}
-
-fn render_detail_panel(svg: &mut String, entity: &str, signals: &EntitySignals) -> Result<()> {
-    let event_rows = signals.events.len().max(1).div_ceil(EVENT_COLUMNS);
-    let event_height = i32::try_from(event_rows)? * SIGNAL_LINE_HEIGHT;
-    let packed_metric_sets = pack_metric_sets(&signals.metric_sets, METRIC_COLUMNS);
-    let metric_height = packed_metric_sets
-        .iter()
-        .map(|column| metric_column_height(column, &signals.metric_sets))
-        .max()
-        .unwrap_or(SIGNAL_LINE_HEIGHT);
-    let content_height = event_height.max(metric_height).max(100);
-    let panel_height = DETAIL_CONTENT_TOP + content_height + DETAIL_FOOTER;
-    let total_height = DETAIL_Y + panel_height + 28;
-    let panel_width = CANVAS_WIDTH - PAGE_MARGIN * 2;
-    let panel_bottom = DETAIL_Y + panel_height;
-    let id = svg_id(entity);
-    let metric_count = signals.metric_count();
-
-    writeln!(
-        svg,
-        r#"<g id="detail-{id}" class="detail-panel" data-height="{total_height}" hidden="hidden" aria-hidden="true">
-  <rect class="detail-surface" x="{PAGE_MARGIN}" y="{DETAIL_Y}" width="{panel_width}" height="{panel_height}"/>
-  <text class="detail-title mono" x="92" y="{}">{}</text>
-  <text class="detail-subtitle" x="92" y="{}">{} events &#xB7; {} metric sets &#xB7; {metric_count} metrics &#xB7; shared one-of associations included</text>
-  <g class="close-control" data-close="true" role="button" tabindex="0" aria-label="Close details for {}">
-    <rect class="close-hit" x="2290" y="{}" width="46" height="46" rx="23"/>
-    <path class="close-mark" d="M 2304 {} L 2322 {} M 2322 {} L 2304 {}"/>
-  </g>
-  <line class="detail-divider" x1="{DETAIL_DIVIDER_X}" y1="{}" x2="{DETAIL_DIVIDER_X}" y2="{}"/>
-  <text class="signal-heading" x="92" y="{}">Events</text>
-  <text class="signal-count" x="170" y="{}">{} associated names</text>
-  <text class="signal-heading" x="1240" y="{}">Metric sets / metrics</text>
-  <text class="signal-count" x="1435" y="{}">{} sets &#xB7; {metric_count} instruments</text>"#,
-        DETAIL_Y + 50,
-        xml_escape(entity),
-        DETAIL_Y + 80,
-        signals.events.len(),
-        signals.metric_sets.len(),
-        xml_escape(entity),
-        DETAIL_Y + 25,
-        DETAIL_Y + 39,
-        DETAIL_Y + 57,
-        DETAIL_Y + 39,
-        DETAIL_Y + 57,
-        DETAIL_Y + 106,
-        panel_bottom - 34,
-        DETAIL_Y + 124,
-        DETAIL_Y + 124,
-        signals.events.len(),
-        DETAIL_Y + 124,
-        DETAIL_Y + 124,
-        signals.metric_sets.len()
-    )?;
-    let content_y = DETAIL_Y + DETAIL_CONTENT_TOP;
-    render_events(svg, 92, content_y, &signals.events)?;
-    render_metric_sets(
-        svg,
-        1_240,
-        content_y,
-        &packed_metric_sets,
-        &signals.metric_sets,
-    )?;
-    svg.push_str("</g>\n");
-    Ok(())
-}
-
-fn render_events(svg: &mut String, x: i32, y: i32, events: &BTreeSet<String>) -> Result<()> {
-    if events.is_empty() {
-        writeln!(
-            svg,
-            r#"  <text class="empty" x="{x}" y="{}">No events associated with this entity.</text>"#,
-            y + 14
-        )?;
-        return Ok(());
-    }
-    let events = events.iter().collect::<Vec<_>>();
-    let rows = events.len().div_ceil(EVENT_COLUMNS);
-    for column in 0..EVENT_COLUMNS {
-        let start = column * rows;
-        let end = (start + rows).min(events.len());
-        let column_x = x + i32::try_from(column)? * 545;
-        for (row, event) in events[start..end].iter().enumerate() {
-            let line_y = y + i32::try_from(row)? * SIGNAL_LINE_HEIGHT + 14;
-            writeln!(
-                svg,
-                r#"  <circle class="event-dot" cx="{}" cy="{}" r="3.5"/><text class="event-name mono" x="{}" y="{line_y}">{}</text>"#,
-                column_x + 4,
-                line_y - 4,
-                column_x + 15,
-                xml_escape(event)
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn pack_metric_sets(
-    metric_sets: &BTreeMap<String, BTreeSet<String>>,
-    columns: usize,
-) -> Vec<Vec<String>> {
-    let mut result = vec![Vec::new(); columns];
-    let mut heights = vec![0_i32; columns];
-    for (set, metrics) in metric_sets {
-        let column = heights
-            .iter()
-            .enumerate()
-            .min_by_key(|(index, height)| (**height, *index))
-            .map(|(index, _)| index)
-            .unwrap_or_default();
-        result[column].push(set.clone());
-        heights[column] += metric_set_height(metrics.len());
-    }
-    result
-}
-
-fn metric_column_height(sets: &[String], metric_sets: &BTreeMap<String, BTreeSet<String>>) -> i32 {
-    sets.iter()
-        .filter_map(|set| metric_sets.get(set))
-        .map(|metrics| metric_set_height(metrics.len()))
-        .sum::<i32>()
-        .max(SIGNAL_LINE_HEIGHT)
-}
-
-fn metric_set_height(metric_count: usize) -> i32 {
-    METRIC_SET_HEADER_HEIGHT
-        + i32::try_from(metric_count).unwrap_or(i32::MAX / SIGNAL_LINE_HEIGHT) * SIGNAL_LINE_HEIGHT
-        + METRIC_SET_GAP
-}
-
-fn render_metric_sets(
-    svg: &mut String,
-    x: i32,
-    y: i32,
-    columns: &[Vec<String>],
-    metric_sets: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<()> {
-    if metric_sets.is_empty() {
-        writeln!(
-            svg,
-            r#"  <text class="empty" x="{x}" y="{}">No metrics associated with this entity.</text>"#,
-            y + 14
-        )?;
-        return Ok(());
-    }
-    for (column, sets) in columns.iter().enumerate() {
-        let column_x = x + i32::try_from(column)? * 550;
-        let mut block_y = y;
-        for set in sets {
-            let metrics = metric_sets
-                .get(set)
-                .ok_or_else(|| anyhow::anyhow!("packed metric set {set} is missing"))?;
-            writeln!(
-                svg,
-                r#"  <rect class="metric-set-bar" x="{column_x}" y="{block_y}" width="5" height="18" rx="2.5"/>
-  <text class="metric-set-name mono" x="{}" y="{}">{}</text>"#,
-                column_x + 14,
-                block_y + 14,
-                xml_escape(set)
-            )?;
-            let branch_x = column_x + 18;
-            if !metrics.is_empty() {
-                let branch_bottom = block_y
-                    + METRIC_SET_HEADER_HEIGHT
-                    + i32::try_from(metrics.len().saturating_sub(1))? * SIGNAL_LINE_HEIGHT
-                    + 10;
-                writeln!(
-                    svg,
-                    r#"  <line class="metric-branch" x1="{branch_x}" y1="{}" x2="{branch_x}" y2="{branch_bottom}"/>"#,
-                    block_y + 22
-                )?;
-            }
-            for (index, metric) in metrics.iter().enumerate() {
-                let metric_y = block_y
-                    + METRIC_SET_HEADER_HEIGHT
-                    + i32::try_from(index)? * SIGNAL_LINE_HEIGHT
-                    + 12;
-                let short_name = metric
-                    .strip_prefix(set)
-                    .and_then(|suffix| suffix.strip_prefix('.'))
-                    .unwrap_or(metric);
-                writeln!(
-                    svg,
-                    r#"  <g><title>{}</title><line class="metric-branch" x1="{branch_x}" y1="{}" x2="{}" y2="{}"/><text class="metric-name mono" x="{}" y="{metric_y}">{}</text></g>"#,
-                    xml_escape(metric),
-                    metric_y - 5,
-                    branch_x + 10,
-                    metric_y - 5,
-                    branch_x + 16,
-                    xml_escape(short_name)
-                )?;
-            }
-            block_y += metric_set_height(metrics.len());
-        }
-    }
-    Ok(())
-}
-
-fn render_interaction_script(svg: &mut String) {
-    svg.push_str(
-        r#"<script type="application/ecmascript"><![CDATA[
-(function () {
-  const root = document.getElementById("entity-signal-graph");
-  const nodes = Array.from(root.querySelectorAll(".entity-node"));
-  const panels = Array.from(root.querySelectorAll(".detail-panel"));
-  const closeControls = Array.from(root.querySelectorAll("[data-close]"));
-  const baseHeight = root.getAttribute("data-base-height");
-  let selected = null;
-
-  function hideSelection() {
-    panels.forEach((panel) => {
-      panel.setAttribute("hidden", "hidden");
-      panel.setAttribute("aria-hidden", "true");
-    });
-    nodes.forEach((node) => {
-      node.classList.remove("is-selected");
-      node.setAttribute("aria-expanded", "false");
-    });
-    selected = null;
-  }
-
-  function resize(height) {
-    root.setAttribute("viewBox", "0 0 2400 " + height);
-    root.setAttribute("height", height);
-  }
-
-  function closeDetails(returnFocus) {
-    const previous = selected;
-    hideSelection();
-    resize(baseHeight);
-    if (returnFocus && previous) {
-      previous.focus();
-      previous.scrollIntoView({ block: "center" });
-    }
-  }
-
-  function openDetails(node) {
-    if (selected === node) {
-      closeDetails(false);
-      return;
-    }
-    hideSelection();
-    const panel = document.getElementById(node.getAttribute("aria-controls"));
-    if (!panel) {
-      return;
-    }
-    selected = node;
-    node.classList.add("is-selected");
-    node.setAttribute("aria-expanded", "true");
-    panel.removeAttribute("hidden");
-    panel.setAttribute("aria-hidden", "false");
-    resize(panel.getAttribute("data-height"));
-    window.requestAnimationFrame(() => panel.scrollIntoView({ behavior: "smooth", block: "start" }));
-  }
-
-  nodes.forEach((node) => {
-    node.addEventListener("click", () => openDetails(node));
-    node.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openDetails(node);
-      }
-    });
-  });
-
-  closeControls.forEach((control) => {
-    control.addEventListener("click", () => closeDetails(true));
-    control.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        closeDetails(true);
-      }
-    });
-  });
-
-  root.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && selected) {
-      closeDetails(true);
-    }
-  });
-})();
-]]></script>
-"#,
+    let name = xml_escape(position.entity);
+    let label = xml_escape(
+        position
+            .entity
+            .strip_prefix("otap.")
+            .unwrap_or(position.entity),
     );
+    let events = signals.events.len();
+    let metrics = signals.metric_count();
+    let (x, y) = (position.x, position.y);
+    writeln!(
+        svg,
+        r#"<g id="entity-{id}" class="entity-node {}" transform="translate({x} {y})" data-entity="{name}" role="button" tabindex="0" aria-label="{name}, {events} events, {metrics} metrics" aria-expanded="false" aria-controls="inspector">
+  <title>{name}: {events} events, {metrics} metrics</title>
+  <rect class="card" width="{CARD_WIDTH}" height="{CARD_HEIGHT}" rx="10"/>
+  <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
+  <text class="entity-name" x="15" y="26">{label}</text>
+  <text class="counts" x="15" y="48">{events} events  &#183;  {metrics} metrics</text>
+  <path class="chevron" d="M209 41l5 5-5 5"/>
+</g>"#,
+        position.class
+    )?;
+    Ok(())
+}
+
+fn render_inspector(
+    svg: &mut String,
+    registry: &Registry,
+    signals: &BTreeMap<String, EntitySignals>,
+) -> Result<()> {
+    svg.push_str(r#"<foreignObject id="inspector" hidden="hidden" x="0" y="0" width="100%" height="1">
+<div xmlns="http://www.w3.org/1999/xhtml" class="sheet">
+  <section class="welcome dock-only"><div class="kicker">SIGNAL INSPECTOR</div>
+    <h2>Select a scope</h2><p>Pick a card on the map to explore its events and metric sets here.</p>
+    <button id="start-inspecting" type="button">Inspect engine &#8594;</button>
+  </section>
+  <header class="sheet-header">
+    <div><div class="kicker">SIGNAL INSPECTOR</div><h1 id="scope-title" tabindex="-1"></h1></div>
+    <button id="back" type="button">Back to map &#8593;</button>
+  </header>
+  <p id="scope-context"></p>
+  <details id="shared-context"><summary>Shared context</summary><div id="context-body"></div></details>
+  <label for="filter">Find a signal</label>
+  <input id="filter" type="search" placeholder="Filter by signal, metric set, or attribute key" autocomplete="off"/>
+  <p id="matches" role="status"></p>
+  <div class="switcher dock-only" role="group" aria-label="Signals to display">
+    <button type="button" id="show-events" aria-pressed="true">Events</button>
+    <button type="button" id="show-metrics" aria-pressed="false">Metric sets</button>
+  </div>
+"#);
+    for (name, content) in signals {
+        let scope = &registry.entities[name].annotations.otap_dataflow;
+        let context = if let Some(base) = &scope.scope_variant_of {
+            format!("Variant of {base}")
+        } else if !scope.parent_entities.is_empty() {
+            format!("Parent scope: {}", scope.parent_entities.join(", "))
+        } else {
+            "Engine resource scope".to_owned()
+        };
+        let id = svg_id(name);
+        writeln!(
+            svg,
+            r#"<section class="detail-panel" id="detail-{id}" data-context="{}" hidden="hidden">"#,
+            xml_escape(&context)
+        )?;
+        if !content.events.is_empty() && !content.metric_sets.is_empty() {
+            svg.push_str(
+                r#"<button type="button" class="jump-sets">Jump to metric sets &#8595;</button>"#,
+            );
+        }
+        writeln!(
+            svg,
+            r#"<div class="columns"><section><h2>Events <small>{}</small></h2><ul class="events">"#,
+            content.events.len()
+        )?;
+        for event in &content.events {
+            writeln!(svg, "<li><code>{}</code></li>", xml_escape(event))?;
+        }
+        writeln!(
+            svg,
+            r#"</ul><p class="empty">No matching events.</p></section>
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>{}</small></h2><div class="sets">"#,
+            content.metric_sets.len()
+        )?;
+        for (set, metrics) in &content.metric_sets {
+            writeln!(
+                svg,
+                r#"<details><summary><code>{}</code> <small>{}</small></summary><ul>"#,
+                xml_escape(set),
+                metrics.len()
+            )?;
+            for metric in metrics {
+                writeln!(svg, "<li><code>{}</code></li>", xml_escape(metric))?;
+            }
+            svg.push_str("</ul></details>\n");
+        }
+        svg.push_str(
+            r#"</div><p class="empty">No matching metric sets.</p></section></div>
+</section>
+"#,
+        );
+    }
+    svg.push_str(r#"</div></foreignObject>
+<g id="rail-divider" tabindex="0" role="separator" aria-orientation="vertical" aria-controls="overview inspector" aria-label="Resize map and signal inspector">
+  <title>Drag to resize. Left or Right moves the divider; Enter or double-click resets it.</title>
+  <rect class="hit" x="-9" y="0" width="18" height="1"/>
+  <path class="track" d="M0 0v1"/>
+  <g class="handle"><rect class="grip" x="-6" y="-22" width="12" height="44" rx="6"/><path class="grip-line" d="M-1.7 -7v14 M1.7 -7v14"/></g>
+</g>
+"#);
+    Ok(())
 }
 
 fn xml_escape(value: &str) -> String {
@@ -790,6 +645,69 @@ mod tests {
         result
     }
 
+    fn checked_in_registry() -> Registry {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        Registry::load(&root.join("semconv")).unwrap()
+    }
+
+    /// Scenario: the inspector describes a node, its engine resource, and two signals on that node.
+    /// Guarantees: entity roles, resource identity, per-signal keys, and enum values stay distinct.
+    #[test]
+    fn inspector_separates_shared_context_from_signal_attributes() {
+        use serde_json::json;
+        let schema = inspector_schema(&checked_in_registry()).unwrap();
+        assert_eq!(schema["resources"], json!(["otap.engine"]));
+        assert_eq!(
+            schema["entities"]["otap.engine"]["identity"],
+            json!([["service.instance.id", null]])
+        );
+        let node = &schema["entities"]["otap.node"];
+        assert!(
+            node["identity"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["node.id", null]))
+        );
+        assert_eq!(
+            node["description"],
+            json!([["node.type", "required"], ["node.urn", "required"]])
+        );
+        assert_eq!(schema["entities"]["otap.node.custom"]["dynamic"], true);
+        assert_eq!(
+            schema["metrics"]["receiver.otlp.requests.rejected"],
+            json!([["error.type", "recommended"], ["protocol", "recommended"]])
+        );
+        assert_eq!(
+            schema["events"]["admission.metrics.reporting.fail"],
+            json!([["error", "required"]])
+        );
+        assert!(
+            schema["attributes"]["protocol"]["values"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("grpc"))
+        );
+    }
+
+    /// Scenario: a signal starts using a different resource from the others.
+    /// Guarantees: the inspector refuses to label that resource as common to all signals.
+    #[test]
+    fn inconsistent_shared_resource_is_rejected() {
+        let mut registry = checked_in_registry();
+        registry
+            .metrics
+            .values_mut()
+            .next()
+            .unwrap()
+            .entity_associations = vec![serde_yaml::Value::from("otap.node")];
+        assert!(
+            inspector_schema(&registry)
+                .unwrap_err()
+                .to_string()
+                .contains("common resource")
+        );
+    }
+
     /// Scenario: the complete checked-in registry is rendered as an interactive entity SVG.
     /// Guarantees: every signal is embedded, one detail panel exists per entity, XML entities are valid, and the checked-in output is deterministic.
     #[test]
@@ -826,7 +744,32 @@ mod tests {
             }
         }
         assert_eq!(svg.matches(" data-from=").count(), edges);
-        assert!(svg.contains("function openDetails(node)"));
+        // An event must be in its own scope, and a metric in its own set.
+        for (name, content) in collect_entity_signals(&registry).unwrap() {
+            let (_, section) = svg
+                .split_once(&format!(r#"id="detail-{}" "#, svg_id(&name)))
+                .unwrap();
+            let section = section
+                .split(r#"<section class="detail-panel""#)
+                .next()
+                .unwrap();
+            let (events, sets) = section.split_once(r#"<div class="sets">"#).unwrap();
+            assert_eq!(events.matches("<li>").count(), content.events.len());
+            for event in &content.events {
+                assert!(events.contains(&format!("<code>{}</code>", xml_escape(event))));
+            }
+            for (set, metrics) in &content.metric_sets {
+                let (_, entries) = sets
+                    .split_once(&format!("<summary><code>{}</code>", xml_escape(set)))
+                    .unwrap();
+                let entries = entries.split_once("</details>").unwrap().0;
+                assert_eq!(entries.matches("<li>").count(), metrics.len());
+                for metric in metrics {
+                    assert!(entries.contains(&format!("<code>{}</code>", xml_escape(metric))));
+                }
+            }
+            assert_eq!(sets.matches("<details>").count(), content.metric_sets.len());
+        }
         assert!(unsupported_named_entities(&svg).is_empty());
         for event in registry.events.keys() {
             assert!(svg.contains(&xml_escape(event)), "missing event {event}");
