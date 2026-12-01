@@ -21,7 +21,7 @@ live-rollout:
   area: live
   scenario: live-rollout
   contract: Receivers, processors and exporters with eligible fixtures support live add, change and remove while the observer pipeline keeps its generation and delivers records.
-  method: Each fixture reconfigures a running engine, reads back the committed topology and checks its data-plane effect at each step. The runner also requires the context-declaring syslog receiver fixture. Individual operation results appear below.
+  method: Each fixture reconfigures a running engine, reads back the committed topology and checks its data-plane effect at each step. The syslog, OTLP/gRPC and OTAP receiver fixtures also open a fresh TCP connection to each active address and require connection refusal after retirement. The context-declaring syslog receiver fixture is required. Individual operation results appear below.
   source: crates/conformance/src/live.rs
   functions: [exercise, step, observe]
 extension-rollout:

@@ -108,16 +108,24 @@ reapplies each changed configuration and checks that this is a no-op.
 ## Choose a probe and its input
 
 Start with `kind: pipeline-node` for a receiver, processor, or exporter.
-Choose a specialized probe when you need a stage-specific observation, such
-as checking that a retired TCP listener has closed.
+For a TCP receiver, the same probe can check the socket lifecycle as well as
+delivery. File destinations and authorization bindings have dedicated probes.
 
-| `probe.kind` | What the fixture can check |
-| --- | --- |
-| `pipeline-node` | Wire the subject to [peers](#wire-a-pipeline-node-probe-with-peers) and check the exported signal, record, response, or sink. The default graph is `input -> subject -> out` and the default expectation is a marked log. |
-| `syslog-tcp` | For each stage, `delivers_on` names the listener that must deliver the marker. Optional `closed` names the retired listener that must refuse a new TCP connection. |
-| `jsonl-file` | The stage marker must appear at `delivers_to` and be absent from each destination in `absent_from` when the probe checks. |
-| `otlp-http-header` | Declare the consuming exporter and its capability binding. On the marked outbound request, the named header must match the stage's `equals` value or be `absent`. |
-| `otlp-authorization` | Built-in checks exercise accepted and denied requests at an OTLP receiver and verify unauthenticated delivery after unbinding. |
+| What do you want to prove? | `probe.kind` | How to configure it |
+| --- | --- | --- |
+| What observable effect does my node have? | `pipeline-node` | Choose an input and expectation, and wire [peers](#wire-a-pipeline-node-probe-with-peers) as needed. The default route is `input -> subject -> out` and the default expectation is a marked log. |
+| Does my receiver release its old TCP address? | `pipeline-node` | Bind the receiver to `{{ address }}` and set [`check_tcp_listener: true`](#check-a-tcp-receivers-listener). |
+| Which file receives the record? | `jsonl-file` | Set `delivers_to` to the expected destination. List the destinations that must lack the stage marker at check time in `absent_from`. |
+| What header leaves the engine? | `otlp-http-header` | Bind the extension to the consuming exporter. Give the header name and its per-stage `equals` or `absent` expectation. |
+| Which requests can enter the engine? | `otlp-authorization` | Select this kind for a bearer-token authorizer. The runner supplies the OTLP receiver and tests admission with and without the binding. |
+
+The fixture URN selects `subject`, the component the runner reconfigures.
+The probe runs outside the engine and checks the effect on traffic.
+The figure shows `main` while the subject is installed. For every probe, the
+runner applies rollouts through the admin API and checks that the independent
+`observer` pipeline keeps delivering on its original generation.
+
+![The runner observes TCP listener retirement and delivery, JSONL file selection, an outbound OTLP header, or inbound OTLP authorization.][probe-placement]
 
 For `pipeline-node`, set `role` to the registered role.
 Choose `input: syslog` (the default), `otlp-logs`, or `otlp-metrics` to send
@@ -219,6 +227,30 @@ the baseline pipeline.
 For the reverse example, see the Kafka exporter in [fixtures.yaml](fixtures.yaml).
 The exporter is `subject`, and a Kafka receiver peer named `reader` delivers
 the exported record to `out`.
+
+### Check a TCP receiver's listener
+
+The syslog, OTLP/gRPC, and OTAP receiver fixtures set
+`probe.check_tcp_listener: true`. Bind the receiver to `{{ address }}` and
+point its `writer` exporter peer at the same address. The runner sends a
+marked syslog record to the baseline `input`. That node feeds `writer`,
+which sends the record over the receiver's own protocol to `subject`.
+The receiver forwards it to the file exporter `out`.
+
+The runner also opens fresh TCP connections directly to the stage addresses.
+This catches an old listener that still accepts connections even though
+the new route delivers traffic.
+
+| Rollout | TCP observation | Where the fresh marker must arrive |
+| --- | --- | --- |
+| Add | Address A accepts a connection. | At `out` via `writer` and the receiver on A. |
+| Change | B accepts a connection and A refuses one. | At `out` via `writer` and the receiver on B. |
+| Remove | B refuses a connection. | At `out` through the restored `input -> out` route. |
+
+The syslog **exporter** has its own fixture. Here `subject` sends to a syslog
+receiver peer named `reader`, which forwards the marker to `out`. Changing
+the export destination from A to B must still deliver the fresh marker. The
+receiver peer owns the listener, so this fixture checks exporter delivery.
 
 ## Bind an extension to a node
 
@@ -421,6 +453,7 @@ cargo xtask conformance --base origin/main
 See the [conformance guide][guide] for report options and engine-wide checks.
 
 [attribute-rollout]: attribute-processor-rollout.svg
+[probe-placement]: probe-placement.svg
 [capability-bindings]: capability-bindings.svg
 [router-outputs]: content-router-outputs.svg
 [kafka-service]: kafka-receiver-service.svg

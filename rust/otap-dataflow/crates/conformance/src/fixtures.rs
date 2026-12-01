@@ -49,11 +49,6 @@ pub enum Probe {
     PipelineNode(Box<super::pipeline_node::PipelineNodeProbe>),
     /// Exercise a receiver's authorization binding with accepted and denied requests.
     OtlpAuthorization,
-    /// Send through the active listener and check that retired addresses refuse connections.
-    SyslogTcp {
-        connections: Vec<Value>,
-        expect: ByOperation<ListenerCheck>,
-    },
     /// Find the marker in the active exporter's file and check the retired outputs.
     JsonlFile {
         connections: Vec<Value>,
@@ -102,21 +97,6 @@ impl ExpectedText {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Listener {
-    Baseline,
-    Add,
-    Change,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListenerCheck {
-    pub delivers_on: Listener,
-    pub closed: Option<Listener>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileCheck {
@@ -156,7 +136,6 @@ impl Probe {
     pub fn role(&self) -> &str {
         match self {
             Self::PipelineNode(probe) => &probe.role,
-            Self::SyslogTcp { .. } => "receiver",
             Self::JsonlFile { .. } => "exporter",
             Self::OtlpHttpHeader(_) | Self::OtlpAuthorization => "extension",
         }
