@@ -134,6 +134,7 @@ fn bench_compare(c: &mut Criterion) {
             &expected,
         );
         common::assert_diagnostics(&diagnostics, &warnings);
+        group.throughput(Throughput::Elements(case.dictionary.len() as u64));
         group.bench_function(
             BenchmarkId::new(
                 case.name,
@@ -230,6 +231,15 @@ fn bench_compare(c: &mut Criterion) {
 }
 
 fn bench_compare_dictionaries(c: &mut Criterion) {
+    #[derive(Clone, Copy)]
+    enum PairLayout {
+        Implicit,
+        Indexed,
+        Independent,
+        ConstantLeft,
+        ConstantBoth,
+    }
+
     let pipeline = PipelineExpression::default();
     let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
         QueryLocation::new_fake(),
@@ -239,18 +249,55 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
     ));
     let mut group = c.benchmark_group("compare/dictionary");
     group.throughput(Throughput::Elements(common::ROWS as u64));
-    for (name, nullable, implicit, stored, referenced) in [
-        ("implicit_non_null", false, true, common::ROWS, common::ROWS),
-        ("implicit_nullable", true, true, common::ROWS, common::ROWS),
-        ("indexed_non_null", false, false, common::ROWS, common::ROWS),
-        ("indexed_nullable", true, false, common::ROWS, common::ROWS),
-        ("repeated_pairs", false, false, 16, 16),
-        ("independent_pairs", false, false, 16, 16),
-        ("retained_repeated_pairs", false, false, common::ROWS, 16),
-        ("constant_left", false, false, 16, 16),
+    for (name, nullable, layout, stored, referenced) in [
+        (
+            "implicit_non_null",
+            false,
+            PairLayout::Implicit,
+            common::ROWS,
+            common::ROWS,
+        ),
+        (
+            "implicit_nullable",
+            true,
+            PairLayout::Implicit,
+            common::ROWS,
+            common::ROWS,
+        ),
+        (
+            "indexed_non_null",
+            false,
+            PairLayout::Indexed,
+            common::ROWS,
+            common::ROWS,
+        ),
+        (
+            "indexed_nullable",
+            true,
+            PairLayout::Indexed,
+            common::ROWS,
+            common::ROWS,
+        ),
+        ("repeated_pairs", false, PairLayout::Indexed, 16, 16),
+        ("independent_pairs", false, PairLayout::Independent, 16, 16),
+        (
+            "retained_repeated_pairs",
+            false,
+            PairLayout::Indexed,
+            common::ROWS,
+            16,
+        ),
+        ("constant_left", false, PairLayout::ConstantLeft, 16, 16),
+        ("constant_pairs", false, PairLayout::ConstantBoth, 1, 1),
+        ("constant_null_pairs", true, PairLayout::ConstantBoth, 1, 1),
     ] {
         let dictionary = |null_remainder: usize, subtract: bool| {
-            if name == "constant_left" && !subtract {
+            if matches!(layout, PairLayout::ConstantBoth)
+                || (matches!(layout, PairLayout::ConstantLeft) && !subtract)
+            {
+                if nullable && subtract {
+                    return Dictionary::new_null(DictionaryKeyType::Int32, common::ROWS);
+                }
                 return Dictionary::new_scalar(
                     DictionaryKeyType::Int32,
                     common::ROWS,
@@ -269,9 +316,9 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
             )
             .slice(1, stored);
             let values = DictionaryValueArray::from(&values);
-            if implicit {
+            if matches!(layout, PairLayout::Implicit) {
                 Dictionary::new_unique_values(DictionaryKeyType::Int32, values)
-            } else if name == "independent_pairs" && subtract {
+            } else if matches!(layout, PairLayout::Independent) && subtract {
                 let keys = Int64Array::from(
                     (0..common::ROWS)
                         .map(|row| {
@@ -298,13 +345,16 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
         );
         let expected = (0..common::ROWS)
             .map(|row| {
+                if matches!(layout, PairLayout::ConstantBoth) {
+                    return Some(!nullable);
+                }
                 let left_index = row % referenced + 1;
-                let right_index = if name == "independent_pairs" {
+                let right_index = if matches!(layout, PairLayout::Independent) {
                     (row / referenced) % referenced + 1
                 } else {
                     left_index
                 };
-                let left = if name == "constant_left" {
+                let left = if matches!(layout, PairLayout::ConstantLeft) {
                     1
                 } else {
                     left_index

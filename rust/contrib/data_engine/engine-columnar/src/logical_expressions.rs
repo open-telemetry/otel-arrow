@@ -356,7 +356,7 @@ where
             |left, right| resolve_comparison_result(diagnostic_receiver, compare(left, right)),
         );
 
-        (data_type, BooleanArrayOrValue::Array(compare_result))
+        (data_type, compare_result)
     };
 
     convert_to_resolved(data_type, compare_result)
@@ -411,7 +411,7 @@ fn compare_dictionary_to_dictionary<
     left: Dictionary<'a>,
     right: Dictionary<'a>,
     compare: FCompare,
-) -> BooleanArray
+) -> BooleanArrayOrValue
 where
     FCompare: Fn(&Value, &Value) -> bool,
 {
@@ -427,6 +427,14 @@ where
     let right_keys = right.keys();
     let right_values = right.values();
 
+    // Unequal lengths must retain the row-wise null fallback for missing right rows.
+    let constant_pair = matches!(
+        (left_keys, right_keys),
+        (
+            DictionaryKeyArray::SingleValue { .. },
+            DictionaryKeyArray::SingleValue { .. }
+        )
+    ) && key_len == right.len();
     // Keep conversion lazy and avoid counts that depend on distinct comparison pairs.
     let mut conversion_failed = false;
     let mut get_value = |values: &DictionaryValueArray<'a>, index: Option<usize>| {
@@ -450,21 +458,27 @@ where
         compare(&left_value.to_value(), &right_value.to_value())
     };
 
-    let bits = if matches!(left_keys, DictionaryKeyArray::UniqueValues(_))
-        || matches!(right_keys, DictionaryKeyArray::UniqueValues(_))
-    {
-        // An implicit row index makes every pair unique, so caching cannot produce a hit.
-        BooleanBuffer::collect_bool(key_len, |key_index| compare_pair(value_indices(key_index)))
+    let result = if key_len > 0 && constant_pair {
+        BooleanArrayOrValue::Value(compare_pair(value_indices(0)))
     } else {
-        let mut value_lookup = AHashMap::with_capacity(
-            key_len.min(std::cmp::max(left_values.len(), right_values.len())),
-        );
-        BooleanBuffer::collect_bool(key_len, |key_index| {
-            let indices = value_indices(key_index);
-            *value_lookup
-                .entry(indices)
-                .or_insert_with(|| compare_pair(indices))
-        })
+        let bits = if matches!(left_keys, DictionaryKeyArray::UniqueValues(_))
+            || matches!(right_keys, DictionaryKeyArray::UniqueValues(_))
+        {
+            // An implicit row index makes every pair unique, so caching cannot produce a hit.
+            BooleanBuffer::collect_bool(key_len, |key_index| compare_pair(value_indices(key_index)))
+        } else {
+            let mut value_lookup = AHashMap::with_capacity(
+                key_len.min(std::cmp::max(left_values.len(), right_values.len())),
+            );
+            BooleanBuffer::collect_bool(key_len, |key_index| {
+                let indices = value_indices(key_index);
+                *value_lookup
+                    .entry(indices)
+                    .or_insert_with(|| compare_pair(indices))
+            })
+        };
+
+        BooleanArrayOrValue::Array(BooleanArray::new(bits, None))
     };
 
     if conversion_failed {
@@ -473,7 +487,7 @@ where
         });
     }
 
-    BooleanArray::new(bits, None)
+    result
 }
 
 fn convert_to_resolved(
@@ -633,17 +647,21 @@ mod tests {
                         .expect("valid right dictionary")
                     };
                     let comparison_count = Cell::new(0);
-                    let result = compare_dictionary_to_dictionary(receiver, left, right, |l, r| {
-                        comparison_count.set(comparison_count.get() + 1);
-                        match (l, r) {
-                            (Value::Null, _) | (_, Value::Null) => false,
-                            _ => {
-                                Value::compare_values(&QueryLocation::new_fake(), l, r)
-                                    .expect("converted integer operands")
-                                    >= 0
+                    let BooleanArrayOrValue::Array(result) =
+                        compare_dictionary_to_dictionary(receiver, left, right, |l, r| {
+                            comparison_count.set(comparison_count.get() + 1);
+                            match (l, r) {
+                                (Value::Null, _) | (_, Value::Null) => false,
+                                _ => {
+                                    Value::compare_values(&QueryLocation::new_fake(), l, r)
+                                        .expect("converted integer operands")
+                                        >= 0
+                                }
                             }
-                        }
-                    });
+                        })
+                    else {
+                        panic!("expected row-dependent comparison");
+                    };
                     assert_eq!(
                         result.iter().collect::<Vec<_>>(),
                         [
@@ -671,6 +689,151 @@ mod tests {
                         "Encountered value conversion failures while comparing dictionaries",
                     );
                 },
+            );
+        }
+    }
+
+    /// Scenario: Constant dictionary pairs select valid, null, or overflowing values from sliced tables, including empty and bitmap-boundary batches.
+    /// Guarantees: Nonempty pairs compare once and return scalar results; empty batches skip callbacks, and only referenced conversion failures warn.
+    #[test]
+    fn dictionary_comparison_preserves_constant_pairs() {
+        let values = DictionaryValueArray::from(
+            &UInt64Array::from(vec![Some(777), Some(1), Some(3), None, Some(u64::MAX)]).slice(1, 4),
+        );
+        for length in [0, 1, 63, 64, 65] {
+            for (left_index, right_index, expected) in [
+                (Some(1), Some(0), true),
+                (Some(0), Some(1), false),
+                (None, Some(0), false),
+                (Some(0), None, false),
+                (None, None, false),
+                (Some(2), Some(2), false),
+                (Some(3), Some(0), false),
+                (Some(0), Some(3), false),
+                (Some(3), Some(3), false),
+            ] {
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let dictionary = |data_type, value_index| {
+                                Dictionary::new(
+                                    DictionaryKeyArray::SingleValue {
+                                        data_type,
+                                        length,
+                                        value_index,
+                                    },
+                                    values.clone(),
+                                )
+                                .expect("valid constant dictionary")
+                            };
+                            let calls = Cell::new(0);
+                            let result = compare_dictionary_to_dictionary(
+                                receiver,
+                                dictionary(DictionaryKeyType::Int8, left_index),
+                                dictionary(DictionaryKeyType::UInt16, right_index),
+                                |left, right| {
+                                    calls.set(calls.get() + 1);
+                                    match (left, right) {
+                                        (Value::Null, _) | (_, Value::Null) => false,
+                                        _ => {
+                                            Value::compare_values(
+                                                &QueryLocation::new_fake(),
+                                                left,
+                                                right,
+                                            )
+                                            .expect("converted integer operands")
+                                                > 0
+                                        }
+                                    }
+                                },
+                            );
+                            match result {
+                                BooleanArrayOrValue::Value(value) => {
+                                    assert!(length > 0);
+                                    assert_eq!(value, expected);
+                                }
+                                BooleanArrayOrValue::Array(values) => {
+                                    assert_eq!(length, 0);
+                                    assert!(values.is_empty());
+                                }
+                            }
+                            assert_eq!(calls.get(), usize::from(length > 0));
+                        },
+                        |diagnostics| {
+                            let warns = length > 0
+                                && (left_index == Some(3) || right_index == Some(3))
+                                && level == ColumnarEngineDiagnosticLevel::Warn;
+                            assert_eq!(diagnostics.len(), usize::from(warns));
+                            if warns {
+                                assert_eq!(
+                                    diagnostics[0].get_diagnostic_level(),
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                );
+                                assert_eq!(
+                                    diagnostics[0].get_message(),
+                                    "Encountered value conversion failures while comparing dictionaries",
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Release-mode comparisons encounter constant dictionaries whose row counts differ.
+    /// Guarantees: Output retains the left row count, missing right rows compare as null, and repeated pairs are evaluated once.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn dictionary_comparison_preserves_mismatched_constant_lengths() {
+        for (left_len, right_len) in [(0, 2), (2, 0), (65, 63), (63, 65)] {
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Warn,
+                |receiver| {
+                    let calls = Cell::new(0);
+                    let BooleanArrayOrValue::Array(result) = compare_dictionary_to_dictionary(
+                        receiver,
+                        Dictionary::new_scalar(
+                            DictionaryKeyType::Int8,
+                            left_len,
+                            ValueOrRef::Integer(3),
+                        ),
+                        Dictionary::new_scalar(
+                            DictionaryKeyType::UInt16,
+                            right_len,
+                            ValueOrRef::Integer(1),
+                        ),
+                        |left, right| {
+                            calls.set(calls.get() + 1);
+                            match (left, right) {
+                                (Value::Null, _) | (_, Value::Null) => false,
+                                _ => {
+                                    Value::compare_values(&QueryLocation::new_fake(), left, right)
+                                        .expect("integer operands")
+                                        > 0
+                                }
+                            }
+                        },
+                    ) else {
+                        panic!("expected row-wise length-mismatch fallback");
+                    };
+                    assert_eq!(
+                        result.iter().collect::<Vec<_>>(),
+                        (0..left_len)
+                            .map(|row| Some(row < right_len))
+                            .collect::<Vec<_>>(),
+                    );
+                    assert_eq!(
+                        calls.get(),
+                        usize::from(left_len > 0)
+                            + usize::from(right_len > 0 && right_len < left_len),
+                    );
+                },
+                |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
             );
         }
     }
@@ -720,7 +883,7 @@ mod tests {
                             }
                         };
                         let calls = Cell::new(0);
-                        let result = compare_dictionary_to_dictionary(
+                        let BooleanArrayOrValue::Array(result) = compare_dictionary_to_dictionary(
                             receiver,
                             dictionary(left_unique, false),
                             dictionary(right_unique, true),
@@ -730,7 +893,9 @@ mod tests {
                                     .expect("integer comparison")
                                     <= 0
                             },
-                        );
+                        ) else {
+                            panic!("expected row-dependent comparison");
+                        };
                         let expected = (1..=length)
                             .map(|row| Some(row % 3 < 3 - (row / 3) % 3))
                             .collect::<Vec<_>>();
@@ -783,13 +948,16 @@ mod tests {
                             (large, small)
                         };
                         let comparison_count = Cell::new(0);
-                        let result =
+                        let BooleanArrayOrValue::Array(result) =
                             compare_dictionary_to_dictionary(receiver, left, right, |l, r| {
                                 comparison_count.set(comparison_count.get() + 1);
                                 Value::compare_values(&QueryLocation::new_fake(), l, r)
                                     .expect("referenced integer operands")
                                     >= 0
-                            });
+                            })
+                        else {
+                            panic!("expected row-dependent comparison");
+                        };
                         let expected = if reversed {
                             [Some(false), Some(true)]
                         } else {
