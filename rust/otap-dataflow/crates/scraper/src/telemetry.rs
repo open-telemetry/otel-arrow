@@ -186,7 +186,7 @@ pub(crate) struct DatabaseOperationalMetrics {
     /// Encoded OTLP bytes sent downstream.
     #[metric(unit = "By")]
     pub encoded_bytes_sent: Counter<u64>,
-    /// Encoded payload bytes retained for delivery, replay, and checkpoint completion.
+    /// Encoded payload bytes retained for delivery or replay until a matching ACK.
     #[metric(unit = "By")]
     pub retained_bytes: Gauge<u64>,
     /// Records whose source event time cannot fit OTLP's timestamp range.

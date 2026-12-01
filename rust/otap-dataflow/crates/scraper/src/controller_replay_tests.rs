@@ -2,6 +2,259 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use otel_arrow_dfe_engine::message::Sender;
+use otel_arrow_dfe_engine::shared::message::SharedSender;
+use std::task::Poll;
+
+fn replay_source(directory: &std::path::Path, source: &str) -> (CheckpointConfig, CheckpointStore) {
+    (
+        CheckpointConfig {
+            directory: directory.to_string_lossy().into_owned(),
+            on_nack: OnNack::Rewind,
+            on_permanent_nack: OnPermanentNack::Pause,
+            nack_backoff: Duration::from_millis(10),
+            max_consecutive_failures: 3,
+        },
+        CheckpointStore::new(
+            directory,
+            "group",
+            "pipeline",
+            "replay",
+            source,
+            "fingerprint".into(),
+        ),
+    )
+}
+
+fn shared_output_effects() -> (
+    local::EffectHandler<OtapPdata>,
+    flume::Receiver<OtapPdata>,
+    otel_arrow_dfe_engine::control::RuntimeCtrlMsgReceiver<OtapPdata>,
+) {
+    // A rendezvous MPMC channel cannot complete try_send or deliver until the
+    // test explicitly receives. No extra thread or scheduler timing is needed.
+    let (sender, receiver) = flume::bounded(0);
+    let (runtime, requests) = otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel(4);
+    let (_reports, reporter) = MetricsReporter::create_new_and_receiver(16);
+    (
+        local::EffectHandler::new(
+            test_node("shared_replay"),
+            [("".into(), Sender::Shared(SharedSender::mpmc(sender)))]
+                .into_iter()
+                .collect(),
+            None,
+            runtime,
+            reporter,
+            otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+        ),
+        receiver,
+        requests,
+    )
+}
+
+/// Polls through real startup I/O, then receives the shared page without polling
+/// the sender again, preserving the receive-before-send-completion boundary.
+async fn receive_before_send_completion<F: Future<Output = Result<TerminalState, Error>>>(
+    mut run: Pin<&mut F>,
+    output: &flume::Receiver<OtapPdata>,
+) -> OtapPdata {
+    std::future::poll_fn(|cx| {
+        match run.as_mut().poll(cx) {
+            Poll::Pending => {}
+            Poll::Ready(Err(error)) => panic!("receiver stopped before delivery: {error}"),
+            Poll::Ready(Ok(_)) => panic!("receiver must stay alive"),
+        }
+        match output.try_recv() {
+            Ok(page) => Poll::Ready(page),
+            Err(flume::TryRecvError::Empty) => Poll::Pending,
+            Err(error) => panic!("shared output closed: {error}"),
+        }
+    })
+    .await
+}
+
+/// Scenario: Shared MPMC delivery yields an ACK before the blocked sender observes success,
+/// with DrainIngress queued immediately before or after that ACK.
+/// Guarantees: Only the pre-drain ACK is checkpointed, the original deadline is retained,
+/// no further query runs, and bounded cleanup releases source ownership.
+#[tokio::test]
+async fn shared_blocked_send_checkpoints_only_pre_drain_ack() {
+    for ack_first in [true, false] {
+        let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
+        let (config, store) = replay_source(directory.path(), "shared_drain");
+        let joined = Rc::new(Cell::new(false));
+        let fetched = Rc::new(RefCell::new(Vec::new()));
+        let receiver = DatabaseReceiver::new(
+            BacklogAdapter {
+                inner: FakeAdapter {
+                    shutdown_joined: Rc::clone(&joined),
+                    lease_key: store.lease_key().to_path_buf(),
+                },
+                fetched: Rc::clone(&fetched),
+                delay: Duration::ZERO,
+                max_id: 3,
+                release_query: None,
+            },
+            fake_query(&config),
+            SourceBinding::acquire(store.clone()).expect("source binding"),
+            config.nack_backoff,
+            config.max_consecutive_failures,
+            normal_admission(),
+            None,
+        );
+        let (sender, controls) = Channel::new(4);
+        let controls = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+        let (effects, output, _requests) = shared_output_effects();
+        let run = local::Receiver::start(Box::new(receiver), controls, effects);
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let page = receive_before_send_completion(run.as_mut(), &output).await;
+            let ack = NodeControlMsg::Ack(next_ack(AckMsg::new(page)).expect("ACK route").1);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let drain = NodeControlMsg::DrainIngress {
+                deadline,
+                reason: "shared send ordering".into(),
+            };
+            for control in if ack_first {
+                [ack, drain]
+            } else {
+                [drain, ack]
+            } {
+                sender.send(control).expect("ordered feedback and drain");
+            }
+            let terminal = run.await.expect("drain completes");
+            assert_eq!(terminal.deadline(), deadline);
+        })
+        .await
+        .expect("shared drain and cleanup complete");
+        assert_eq!(&*fetched.borrow(), &[0]);
+        assert_eq!(
+            store.read().expect("checkpoint"),
+            ack_first.then(|| checkpoint(1, 1))
+        );
+        assert!(joined.get());
+        drop(SourceLease::acquire(store.lease_key()).expect("lease released"));
+    }
+}
+
+/// Scenario: A matching ACK starts a gated failing checkpoint, then waits for retry.
+/// Guarantees: Both replay and ACK payload ownership are released during storage I/O and
+/// backoff, the gauge is zero, SQL stays gated, and duplicate feedback cannot restart delivery.
+#[tokio::test]
+async fn ack_releases_retained_bytes_before_checkpoint_retry() {
+    let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
+    let (mut config, mut store) = replay_source(directory.path(), "release_before_checkpoint");
+    config.nack_backoff = Duration::from_secs(60);
+    let (release, gate) = sync_channel(1);
+    let write = Arc::new(WriteControl {
+        gate_reply_at: 1,
+        reply_gate: std::sync::Mutex::new(Some(gate)),
+        ..Default::default()
+    });
+    store.write_control = Some(Arc::clone(&write));
+    let joined = Rc::new(Cell::new(false));
+    let fetched = Rc::new(RefCell::new(Vec::new()));
+    let pipeline = create_test_pipeline_context();
+    let receiver = DatabaseReceiver::new(
+        BacklogAdapter {
+            inner: FakeAdapter {
+                shutdown_joined: Rc::clone(&joined),
+                lease_key: store.lease_key().to_path_buf(),
+            },
+            fetched: Rc::clone(&fetched),
+            delay: Duration::ZERO,
+            max_id: 3,
+            release_query: None,
+        },
+        fake_query(&config),
+        SourceBinding::acquire(store.clone()).expect("source binding"),
+        config.nack_backoff,
+        config.max_consecutive_failures,
+        normal_admission(),
+        Some(DatabaseReceiverMetrics::register(&pipeline)),
+    );
+    let (sender, controls) = Channel::new(8);
+    let controls = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+    let (effects, output, _requests) = shared_output_effects();
+    let run = local::Receiver::start(Box::new(receiver), controls, effects);
+    tokio::pin!(run);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let page = receive_before_send_completion(run.as_mut(), &output).await;
+        let payload = page
+            .payload_ref()
+            .encoded_bytes()
+            .expect("encoded page")
+            .clone();
+        let ack = next_ack(AckMsg::new(page)).expect("ACK route").1;
+        let calldata = ack.unwind.route.calldata.clone();
+        sender.send(NodeControlMsg::Ack(ack)).expect("ACK");
+        let driver = async {
+            write.reply_ready.notified().await;
+            // Real worker I/O is coordinated at its gate. Telemetry replies are
+            // control-processing barriers, not assumptions about elapsed time.
+            let mut failed = false;
+            for during_retry in [false, true] {
+                while !during_retry || !failed {
+                    sender
+                        .send(feedback_message(true, calldata.clone()))
+                        .expect("duplicate ACK");
+                    sender
+                        .send(feedback_message(false, CallData::new()))
+                        .expect("stale NACK");
+                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
+                    sender
+                        .send(NodeControlMsg::CollectTelemetry {
+                            metrics_reporter: reporter,
+                        })
+                        .expect("telemetry barrier");
+                    let mut snapshots = Vec::new();
+                    while let Ok(snapshot) = reports.recv_async().await {
+                        snapshots.push(snapshot);
+                    }
+                    let operational = snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                        .expect("operational snapshot");
+                    assert_eq!(snapshot_counter(operational, "retained.bytes"), 0);
+                    assert!(
+                        payload.is_unique(),
+                        "drop replay and feedback payloads before checkpoint I/O"
+                    );
+                    assert_eq!(&*fetched.borrow(), &[0], "ACK cannot bypass checkpoint");
+                    assert!(output.try_recv().is_err(), "no replay during checkpoint");
+                    failed |= attributed_counter(
+                        &snapshots,
+                        "receiver.database.checkpoints",
+                        "writes",
+                        "outcome",
+                        "failure",
+                    ) == 1;
+                    if !during_retry {
+                        break;
+                    }
+                }
+                if !during_retry {
+                    release.send(()).expect("release failed write");
+                }
+            }
+            assert!(failed, "observed the retry backoff after a failed write");
+            sender
+                .send(NodeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reason: "stop checkpoint retry".into(),
+                })
+                .expect("shutdown");
+        };
+        let (terminal, ()) = tokio::join!(&mut run, driver);
+        let _terminal = terminal.expect("checkpoint retry stops cleanly");
+    })
+    .await
+    .expect("checkpoint release and cleanup complete");
+    assert_eq!(write.attempts.load(Ordering::SeqCst), 1);
+    assert!(store.read().expect("checkpoint").is_none());
+    assert!(joined.get());
+    drop(SourceLease::acquire(store.lease_key()).expect("lease released"));
+}
 
 /// Scenario: Repeated retryable NACKs arrive for the same retained page.
 /// Guarantees: Backoff doubles up to its cap, honors longer configured delays,
@@ -11,21 +264,32 @@ async fn retained_replay_backoff_caps_and_resets() {
     for initial in [Duration::from_secs(1), Duration::from_secs(60)] {
         let now = tokio::time::Instant::now().into_std();
         let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
+        state.send_test_page(checkpoint(0, 1).cursor);
+        state.retained.as_mut().unwrap().backoff.next = initial;
         for seconds in [1, 2, 4, 8, 16, 30, 30] {
-            let delay = state.next_replay_delay(initial);
+            let delay = state
+                .nack(state.pending_id().unwrap(), now, initial)
+                .unwrap();
             assert_eq!(delay, Duration::from_secs(seconds).max(initial));
             let started = tokio::time::Instant::now();
             poll_due((started + delay).into_std(), true).await;
             assert_eq!(started.elapsed(), delay);
+            state.record_sent();
         }
         state.commit(checkpoint(1, 1));
-        assert_eq!(state.next_replay_delay(initial), initial);
+        state.send_test_page(checkpoint(0, 2).cursor);
+        state.retained.as_mut().unwrap().backoff.next = initial;
         assert_eq!(
-            state.next_replay_delay(initial),
-            (initial * 2).min(RETRY_MAX.max(initial))
+            state.nack(state.pending_id().unwrap(), now, initial),
+            Some(initial)
+        );
+        state.record_sent();
+        assert_eq!(
+            state.nack(state.pending_id().unwrap(), now, initial),
+            Some((initial * 2).min(RETRY_MAX.max(initial)))
         );
         assert_eq!(state.reject(OnPermanentNack::Pause, now), None);
-        assert!(state.replay_backoff.is_none());
+        assert!(state.retained.is_none());
     }
 }
 
@@ -197,30 +461,7 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                         .await
                         .expect("pressure barrier");
                         while reports.recv_async().await.is_ok() {}
-                        tokio::time::advance(Duration::from_millis(20)).await;
-                        let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
-                        ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
-                            metrics_reporter: reporter,
-                        })
-                        .await
-                        .expect("paused barrier");
-                        let mut snapshots = Vec::new();
-                        while let Ok(snapshot) = reports.recv_async().await {
-                            snapshots.push(snapshot);
-                        }
-                        let snapshot = snapshots
-                            .iter()
-                            .find(|snapshot| snapshot.descriptor().name == "receiver.database")
-                            .expect("paused metrics");
-                        assert_eq!(snapshot_counter(snapshot, "batches.sent"), 0);
-                        assert_eq!(
-                            snapshot_counter(snapshot, "retained.bytes"),
-                            original.len() as u64
-                        );
                         assert_eq!(&*queries.borrow(), &[0], "pressure must not re-query");
-                        ctx.send_control_msg(pressure(3, MemoryPressureLevel::Normal))
-                            .await
-                            .expect("resume");
                     }
                     pdata = ctx.recv().await.expect("retained replay");
                     assert!(started.elapsed() >= Duration::from_millis(10 << attempt));
@@ -268,6 +509,32 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
                     .await
                     .expect("commit candidate");
+                let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
+                ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: reporter,
+                })
+                .await
+                .expect("ACK release barrier");
+                let mut snapshots = Vec::new();
+                while let Ok(snapshot) = reports.recv_async().await {
+                    snapshots.push(snapshot);
+                }
+                let operational = snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                    .expect("ACK metrics");
+                assert_eq!(snapshot_counter(operational, "retained.bytes"), 0);
+                assert_eq!(
+                    attributed_counter(
+                        &snapshots,
+                        "receiver.database.feedback",
+                        "responses",
+                        "outcome",
+                        "success",
+                    ),
+                    1,
+                );
+                assert_eq!(&*queries.borrow(), &[0], "Hard still gates new SQL");
                 ctx.send_control_msg(NodeControlMsg::Shutdown {
                     deadline: Instant::now() + Duration::from_secs(5),
                     reason: "accepted retained page".into(),
@@ -297,7 +564,7 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
 /// Scenario: Repeated NACKs and stale ACKs interleave with enforced memory pressure.
 /// Guarantees: One encoded allocation and candidate survive, SQL runs once, attempts get
 /// fresh IDs, replay does not add collection attempts, exponential delays apply,
-/// and only the final matching ACK commits.
+/// and only the final matching ACK commits and releases the page while Hard stays active.
 #[test]
 fn retained_replay_survives_repeated_nacks_stale_acks_and_pressure() {
     run_retained_replay(false);

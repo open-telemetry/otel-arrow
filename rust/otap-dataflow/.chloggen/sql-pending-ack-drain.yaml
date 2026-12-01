@@ -18,4 +18,4 @@ issues: [3849]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Unacknowledged progress remains unchanged and may replay after restart, subject to source retention. This does not add engine support for late completions after drain.
+subtext: ACKs observed before drain can checkpoint within the existing deadline, including during blocked shared-output sends. Unacknowledged progress may replay after restart, subject to source retention. This does not add engine support for late completions after drain.

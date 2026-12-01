@@ -3,6 +3,29 @@
 
 use super::*;
 
+impl ReceiverState {
+    fn send_test_page(&mut self, candidate: Cursor) {
+        if let Some(retained) = &self.retained {
+            assert_eq!(retained.encoded.candidate, candidate);
+        } else {
+            self.retain(
+                EncodedPage {
+                    pdata: OtapPdata::new_todo_context(
+                        OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into(),
+                    ),
+                    candidate,
+                    row_count: 1,
+                    encoded_bytes: 0,
+                    deferred_rows: 0,
+                    event_time_fallbacks: 0,
+                },
+                Duration::ZERO,
+            );
+        }
+        self.record_sent();
+    }
+}
+
 /// Scenario: A candidate predates the committed timestamp but has a larger tie-breaker.
 /// Guarantees: The durable composite watermark cannot move backwards.
 #[test]
@@ -505,13 +528,23 @@ async fn closed_control_channel_cancels_and_joins_active_operation() {
 
 /// Scenario: a matching ACK is durably committed after a page is sent downstream.
 /// Guarantees: the in-memory cursor advances to the last emitted row only through a committed
-/// checkpoint, and the in-flight slot is cleared so the next poll can start.
+/// checkpoint; ACK releases replay bytes without admitting another query or accepting stale
+/// feedback, and memory pressure still gates the next poll after commit.
 #[test]
 fn ack_commit_advances_cursor_and_clears_pending() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(3, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
     let candidate = state.ack_candidate(1).expect("matching candidate");
+    assert!(state.retained.is_none(), "ACK releases the encoded page");
+    assert!(
+        !state.can_fetch_or_replay(false),
+        "checkpoint still gates work"
+    );
+    assert!(!state.can_fetch_or_replay(true));
+    assert!(state.ack_candidate(1).is_none());
+    assert!(state.nack(1, now, Duration::ZERO).is_none());
+    assert_eq!(state.committed, checkpoint(0, 10).cursor);
 
     state.commit(CheckpointState {
         revision: 4,
@@ -527,8 +560,10 @@ fn ack_commit_advances_cursor_and_clears_pending() {
             .tie_breaker,
         20
     );
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
     assert!(state.can_poll());
+    assert!(state.can_fetch_or_replay(false));
+    assert!(!state.can_fetch_or_replay(true), "Hard gates new SQL");
 }
 
 /// Scenario: a page is negatively acknowledged while one batch is in flight.
@@ -538,10 +573,14 @@ fn ack_commit_advances_cursor_and_clears_pending() {
 fn nack_retains_cursor_and_schedules_replay() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(3, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
+    state.retained.as_mut().unwrap().backoff.next = Duration::from_secs(2);
     let replay_at = now + Duration::from_secs(2);
 
-    assert!(state.nack(1, replay_at));
+    assert_eq!(
+        state.nack(1, now, Duration::from_secs(2)),
+        Some(Duration::from_secs(2))
+    );
     assert_eq!(state.revision, 3);
     assert_eq!(
         state
@@ -552,7 +591,12 @@ fn nack_retains_cursor_and_schedules_replay() {
         10
     );
     assert_eq!(state.next_poll, replay_at);
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
+    assert!(
+        state.can_fetch_or_replay(true),
+        "Hard must allow retained retry"
+    );
+    assert!(!state.can_poll(), "retry does not admit new SQL");
 }
 
 /// Scenario: exactly one page is emitted and awaits feedback.
@@ -564,7 +608,7 @@ fn only_one_page_is_in_flight_per_source() {
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
 
     assert!(state.can_poll());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     assert!(!state.can_poll());
 }
 
@@ -574,11 +618,11 @@ fn only_one_page_is_in_flight_per_source() {
 fn drain_stops_new_polls_without_committing_pending_progress() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     state.begin_drain();
 
     assert!(!state.can_poll());
-    assert!(state.pending.is_some());
+    assert!(state.pending_id().is_some());
 }
 
 /// Scenario: delayed or duplicate feedback arrives for a page that is no longer in flight.
@@ -588,11 +632,11 @@ fn drain_stops_new_polls_without_committing_pending_progress() {
 fn stale_feedback_does_not_change_state() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(2, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
     let original_next_poll = state.next_poll;
 
     assert!(state.ack_candidate(2).is_none());
-    assert!(!state.nack(2, now + Duration::from_secs(5)));
+    assert!(state.nack(2, now, Duration::from_secs(5)).is_none());
     assert_eq!(state.revision, 2);
     assert_eq!(
         state
@@ -603,7 +647,7 @@ fn stale_feedback_does_not_change_state() {
         10
     );
     assert_eq!(state.next_poll, original_next_poll);
-    assert_eq!(state.pending.as_ref().map(|pending| pending.id), Some(1));
+    assert_eq!(state.pending_id(), Some(1));
 }
 
 /// Scenario: successive pages are emitted after each ACK commits.
@@ -613,11 +657,11 @@ fn stale_feedback_does_not_change_state() {
 fn batch_ids_increase_monotonically() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
-    let first = state.pending.as_ref().map(|pending| pending.id);
+    state.send_test_page(checkpoint(0, 1).cursor);
+    let first = state.pending_id();
     state.commit(checkpoint(1, 1));
-    state.record_sent(checkpoint(0, 2).cursor);
-    let second = state.pending.as_ref().map(|pending| pending.id);
+    state.send_test_page(checkpoint(0, 2).cursor);
+    let second = state.pending_id();
 
     assert_eq!(first, Some(1));
     assert_eq!(second, Some(2));
@@ -1095,7 +1139,7 @@ impl local::Receiver<OtapPdata> for DeferredFeedbackProbe {
             "deferred NACK is not handled twice"
         );
         assert!(
-            state.pending.is_none(),
+            state.pending_id().is_none(),
             "send helper must not change delivery state"
         );
         Ok(TerminalState::default())
@@ -2047,13 +2091,14 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
                         }
                         CleanupWaitCase::Send => {
                             // Only the blocked send defers matching feedback; earlier operation
-                            // waits count it as stale. Detect that transition without timing sleeps.
+                            // waits count it as stale. Use NACK: an observed ACK now authorizes
+                            // checkpointing before drain instead of exhausting the send allowance.
                             loop {
                                 let calldata =
                                     [Context8u8::from(1_u64), Context8u8::from(generation)]
                                         .into_iter()
                                         .collect();
-                                ctx.send_control_msg(feedback_message(true, calldata))
+                                ctx.send_control_msg(feedback_message(false, calldata))
                                     .await
                                     .expect("probe feedback");
                                 // A malformed control forces a snapshot even when matching feedback
@@ -3304,7 +3349,7 @@ fn catch_up_page_budget_is_ack_gated_and_exact() {
         );
         for page in 1..=max_pages {
             state.begin_poll(now);
-            state.record_sent(checkpoint(0, page as i64).cursor);
+            state.send_test_page(checkpoint(0, page as i64).cursor);
             assert!(!state.can_poll(), "no fetch before ACK");
             assert_eq!(
                 state
@@ -3355,7 +3400,7 @@ fn catch_up_elapsed_budget_includes_ack_wait() {
             },
         );
         state.begin_poll(now);
-        state.record_sent(checkpoint(0, 1).cursor);
+        state.send_test_page(checkpoint(0, 1).cursor);
         assert!(!state.can_poll());
         assert_eq!(state.can_continue_cycle(now + elapsed), elapsed < budget);
         state.commit(checkpoint(1, 1));
@@ -3404,13 +3449,14 @@ fn catch_up_empty_interruption_and_nack_reset_cycle() {
         match ending {
             "empty" => state.finish_cycle(interval, now),
             "interrupted" => {
-                state.record_sent(checkpoint(0, 1).cursor);
+                state.send_test_page(checkpoint(0, 1).cursor);
                 state.commit(checkpoint(1, 1));
                 state.schedule_after_commit(interval, now, true);
             }
             _ => {
-                state.record_sent(checkpoint(0, 1).cursor);
-                assert!(state.nack(1, now + delay));
+                state.send_test_page(checkpoint(0, 1).cursor);
+                state.retained.as_mut().unwrap().backoff.next = delay;
+                assert_eq!(state.nack(1, now, delay), Some(delay));
             }
         }
         assert!(state.cycle.is_none());
@@ -3446,7 +3492,7 @@ fn single_page_cycle_waits_interval_after_commit() {
         },
     );
     state.begin_poll(now);
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     state.commit(checkpoint(1, 1));
     state.schedule_after_commit(interval, now + interval * 2, false);
     assert_eq!(state.next_poll, now + interval * 3);
@@ -3460,7 +3506,7 @@ fn pressure_pause_preserves_idle_cycle_deadline() {
     let start = Instant::now();
     let interval = Duration::from_secs(60 * 60);
     let mut state = ReceiverState::new(checkpoint(0, 0), start, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     state.commit(checkpoint(1, 1));
     state.finish_cycle(interval, start);
     let original_deadline = state.next_poll;
@@ -4076,7 +4122,7 @@ impl local::Receiver<OtapPdata> for BlockedSendProbe {
             },
         );
         state.begin_poll(now);
-        state.record_sent(checkpoint(0, 1).cursor);
+        state.send_test_page(checkpoint(0, 1).cursor);
         self.started.set(true);
         let outcome = send_or_stop(
             pdata,

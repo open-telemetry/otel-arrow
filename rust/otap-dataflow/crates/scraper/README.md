@@ -626,14 +626,17 @@ is not zero-copy encoding. The exact serialized-byte ceiling and the cursor of
 the last emitted row are unchanged.
 
 The controller retains one pristine encoded payload and its candidate cursor
-until a matching ACK is durably checkpointed. Initial delivery and retryable-NACK
+until a matching ACK is received. Initial delivery and retryable-NACK
 replays share the immutable byte allocation; they do not retain normalized rows
 or run another encoding pass. The `retained.bytes` gauge accounts for these
 serialized bytes (at most `max_batch_bytes` per source), not context overhead,
 encoder scratch, downstream copies, or a process RSS ceiling. Enforced Hard
-pressure gates replay sends as well as new fetches and releases encoder scratch,
-but never silently discards the retained page. ACK/checkpoint completion remains
-available under pressure. Stopping releases the page without committing it.
+pressure gates new fetches and releases encoder scratch, but retained-page retries
+continue on their existing backoff so an ACK can release that memory. A matching
+ACK releases the payload and sets `retained.bytes` to zero before checkpoint I/O;
+only the candidate cursor is needed for checkpoint retries. New queries still
+wait for successful checkpoint completion and memory admission. Stopping releases
+an unacknowledged page without committing it.
 
 An optional cache-reuse microbenchmark compares a warmed encoder with the
 optimized one-shot API. Run it in isolation from the other tests:
@@ -730,8 +733,9 @@ in-flight batches would additionally require a contiguous acknowledgement
 frontier; a later ACK must never skip an earlier unresolved batch.
 Each retryable NACK immediately invalidates its attempt ID, including during
 backoff. Late ACKs and duplicate NACKs cannot commit or reschedule the retained
-page. Only a matching ACK followed by durable checkpoint completion releases
-that page and resets retryable-NACK backoff.
+page. A matching ACK releases that page and its retryable-NACK backoff, moving
+only the candidate into checkpointing. Durable checkpoint completion is still
+required before advancing committed progress or admitting another query.
 
 ### Permanent Rejection and Recovery
 
@@ -962,9 +966,12 @@ progress is not checkpointed and may replay after restart.
 A drain received while a sent page awaits ACK/NACK stops polling and begins
 cleanup immediately, without waiting for downstream feedback. Feedback handled
 before the drain can commit acknowledged progress; feedback queued after the
-drain is not processed. An already-started checkpoint write keeps the bounded
-stop behavior above. This avoids waiting for a downstream flush that engine
-shutdown cannot trigger until receivers report drained. Late completions are
+drain is not processed. This includes an ACK already observed while a shared
+output send was blocked: it can checkpoint within the existing stop cutoff even
+if the sender had not yet observed delivery success. An already-started
+checkpoint write keeps the bounded stop behavior above. This avoids waiting for a
+downstream flush that engine shutdown cannot trigger until receivers report
+drained. Late completions are
 not kept alive by this receiver-local policy; shared engine support remains
 tracked in [#3849](https://github.com/open-telemetry/otel-arrow/issues/3849).
 Restart replay requires the source-retention guarantees documented above and
@@ -1040,9 +1047,10 @@ cancellation/join; abandoned results cannot emit output or count again.
 
 Startup readiness, reconnect/revalidation, scheduled waits, memory-pressure
 skips, retry backoff, downstream channel waits, ACK/NACK, and checkpoints are
-outside collection processing. Every newly accepted retry or NACK replay is a
-new attempt. A later delivery or checkpoint failure cannot change an already
-successful collection.
+outside collection processing. Executing a new query retry starts a collection
+attempt; replaying retained encoded bytes does not execute SQL or add another
+collection attempt. A later delivery or checkpoint failure cannot change an
+already successful collection.
 
 The shared helpers honor node output-count and local-duration interests and the
 configured duration distribution tier. Collection metrics have no `signal`
@@ -1069,7 +1077,7 @@ The following operational instruments retain their names in the
 | `query.failures` | Failed query executions, including operation setup; a narrower diagnostic than collection failure. |
 | `reconnects` | Reconnect operations started after transient errors; not successful reconnections or scheduled retries. |
 | `batches.sent`, `rows.sent`, `encoded.bytes.sent` | Admitted pages, records, and encoded bytes. |
-| `retained.bytes` | Encoded bytes held for delivery, retryable-NACK replay, or checkpoint completion; bounded by `max_batch_bytes` per source. |
+| `retained.bytes` | Encoded bytes held for delivery or retryable-NACK replay, released on matching ACK before checkpoint I/O; bounded by `max_batch_bytes` per source. |
 | `event.time.fallbacks` | Records whose event time cannot fit the OTLP timestamp range. |
 | `replays`, `stale.feedback` | Scheduled NACK replays (not completed attempts) and rejected stale feedback. |
 | `checkpoint.cleanup.failures` | Stale-revision cleanup failures, independent of successful durable writes. |

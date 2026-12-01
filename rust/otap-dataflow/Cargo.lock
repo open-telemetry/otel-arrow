@@ -8325,6 +8325,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "flume",
  "humantime-serde",
  "libc",
  "otel-arrow-dfe-channel",

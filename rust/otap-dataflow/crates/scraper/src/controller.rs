@@ -263,11 +263,12 @@ where
     }
 }
 
-/// One page awaiting downstream ACK or NACK.
-#[derive(Clone, Debug)]
-struct PendingPage {
-    id: u64,
-    candidate: Cursor,
+/// Encoded delivery and scheduling state share the candidate's lifetime.
+#[derive(Debug)]
+struct RetainedPage {
+    encoded: EncodedPage,
+    attempt: Option<u64>,
+    backoff: RetryBackoff,
 }
 
 #[derive(Clone, Debug)]
@@ -287,9 +288,8 @@ struct RejectionState {
 struct ReceiverState {
     committed: Cursor,
     revision: u64,
-    pending: Option<PendingPage>,
-    retained: Option<EncodedPage>,
-    replay_backoff: Option<RetryBackoff>,
+    retained: Option<RetainedPage>,
+    checkpointing: bool,
     next_batch_id: u64,
     next_poll: Instant,
     draining: bool,
@@ -352,9 +352,8 @@ impl ReceiverState {
         Self {
             committed: checkpoint.cursor,
             revision: checkpoint.revision,
-            pending: None,
             retained: None,
-            replay_backoff: None,
+            checkpointing: false,
             next_batch_id: 1,
             next_poll: now,
             draining: false,
@@ -378,13 +377,23 @@ impl ReceiverState {
     }
 
     fn can_attempt(&self) -> bool {
-        !self.draining && !self.source_paused && self.pending.is_none() && !self.rejection_paused()
+        !self.draining
+            && !self.source_paused
+            && !self.checkpointing
+            && self.pending_id().is_none()
+            && !self.rejection_paused()
+    }
+
+    fn can_fetch_or_replay(&self, pressure_paused: bool) -> bool {
+        self.can_replay() || (self.can_poll() && !pressure_paused)
+    }
+
+    fn pending_id(&self) -> Option<u64> {
+        self.retained.as_ref().and_then(|page| page.attempt)
     }
 
     fn pause_source(&mut self) {
-        self.pending = None;
         self.retained = None;
-        self.replay_backoff = None;
         self.cycle = None;
         self.source_paused = true;
     }
@@ -396,10 +405,8 @@ impl ReceiverState {
     }
 
     fn reject(&mut self, policy: OnPermanentNack, now: Instant) -> Option<Duration> {
-        self.pending = None;
         // Permanent rejection deliberately keeps its existing re-query policy.
         self.retained = None;
-        self.replay_backoff = None;
         self.cycle = None;
         let rejection = self.rejection.get_or_insert_with(|| RejectionState {
             policy,
@@ -452,49 +459,54 @@ impl ReceiverState {
         }
     }
 
-    fn record_sent(&mut self, candidate: Cursor) {
-        debug_assert!(self.pending.is_none());
-        let id = self.next_batch_id;
-        self.next_batch_id = self.next_batch_id.saturating_add(1);
-        self.pending = Some(PendingPage { id, candidate });
+    fn retain(&mut self, encoded: EncodedPage, initial_backoff: Duration) {
+        self.retained = Some(RetainedPage {
+            encoded,
+            attempt: None,
+            backoff: RetryBackoff {
+                next: initial_backoff,
+            },
+        });
     }
 
-    /// Returns the candidate only when the feedback matches the in-flight page.
-    fn ack_candidate(&self, batch_id: u64) -> Option<Cursor> {
-        self.pending
-            .as_ref()
-            .filter(|pending| pending.id == batch_id)
-            .map(|pending| pending.candidate.clone())
+    fn record_sent(&mut self) {
+        debug_assert!(self.pending_id().is_none());
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        self.retained
+            .as_mut()
+            .expect("encoded page retained")
+            .attempt = Some(id);
+    }
+
+    /// Moves acknowledged progress to checkpointing, releasing the replay payload.
+    fn ack_candidate(&mut self, batch_id: u64) -> Option<Cursor> {
+        if self.pending_id() != Some(batch_id) {
+            return None;
+        }
+        self.checkpointing = true;
+        self.retained.take().map(|page| page.encoded.candidate)
     }
 
     fn commit(&mut self, checkpoint: CheckpointState) {
         self.committed = checkpoint.cursor;
         self.revision = checkpoint.revision;
-        self.pending = None;
         self.retained = None;
-        self.replay_backoff = None;
+        self.checkpointing = false;
         self.rejection = None;
     }
 
-    fn next_replay_delay(&mut self, initial: Duration) -> Duration {
-        self.replay_backoff
-            .get_or_insert(RetryBackoff { next: initial })
-            .next_delay_capped(RETRY_MAX.max(initial))
-    }
-
     /// Invalidates the attempt, preserving the encoded page and its candidate.
-    fn nack(&mut self, batch_id: u64, replay_at: Instant) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|pending| pending.id != batch_id)
-        {
-            return false;
+    fn nack(&mut self, batch_id: u64, now: Instant, initial: Duration) -> Option<Duration> {
+        if self.pending_id() != Some(batch_id) {
+            return None;
         }
-        self.pending = None;
+        let retained = self.retained.as_mut().expect("matching retained page");
+        retained.attempt = None;
+        let delay = retained.backoff.next_delay_capped(RETRY_MAX.max(initial));
         self.cycle = None;
-        self.next_poll = replay_at;
-        true
+        self.next_poll = now.checked_add(delay).unwrap_or(now);
+        Some(delay)
     }
 
     const fn begin_drain(&mut self) {
@@ -636,13 +648,15 @@ where
         let mut deferred_feedback = None;
 
         'receiver: loop {
-            if let Some(stop) = stopping.request.get() {
+            if let Some(stop) = stopping.request.get()
+                && !matches!((&stop, &deferred_feedback), (StopRequest::Drain(_), Some(NodeControlMsg::Ack(_))))
+            {
                 return Ok(stopped_state(stop, &mut metrics));
             }
             if let Some(metrics) = metrics.as_mut() {
                 metrics.operational.rejection_paused.set(u64::from(state.rejection_paused()));
                 metrics.operational.retained_bytes.set(state.retained.as_ref().map_or(
-                    0, |page| page.encoded_bytes as u64,
+                    0, |page| page.encoded.encoded_bytes as u64,
                 ));
             }
             // I/O helpers may have consumed pressure updates, including on an
@@ -650,7 +664,7 @@ where
             let pressure_paused = pause_for_pressure(
                 &admission, &mut state, &mut encoder, query.interval(), Instant::now(),
             );
-            let can_poll = (state.can_poll() || state.can_replay()) && !pressure_paused;
+            let can_poll = state.can_fetch_or_replay(pressure_paused);
             tokio::select! {
                 biased;
 
@@ -675,8 +689,11 @@ where
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             };
+                            // Feedback itself can own the same encoded allocation.
+                            drop(ack);
                             if let Some(metrics) = metrics.as_mut() {
                                 metrics.record_feedback(Outcome::Success);
+                                metrics.operational.retained_bytes.set(0);
                             }
                             let committed = commit_checkpoint(
                                 worker,
@@ -731,7 +748,7 @@ where
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             };
-                            if state.pending.as_ref().is_none_or(|pending| pending.id != batch_id) {
+                            if state.pending_id() != Some(batch_id) {
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             }
@@ -772,11 +789,9 @@ where
                                 }
                                 continue;
                             }
-                            let delay = state.next_replay_delay(nack_backoff);
-                            let replay_at = tokio::time::Instant::now().into_std()
-                                .checked_add(delay)
-                                .unwrap_or_else(Instant::now);
-                            if state.nack(batch_id, replay_at) {
+                            if let Some(delay) = state.nack(
+                                batch_id, tokio::time::Instant::now().into_std(), nack_backoff,
+                            ) {
                                 if let Some(metrics) = metrics.as_mut() {
                                     metrics.operational.replays.add(1);
                                 }
@@ -795,7 +810,7 @@ where
                         NodeControlMsg::DrainIngress { deadline, .. } => {
                             state.begin_drain();
                             let stop = stopping.record(StopRequest::Drain(deadline), Instant::now());
-                            if state.pending.is_some() {
+                            if state.pending_id().is_some() {
                                 otel_info!(
                                     "database_receiver.pending_page_deferred",
                                     source_id = source_id.as_str(),
@@ -984,14 +999,13 @@ where
                                 message = "Database records used observation time because source event time was outside the OTLP range"
                             );
                         }
-                        state.retained = Some(encoded);
+                        state.retain(encoded, nack_backoff);
                     }
 
-                    let retained = state.retained.as_ref().expect("encoded page retained");
+                    let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
                     // The pristine context never receives a subscription. Cloning
                     // pdata shares its immutable Bytes allocation, not row/encoding work.
                     let mut pdata = retained.pdata.clone();
-                    let candidate = retained.candidate.clone();
                     let row_count = retained.row_count;
                     let encoded_bytes = retained.encoded_bytes;
                     let deferred_rows = retained.deferred_rows;
@@ -1019,9 +1033,9 @@ where
                             return Ok(stopped_state(stop, &mut metrics));
                         }
                     }
-                    // Recording after the successful send keeps the pending
-                    // page and the emitted batch ID consistent on every path.
-                    state.record_sent(candidate);
+                    // Record only after delivery is confirmed by send success
+                    // or its matching ACK, keeping the emitted ID consistent.
+                    state.record_sent();
                     if let Some(metrics) = metrics.as_mut() {
                         metrics.operational.batches_sent.add(1);
                         metrics.operational.rows_sent.add(row_count as u64);
@@ -1700,6 +1714,12 @@ async fn send_or_stop(
                     NodeControlMsg::DrainIngress { deadline, .. } => {
                         state.begin_drain();
                         _ = stopping.record(StopRequest::Drain(deadline), Instant::now());
+                        // Shared output can deliver and ACK before its sender
+                        // observes success. That ACK proves delivery; finish it
+                        // within the existing stop budget, without waiting again.
+                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_))) {
+                            return Ok(SendOutcome::Sent);
+                        }
                     }
                     NodeControlMsg::Shutdown { deadline, .. } => {
                         let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
@@ -1713,7 +1733,8 @@ async fn send_or_stop(
                         };
                         // Only one page can be in flight. Retain its first feedback
                         // without allowing stale or duplicate messages to grow a queue.
-                        if deferred_feedback.is_none()
+                        if stopping.request.get().is_none()
+                            && deferred_feedback.is_none()
                             && batch_id_from_call_data(calldata, generation) == Some(state.next_batch_id)
                         {
                             *deferred_feedback = Some(control);

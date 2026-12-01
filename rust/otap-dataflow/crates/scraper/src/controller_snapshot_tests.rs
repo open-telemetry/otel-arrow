@@ -23,7 +23,7 @@ fn snapshot_commit_always_ends_the_cycle() {
     let mut state = snapshot_state(now);
     state.begin_poll(now);
     assert!(!state.can_continue_cycle(now));
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(!state.can_poll());
     state.commit(CheckpointState {
         revision: 1,
@@ -41,16 +41,20 @@ fn snapshot_commit_always_ends_the_cycle() {
 fn snapshot_feedback_preserves_uncommitted_state() {
     let now = Instant::now();
     let mut state = snapshot_state(now);
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(state.ack_candidate(2).is_none());
-    assert!(!state.nack(2, now));
+    assert!(state.nack(2, now, Duration::from_secs(1)).is_none());
     assert_eq!(state.revision, 0);
     let retry_at = now + Duration::from_secs(1);
-    assert!(state.nack(1, retry_at));
+    state.retained.as_mut().unwrap().backoff.next = Duration::from_secs(1);
+    assert_eq!(
+        state.nack(1, now, Duration::from_secs(1)),
+        Some(Duration::from_secs(1))
+    );
     assert_eq!(state.next_poll, retry_at);
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(state.ack_candidate(1).is_none());
-    assert_eq!(state.ack_candidate(2), Some(Cursor::Snapshot));
+    assert_eq!(state.pending_id(), Some(2));
     assert_eq!(state.revision, 0);
     assert_eq!(state.reject(OnPermanentNack::Pause, now), None);
     assert!(!state.can_poll());
@@ -66,7 +70,7 @@ fn snapshot_source_pause_preserves_committed_state() {
     state.begin_poll(now);
     state.pause_source();
     assert!(!state.can_poll());
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
     assert!(state.cycle.is_none());
     assert_eq!(state.revision, 0);
     assert_eq!(state.committed, Cursor::Snapshot);

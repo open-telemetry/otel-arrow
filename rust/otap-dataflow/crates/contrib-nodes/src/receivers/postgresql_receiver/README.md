@@ -446,6 +446,11 @@ Subsequent retryable NACKs stay on this permanent-rejection re-query schedule
 until a matching ACK is durably committed. Neither recovery path guarantees
 reproduction of source rows changed or deleted before re-query.
 
+Hard memory pressure pauses new queries, not retained-page retries on their
+existing backoff. A matching ACK releases the encoded payload before checkpoint
+I/O and clears `retained.bytes` in scope `receiver.database`. New queries still
+wait for successful checkpoint completion and memory admission.
+
 ## Telemetry
 
 PostgreSQL uses the [shared database metric sets](../../../../scraper/README.md#telemetry):

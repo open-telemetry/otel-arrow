@@ -559,6 +559,11 @@ retryable NACKs stay on this permanent-rejection re-query schedule until a
 matching ACK is durably committed. Restart and permanent-rejection retry cannot
 guarantee reproduction of changed or deleted rows.
 
+Hard memory pressure pauses new queries, not retained-page retries on their
+existing backoff. A matching ACK releases the encoded payload before checkpoint
+I/O and clears `retained.bytes` in scope `receiver.database`. New queries still
+wait for successful checkpoint completion and memory admission.
+
 Checkpoint ownership does not detect equivalent queries under different source
 identities or state directories. Do not bypass locks or reset progress to work
 around ownership. Snapshots are periodic observations, not guaranteed replay

@@ -862,8 +862,11 @@ results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
 separate from collection outcomes.
 
 The `retained.bytes` gauge in scope `receiver.database` uses unit `By` and
-measures encoded payload bytes retained for delivery, replay, and checkpoint
-completion. It is not a process-memory ceiling.
+measures encoded payload bytes retained for delivery or replay until a matching
+ACK, before checkpoint I/O. Hard memory pressure pauses new queries, not retries
+of retained pages on their existing backoff. An ACK releases the payload, but the
+next query still waits for successful checkpoint completion and memory admission.
+The gauge is not a process-memory ceiling.
 
 ### Events
 

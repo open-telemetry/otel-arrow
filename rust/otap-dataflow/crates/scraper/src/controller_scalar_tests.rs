@@ -35,14 +35,14 @@ fn scalar_feedback_preserves_delivery_invariants() {
             now,
             CatchUpConfig::default(),
         );
-        state.record_sent(next.clone());
+        state.send_test_page(next.clone());
         assert_eq!(state.committed, initial);
         assert!(!state.can_poll());
         assert!(state.ack_candidate(2).is_none());
-        assert!(!state.nack(2, now));
-        assert!(state.nack(1, now));
+        assert!(state.nack(2, now, Duration::ZERO).is_none());
+        assert!(state.nack(1, now, Duration::ZERO).is_some());
         assert_eq!(state.committed, initial);
-        state.record_sent(next.clone());
+        state.send_test_page(next.clone());
         assert!(state.ack_candidate(1).is_none());
         let candidate = state.ack_candidate(2).expect("matching ACK");
         assert_eq!(state.committed, initial);
