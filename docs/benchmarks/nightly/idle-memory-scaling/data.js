@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796090214787,
+  "lastUpdate": 1796148096864,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -3876,6 +3876,82 @@ window.BENCHMARK_DATA = {
             "value": 39.2,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=39.9 MiB, error=1.7%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb",
+            "email": "lalit_fin@yahoo.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3a75c9026fa059583b3eb19cb2e09fe1a62f40df",
+          "message": "chore(filelog): frame short ASCII lines in one scheduler step (#4970)\n\n## Summary\n\nFilelog currently returns to the scheduler between decoded characters,\neven when a complete line is already buffered. With this change,\nstandalone UTF-8 line mode emits a complete ASCII line in one scheduler\nstep when the newline falls within the first 512 bytes and the body fits\nthe configured limit. Longer lines and partial input continue through\nthe existing framer.\n\nPart of #2844 (Task 29).\n\n## Benchmarks\n\nEach run read a 128 MB cached file on one pipeline core in a Linux test\nenvironment. All builds used the #4945 runtime at `192ce6a5a`, the same\ncancellation optimization, and default batch and checkpoint settings.\nResults are medians measured through receipt of the final record at the\nsink.\n\n| Line size | Build | Process CPU | Elapsed | Records/s |\n| --- | --- | ---: | ---: | ---: |\n| 128 B | Before | 10.125 s | 14.692 s | 68,065 |\n| 128 B | This PR | 0.483 s | 4.907 s | 203,806 |\n| 1 KiB | Before | 9.725 s | 11.203 s | 11,157 |\n| 1 KiB | This PR | 10.068 s | 11.554 s | 10,819 |\n\nOn 128-byte lines, median throughput reached 2.99× the baseline and\nmedian process CPU time fell by 95.2% across three paired runs. On 1 KiB\nlines, throughput fell 3.0% and CPU rose 3.5% across six runs per build.\nFor those longer lines, the newline falls outside the 512-byte window,\nso the worker still checks fast-path eligibility on each scalar step\nwhile processing the line one character at a time. We’ll investigate\nframing longer ASCII lines in bounded chunks as part of Task 29 in\n#2844.\n\nEvery run reopened at the expected checkpoint offset of 128,000,000\nbytes.\n\n## Validation\n\nAll six focused Filelog tests and the full `cargo xtask check` passed on\nLinux.",
+          "timestamp": "2026-12-01T17:30:27Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/3a75c9026fa059583b3eb19cb2e09fe1a62f40df"
+        },
+        "date": 1796148095526,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.91,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.81,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9973,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 15.01,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.7 MiB, error=2.0%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.72,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.5 MiB, error=1.3%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.17,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.1 MiB, error=0.2%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.32,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.4 MiB, error=0.2%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 25.86,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=26.8 MiB, error=3.7%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.18,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=39.7 MiB, error=1.1%"
           }
         ]
       }
