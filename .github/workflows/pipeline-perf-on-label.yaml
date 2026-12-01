@@ -1,5 +1,6 @@
 # This action runs the pipeline perf benchmarking suite on dedicated Oracle
-# bare-metal hardware when the 'pipelineperf' label is added to a PR.
+# bare-metal hardware, and the Windows idle benchmark on a GitHub-hosted
+# runner, when the 'pipelineperf' label is added to a PR.
 # Basic perf validation on ubuntu-latest is handled by Rust-CI (rust-ci.yml).
 # The results from this workflow do not update the charts.
 name: Pipeline Perf Dedicated
@@ -161,3 +162,8 @@ jobs:
           # Prune dangling (unused) build cache and images only.
           docker builder prune -f 2>/dev/null || true
           docker image prune -f 2>/dev/null || true
+
+  # Run the Windows idle benchmark when 'pipelineperf' label is present
+  windows-idle-state:
+    if: contains(github.event.pull_request.labels.*.name, 'pipelineperf')
+    uses: $/.github/workflows/pipeline-perf-windows-idle.yml
