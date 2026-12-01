@@ -94,8 +94,16 @@ to use the signal inspector offline:
 
 - Select an entity to see its events and metric sets. Expand **Shared context**
   for its identifying and descriptive attributes and the separate resource.
-- Filter by signal name, metric set, or signal attribute key. Expand an event
-  or an individual metric to see its own attributes, including enum values.
+- Press `E` for **Events** or `M` for **Metric sets** in the selected entity.
+  These shortcuts leave your filter intact and are inactive while typing.
+- The map's upper-left corner lists its keyboard shortcuts. The **Day/Night**
+  switch in the upper-right of the title band follows your system appearance
+  until you choose a theme. Night uses the embedded engine UI's dark blue palette.
+- Choose **Selected entity** to filter its signals, or **All entities** to
+  search the registry by entity, event, metric set, metric, or signal attribute
+  key. You can also start from **Search all entities** on the map. Each global
+  signal result appears once; expand it and choose a producing entity to open
+  the matching signal there. Switching search scopes keeps your query.
 - On wide screens the inspector takes one third of the window. Drag the
   divider to resize it; double-click to reset. With a map card focused, use
   Up/Down to follow a branch, Left/Right to move across a row, or `/` to search.

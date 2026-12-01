@@ -13739,6 +13739,7 @@ name = "xtask"
 version = "0.68.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "otel-arrow-dfe-component-inventory-syntax",
  "otel-arrow-dfe-pdata-otlp-model",
  "proc-macro2",

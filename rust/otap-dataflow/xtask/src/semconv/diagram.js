@@ -12,19 +12,39 @@
 
   const inspector = byId("inspector"), sheet = inspector.firstElementChild;
   const filter = byId("filter"), title = byId("scope-title");
+  const searchScope = byId("search-scope"), registryResults = byId("registry-results");
+  let searching = false;
   const wide = map.viewBox.baseVal;
   const wideWidth = wide.width, wideHeight = wide.height;
   const card = nodes[0].querySelector(".card");
   const cardWidth = card.width.baseVal.value, cardHeight = card.height.baseVal.value;
   root.classList.add("enhanced");
+  const theme = byId("map-theme"), themeKey = "otap.semconv.map.theme";
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  let preference;
+  // Standalone SVGs can be opened from file: URLs with storage disabled.
+  try { preference = localStorage.getItem(themeKey); } catch {}
+  function applyTheme() {
+    // An unset (or legacy "classic") choice follows the system until toggled.
+    const day = preference === "day" || (preference !== "night" && !systemDark.matches);
+    root.dataset.theme = day ? "day" : "night";
+    theme.checked = day;
+    byId("theme-label").textContent = day ? "Day" : "Night";
+  }
+  applyTheme();
+  systemDark.addEventListener("change", applyTheme);
+  theme.addEventListener("change", () => {
+    preference = theme.checked ? "day" : "night";
+    applyTheme();
+    try { localStorage.setItem(themeKey, preference); } catch {}
+  });
   let selected, panel, mapHeight, layoutWidth, narrow;
   let disclosures = new Map();
   let docked = false, viewportHeight = 0;
   const svgNS = root.namespaceURI;
-  const banner = document.createElementNS(svgNS, "g");
-  const mast = map.querySelector(".masthead"), key = byId("map-key");
-  const hint = mast.querySelector(".interactive-hint"), originalHint = hint.textContent;
-  root.insertBefore(banner, map);
+  const banner = byId("map-banner"), field = byId("map-field"), key = byId("map-key");
+  const headerHeight = field.transform.baseVal.getItem(0).matrix.f;
+  const keyInset = wideWidth - key.transform.baseVal.getItem(0).matrix.e;
   const coords = new Map(nodes.map(n => {
     const {e: x, f: y} = n.transform.baseVal.getItem(0).matrix;
     return [n, {x, y}];
@@ -86,6 +106,9 @@
   const columns = Math.max(...levels.map(y => nodes.filter(n => coords.get(n).y === y).length));
   const xs = [...coords.values()].map(c => c.x), minX = Math.min(...xs), maxX = Math.max(...xs);
   const pad = 12, gap = 9;
+  const maxCardScale = 1.25; // An ordinary 64-unit card tops out at 80 CSS pixels tall.
+  const outlineHeaderHeight = 134;
+  const outlineCardsTop = outlineHeaderHeight + 122; // Below the in-map guide and search button.
   let measured, manualFraction = null, bounds, drag = null, frame = 0;
   const divider = byId("rail-divider");
 
@@ -133,7 +156,7 @@
     const positions = new Map();
     const margin = Math.max(16, (width - 660) / 2);
     for (const {node, depth} of tree) {
-      const x = margin + depth * 12, y = 195 + positions.size * 74;
+      const x = margin + depth * 12, y = outlineCardsTop + positions.size * 74;
       positions.set(node.dataset.entity, {x, y});
       node.setAttribute("transform", "translate(" + x + " " + y + ")");
       const w = Math.min(width - x - margin, measured[0].w + 22);
@@ -146,7 +169,7 @@
       edge.setAttribute("d", `M${x} ${p.y+cardHeight} V${y-4} q0 4 4 4 H${c.x-2}`);
     }
     // Leave a small margin after the final card.
-    return 195 + positions.size * 74;
+    return outlineCardsTop + positions.size * 74;
   }
 
   // Route each branch from its own port. Longer branches turn sooner so they
@@ -162,7 +185,8 @@
       const x = a.x + side*offset, y = a.y + cardHeight;
       const end = b.y - 2, dx = b.x - x, sign = Math.sign(dx);
       if (Math.abs(dx) < 1) { edge.setAttribute("d", `M${x} ${y} V${end}`); continue; }
-      const lane = y + (end-y) * (.64 - .32 * Math.min(1, Math.abs(dx)/(2*w)));
+      const reach = Math.max(2*w, Math.abs(pos.get(branch.at(-1).dataset.entity).x - a.x));
+      const lane = y + (end-y) * (.64 - .32 * Math.abs(dx)/reach);
       const radius = Math.max(0, Math.min(9, Math.abs(dx)/2, lane-y, end-lane-2));
       edge.setAttribute("d", `M${x} ${y} V${lane-radius} Q${x} ${lane} ${x+sign*radius} ${lane} H${b.x-sign*radius} Q${b.x} ${lane} ${b.x} ${lane+radius} V${end}`);
     }
@@ -173,9 +197,17 @@
     const clamp = v => Math.max(min, Math.min(max, Math.round(v)));
     // Reserve one third for signals until the user moves the divider.
     const left = clamp(manualFraction === null ? width - Math.round(width / 3) : width * manualFraction);
-    const layout = modes.find(m => m.span <= left) || modes.at(-1);
-    const w = layout.w, railWidth = width-left;
-    const header = height < 650 ? 108 : 126, graphHeight = height-header;
+    const header = headerHeight, graphHeight = height-header;
+    const railWidth = width - left;
+    // Give larger maps readable cards without stretching their boxes or text.
+    // Only the nested map scales; the inspector and divider stay in CSS pixels.
+    const naturalHeight = 32 + cardHeight + (levels.length - 1) * (cardHeight + 36);
+    const scale = Math.max(1, Math.min(maxCardScale, left / modes[0].span, graphHeight / naturalHeight));
+    const mapWidth = left / scale, mapRowsHeight = graphHeight / scale;
+    const layout = modes.find(m => m.span <= mapWidth + 0.01) || modes.at(-1);
+    const w = layout.w;
+    const inset = Math.min(Math.max(pad, mapWidth * 0.025), pad + (mapWidth - layout.span) / 2);
+    const top = Math.min(36, Math.max(8, mapRowsHeight * 0.025));
     bounds = {min,max,left};
     divider.setAttribute("transform","translate("+left+" "+header+")");
     divider.querySelector(".hit").setAttribute("height",graphHeight);
@@ -183,23 +215,18 @@
     divider.querySelector(".handle").setAttribute("transform","translate(0 "+Math.round(graphHeight/2)+")");
     for (const [attr,value] of [["min",min],["max",max],["now",left]]) divider.setAttribute("aria-value"+attr,value);
     divider.setAttribute("aria-valuetext",left+" pixel map, "+railWidth+" pixel inspector");
-    const top = height < 650 ? 8 : 16;
-    const step = Math.min(108, (graphHeight - cardHeight - 2 * top) / (levels.length - 1));
+    // Row origins are one card plus the gap apart. Keep the gap at most one
+    // card high and leave surplus height below the hierarchy.
+    const availableStep = (mapRowsHeight - cardHeight - 2 * top) / Math.max(1, levels.length - 1);
+    const step = Math.min(availableStep, 2 * cardHeight);
     const pos = new Map();
-    banner.append(mast, key);
-    key.classList.toggle("compact-key", railWidth < 390);
-    mast.removeAttribute("transform");
-    key.setAttribute("transform", "translate(" + (width - railWidth + 18) + " 42)");
-    hint.textContent = "↑ ↓ follow branches · ← → move across a row · / finds a signal";
-    byId("map-field").setAttribute("transform", "translate(0 0)");
     map.setAttribute("y", header);
     map.setAttribute("width", left);
     map.setAttribute("height", graphHeight);
-    map.setAttribute("viewBox", "0 0 " + left + " " + graphHeight);
+    map.setAttribute("viewBox", "0 0 " + mapWidth + " " + mapRowsHeight);
     for (const n of nodes) {
-      const start=coords.get(n), col=(start.x-minX)/(maxX-minX)*(columns-1);
-      // Grow the workspace rather than the cards when the divider moves.
-      const x=Math.round((left-layout.span)/2+pad+col*(w+gap)), y=top+levels.indexOf(start.y)*step;
+      const start = coords.get(n), column = (start.x - minX) / (maxX - minX);
+      const x = inset + column * (mapWidth - w - 2 * inset), y = top + levels.indexOf(start.y) * step;
       const {lines,values}=layout.rows.get(n);
       n.setAttribute("transform","translate("+x+" "+y+")");
       n.querySelector(".card").setAttribute("width",w);
@@ -208,32 +235,48 @@
       pos.set(n.dataset.entity,{x:x+w/2,y});
     }
     routeBranches(pos, w);
-    root.setAttribute("width", width);
-    root.setAttribute("height", height);
-    root.setAttribute("viewBox", "0 0 "+width+" "+height);
+    sizeCanvas(width, height);
     inspector.setAttribute("x", left);
     inspector.setAttribute("y", header);
     inspector.setAttribute("width", railWidth);
     inspector.setAttribute("height", graphHeight);
     inspector.removeAttribute("hidden");
-    byId("back").textContent = "Close";
+    updateBackLabel();
+  }
+
+  function sizeCanvas(width, height) {
+    // Chrome resolves percentage widths on standalone SVGs differently from
+    // viewport lengths at non-default page zoom. Keep the rendered box and
+    // its coordinate system in the same CSS pixels, with no letterboxing.
+    root.style.width = width + "px";
+    root.style.height = height + "px";
+    root.setAttribute("viewBox", "0 0 " + width + " " + height);
   }
 
   function fitSheet() {
     if (docked) return;
-    const h = selected ? sheet.offsetHeight + 4 : 0;
+    const h = selected || searching ? sheet.offsetHeight + 4 : 0;
     inspector.setAttribute("y", mapHeight);
     inspector.setAttribute("height", Math.max(1, h));
-    // Keep the intrinsic aspect ratio in sync as well as the coordinate system.
-    root.setAttribute("width", layoutWidth);
-    root.setAttribute("viewBox", "0 0 " + layoutWidth + " " + (mapHeight + h));
-    root.setAttribute("height", mapHeight + h);
+    sizeCanvas(layoutWidth, mapHeight + h);
+  }
+  function layoutBanner(width, compact) {
+    banner.querySelector(".masthead").setAttribute("transform", compact ? "translate(-12 0)" : "translate(0 0)");
+    // Wrap the product name rather than squeezing it under the switch on phones.
+    const engine = byId("product-engine"), product = engine.parentElement;
+    if (compact && width < 410) {
+      product.setAttribute("y", 19); engine.setAttribute("x", product.getAttribute("x")); engine.setAttribute("dy", 13);
+    } else {
+      product.setAttribute("y", 25); engine.removeAttribute("x"); engine.removeAttribute("dy");
+    }
+    key.setAttribute("transform", compact ? "translate(16 92)" : "translate(" + (width - keyInset) + " 28)");
+    field.setAttribute("transform", "translate(0 " + (docked ? 0 : compact ? outlineHeaderHeight : headerHeight) + ")");
   }
   function layout() {
     const height = window.innerHeight;
     const canDock = window.innerWidth >= 1100 && height >= 560;
     // In split view only the inspector scrolls; ignore any outgoing page scrollbar.
-    const width = canDock ? window.innerWidth : Math.max(1, Math.round(root.getBoundingClientRect().width));
+    const width = canDock ? window.innerWidth : Math.max(1, document.documentElement.clientWidth);
     if (width === layoutWidth && height === viewportHeight) return;
     const wasDocked = docked;
     layoutWidth = width; viewportHeight = height;
@@ -242,17 +285,18 @@
     if (!measured || wasDocked !== docked) measured = measureCards();
     if (docked) {
       root.classList.remove("narrow");
+      if (banner.parentNode === map) root.insertBefore(banner, map);
+      layoutBanner(width, false);
       dockLayout(width, height);
-      if (selected && !wasDocked) refresh();
+      if ((selected || searching) && !wasDocked) refresh();
       return;
     }
     if (wasDocked) {
-      map.prepend(mast, key);
-      hint.textContent = originalHint;
+      map.prepend(banner);
       map.removeAttribute("y"); map.setAttribute("width", "100%");
       inspector.setAttribute("x", 0); inspector.setAttribute("width", "100%");
-      if (!selected) inspector.setAttribute("hidden", "hidden");
-      byId("back").textContent = "Back to map ↑";
+      if (!selected && !searching) inspector.setAttribute("hidden", "hidden");
+      updateBackLabel();
       for (const n of nodes) {
         const name = n.querySelector(".entity-name"), count = n.querySelector(".counts");
         name.textContent = cardNames.get(n); name.setAttribute("x",15); name.setAttribute("y",26);
@@ -265,21 +309,26 @@
       mapHeight = outline(width);
       map.setAttribute("viewBox", "0 0 " + width + " " + mapHeight);
     } else {
+      // A wide but short window uses the stacked map. Past the same cap,
+      // spread the column centers rather than magnifying the whole diagram.
+      const scale = Math.min(maxCardScale, width / wideWidth);
+      const mapWidth = width / scale;
       const w = measured[0].w + 22;
-      routeBranches(new Map(nodes.map(n => [n.dataset.entity, {x:coords.get(n).x+cardWidth/2, y:coords.get(n).y}])), w);
+      const positions = new Map();
       for (const node of nodes) {
-        const pos=coords.get(node);
-        node.setAttribute("transform","translate("+(pos.x+(cardWidth-w)/2)+" "+pos.y+")");
+        const {x, y} = coords.get(node);
+        const center = (x + cardWidth / 2) * mapWidth / wideWidth;
+        positions.set(node.dataset.entity, {x: center, y});
+        node.setAttribute("transform", "translate(" + (center - w / 2) + " " + y + ")");
         node.querySelector(".card").setAttribute("width",w);
         node.querySelector(".chevron").setAttribute("transform","translate("+(w-cardWidth)+" 0)");
       }
-      map.setAttribute("viewBox", "0 0 " + wideWidth + " " + wideHeight);
-      mapHeight = Math.ceil(width * wideHeight / wideWidth);
+      routeBranches(positions, w);
+      map.setAttribute("viewBox", "0 0 " + mapWidth + " " + wideHeight);
+      mapHeight = Math.ceil(scale * wideHeight);
     }
     narrow = compact;
-    map.querySelector(".masthead").setAttribute("transform", compact ? "translate(-20 0)" : "translate(0 0)");
-    byId("map-key").setAttribute("transform", compact ? "translate(16 132)" : "translate(842 42)");
-    byId("map-field").setAttribute("transform", compact ? "translate(0 180)" : "translate(0 126)");
+    layoutBanner(map.viewBox.baseVal.width, compact);
     map.setAttribute("height", mapHeight);
     fitSheet();
   }
@@ -297,6 +346,98 @@
     return e;
   };
   const searchFields = new WeakMap();
+  function signalFields(kind, name) {
+    return [name, ...schema[kind][name].map(([key]) => key)].map(s => s.toLowerCase());
+  }
+
+  // Build on first use from the same per-entity rows used by the inspector.
+  // Index each name once per kind, retaining every producer and its actual row.
+  let registryIndex;
+  function indexRegistry() {
+    const index = new Map(["Entities", "Events", "Metric sets", "Metrics"].map(kind => [kind, new Map()]));
+    function record(kind, name, node, row, fields) {
+      const entries = index.get(kind);
+      if (!entries.has(name)) entries.set(name, {name, fields: fields(), owners: []});
+      entries.get(name).owners.push({node, row});
+    }
+    for (const node of nodes) {
+      const type = node.dataset.entity;
+      const detail = byId(node.id.replace(/^entity-/, "detail-"));
+      record("Entities", type, node, null, () => [type.toLowerCase()]);
+      for (const row of detail.querySelector(".events").children) {
+        const name = row.querySelector("code").textContent;
+        record("Events", name, node, row, () => signalFields("events", name));
+      }
+      for (const group of detail.querySelector(".sets").children) {
+        const set = group.querySelector("summary code").textContent;
+        record("Metric sets", set, node, group, () => [set.toLowerCase()]);
+        for (const row of group.querySelector("ul").children) {
+          const name = row.querySelector("code").textContent;
+          record("Metrics", name, node, row, () => [...signalFields("metrics", name), set.toLowerCase()]);
+        }
+      }
+    }
+    return [...index].map(([kind, entries]) => [kind, [...entries.values()].sort((a,b) => a.name.localeCompare(b.name))]);
+  }
+
+  function visitResult(kind, {node, row}) {
+    openDetails(node, kind === "Entities" ? "" : filter.value);
+    if (!row) return;
+    showList(kind !== "Events");
+    if (kind === "Metrics") row.closest(".sets > details").open = true;
+    const details = kind === "Metric sets" ? row : row.querySelector(".signal-attrs");
+    details.open = true;
+    const summary = details.querySelector("summary");
+    summary.focus({preventScroll: true});
+    fitSheet();
+    summary.scrollIntoView({block: "nearest"});
+  }
+
+  function searchRegistry(q) {
+    registryResults.replaceChildren();
+    let total = 0;
+    if (q) {
+      registryIndex ??= indexRegistry();
+      for (const [kind, entries] of registryIndex) {
+        const hits = entries.filter(entry => entry.fields.some(s => s.includes(q)));
+        if (!hits.length) continue;
+        total += hits.length;
+        const section = html("section");
+        section.append(html("h2", kind + " (" + hits.length + ")"));
+        for (const hit of hits) {
+          if (kind === "Entities") {
+            const button = html("button", hit.name);
+            button.addEventListener("click", () => visitResult(kind, hit.owners[0]));
+            section.append(button, " ");
+            continue;
+          }
+          const details = html("details"), summary = html("summary");
+          const n = hit.owners.length;
+          summary.append(html("code", hit.name), html("small", n + (n === 1 ? " entity" : " entities")));
+          details.append(summary);
+          details.addEventListener("toggle", function expand() {
+            if (!details.open) return;
+            details.removeEventListener("toggle", expand);
+            const owners = html("div");
+            owners.className = "owners";
+            for (const owner of hit.owners) {
+              const button = html("button", owner.node.dataset.entity);
+              button.addEventListener("click", () => visitResult(kind, owner));
+              owners.append(button);
+            }
+            details.append(owners);
+          });
+          section.append(details);
+        }
+        registryResults.append(section);
+      }
+    }
+    byId("matches").textContent = !q ? "Search by entity, signal, metric set, or signal attribute key."
+      : total ? total + (total === 1 ? " result" : " results") + " across the registry."
+      : "No matches in the registry.";
+    registryResults.scrollTop = 0;
+    fitSheet();
+  }
   function showContext(type) {
     const disclosure = byId("shared-context"), body = byId("context-body");
     disclosure.open = false;
@@ -334,7 +475,7 @@
   function addSignalDetails(row,kind) {
     const code=row.querySelector("code"), name=code.textContent;
     const uses=schema[kind][name];
-    searchFields.set(row,[name,...uses.map(([key])=>key)].map(s=>s.toLowerCase()));
+    searchFields.set(row, signalFields(kind, name));
     const details=html("details"), summary=html("summary"), badge=html("small",uses.length+" "+(uses.length===1?"attribute":"attributes"));
     details.className="signal-attrs"; row.classList.add("signal-row");
     summary.append(code,badge); details.append(summary); row.replaceChildren(details);
@@ -364,6 +505,7 @@
   }
   function refresh() {
     const q = filter.value.trim().toLowerCase();
+    if (searching) { searchRegistry(q); return; }
     const matchesSignal = row => searchFields.get(row).some(s=>s.includes(q));
     let events = 0, sets = 0, metrics = 0;
     for (const row of panel.querySelector(".events").children) {
@@ -399,10 +541,40 @@
     byId("matches").textContent = (q ? "Matches: " : "") + [count(events, "event"), count(sets, "metric set"), count(metrics, "metric")].join(" · ");
     byId("show-events").textContent = "Events ("+events+")";
     byId("show-metrics").textContent = "Metric sets ("+sets+")";
-    if (docked && (!events || !metrics) && (events || metrics)) showList(!events);
+    if ((!events || !metrics) && (events || metrics)) showList(!events);
     fitSheet();
   }
 
+  function updateBackLabel() {
+    byId("back").textContent = searching && selected ? "Back to entity" : docked ? "Close" : "Back to map ↑";
+  }
+  function setSearchMode(global) {
+    searching = global;
+    root.classList.toggle("searching", global);
+    searchScope.value = global ? "registry" : "entity";
+    searchScope.options[0].disabled = !selected;
+    registryResults.hidden = !global;
+    title.textContent = global ? "Registry search" : selected?.dataset.entity || "";
+    updateBackLabel();
+  }
+  function startGlobal() {
+    if (!selected && !searching) filter.value = "";
+    setSearchMode(true);
+    inspector.removeAttribute("hidden");
+    refresh();
+    filter.focus({preventScroll: true});
+    if (!docked) inspector.scrollIntoView({block: "start"});
+  }
+  function back() {
+    if (!searching) { closeDetails(true); return; }
+    setSearchMode(false);
+    if (selected) { refresh(); filter.focus(); }
+    else {
+      if (!docked) inspector.setAttribute("hidden", "hidden");
+      fitSheet();
+      byId(docked ? "start-search" : "map-search").focus();
+    }
+  }
   function closeDetails(returnFocus) {
     if (!selected) return;
     const previous = selected;
@@ -418,9 +590,9 @@
       if (!docked) previous.scrollIntoView({block: "center"});
     }
   }
-  function openDetails(node) {
-    if (node === selected) { closeDetails(true); return; }
-    const keepQuery = docked && !!selected;
+  function openDetails(node, resultQuery) {
+    if (node === selected && !searching) { closeDetails(true); return; }
+    const keepQuery = searching || (docked && !!selected);
     closeDetails(false);
     selected = node;
     root.classList.add("inspecting");
@@ -446,10 +618,11 @@
       }
       panel.dataset.wrapped = "true";
     }
-    title.textContent = node.dataset.entity;
+    setSearchMode(false);
     showContext(node.dataset.entity);
     byId("scope-context").textContent = panel.dataset.context;
     if (!keepQuery) { filter.value = ""; showList(false); }
+    if (resultQuery !== undefined) filter.value = resultQuery;
     disclosures = new Map();
     panel.querySelectorAll("details[open]").forEach(group => { group.open = false; });
     panel.hidden = false;
@@ -475,28 +648,43 @@
       if (!e.altKey && !e.ctrlKey && !e.metaKey && ["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.key)) {
         e.preventDefault();
         const next = neighbor(node, e.key);
-        if (next && docked && next !== selected) openDetails(next);
+        if (next && docked && (next !== selected || searching)) openDetails(next);
         else if (next) next.focus({preventScroll:docked});
       }
-      if (docked && selected && e.key === "/") { e.preventDefault(); filter.focus(); }
     });
     for (const name of ["pointerenter", "focus"]) node.addEventListener(name, () => highlight(node));
     for (const name of ["pointerleave", "blur"]) node.addEventListener(name, () => highlight(selected));
   }
-  filter.addEventListener("input", () => { panel.scrollTop = 0; refresh(); });
-  sheet.addEventListener("click", e => {
-    if (e.target.closest(".jump-sets")) {
-      const heading = panel.querySelector(".sets-heading");
-      heading.focus({preventScroll: true});
-      heading.scrollIntoView({block: "start"});
-    }
+  filter.addEventListener("input", () => { if (panel) panel.scrollTop = 0; refresh(); });
+  searchScope.addEventListener("change", () => {
+    if (searchScope.value === "registry") startGlobal();
+    else back();
   });
-  byId("back").addEventListener("click", () => closeDetails(true));
+  byId("start-search").addEventListener("click", startGlobal);
+  byId("map-search").addEventListener("click", startGlobal);
+  byId("map-search").addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); startGlobal(); }
+  });
+  byId("back").addEventListener("click", back);
   byId("start-inspecting").addEventListener("click", () => openDetails(byId("entity-otap-engine")));
   byId("show-events").addEventListener("click", () => showList(false));
   byId("show-metrics").addEventListener("click", () => showList(true));
-  root.addEventListener("keydown", e => {
-    if (selected && e.key === "Escape") { e.preventDefault(); closeDetails(true); }
+  document.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if ((selected || searching) && e.key === "Escape") { e.preventDefault(); back(); return; }
+    if (e.target.closest?.("input, select, textarea, [contenteditable]")) return;
+    if (e.key === "/") {
+      e.preventDefault();
+      if (!selected || searching) startGlobal();
+      else filter.focus();
+    } else if (selected && !searching && !e.shiftKey && (e.key === "e" || e.key === "m")) {
+      e.preventDefault();
+      const metrics = e.key === "m";
+      showList(metrics);
+      // Leave map focus in place for the next arrow key. If the old signal
+      // list had focus, move it to a control that is still visible.
+      if (!docked || sheet.contains(e.target)) byId(metrics ? "show-metrics" : "show-events").focus();
+    }
   });
   function setBoundary(x) {
     if (!docked) return;
@@ -538,5 +726,5 @@
   });
   layout();
   window.addEventListener("resize", layout);
-  new ResizeObserver(() => { if (selected) fitSheet(); }).observe(sheet);
+  new ResizeObserver(() => { if (selected || searching) fitSheet(); }).observe(sheet);
 })();

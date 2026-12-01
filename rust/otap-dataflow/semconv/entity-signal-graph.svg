@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" id="entity-signal-graph" width="1280" height="760" viewBox="0 0 1280 760" role="group" aria-labelledby="diagram-title diagram-description">
 <metadata><meta xmlns="http://www.w3.org/1999/xhtml" name="viewport" content="width=device-width, initial-scale=1"/></metadata>
-<title id="diagram-title">OTel Arrow Dataflow Engine: observable entity type map</title>
+<title id="diagram-title">OTel-Arrow Dataflow Engine - Entity Map &amp; Signal Catalog</title>
 <desc id="diagram-description">Registry types, not a running topology. Solid arrows show enclosing scopes; dashed arrows show scope variants. Select a type to explore its events and metrics.</desc>
 <style><![CDATA[/* Copyright The OpenTelemetry Authors
    SPDX-License-Identifier: Apache-2.0 */
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --paper: #faf9f5; --map: #f3f5f2; --surface: #fffefa; --ink: #182d31;
   --muted: #4b6267; --rule: #cbd4cf; --edge: #718582; --grid: #cdd6d0;
   --brand: #09665c; --tint: #e3f3ed; --node: #326592; --extension: #765193;
@@ -14,22 +14,44 @@
   font-family: system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
+    color-scheme: dark;
     --paper: #142024; --map: #101b1e; --surface: #1d2c30; --ink: #ecf3f0;
     --muted: #b6c9c7; --rule: #395053; --edge: #8fa6a4; --grid: #324547;
     --brand: #84d8bb; --tint: #203f3c; --node: #94c6ee; --extension: #ceb2ec;
     --context: #e5bd86; --ring: #9fd4f0;
   }
 }
+:root[data-theme="night"] {
+  color-scheme: dark;
+  --paper: #0f172a; --map: #020617; --surface: #1e293b; --ink: #f1f5f9;
+  --muted: #cbd5e1; --rule: #475569; --edge: #94a3b8; --grid: #263449;
+  --brand: #7dd3fc; --tint: #16364e; --node: #93c5fd; --extension: #c4b5fd;
+  --context: #fbbf24; --ring: #fcd34d;
+}
 #entity-signal-graph { display: block; width: 100%; height: auto; background: var(--paper); }
-#entity-signal-graph.docked { height: 100vh; overflow: hidden; }
-[hidden], .compact, .interactive-hint, .jump-sets { display: none; }
+#entity-signal-graph.docked { overflow: hidden; }
+[hidden], .compact, #map-shortcuts, .theme-control { display: none; }
 [hidden] { display: none !important; }
 .enhanced .static-hint { display: none; }
-.enhanced:not(.narrow) .interactive-hint { display: inline; }
-@media (max-width: 750px) {
-  .sheet .jump-sets { display: inline-block; margin-bottom: 12px; }
+.enhanced #map-shortcuts, .enhanced .theme-control { display: inline; }
+.narrow .theme-control { y: 1px; }
+#map-shortcuts text:not(.kicker) { font-size: 12px; fill: var(--muted); }
+#map-shortcuts tspan { font-weight: 650; fill: var(--ink); }
+.theme-control label {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  margin: 3px; padding: 4px 5px; border: 1px solid var(--rule); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font: 600 12px system-ui, sans-serif; cursor: pointer;
 }
+.theme-control input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+.theme-control label:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; }
+.toggle-track {
+  display: flex; align-items: center; box-sizing: border-box; flex: 0 0 32px; height: 16px; padding: 1px;
+  border: 1px solid #64748b; border-radius: 999px; background: #334155;
+}
+.toggle-thumb { width: 12px; height: 12px; border-radius: 50%; background: #e2e8f0; }
+.theme-control input:checked ~ .toggle-track { background: #166534; border-color: #15803d; }
+.theme-control input:checked ~ .toggle-track .toggle-thumb { transform: translateX(16px); background: #34d399; }
 .narrow .wide { display: none; }
 .narrow .compact { display: inline !important; }
 text { fill: var(--ink); }
@@ -37,9 +59,11 @@ text { fill: var(--ink); }
 .map-fill { fill: var(--map); }
 .grid-dot { fill: var(--grid); }
 .rule { stroke: var(--rule); }
-.brand { fill: var(--brand); }
 .kicker { color: var(--brand); fill: var(--brand); font: 700 11px system-ui, sans-serif; letter-spacing: 1.7px; }
-.headline { font-size: 39px; font-weight: 650; letter-spacing: -1.6px; }
+.product { letter-spacing: 1px; }
+.headline { font-size: 32px; font-weight: 650; letter-spacing: -1.3px; }
+.narrow .headline { font-size: clamp(20px, 7vw, 32px); letter-spacing: -.8px; }
+.narrow .deck { font-size: 13px; }
 .deck, .totals, .key-label, .counts { fill: var(--muted); }
 .deck { font-size: 15px; }
 .totals { font-size: 14px; font-weight: 600; }
@@ -85,8 +109,8 @@ text { fill: var(--ink); }
 .docked .dock-only { display: block; }
 .docked .welcome { margin: 0; }
 .docked .welcome h2 { font-size: 23px; margin: 14px 0 8px; border: none; }
-.docked:not(.inspecting) .sheet > :not(.welcome),
-.docked.inspecting .welcome { display: none; }
+.docked:not(.inspecting):not(.searching) .sheet > :not(.welcome),
+.docked.inspecting .welcome, .searching .welcome { display: none; }
 .docked .sheet {
   max-width: none; height: 100%; margin: 0; padding: 20px 18px 12px;
   display: flex; flex-direction: column; border-left: 1px solid var(--rule);
@@ -99,13 +123,27 @@ text { fill: var(--ink); }
 .docked #scope-context, .docked #matches { font-size: 13px; margin: 6px 0 10px; }
 .docked .sheet label { margin: 7px 0 5px; font-size: 13px; }
 .docked .sheet input { min-height: 38px; font-size: 14px; }
-.docked .switcher { display: flex; gap: 5px; border-bottom: 1px solid var(--rule); padding: 0 0 8px; }
-.docked .switcher button { flex: 1; font-size: 13px; min-height: 34px; padding: 3px; }
-.docked .switcher [aria-pressed="true"] { color: var(--paper); background: var(--brand); border-color: var(--brand); }
+.switcher { display: none; gap: 5px; border-bottom: 1px solid var(--rule); padding: 0 0 8px; }
+.inspecting:not(.searching) .switcher { display: flex; }
+.switcher button { flex: 1; font-size: 13px; min-height: 34px; padding: 3px; }
+.switcher [aria-pressed="true"] { color: var(--paper); background: var(--brand); border-color: var(--brand); }
 .docked .detail-panel { min-height: 0; overflow-y: auto; overscroll-behavior: contain; flex: 1; scrollbar-gutter: stable; }
+.docked #registry-results { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.enhanced:not(.docked) #registry-results { max-height: 65vh; overflow-y: auto; }
+.searching .sheet > :is(#shared-context, #scope-context, .detail-panel, .switcher) { display: none; }
+.search-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0 5px; }
+.sheet .search-tools label { margin: 0; }
+.search-tools select { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--edge); border-radius: 5px; padding: 4px; }
+#map-search { display: none; cursor: pointer; }
+.enhanced:not(.docked) #map-search { display: inline; }
+#map-search rect { fill: var(--surface); stroke: var(--edge); }
+#map-search text { fill: var(--brand); font-size: 14px; }
+#registry-results h2 { margin-top: 12px; font-size: 15px; }
+#registry-results .owners { padding: 4px 0 8px 12px; display: flex; gap: 5px; flex-wrap: wrap; }
+#registry-results button { font: 12px ui-monospace, monospace; min-height: 30px; padding: 4px 7px; overflow-wrap: anywhere; }
 .docked .columns { display: block; }
-.docked .columns h2, .docked .jump-sets { display: none; }
-.docked.show-metrics .columns > section:first-child, .docked:not(.show-metrics) .columns > section:last-child { display: none; }
+.docked .columns h2 { display: none; }
+.enhanced.show-metrics .columns > section:first-child, .enhanced:not(.show-metrics) .columns > section:last-child { display: none; }
 .docked .entity-name { font-size: 12.5px; }
 .docked .counts { font-size: 11.5px; }
 .docked.tight-dock .counts { font-size: 11px; letter-spacing: -0.15px; }
@@ -114,7 +152,7 @@ text { fill: var(--ink); }
 .docked .entity-node[aria-expanded="true"] :is(.entity-name, .counts, .accent) { fill: var(--paper); }
 .docked .entity-node:focus-visible .card { stroke: var(--ring); }
 .docked .key-label { font-size: 13px; }
-.docked .compact-key .totals, .narrow .totals { font-size: 12px; }
+.narrow .totals { font-size: 12px; }
 
 /* Document-level separator: a generous hit area around a thin visible handle. */
 #rail-divider { display: none; touch-action: none; cursor: col-resize; }
@@ -155,22 +193,38 @@ text { fill: var(--ink); }
 </defs>
 <rect class="canvas" width="100%" height="100%"/>
 <svg id="overview" width="100%" height="760" viewBox="0 0 1280 760">
+<g id="map-banner">
 <g class="masthead">
-  <rect class="brand" x="36" y="23" width="22" height="4" rx="2"/>
-  <text class="kicker" x="67" y="29"><tspan class="wide">OTEL ARROW  /  </tspan>DATAFLOW ENGINE  /  Namespace: otap</text>
-  <text class="headline" x="36" y="74">Entity type map</text>
-  <text class="deck static-hint" x="36" y="103">Registry types, not a running topology. Download and open this SVG to explore its signals.</text>
-  <text class="deck wide interactive-hint" x="36" y="103">Arrow keys navigate the map. Enter inspects a scope.</text>
-  <text class="deck compact" x="36" y="101">&#8593; &#8595; browse &#183; &#8592; parent &#183; &#8594; child &#183; Enter inspects</text>
+  <image x="28" y="2" width="76" height="28" aria-label="OpenTelemetry logo" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHJvbGU9ImltZyIgdmlld0JveD0iLTE1LjU0IC0xOC41NCAxMDE2LjA4IDM4MS4wOCI+PHN0eWxlPnN2ZyB7ZW5hYmxlLWJhY2tncm91bmQ6bmV3IDAgMCA5ODUuNSAzNDUuN308L3N0eWxlPjxwYXRoIGZpbGw9IiNmNWE4MDAiIGQ9Ik0xODUuNiAxODguOGMtMTQuNiAxNC42LTE0LjYgMzguMyAwIDUyLjkgMTQuNiAxNC42IDM4LjMgMTQuNiA1Mi45IDAgMTQuNi0xNC42IDE0LjYtMzguMyAwLTUyLjktMTQuNi0xNC42LTM4LjMtMTQuNi01Mi45IDB6bTM5LjYgMzkuNmMtNy4yIDcuMi0xOSA3LjItMjYuMiAwLTcuMi03LjItNy4yLTE5IDAtMjYuMiA3LjItNy4yIDE5LTcuMiAyNi4yIDAgNy4yIDcuMiA3LjIgMTkgMCAyNi4yem0zNS40LTMyaDE1Ljd2Ny45YzMuOC01LjIgOS4xLTkgMTcuMi05IDEyLjkgMCAyNS4yIDEwLjEgMjUuMiAyOC42di4yYzAgMTguNS0xMi4xIDI4LjYtMjUuMiAyOC42LTguNCAwLTEzLjUtMy44LTE3LjItOC4zdjIzLjdoLTE1Ljd2LTcxLjd6bTQyLjQgMjcuOHYtLjJjMC05LjItNi4yLTE1LjMtMTMuNS0xNS4zcy0xMy40IDYuMS0xMy40IDE1LjN2LjJjMCA5LjIgNi4xIDE1LjMgMTMuNCAxNS4zIDcuMy0uMSAxMy41LTYgMTMuNS0xNS4zem0yNi44LjF2LS4yYzAtMTUuNyAxMS4yLTI4LjcgMjcuMi0yOC43IDE4LjQgMCAyNi44IDE0LjMgMjYuOCAyOS45IDAgMS4yLS4xIDIuNy0uMiA0LjFoLTM4LjNjMS41IDcuMSA2LjUgMTAuOCAxMy41IDEwLjggNS4yIDAgOS0xLjYgMTMuNC01LjZsOC45IDcuOWMtNS4xIDYuNC0xMi41IDEwLjMtMjIuNSAxMC4zLTE2LjYtLjEtMjguOC0xMS43LTI4LjgtMjguNXptMzguOC00LjdjLS45LTctNS0xMS43LTExLjYtMTEuNy02LjUgMC0xMC43IDQuNi0xMS45IDExLjdoMjMuNXptMjYuNC0yMy4yaDE2djhjMy43LTQuNyA4LjQtOSAxNi41LTkgMTIuMSAwIDE5LjEgOCAxOS4xIDIwLjl2MzYuNGgtMTZ2LTMxLjRjMC03LjYtMy42LTExLjQtOS43LTExLjRzLTEwIDMuOS0xMCAxMS40djMxLjRoLTE2di01Ni4zek0yMzcuOSA0LjlMMjE1IDI3LjhjLTQuNSA0LjUtNC41IDExLjggMCAxNi4zbDg5LjUgODkuNWM0LjUgNC41IDExLjggNC41IDE2LjMgMGwyMi45LTIyLjljNC41LTQuNSA0LjUtMTEuOCAwLTE2LjNMMjU0LjIgNC45Yy00LjUtNC41LTExLjgtNC41LTE2LjMgMHpNNzcuNCAyOTcuNmM0LjEtNC4xIDQuMS0xMC43IDAtMTQuOGwtMTEuNy0xMS43Yy00LjEtNC4xLTEwLjctNC4xLTE0LjggMGwtMjQgMjQtNi42LTYuNmMtMy42LTMuNi05LjYtMy42LTEzLjIgMHMtMy42IDkuNiAwIDEzLjJsMzkuNyAzOS43YzMuNiAzLjYgOS42IDMuNiAxMy4yIDBzMy42LTkuNiAwLTEzLjJsLTYuNi02LjYgMjQtMjR6Ii8+PHBhdGggZmlsbD0iIzQyNWNjNyIgZD0iTTE5OC42IDcwLjZsLTUwLjkgNTAuOWMtNC41IDQuNS00LjUgMTIgMCAxNi41bDMxLjQgMzEuNGMyMi4yLTE2IDUzLjQtMTQgNzMuNCA2bDI1LjQtMjUuNGM0LjUtNC41IDQuNS0xMiAwLTE2LjVsLTYyLjgtNjIuOGMtNC42LTQuNi0xMi00LjYtMTYuNS0uMXptLTMyLjcgMTEyLjFsLTE4LjYtMTguNmMtNC4zLTQuMy0xMS41LTQuMy0xNS44IDBMNjYgMjI5LjZjLTQuMyA0LjMtNC4zIDExLjUgMCAxNS44bDM3LjEgMzcuMWM0LjMgNC4zIDExLjUgNC4zIDE1LjggMGw0Mi4xLTQyLjFjLTguOC0xOC41LTcuMi00MC43IDQuOS01Ny43ek00NzYuMiAxOTNoLTIyLjh2LTE1LjJoNjIuMVYxOTNoLTIyLjh2NTkuN2gtMTYuNVYxOTN6bTM5LjQgMzEuMnYtLjJjMC0xNS43IDExLjItMjguNyAyNy4yLTI4LjcgMTguNCAwIDI2LjggMTQuMyAyNi44IDI5LjkgMCAxLjItLjEgMi43LS4yIDQuMWgtMzguM2MxLjUgNy4xIDYuNSAxMC44IDEzLjUgMTAuOCA1LjIgMCA5LTEuNiAxMy40LTUuNmw4LjkgNy45Yy01LjEgNi40LTEyLjUgMTAuMy0yMi41IDEwLjMtMTYuNiAwLTI4LjgtMTEuNi0yOC44LTI4LjV6bTM4LjgtNC42Yy0uOS03LTUtMTEuNy0xMS42LTExLjctNi41IDAtMTAuNyA0LjYtMTEuOSAxMS43aDIzLjV6bTI2LjMtNDEuOGgxNS42djc0LjloLTE1LjZ2LTc0Ljl6bTI2LjcgNDYuNXYtLjJjMC0xNS43IDExLjItMjguNyAyNy4yLTI4LjcgMTguNCAwIDI2LjggMTQuMyAyNi44IDI5LjkgMCAxLjItLjEgMi43LS4yIDQuMWgtMzguM2MxLjUgNy4xIDYuNSAxMC44IDEzLjUgMTAuOCA1LjIgMCA5LTEuNiAxMy40LTUuNmw4LjkgNy45Yy01LjEgNi40LTEyLjUgMTAuMy0yMi41IDEwLjMtMTYuNS0uMS0yOC44LTExLjctMjguOC0yOC41em0zOC45LTQuNmMtLjktNy01LTExLjctMTEuNi0xMS43LTYuNSAwLTEwLjcgNC42LTExLjkgMTEuN2gyMy41em0yNi4zLTIzLjNoMTZ2OGMzLjctNC43IDguNS05IDE2LjYtOSA3LjMgMCAxMi45IDMuMyAxNS44IDguOSA0LjktNS44IDEwLjgtOC45IDE4LjUtOC45IDExLjkgMCAxOSA3LjEgMTkgMjAuN3YzNi42aC0xNnYtMzEuNGMwLTcuNi0zLjQtMTEuNC05LjMtMTEuNC02IDAtOS43IDMuOS05LjcgMTEuNHYzMS40aC0xNnYtMzEuNGMwLTcuNi0zLjQtMTEuNC05LjMtMTEuNC02IDAtOS43IDMuOS05LjcgMTEuNHYzMS40aC0xNnYtNTYuM3ptOTcgMjcuOHYtLjJjMC0xNS43IDExLjItMjguNyAyNy4yLTI4LjcgMTguNCAwIDI2LjggMTQuMyAyNi44IDI5LjkgMCAxLjItLjEgMi43LS4yIDQuMWgtMzguM2MxLjUgNy4xIDYuNSAxMC44IDEzLjUgMTAuOCA1LjIgMCA5LTEuNiAxMy40LTUuNmw4LjkgNy45Yy01LjEgNi40LTEyLjUgMTAuMy0yMi41IDEwLjMtMTYuNiAwLTI4LjgtMTEuNi0yOC44LTI4LjV6bTM4LjgtNC42Yy0uOS03LTUtMTEuNy0xMS42LTExLjctNi41IDAtMTAuNyA0LjYtMTEuOSAxMS43aDIzLjV6bTI4LjEgMTYuMXYtMjYuOWgtNi44VjE5NWg2Ljh2LTE0LjVoMTYuMVYxOTVIODY2djEzLjhoLTEzLjNWMjMzYzAgMy43IDEuNiA1LjUgNS4yIDUuNSAzIDAgNS42LS43IDcuOS0ydjEyLjljLTMuNCAyLTcuMyAzLjMtMTIuNyAzLjMtOS45IDAtMTYuNi0zLjktMTYuNi0xN3ptNDEuNi0zOS43aDE2LjJ2MTEuNWMzLjMtNy45IDguNi0xMyAxOC4yLTEyLjZ2MTdoLS45Yy0xMC44IDAtMTcuNCA2LjUtMTcuNCAyMC4ydjIxLjFIODc4VjE5NnptODUuOS0uNmgxNy4ybC0yMi40IDU5LjhjLTQuNSAxMS45LTkuMyAxNi4zLTE5LjIgMTYuMy02IDAtMTAuNC0xLjUtMTQuNy00bDUuNS0xMmMyLjIgMS4zIDQuOSAyLjMgNy4xIDIuMyAyLjggMCA0LjQtLjkgNS44LTMuOGwtMjIuOS01OC42aDE3LjVsMTMuMyAzOS43IDEyLjgtMzkuN3oiLz48L3N2Zz4="/>
+  <text class="kicker product" x="116" y="25">OTel-Arrow<tspan id="product-engine"> Dataflow Engine</tspan><tspan class="wide">  /  Namespace: otap</tspan></text>
+  <text class="headline" x="28" y="66">Entity Map &amp; Signal Catalog</text>
 </g>
-<g id="map-key" transform="translate(842 42)">
+<g id="map-key" transform="translate(790 28)">
   <text class="totals" x="0" y="0">16 types  &#183;  621 events  &#183;  131 metric sets  &#183;  422 metrics</text>
   <path class="key-line" d="M0 25h26" marker-end="url(#arrow)"/><text class="key-label" x="36" y="29">Parent scope</text>
   <path class="key-line scope-variant" d="M146 25h26" marker-end="url(#arrow)"/><text class="key-label" x="182" y="29">Scope variant</text>
 </g>
-<g id="map-field" transform="translate(0 126)">
+<foreignObject class="theme-control" x="100%" y="8" width="90" height="34" transform="translate(-102)">
+  <label xmlns="http://www.w3.org/1999/xhtml" title="Switch between Day and Night">
+    <input id="map-theme" type="checkbox" role="switch" aria-label="Day theme"/>
+    <span id="theme-label">Day</span><span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+  </label>
+</foreignObject>
+</g>
+<g id="map-field" transform="translate(0 84)">
   <rect class="map-fill" width="100%" height="100%"/><rect width="100%" height="100%" fill="url(#grid)"/>
-  <path class="rule" d="M0 0h2000"/>
+  <line class="rule" x2="100%"/>
+  <g transform="translate(16 12)">
+    <text class="deck static-hint" y="14">Registry types, not a running topology.<tspan x="0" dy="18">Open the SVG in a browser to explore its signals.</tspan></text>
+    <g id="map-shortcuts" role="group" aria-label="Keyboard shortcuts">
+      <text class="kicker" y="10">KEYBOARD</text>
+      <text class="wide" y="28"><tspan>&#8593; &#8595;</tspan> branches &#183; <tspan>&#8592; &#8594;</tspan> across a row</text>
+      <text class="compact" y="28"><tspan>&#8593; &#8595;</tspan> browse &#183; <tspan>&#8592;</tspan> parent &#183; <tspan>&#8594;</tspan> child</text>
+      <text y="45"><tspan>Enter</tspan> inspect &#183; <tspan>Esc</tspan> close &#183; <tspan>/</tspan> find</text>
+      <text y="62"><tspan>E</tspan> events &#183; <tspan>M</tspan> metric sets</text>
+    </g>
+    <g id="map-search" transform="translate(0 72)" tabindex="0" role="button" aria-label="Search all entities"><rect width="140" height="26" rx="5"/><text x="8" y="18">Search all entities</text></g>
+  </g>
 </g>
 <path class="entity-edge parent-scope" data-from="otap.engine" data-to="otap.controller" marker-end="url(#arrow)" d="M622 230 V243 Q622 252 613 252 H527 Q518 252 518 261 V267"/>
 <path class="entity-edge parent-scope" data-from="otap.engine" data-to="otap.controller.monitor" marker-end="url(#arrow)" d="M658 230 V236 Q658 245 667 245 H997 Q1006 245 1006 254 V267"/>
@@ -321,6 +375,7 @@ text { fill: var(--ink); }
   <section class="welcome dock-only"><div class="kicker">SIGNAL INSPECTOR</div>
     <h2>Select a scope</h2><p>Pick a card on the map to explore its events and metric sets here.</p>
     <button id="start-inspecting" type="button">Inspect engine &#8594;</button>
+    <button id="start-search" type="button">Search all entities</button>
   </section>
   <header class="sheet-header">
     <div><div class="kicker">SIGNAL INSPECTOR</div><h1 id="scope-title" tabindex="-1"></h1></div>
@@ -328,12 +383,18 @@ text { fill: var(--ink); }
   </header>
   <p id="scope-context"></p>
   <details id="shared-context"><summary>Shared context</summary><div id="context-body"></div></details>
-  <label for="filter">Find a signal</label>
+  <div class="search-tools"><label for="filter">Find a signal</label>
+    <select id="search-scope" aria-label="Search scope">
+      <option value="entity">Selected entity</option>
+      <option value="registry">All entities</option>
+    </select>
+  </div>
   <input id="filter" type="search" placeholder="Filter by signal, metric set, or attribute key" autocomplete="off"/>
   <p id="matches" role="status"></p>
-  <div class="switcher dock-only" role="group" aria-label="Signals to display">
-    <button type="button" id="show-events" aria-pressed="true">Events</button>
-    <button type="button" id="show-metrics" aria-pressed="false">Metric sets</button>
+  <section id="registry-results" aria-label="Registry search results" tabindex="0" hidden="hidden"></section>
+  <div class="switcher" role="group" aria-label="Signals to display">
+    <button type="button" id="show-events" aria-keyshortcuts="E" aria-pressed="true">Events</button>
+    <button type="button" id="show-metrics" aria-keyshortcuts="M" aria-pressed="false">Metric sets</button>
   </div>
 <section class="detail-panel" id="detail-otap-controller" data-context="Parent scope: otap.engine" hidden="hidden">
 <div class="columns"><section><h2>Events <small>0</small></h2><ul class="events">
@@ -355,7 +416,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-engine" data-context="Engine resource scope" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>81</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>81</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>config.fetch.retry</code></li>
@@ -459,7 +520,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-extension" data-context="Parent scope: otap.extension.scope" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>73</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>73</small></h2><ul class="events">
 <li><code>azure_identity_auth.token_refresh_failed</code></li>
 <li><code>azure_key_vault.acquisition_failed</code></li>
 <li><code>controller.extension_factory.duplicate_registration</code></li>
@@ -596,7 +657,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-extension-channel" data-context="Parent scope: otap.extension" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
 <li><code>channel.metrics.partial_wrap_skip</code></li>
 <li><code>channel.metrics.reporting.fail</code></li>
 </ul><p class="empty">No matching events.</p></section>
@@ -641,7 +702,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node" data-context="Parent scope: otap.pipeline" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>466</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>466</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>azure_data_explorer_exporter.client.backoff</code></li>
@@ -1583,7 +1644,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node-channel" data-context="Parent scope: otap.node" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
 <li><code>channel.metrics.partial_wrap_skip</code></li>
 <li><code>channel.metrics.reporting.fail</code></li>
 </ul><p class="empty">No matching events.</p></section>
@@ -1613,7 +1674,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node-channel-custom" data-context="Variant of otap.node.channel" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>2</small></h2><ul class="events">
 <li><code>channel.metrics.partial_wrap_skip</code></li>
 <li><code>channel.metrics.reporting.fail</code></li>
 </ul><p class="empty">No matching events.</p></section>
@@ -1643,7 +1704,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node-custom" data-context="Variant of otap.node" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>466</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>466</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>azure_data_explorer_exporter.client.backoff</code></li>
@@ -2598,7 +2659,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node-custom-topic" data-context="Variant of otap.node.custom" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>19</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>19</small></h2><ul class="events">
 <li><code>topic.tracked_publish.duplicate_message_id</code></li>
 <li><code>topic_exporter.drop_newest</code></li>
 <li><code>topic_exporter.outcome_capacity_full</code></li>
@@ -2671,7 +2732,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-node-topic" data-context="Variant of otap.node" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>19</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>19</small></h2><ul class="events">
 <li><code>topic.tracked_publish.duplicate_message_id</code></li>
 <li><code>topic_exporter.drop_newest</code></li>
 <li><code>topic_exporter.outcome_capacity_full</code></li>
@@ -2731,7 +2792,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-pipeline" data-context="Parent scope: otap.controller" hidden="hidden">
-<button type="button" class="jump-sets">Jump to metric sets &#8595;</button><div class="columns"><section><h2>Events <small>56</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>56</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>context.propagation.materialized_mismatch</code></li>
@@ -2886,19 +2947,39 @@ text { fill: var(--ink); }
 
   const inspector = byId("inspector"), sheet = inspector.firstElementChild;
   const filter = byId("filter"), title = byId("scope-title");
+  const searchScope = byId("search-scope"), registryResults = byId("registry-results");
+  let searching = false;
   const wide = map.viewBox.baseVal;
   const wideWidth = wide.width, wideHeight = wide.height;
   const card = nodes[0].querySelector(".card");
   const cardWidth = card.width.baseVal.value, cardHeight = card.height.baseVal.value;
   root.classList.add("enhanced");
+  const theme = byId("map-theme"), themeKey = "otap.semconv.map.theme";
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  let preference;
+  // Standalone SVGs can be opened from file: URLs with storage disabled.
+  try { preference = localStorage.getItem(themeKey); } catch {}
+  function applyTheme() {
+    // An unset (or legacy "classic") choice follows the system until toggled.
+    const day = preference === "day" || (preference !== "night" && !systemDark.matches);
+    root.dataset.theme = day ? "day" : "night";
+    theme.checked = day;
+    byId("theme-label").textContent = day ? "Day" : "Night";
+  }
+  applyTheme();
+  systemDark.addEventListener("change", applyTheme);
+  theme.addEventListener("change", () => {
+    preference = theme.checked ? "day" : "night";
+    applyTheme();
+    try { localStorage.setItem(themeKey, preference); } catch {}
+  });
   let selected, panel, mapHeight, layoutWidth, narrow;
   let disclosures = new Map();
   let docked = false, viewportHeight = 0;
   const svgNS = root.namespaceURI;
-  const banner = document.createElementNS(svgNS, "g");
-  const mast = map.querySelector(".masthead"), key = byId("map-key");
-  const hint = mast.querySelector(".interactive-hint"), originalHint = hint.textContent;
-  root.insertBefore(banner, map);
+  const banner = byId("map-banner"), field = byId("map-field"), key = byId("map-key");
+  const headerHeight = field.transform.baseVal.getItem(0).matrix.f;
+  const keyInset = wideWidth - key.transform.baseVal.getItem(0).matrix.e;
   const coords = new Map(nodes.map(n => {
     const {e: x, f: y} = n.transform.baseVal.getItem(0).matrix;
     return [n, {x, y}];
@@ -2960,6 +3041,9 @@ text { fill: var(--ink); }
   const columns = Math.max(...levels.map(y => nodes.filter(n => coords.get(n).y === y).length));
   const xs = [...coords.values()].map(c => c.x), minX = Math.min(...xs), maxX = Math.max(...xs);
   const pad = 12, gap = 9;
+  const maxCardScale = 1.25; // An ordinary 64-unit card tops out at 80 CSS pixels tall.
+  const outlineHeaderHeight = 134;
+  const outlineCardsTop = outlineHeaderHeight + 122; // Below the in-map guide and search button.
   let measured, manualFraction = null, bounds, drag = null, frame = 0;
   const divider = byId("rail-divider");
 
@@ -3007,7 +3091,7 @@ text { fill: var(--ink); }
     const positions = new Map();
     const margin = Math.max(16, (width - 660) / 2);
     for (const {node, depth} of tree) {
-      const x = margin + depth * 12, y = 195 + positions.size * 74;
+      const x = margin + depth * 12, y = outlineCardsTop + positions.size * 74;
       positions.set(node.dataset.entity, {x, y});
       node.setAttribute("transform", "translate(" + x + " " + y + ")");
       const w = Math.min(width - x - margin, measured[0].w + 22);
@@ -3020,7 +3104,7 @@ text { fill: var(--ink); }
       edge.setAttribute("d", `M${x} ${p.y+cardHeight} V${y-4} q0 4 4 4 H${c.x-2}`);
     }
     // Leave a small margin after the final card.
-    return 195 + positions.size * 74;
+    return outlineCardsTop + positions.size * 74;
   }
 
   // Route each branch from its own port. Longer branches turn sooner so they
@@ -3036,7 +3120,8 @@ text { fill: var(--ink); }
       const x = a.x + side*offset, y = a.y + cardHeight;
       const end = b.y - 2, dx = b.x - x, sign = Math.sign(dx);
       if (Math.abs(dx) < 1) { edge.setAttribute("d", `M${x} ${y} V${end}`); continue; }
-      const lane = y + (end-y) * (.64 - .32 * Math.min(1, Math.abs(dx)/(2*w)));
+      const reach = Math.max(2*w, Math.abs(pos.get(branch.at(-1).dataset.entity).x - a.x));
+      const lane = y + (end-y) * (.64 - .32 * Math.abs(dx)/reach);
       const radius = Math.max(0, Math.min(9, Math.abs(dx)/2, lane-y, end-lane-2));
       edge.setAttribute("d", `M${x} ${y} V${lane-radius} Q${x} ${lane} ${x+sign*radius} ${lane} H${b.x-sign*radius} Q${b.x} ${lane} ${b.x} ${lane+radius} V${end}`);
     }
@@ -3047,9 +3132,17 @@ text { fill: var(--ink); }
     const clamp = v => Math.max(min, Math.min(max, Math.round(v)));
     // Reserve one third for signals until the user moves the divider.
     const left = clamp(manualFraction === null ? width - Math.round(width / 3) : width * manualFraction);
-    const layout = modes.find(m => m.span <= left) || modes.at(-1);
-    const w = layout.w, railWidth = width-left;
-    const header = height < 650 ? 108 : 126, graphHeight = height-header;
+    const header = headerHeight, graphHeight = height-header;
+    const railWidth = width - left;
+    // Give larger maps readable cards without stretching their boxes or text.
+    // Only the nested map scales; the inspector and divider stay in CSS pixels.
+    const naturalHeight = 32 + cardHeight + (levels.length - 1) * (cardHeight + 36);
+    const scale = Math.max(1, Math.min(maxCardScale, left / modes[0].span, graphHeight / naturalHeight));
+    const mapWidth = left / scale, mapRowsHeight = graphHeight / scale;
+    const layout = modes.find(m => m.span <= mapWidth + 0.01) || modes.at(-1);
+    const w = layout.w;
+    const inset = Math.min(Math.max(pad, mapWidth * 0.025), pad + (mapWidth - layout.span) / 2);
+    const top = Math.min(36, Math.max(8, mapRowsHeight * 0.025));
     bounds = {min,max,left};
     divider.setAttribute("transform","translate("+left+" "+header+")");
     divider.querySelector(".hit").setAttribute("height",graphHeight);
@@ -3057,23 +3150,18 @@ text { fill: var(--ink); }
     divider.querySelector(".handle").setAttribute("transform","translate(0 "+Math.round(graphHeight/2)+")");
     for (const [attr,value] of [["min",min],["max",max],["now",left]]) divider.setAttribute("aria-value"+attr,value);
     divider.setAttribute("aria-valuetext",left+" pixel map, "+railWidth+" pixel inspector");
-    const top = height < 650 ? 8 : 16;
-    const step = Math.min(108, (graphHeight - cardHeight - 2 * top) / (levels.length - 1));
+    // Row origins are one card plus the gap apart. Keep the gap at most one
+    // card high and leave surplus height below the hierarchy.
+    const availableStep = (mapRowsHeight - cardHeight - 2 * top) / Math.max(1, levels.length - 1);
+    const step = Math.min(availableStep, 2 * cardHeight);
     const pos = new Map();
-    banner.append(mast, key);
-    key.classList.toggle("compact-key", railWidth < 390);
-    mast.removeAttribute("transform");
-    key.setAttribute("transform", "translate(" + (width - railWidth + 18) + " 42)");
-    hint.textContent = "↑ ↓ follow branches · ← → move across a row · / finds a signal";
-    byId("map-field").setAttribute("transform", "translate(0 0)");
     map.setAttribute("y", header);
     map.setAttribute("width", left);
     map.setAttribute("height", graphHeight);
-    map.setAttribute("viewBox", "0 0 " + left + " " + graphHeight);
+    map.setAttribute("viewBox", "0 0 " + mapWidth + " " + mapRowsHeight);
     for (const n of nodes) {
-      const start=coords.get(n), col=(start.x-minX)/(maxX-minX)*(columns-1);
-      // Grow the workspace rather than the cards when the divider moves.
-      const x=Math.round((left-layout.span)/2+pad+col*(w+gap)), y=top+levels.indexOf(start.y)*step;
+      const start = coords.get(n), column = (start.x - minX) / (maxX - minX);
+      const x = inset + column * (mapWidth - w - 2 * inset), y = top + levels.indexOf(start.y) * step;
       const {lines,values}=layout.rows.get(n);
       n.setAttribute("transform","translate("+x+" "+y+")");
       n.querySelector(".card").setAttribute("width",w);
@@ -3082,32 +3170,48 @@ text { fill: var(--ink); }
       pos.set(n.dataset.entity,{x:x+w/2,y});
     }
     routeBranches(pos, w);
-    root.setAttribute("width", width);
-    root.setAttribute("height", height);
-    root.setAttribute("viewBox", "0 0 "+width+" "+height);
+    sizeCanvas(width, height);
     inspector.setAttribute("x", left);
     inspector.setAttribute("y", header);
     inspector.setAttribute("width", railWidth);
     inspector.setAttribute("height", graphHeight);
     inspector.removeAttribute("hidden");
-    byId("back").textContent = "Close";
+    updateBackLabel();
+  }
+
+  function sizeCanvas(width, height) {
+    // Chrome resolves percentage widths on standalone SVGs differently from
+    // viewport lengths at non-default page zoom. Keep the rendered box and
+    // its coordinate system in the same CSS pixels, with no letterboxing.
+    root.style.width = width + "px";
+    root.style.height = height + "px";
+    root.setAttribute("viewBox", "0 0 " + width + " " + height);
   }
 
   function fitSheet() {
     if (docked) return;
-    const h = selected ? sheet.offsetHeight + 4 : 0;
+    const h = selected || searching ? sheet.offsetHeight + 4 : 0;
     inspector.setAttribute("y", mapHeight);
     inspector.setAttribute("height", Math.max(1, h));
-    // Keep the intrinsic aspect ratio in sync as well as the coordinate system.
-    root.setAttribute("width", layoutWidth);
-    root.setAttribute("viewBox", "0 0 " + layoutWidth + " " + (mapHeight + h));
-    root.setAttribute("height", mapHeight + h);
+    sizeCanvas(layoutWidth, mapHeight + h);
+  }
+  function layoutBanner(width, compact) {
+    banner.querySelector(".masthead").setAttribute("transform", compact ? "translate(-12 0)" : "translate(0 0)");
+    // Wrap the product name rather than squeezing it under the switch on phones.
+    const engine = byId("product-engine"), product = engine.parentElement;
+    if (compact && width < 410) {
+      product.setAttribute("y", 19); engine.setAttribute("x", product.getAttribute("x")); engine.setAttribute("dy", 13);
+    } else {
+      product.setAttribute("y", 25); engine.removeAttribute("x"); engine.removeAttribute("dy");
+    }
+    key.setAttribute("transform", compact ? "translate(16 92)" : "translate(" + (width - keyInset) + " 28)");
+    field.setAttribute("transform", "translate(0 " + (docked ? 0 : compact ? outlineHeaderHeight : headerHeight) + ")");
   }
   function layout() {
     const height = window.innerHeight;
     const canDock = window.innerWidth >= 1100 && height >= 560;
     // In split view only the inspector scrolls; ignore any outgoing page scrollbar.
-    const width = canDock ? window.innerWidth : Math.max(1, Math.round(root.getBoundingClientRect().width));
+    const width = canDock ? window.innerWidth : Math.max(1, document.documentElement.clientWidth);
     if (width === layoutWidth && height === viewportHeight) return;
     const wasDocked = docked;
     layoutWidth = width; viewportHeight = height;
@@ -3116,17 +3220,18 @@ text { fill: var(--ink); }
     if (!measured || wasDocked !== docked) measured = measureCards();
     if (docked) {
       root.classList.remove("narrow");
+      if (banner.parentNode === map) root.insertBefore(banner, map);
+      layoutBanner(width, false);
       dockLayout(width, height);
-      if (selected && !wasDocked) refresh();
+      if ((selected || searching) && !wasDocked) refresh();
       return;
     }
     if (wasDocked) {
-      map.prepend(mast, key);
-      hint.textContent = originalHint;
+      map.prepend(banner);
       map.removeAttribute("y"); map.setAttribute("width", "100%");
       inspector.setAttribute("x", 0); inspector.setAttribute("width", "100%");
-      if (!selected) inspector.setAttribute("hidden", "hidden");
-      byId("back").textContent = "Back to map ↑";
+      if (!selected && !searching) inspector.setAttribute("hidden", "hidden");
+      updateBackLabel();
       for (const n of nodes) {
         const name = n.querySelector(".entity-name"), count = n.querySelector(".counts");
         name.textContent = cardNames.get(n); name.setAttribute("x",15); name.setAttribute("y",26);
@@ -3139,21 +3244,26 @@ text { fill: var(--ink); }
       mapHeight = outline(width);
       map.setAttribute("viewBox", "0 0 " + width + " " + mapHeight);
     } else {
+      // A wide but short window uses the stacked map. Past the same cap,
+      // spread the column centers rather than magnifying the whole diagram.
+      const scale = Math.min(maxCardScale, width / wideWidth);
+      const mapWidth = width / scale;
       const w = measured[0].w + 22;
-      routeBranches(new Map(nodes.map(n => [n.dataset.entity, {x:coords.get(n).x+cardWidth/2, y:coords.get(n).y}])), w);
+      const positions = new Map();
       for (const node of nodes) {
-        const pos=coords.get(node);
-        node.setAttribute("transform","translate("+(pos.x+(cardWidth-w)/2)+" "+pos.y+")");
+        const {x, y} = coords.get(node);
+        const center = (x + cardWidth / 2) * mapWidth / wideWidth;
+        positions.set(node.dataset.entity, {x: center, y});
+        node.setAttribute("transform", "translate(" + (center - w / 2) + " " + y + ")");
         node.querySelector(".card").setAttribute("width",w);
         node.querySelector(".chevron").setAttribute("transform","translate("+(w-cardWidth)+" 0)");
       }
-      map.setAttribute("viewBox", "0 0 " + wideWidth + " " + wideHeight);
-      mapHeight = Math.ceil(width * wideHeight / wideWidth);
+      routeBranches(positions, w);
+      map.setAttribute("viewBox", "0 0 " + mapWidth + " " + wideHeight);
+      mapHeight = Math.ceil(scale * wideHeight);
     }
     narrow = compact;
-    map.querySelector(".masthead").setAttribute("transform", compact ? "translate(-20 0)" : "translate(0 0)");
-    byId("map-key").setAttribute("transform", compact ? "translate(16 132)" : "translate(842 42)");
-    byId("map-field").setAttribute("transform", compact ? "translate(0 180)" : "translate(0 126)");
+    layoutBanner(map.viewBox.baseVal.width, compact);
     map.setAttribute("height", mapHeight);
     fitSheet();
   }
@@ -3171,6 +3281,98 @@ text { fill: var(--ink); }
     return e;
   };
   const searchFields = new WeakMap();
+  function signalFields(kind, name) {
+    return [name, ...schema[kind][name].map(([key]) => key)].map(s => s.toLowerCase());
+  }
+
+  // Build on first use from the same per-entity rows used by the inspector.
+  // Index each name once per kind, retaining every producer and its actual row.
+  let registryIndex;
+  function indexRegistry() {
+    const index = new Map(["Entities", "Events", "Metric sets", "Metrics"].map(kind => [kind, new Map()]));
+    function record(kind, name, node, row, fields) {
+      const entries = index.get(kind);
+      if (!entries.has(name)) entries.set(name, {name, fields: fields(), owners: []});
+      entries.get(name).owners.push({node, row});
+    }
+    for (const node of nodes) {
+      const type = node.dataset.entity;
+      const detail = byId(node.id.replace(/^entity-/, "detail-"));
+      record("Entities", type, node, null, () => [type.toLowerCase()]);
+      for (const row of detail.querySelector(".events").children) {
+        const name = row.querySelector("code").textContent;
+        record("Events", name, node, row, () => signalFields("events", name));
+      }
+      for (const group of detail.querySelector(".sets").children) {
+        const set = group.querySelector("summary code").textContent;
+        record("Metric sets", set, node, group, () => [set.toLowerCase()]);
+        for (const row of group.querySelector("ul").children) {
+          const name = row.querySelector("code").textContent;
+          record("Metrics", name, node, row, () => [...signalFields("metrics", name), set.toLowerCase()]);
+        }
+      }
+    }
+    return [...index].map(([kind, entries]) => [kind, [...entries.values()].sort((a,b) => a.name.localeCompare(b.name))]);
+  }
+
+  function visitResult(kind, {node, row}) {
+    openDetails(node, kind === "Entities" ? "" : filter.value);
+    if (!row) return;
+    showList(kind !== "Events");
+    if (kind === "Metrics") row.closest(".sets > details").open = true;
+    const details = kind === "Metric sets" ? row : row.querySelector(".signal-attrs");
+    details.open = true;
+    const summary = details.querySelector("summary");
+    summary.focus({preventScroll: true});
+    fitSheet();
+    summary.scrollIntoView({block: "nearest"});
+  }
+
+  function searchRegistry(q) {
+    registryResults.replaceChildren();
+    let total = 0;
+    if (q) {
+      registryIndex ??= indexRegistry();
+      for (const [kind, entries] of registryIndex) {
+        const hits = entries.filter(entry => entry.fields.some(s => s.includes(q)));
+        if (!hits.length) continue;
+        total += hits.length;
+        const section = html("section");
+        section.append(html("h2", kind + " (" + hits.length + ")"));
+        for (const hit of hits) {
+          if (kind === "Entities") {
+            const button = html("button", hit.name);
+            button.addEventListener("click", () => visitResult(kind, hit.owners[0]));
+            section.append(button, " ");
+            continue;
+          }
+          const details = html("details"), summary = html("summary");
+          const n = hit.owners.length;
+          summary.append(html("code", hit.name), html("small", n + (n === 1 ? " entity" : " entities")));
+          details.append(summary);
+          details.addEventListener("toggle", function expand() {
+            if (!details.open) return;
+            details.removeEventListener("toggle", expand);
+            const owners = html("div");
+            owners.className = "owners";
+            for (const owner of hit.owners) {
+              const button = html("button", owner.node.dataset.entity);
+              button.addEventListener("click", () => visitResult(kind, owner));
+              owners.append(button);
+            }
+            details.append(owners);
+          });
+          section.append(details);
+        }
+        registryResults.append(section);
+      }
+    }
+    byId("matches").textContent = !q ? "Search by entity, signal, metric set, or signal attribute key."
+      : total ? total + (total === 1 ? " result" : " results") + " across the registry."
+      : "No matches in the registry.";
+    registryResults.scrollTop = 0;
+    fitSheet();
+  }
   function showContext(type) {
     const disclosure = byId("shared-context"), body = byId("context-body");
     disclosure.open = false;
@@ -3208,7 +3410,7 @@ text { fill: var(--ink); }
   function addSignalDetails(row,kind) {
     const code=row.querySelector("code"), name=code.textContent;
     const uses=schema[kind][name];
-    searchFields.set(row,[name,...uses.map(([key])=>key)].map(s=>s.toLowerCase()));
+    searchFields.set(row, signalFields(kind, name));
     const details=html("details"), summary=html("summary"), badge=html("small",uses.length+" "+(uses.length===1?"attribute":"attributes"));
     details.className="signal-attrs"; row.classList.add("signal-row");
     summary.append(code,badge); details.append(summary); row.replaceChildren(details);
@@ -3238,6 +3440,7 @@ text { fill: var(--ink); }
   }
   function refresh() {
     const q = filter.value.trim().toLowerCase();
+    if (searching) { searchRegistry(q); return; }
     const matchesSignal = row => searchFields.get(row).some(s=>s.includes(q));
     let events = 0, sets = 0, metrics = 0;
     for (const row of panel.querySelector(".events").children) {
@@ -3273,10 +3476,40 @@ text { fill: var(--ink); }
     byId("matches").textContent = (q ? "Matches: " : "") + [count(events, "event"), count(sets, "metric set"), count(metrics, "metric")].join(" · ");
     byId("show-events").textContent = "Events ("+events+")";
     byId("show-metrics").textContent = "Metric sets ("+sets+")";
-    if (docked && (!events || !metrics) && (events || metrics)) showList(!events);
+    if ((!events || !metrics) && (events || metrics)) showList(!events);
     fitSheet();
   }
 
+  function updateBackLabel() {
+    byId("back").textContent = searching && selected ? "Back to entity" : docked ? "Close" : "Back to map ↑";
+  }
+  function setSearchMode(global) {
+    searching = global;
+    root.classList.toggle("searching", global);
+    searchScope.value = global ? "registry" : "entity";
+    searchScope.options[0].disabled = !selected;
+    registryResults.hidden = !global;
+    title.textContent = global ? "Registry search" : selected?.dataset.entity || "";
+    updateBackLabel();
+  }
+  function startGlobal() {
+    if (!selected && !searching) filter.value = "";
+    setSearchMode(true);
+    inspector.removeAttribute("hidden");
+    refresh();
+    filter.focus({preventScroll: true});
+    if (!docked) inspector.scrollIntoView({block: "start"});
+  }
+  function back() {
+    if (!searching) { closeDetails(true); return; }
+    setSearchMode(false);
+    if (selected) { refresh(); filter.focus(); }
+    else {
+      if (!docked) inspector.setAttribute("hidden", "hidden");
+      fitSheet();
+      byId(docked ? "start-search" : "map-search").focus();
+    }
+  }
   function closeDetails(returnFocus) {
     if (!selected) return;
     const previous = selected;
@@ -3292,9 +3525,9 @@ text { fill: var(--ink); }
       if (!docked) previous.scrollIntoView({block: "center"});
     }
   }
-  function openDetails(node) {
-    if (node === selected) { closeDetails(true); return; }
-    const keepQuery = docked && !!selected;
+  function openDetails(node, resultQuery) {
+    if (node === selected && !searching) { closeDetails(true); return; }
+    const keepQuery = searching || (docked && !!selected);
     closeDetails(false);
     selected = node;
     root.classList.add("inspecting");
@@ -3320,10 +3553,11 @@ text { fill: var(--ink); }
       }
       panel.dataset.wrapped = "true";
     }
-    title.textContent = node.dataset.entity;
+    setSearchMode(false);
     showContext(node.dataset.entity);
     byId("scope-context").textContent = panel.dataset.context;
     if (!keepQuery) { filter.value = ""; showList(false); }
+    if (resultQuery !== undefined) filter.value = resultQuery;
     disclosures = new Map();
     panel.querySelectorAll("details[open]").forEach(group => { group.open = false; });
     panel.hidden = false;
@@ -3349,28 +3583,43 @@ text { fill: var(--ink); }
       if (!e.altKey && !e.ctrlKey && !e.metaKey && ["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.key)) {
         e.preventDefault();
         const next = neighbor(node, e.key);
-        if (next && docked && next !== selected) openDetails(next);
+        if (next && docked && (next !== selected || searching)) openDetails(next);
         else if (next) next.focus({preventScroll:docked});
       }
-      if (docked && selected && e.key === "/") { e.preventDefault(); filter.focus(); }
     });
     for (const name of ["pointerenter", "focus"]) node.addEventListener(name, () => highlight(node));
     for (const name of ["pointerleave", "blur"]) node.addEventListener(name, () => highlight(selected));
   }
-  filter.addEventListener("input", () => { panel.scrollTop = 0; refresh(); });
-  sheet.addEventListener("click", e => {
-    if (e.target.closest(".jump-sets")) {
-      const heading = panel.querySelector(".sets-heading");
-      heading.focus({preventScroll: true});
-      heading.scrollIntoView({block: "start"});
-    }
+  filter.addEventListener("input", () => { if (panel) panel.scrollTop = 0; refresh(); });
+  searchScope.addEventListener("change", () => {
+    if (searchScope.value === "registry") startGlobal();
+    else back();
   });
-  byId("back").addEventListener("click", () => closeDetails(true));
+  byId("start-search").addEventListener("click", startGlobal);
+  byId("map-search").addEventListener("click", startGlobal);
+  byId("map-search").addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); startGlobal(); }
+  });
+  byId("back").addEventListener("click", back);
   byId("start-inspecting").addEventListener("click", () => openDetails(byId("entity-otap-engine")));
   byId("show-events").addEventListener("click", () => showList(false));
   byId("show-metrics").addEventListener("click", () => showList(true));
-  root.addEventListener("keydown", e => {
-    if (selected && e.key === "Escape") { e.preventDefault(); closeDetails(true); }
+  document.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    if ((selected || searching) && e.key === "Escape") { e.preventDefault(); back(); return; }
+    if (e.target.closest?.("input, select, textarea, [contenteditable]")) return;
+    if (e.key === "/") {
+      e.preventDefault();
+      if (!selected || searching) startGlobal();
+      else filter.focus();
+    } else if (selected && !searching && !e.shiftKey && (e.key === "e" || e.key === "m")) {
+      e.preventDefault();
+      const metrics = e.key === "m";
+      showList(metrics);
+      // Leave map focus in place for the next arrow key. If the old signal
+      // list had focus, move it to a control that is still visible.
+      if (!docked || sheet.contains(e.target)) byId(metrics ? "show-metrics" : "show-events").focus();
+    }
   });
   function setBoundary(x) {
     if (!docked) return;
@@ -3412,7 +3661,7 @@ text { fill: var(--ink); }
   });
   layout();
   window.addEventListener("resize", layout);
-  new ResizeObserver(() => { if (selected) fitSheet(); }).observe(sheet);
+  new ResizeObserver(() => { if (selected || searching) fitSheet(); }).observe(sheet);
 })();
 ]]></script>
 </svg>

@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use super::{AttributeType, Registry, RegistryAttributeRef};
 
@@ -169,7 +170,7 @@ fn render_svg(registry: &Registry) -> Result<String> {
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" id="entity-signal-graph" width="{CANVAS_WIDTH}" height="{GRAPH_HEIGHT}" viewBox="0 0 {CANVAS_WIDTH} {GRAPH_HEIGHT}" role="group" aria-labelledby="diagram-title diagram-description">
 <metadata><meta xmlns="http://www.w3.org/1999/xhtml" name="viewport" content="width=device-width, initial-scale=1"/></metadata>
-<title id="diagram-title">OTel Arrow Dataflow Engine: observable entity type map</title>
+<title id="diagram-title">OTel-Arrow Dataflow Engine - Entity Map &amp; Signal Catalog</title>
 <desc id="diagram-description">Registry types, not a running topology. Solid arrows show enclosing scopes; dashed arrows show scope variants. Select a type to explore its events and metrics.</desc>
 <style><![CDATA[{}]]></style>
 <defs>
@@ -370,23 +371,42 @@ fn render_header(
 ) -> Result<()> {
     writeln!(
         svg,
-        r#"<g class="masthead">
-  <rect class="brand" x="36" y="23" width="22" height="4" rx="2"/>
-  <text class="kicker" x="67" y="29"><tspan class="wide">OTEL ARROW  /  </tspan>DATAFLOW ENGINE  /  Namespace: otap</text>
-  <text class="headline" x="36" y="74">Entity type map</text>
-  <text class="deck static-hint" x="36" y="103">Registry types, not a running topology. Download and open this SVG to explore its signals.</text>
-  <text class="deck wide interactive-hint" x="36" y="103">Arrow keys navigate the map. Enter inspects a scope.</text>
-  <text class="deck compact" x="36" y="101">&#8593; &#8595; browse &#183; &#8592; parent &#183; &#8594; child &#183; Enter inspects</text>
+        r#"<g id="map-banner">
+<g class="masthead">
+  <image x="28" y="2" width="76" height="28" aria-label="OpenTelemetry logo" href="data:image/svg+xml;base64,{logo}"/>
+  <text class="kicker product" x="116" y="25">OTel-Arrow<tspan id="product-engine"> Dataflow Engine</tspan><tspan class="wide">  /  Namespace: otap</tspan></text>
+  <text class="headline" x="28" y="66">Entity Map &amp; Signal Catalog</text>
 </g>
-<g id="map-key" transform="translate(842 42)">
+<g id="map-key" transform="translate(790 28)">
   <text class="totals" x="0" y="0">{entities} types  &#183;  {events} events  &#183;  {metric_sets} metric sets  &#183;  {metrics} metrics</text>
   <path class="key-line" d="M0 25h26" marker-end="url(#arrow)"/><text class="key-label" x="36" y="29">Parent scope</text>
   <path class="key-line scope-variant" d="M146 25h26" marker-end="url(#arrow)"/><text class="key-label" x="182" y="29">Scope variant</text>
 </g>
-<g id="map-field" transform="translate(0 126)">
+<foreignObject class="theme-control" x="100%" y="8" width="90" height="34" transform="translate(-102)">
+  <label xmlns="http://www.w3.org/1999/xhtml" title="Switch between Day and Night">
+    <input id="map-theme" type="checkbox" role="switch" aria-label="Day theme"/>
+    <span id="theme-label">Day</span><span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+  </label>
+</foreignObject>
+</g>
+<g id="map-field" transform="translate(0 84)">
   <rect class="map-fill" width="100%" height="100%"/><rect width="100%" height="100%" fill="url(#grid)"/>
-  <path class="rule" d="M0 0h2000"/>
-</g>"#
+  <line class="rule" x2="100%"/>
+  <g transform="translate(16 12)">
+    <text class="deck static-hint" y="14">Registry types, not a running topology.<tspan x="0" dy="18">Open the SVG in a browser to explore its signals.</tspan></text>
+    <g id="map-shortcuts" role="group" aria-label="Keyboard shortcuts">
+      <text class="kicker" y="10">KEYBOARD</text>
+      <text class="wide" y="28"><tspan>&#8593; &#8595;</tspan> branches &#183; <tspan>&#8592; &#8594;</tspan> across a row</text>
+      <text class="compact" y="28"><tspan>&#8593; &#8595;</tspan> browse &#183; <tspan>&#8592;</tspan> parent &#183; <tspan>&#8594;</tspan> child</text>
+      <text y="45"><tspan>Enter</tspan> inspect &#183; <tspan>Esc</tspan> close &#183; <tspan>/</tspan> find</text>
+      <text y="62"><tspan>E</tspan> events &#183; <tspan>M</tspan> metric sets</text>
+    </g>
+    <g id="map-search" transform="translate(0 72)" tabindex="0" role="button" aria-label="Search all entities"><rect width="140" height="26" rx="5"/><text x="8" y="18">Search all entities</text></g>
+  </g>
+</g>"#,
+        logo = BASE64.encode(include_bytes!(
+            "../../../crates/admin/ui/opentelemetry-logo.svg"
+        )),
     )?;
     Ok(())
 }
@@ -520,6 +540,7 @@ fn render_inspector(
   <section class="welcome dock-only"><div class="kicker">SIGNAL INSPECTOR</div>
     <h2>Select a scope</h2><p>Pick a card on the map to explore its events and metric sets here.</p>
     <button id="start-inspecting" type="button">Inspect engine &#8594;</button>
+    <button id="start-search" type="button">Search all entities</button>
   </section>
   <header class="sheet-header">
     <div><div class="kicker">SIGNAL INSPECTOR</div><h1 id="scope-title" tabindex="-1"></h1></div>
@@ -527,12 +548,18 @@ fn render_inspector(
   </header>
   <p id="scope-context"></p>
   <details id="shared-context"><summary>Shared context</summary><div id="context-body"></div></details>
-  <label for="filter">Find a signal</label>
+  <div class="search-tools"><label for="filter">Find a signal</label>
+    <select id="search-scope" aria-label="Search scope">
+      <option value="entity">Selected entity</option>
+      <option value="registry">All entities</option>
+    </select>
+  </div>
   <input id="filter" type="search" placeholder="Filter by signal, metric set, or attribute key" autocomplete="off"/>
   <p id="matches" role="status"></p>
-  <div class="switcher dock-only" role="group" aria-label="Signals to display">
-    <button type="button" id="show-events" aria-pressed="true">Events</button>
-    <button type="button" id="show-metrics" aria-pressed="false">Metric sets</button>
+  <section id="registry-results" aria-label="Registry search results" tabindex="0" hidden="hidden"></section>
+  <div class="switcher" role="group" aria-label="Signals to display">
+    <button type="button" id="show-events" aria-keyshortcuts="E" aria-pressed="true">Events</button>
+    <button type="button" id="show-metrics" aria-keyshortcuts="M" aria-pressed="false">Metric sets</button>
   </div>
 "#);
     for (name, content) in signals {
@@ -550,11 +577,6 @@ fn render_inspector(
             r#"<section class="detail-panel" id="detail-{id}" data-context="{}" hidden="hidden">"#,
             xml_escape(&context)
         )?;
-        if !content.events.is_empty() && !content.metric_sets.is_empty() {
-            svg.push_str(
-                r#"<button type="button" class="jump-sets">Jump to metric sets &#8595;</button>"#,
-            );
-        }
         writeln!(
             svg,
             r#"<div class="columns"><section><h2>Events <small>{}</small></h2><ul class="events">"#,
