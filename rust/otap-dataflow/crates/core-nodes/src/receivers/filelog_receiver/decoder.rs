@@ -350,6 +350,24 @@ impl StreamDecoder {
         }
     }
 
+    /// Accepts an already validated ASCII line only at a clean UTF-8 boundary.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn advance_ascii_line(&mut self, start: u64, len: usize) -> Option<u64> {
+        if self.bom_probe.is_some()
+            || self.replay.pos != self.replay.len
+            || self.terminal_error.is_some()
+            || self.next_input_offset != start
+            || self.delivered_boundary != start
+            || !matches!(&self.state, DecoderState::Utf8(s) if s.len == 0)
+        {
+            return None;
+        }
+        let end = start.checked_add(len as u64)?;
+        self.next_input_offset = end;
+        self.delivered_boundary = end;
+        Some(end)
+    }
+
     /// Returns the source offset expected for the next caller-owned input byte.
     #[must_use]
     pub const fn next_expected_input_offset(&self) -> u64 {

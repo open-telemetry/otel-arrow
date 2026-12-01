@@ -93,15 +93,17 @@ async fn wait_for_publication(completion: &JoinCompletion) {
     .expect("native join observer did not publish completion");
 }
 
-/// Scenario: Async cancellation is observed both before and after shutdown is requested.
-/// Guarantees: A pending waiter wakes without a channel message, and a later waiter is immediately ready.
+/// Scenario: A worker polls for cancellation while an async waiter awaits shutdown.
+/// Guarantees: Polling observes the request, and both pending and later async waits complete.
 #[tokio::test]
 async fn async_cancellation_wakes_pending_and_late_waiters() {
     let mut workers = Workers::new(GUARD).unwrap();
     let cancellation = workers.cancellation();
     let mut waiting = std::pin::pin!(cancellation.cancelled());
+    assert!(!cancellation.is_cancelled());
     assert!(futures::poll!(&mut waiting).is_pending());
     _ = cancellation.cancel();
+    assert!(cancellation.is_cancelled());
     assert!(futures::poll!(&mut waiting).is_ready());
     let mut late = std::pin::pin!(cancellation.cancelled());
     assert!(futures::poll!(&mut late).is_ready());
