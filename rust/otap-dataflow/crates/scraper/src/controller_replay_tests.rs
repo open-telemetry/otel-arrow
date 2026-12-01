@@ -137,6 +137,200 @@ async fn shared_blocked_send_checkpoints_only_pre_drain_ack() {
     }
 }
 
+/// Scenario: Instrumented shared MPMC output is consumed before ACK and drain are polled,
+/// while the blocked sender has not yet resumed its post-send bookkeeping.
+/// Guarantees: Pre-drain ACK completion balances send successes and queue depth, including
+/// a subsequent queued item that exposes any negative depth hidden by gauge clamping.
+#[tokio::test]
+async fn pre_drain_ack_completes_shared_send_accounting() {
+    let (output_sender, mut output, snapshots) =
+        otel_arrow_dfe_engine::testing::instrumented_shared_mpmc(1);
+    let probe = output_sender.clone();
+    let page =
+        || OtapPdata::new_todo_context(OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into());
+    probe.try_send(page()).expect("fill output");
+    let (runtime, _requests) = otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel(4);
+    let (_reports, reporter) = MetricsReporter::create_new_and_receiver(16);
+    let effects = local::EffectHandler::new(
+        test_node("shared_accounting"),
+        [("".into(), Sender::Shared(output_sender))]
+            .into_iter()
+            .collect(),
+        None,
+        runtime,
+        reporter,
+        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+    );
+    let (sender, controls) = Channel::new(4);
+    let mut controls = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+    let mut state = ReceiverState::new(checkpoint(0, 0), Instant::now(), CatchUpConfig::default());
+    let calldata = [
+        Context8u8::from(state.next_batch_id),
+        Context8u8::from(7_u64),
+    ]
+    .into_iter()
+    .collect();
+    let mut metrics = None;
+    let mut deferred = None;
+    let stopping = StopState::default();
+    let admission = poll_admission();
+    let send = send_or_stop(
+        page(),
+        &mut controls,
+        &effects,
+        &mut state,
+        &mut metrics,
+        &stopping,
+        &mut deferred,
+        7,
+        &admission,
+    );
+    tokio::pin!(send);
+    std::future::poll_fn(|cx| {
+        assert!(send.as_mut().poll(cx).is_pending(), "output is full");
+        Poll::Ready(())
+    })
+    .await;
+    drop(output.try_recv().expect("remove filler"));
+    let delivered = output
+        .try_recv()
+        .expect("receive blocked send without polling sender");
+    let mut ack = AckMsg::new(delivered);
+    ack.unwind.route.calldata = calldata;
+    sender
+        .send(NodeControlMsg::Ack(ack))
+        .expect("pre-drain ACK");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    sender
+        .send(NodeControlMsg::DrainIngress {
+            deadline,
+            reason: "shared accounting".into(),
+        })
+        .expect("drain after ACK");
+    assert!(matches!(
+        send.await.expect("send completes"),
+        SendOutcome::Sent
+    ));
+    assert!(
+        matches!(stopping.request.get(), Some(StopRequest::Drain(recorded)) if recorded == deadline)
+    );
+    probe.try_send(page()).expect("queue subsequent item");
+    let snapshots = snapshots();
+    let depth = snapshots
+        .iter()
+        .find(|snapshot| {
+            snapshot
+                .descriptor()
+                .metrics
+                .iter()
+                .any(|metric| metric.name == "queue.depth")
+        })
+        .expect("receiver depth");
+    assert_eq!(
+        (
+            snapshot_counter(depth, "queue.depth"),
+            attributed_counter(
+                &snapshots,
+                "channel.sender",
+                "messages",
+                "outcome",
+                "success"
+            )
+        ),
+        (1, 3),
+        "subsequent queue depth and successful sends must include ACKed delivery",
+    );
+}
+
+/// Scenario: A synthetic matching ACK precedes drain while a shared rendezvous send
+/// is unresolved, either still connected or disconnected before the drain is polled.
+/// Guarantees: ACK alone never reports send success; closure propagates an error and
+/// pending output stops at the inherited cutoff without extending the drain budget.
+#[tokio::test(start_paused = true)]
+async fn pre_drain_ack_does_not_hide_unresolved_or_failed_send() {
+    for disconnect in [false, true] {
+        let (effects, output, _requests) = shared_output_effects();
+        let (sender, controls) = Channel::new(4);
+        let mut controls =
+            local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+        let mut state =
+            ReceiverState::new(checkpoint(0, 0), Instant::now(), CatchUpConfig::default());
+        let calldata = [
+            Context8u8::from(state.next_batch_id),
+            Context8u8::from(7_u64),
+        ]
+        .into_iter()
+        .collect();
+        let mut metrics = None;
+        let mut deferred = None;
+        let stopping = StopState::default();
+        let admission = poll_admission();
+        let pdata = OtapPdata::new_todo_context(
+            OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into(),
+        );
+        let send = send_or_stop(
+            pdata,
+            &mut controls,
+            &effects,
+            &mut state,
+            &mut metrics,
+            &stopping,
+            &mut deferred,
+            7,
+            &admission,
+        );
+        tokio::pin!(send);
+        std::future::poll_fn(|cx| {
+            assert!(
+                send.as_mut().poll(cx).is_pending(),
+                "receiver has not consumed"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        let _output = if disconnect {
+            drop(output);
+            None
+        } else {
+            Some(output)
+        };
+        sender
+            .send(feedback_message(true, calldata))
+            .expect("synthetic ACK");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Model a cutoff inherited from an earlier stop phase, stricter than
+        // the new drain request. Tokio's paused clock controls only the wait.
+        let cutoff = Instant::now() + Duration::from_secs(1);
+        stopping.wait_deadline.set(Some(cutoff));
+        sender
+            .send(NodeControlMsg::DrainIngress {
+                deadline,
+                reason: "unresolved shared send".into(),
+            })
+            .expect("drain");
+        if disconnect {
+            assert!(send.await.is_err(), "closed output cannot become Sent");
+        } else {
+            std::future::poll_fn(|cx| {
+                assert!(
+                    send.as_mut().poll(cx).is_pending(),
+                    "ACK cannot prove synthetic delivery"
+                );
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(stopping.wait_deadline.get(), Some(cutoff));
+            let until_cutoff = tokio::time::Instant::from_std(cutoff)
+                .saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::advance(until_cutoff).await;
+            assert!(
+                matches!(send.await.expect("bounded stop"), SendOutcome::Stopped(StopRequest::Drain(recorded)) if recorded == deadline)
+            );
+        }
+        assert_eq!(stopping.wait_deadline.get(), Some(cutoff));
+    }
+}
+
 /// Scenario: A matching ACK starts a gated failing checkpoint, then waits for retry.
 /// Guarantees: Both replay and ACK payload ownership are released during storage I/O and
 /// backoff, the gauge is zero, SQL stays gated, and duplicate feedback cannot restart delivery.

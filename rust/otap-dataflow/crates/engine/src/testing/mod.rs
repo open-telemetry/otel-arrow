@@ -45,6 +45,68 @@ pub mod receiver;
 
 pub use node::{test_node, test_nodes};
 
+/// Creates instrumented shared MPMC endpoints and a terminal metrics snapshot reader.
+///
+/// Uses the production endpoint instrumentation with a test-local telemetry registry.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn instrumented_shared_mpmc<T: crate::Unwindable>(
+    capacity: usize,
+) -> (
+    crate::shared::message::SharedSender<T>,
+    crate::shared::message::SharedReceiver<T>,
+    impl Fn() -> Vec<otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot>,
+) {
+    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
+    use crate::channel_metrics::{
+        ChannelMetricsRegistry, ChannelReceiverMetricSets, ChannelSenderMetricSets,
+        PdataChannelReceiverMetricSets, PdataChannelSenderMetricSets, SharedChannelQueueDepth,
+    };
+    use crate::shared::message::{SharedReceiver, SharedSender};
+
+    let (ctx, _registry) = test_pipeline_ctx();
+    let entity = ctx.register_node_channel_entity(
+        "test_shared".into(),
+        "output".into(),
+        ChannelKind::Pdata,
+        ChannelMode::Shared,
+        ChannelType::Mpmc,
+        ChannelImplementation::Flume,
+    );
+    let sender_metrics = ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets {
+        messages: ctx.register_measurement_metric_set_for_entity(entity),
+        failures: ctx.register_measurement_metric_set_for_entity(entity),
+    });
+    let receiver_metrics = ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
+        messages: ctx.register_measurement_metric_set_for_entity(entity),
+        state: ctx.register_metric_set_for_entity(entity),
+    });
+    let mut metrics = ChannelMetricsRegistry::default();
+    let depth = SharedChannelQueueDepth::default();
+    let (sender, receiver) = flume::bounded(capacity);
+    let sender = SharedSender::mpmc_with_metrics(
+        sender,
+        &mut metrics,
+        sender_metrics,
+        depth.clone(),
+        Some(T::signal),
+    );
+    let receiver = SharedReceiver::mpmc_with_metrics(
+        receiver,
+        &mut metrics,
+        receiver_metrics,
+        capacity as u64,
+        depth,
+        Some(T::signal),
+    );
+    let handles = metrics.into_handles();
+    (sender, receiver, move || {
+        handles
+            .iter()
+            .flat_map(|handle| handle.terminal_snapshots())
+            .collect()
+    })
+}
+
 /// Creates fresh pipeline runtime services for one logical test pipeline.
 ///
 /// Tests that construct multiple effect handlers for the same pipeline should clone the returned

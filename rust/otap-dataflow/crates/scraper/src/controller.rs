@@ -1715,9 +1715,17 @@ async fn send_or_stop(
                         state.begin_drain();
                         _ = stopping.record(StopRequest::Drain(deadline), Instant::now());
                         // Shared output can deliver and ACK before its sender
-                        // observes success. That ACK proves delivery; finish it
-                        // within the existing stop budget, without waiting again.
-                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_))) {
+                        // completes accounting. Poll once without waiting so a
+                        // ready send finishes bookkeeping (or propagates failure).
+                        // Synthetic ACKs cannot bypass an unresolved send or
+                        // extend the existing drain wait cutoff.
+                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_)))
+                            && let std::task::Poll::Ready(result) =
+                                std::future::poll_fn(|cx| {
+                                    std::task::Poll::Ready(send.as_mut().poll(cx))
+                                }).await
+                        {
+                            result.map_err(Error::from)?;
                             return Ok(SendOutcome::Sent);
                         }
                     }
