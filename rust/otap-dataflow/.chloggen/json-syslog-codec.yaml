@@ -8,10 +8,10 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "ETW receiver: events from process-isolated containers now carry the source container ID in the `etw.container.id` log attribute when `enable_in_containers` is true."
+note: "Decode syslog and CEF messages selected from JSON objects or arrays with Kafka logs encoding: syslog_in_json."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4752]
+issues: [4635]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
@@ -19,4 +19,4 @@ issues: [4752]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Attribution is automatic with container collection and has no separate setting. Upgrade EventSource providers with in-band manifests to .NET 8 or later before enabling container collection. The value is not the runtime container ID, so `container.id` is not set.
+  Bind syslog-in-json to otel.syslog_cef_json and configure records_path and message_path for nested or root arrays; single message objects work by default. Selected logs preserve Kafka delivery ownership and the original receipt timestamp and local year.

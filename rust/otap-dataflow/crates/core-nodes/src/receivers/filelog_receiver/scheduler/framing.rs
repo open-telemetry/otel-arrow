@@ -131,7 +131,7 @@ pub(crate) struct Step {
 impl Partial {
     pub(crate) fn next(&mut self, input: &[u8], matcher: &mut Option<BoundaryMatcher>) -> Step {
         let step = match &mut self.framer {
-            Framing::Line(f) => match f.next(f.next_expected_input_offset(), input) {
+            Framing::Line(f) => match f.scheduler_step(input) {
                 Ok(s) => Step {
                     consumed: s.consumed,
                     advanced: s.advanced,
@@ -168,15 +168,15 @@ impl Partial {
             self.continuing = !frame.complete_record();
         }
         if step.consumed != 0 {
-            // At most four fresh decoder bytes per call. Reserve the declared
-            // history ceiling once, only when fresh bytes actually arrive.
+            // A complete ASCII line may exceed the entire history window.
             if self.history.capacity() < self.history_limit {
                 self.history
                     .reserve_exact(self.history_limit - self.history.len());
             }
-            let excess = (self.history.len() + step.consumed).saturating_sub(self.history_limit);
+            let tail = &input[step.consumed.saturating_sub(self.history_limit)..step.consumed];
+            let excess = (self.history.len() + tail.len()).saturating_sub(self.history_limit);
             drop(self.history.drain(..excess));
-            self.history.extend(&input[..step.consumed]);
+            self.history.extend(tail);
         }
         self.history_end += step.consumed as u64; // Decoder already checks this addition.
         step
