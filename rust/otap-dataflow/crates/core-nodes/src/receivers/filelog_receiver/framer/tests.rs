@@ -1080,3 +1080,49 @@ fn short_ascii_step_includes_lf_in_lookahead_only() {
         assert_eq!(step.frame.is_some(), eligible);
     }
 }
+
+/// Scenario: A complete eligible ASCII line precedes malformed UTF-8 under the Fail policy.
+/// Guarantees: The first scheduler step emits the whole line; failure matches scalar consumption and stays latched.
+#[test]
+fn short_ascii_line_then_sticky_decode_failure() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::Fail, 32);
+    let start = LineStart::ResumeAt(17);
+    let mut fast = LineFramer::new(cfg, start).unwrap();
+    let mut scalar = LineFramer::new(cfg, start).unwrap();
+    let input = b"ready\n\xffnext\n";
+    let first = fast.scheduler_step(input).unwrap();
+    assert_eq!(first.consumed, 6);
+    let mut expected = Vec::new();
+    feed(&mut scalar, &input[..first.consumed], &mut expected).unwrap();
+    assert_eq!(expected, [first.frame.unwrap()]);
+
+    let remaining = &input[first.consumed..];
+    let scalar_failure = scalar
+        .next(scalar.next_expected_input_offset(), remaining)
+        .unwrap_err();
+    let failure = fast.scheduler_step(remaining).unwrap_err();
+    assert_eq!(failure, scalar_failure);
+    assert_eq!(failure.consumed, 1);
+    assert!(matches!(
+        failure.error,
+        LineError::Decode(DecodeError::FatalMalformed {
+            range: SourceRange { start: 23, end: 24 },
+            ..
+        })
+    ));
+    let rest = &remaining[failure.consumed..];
+    let repeated = fast.scheduler_step(rest).unwrap_err();
+    assert_eq!(
+        repeated,
+        scalar
+            .next(scalar.next_expected_input_offset(), rest)
+            .unwrap_err()
+    );
+    assert_eq!(
+        repeated,
+        LineFailure {
+            consumed: 0,
+            error: failure.error
+        }
+    );
+}

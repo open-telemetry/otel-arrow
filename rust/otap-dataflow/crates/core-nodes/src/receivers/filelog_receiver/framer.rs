@@ -179,7 +179,9 @@ pub struct LineFrame {
 #[derive(Debug)]
 #[must_use = "advance input by consumed and retain any returned frame"]
 pub struct LineStep {
-    /// Fresh input bytes accepted this call (at most the decoder's per-call bound).
+    /// Fresh input bytes accepted by this call. [`LineFramer::next`] accepts at most four.
+    /// In standalone UTF-8 line mode, `scheduler_step` can accept one complete eligible
+    /// ASCII line of up to 512 bytes including LF.
     pub consumed: usize,
     /// At most one frame. Stop calling to apply backpressure.
     pub frame: Option<LineFrame>,
@@ -309,8 +311,9 @@ impl LineFramer {
         })
     }
 
-    /// Standalone line scheduling can spend one step on a complete short ASCII line.
-    /// All other input, including multiline lookahead, uses scalar steps.
+    /// Standalone UTF-8 line scheduling can consume one complete eligible ASCII line.
+    /// The 512-byte bound includes LF. A 512-byte line fits; a 513-byte line uses scalar steps.
+    /// Ineligible input falls back to [`Self::next`].
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn scheduler_step(&mut self, input: &[u8]) -> Result<LineStep, LineFailure> {
         let Some((body, end)) = self.take_ascii_line(input) else {
@@ -362,7 +365,7 @@ impl LineFramer {
         Some((text, end))
     }
 
-    /// Processes at most one decoded unit or retained overflow unit.
+    /// Processes at most one decoded unit or retained overflow unit, accepting at most four fresh bytes.
     ///
     /// Empty input drains complete pending work, never completes an incomplete
     /// line. Both success and failure report exact fresh-byte consumption.
