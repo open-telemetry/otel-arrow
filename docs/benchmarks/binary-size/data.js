@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796163810606,
+  "lastUpdate": 1796166385188,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -101299,6 +101299,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/38c70892d27d8b977b2a9d9fabe706e777805d35"
         },
         "date": 1796163793944,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.3,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.15,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "48fc2f10359f8bcde72046f044b5df8b6ac80aa4",
+          "message": "chore(policy-engine): add crate scaffold, policy model, and RE2/glob helpers (#4928)\n\n# Change summary\n\nAdds the `otel-arrow-dfe-policy-engine` crate scaffold,\n`opentelemetry.proto.policies.v1development` Rust data model (aligned\nwith [OTEP\n4738](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/4738-telemetry-policy.md)\nand\n[open-telemetry/opentelemetry-proto#865](https://github.com/open-telemetry/opentelemetry-proto/pull/865)),\nand core RE2/glob/numeric helper functions.\n\nThis is PR 1 of the 6-PR incremental split from closed reference PR\n#4795:\n\n1. **This PR**: Crate scaffold, policy model (`model.rs`), RE2 AST\nvalidation/compilation, glob matching, and `i64`/`f64` comparison\nhelpers.\n2. Dense bitset pool and required n-gram string index (`bitset.rs`,\n`string_index.rs`).\n3. OTAP Arrow accessors, SIMD predicate kernels, and RFC 8949 CBOR\nreader (`otap_ops.rs`, `columnar.rs`).\n4. Filter engine (`compile.rs`, `field_eval.rs`, `engine.rs`).\n5. 4-stage log transforms (`transform.rs`).\n6. Criterion benchmarks (`benches/engine.rs`).\n\nKey design choices in PR 1:\n- **Zero new third-party crates**: Relies on the workspace `unsafe_code\n= \"deny\"` lint and depends only on four crates already present in\n`rust/otap-dataflow/Cargo.lock` (`memchr`, `regex-automata`,\n`regex-syntax`, `thiserror`).\n- **Strict RE2 compatibility**: Validates patterns at the\n`regex_syntax::ast::Ast` level before translating directly to HIR\n(`multi_line(false)`), rejecting non-RE2 syntax (lookarounds,\nbackreferences, `(?x)`/`(?u)`/`(?R)` flags, set operators, nested\nclasses, `\\u`/`\\U`, non-RE2 Unicode binary properties or long names),\nrewriting `\\d`/`\\w`/`\\s`/`\\b`/`\\B` to RE2 ASCII semantics and\n`\\p{^Name}`/`\\P{^Name}` to negated classes, and enforcing source length\n(4 KiB), nesting depth (64), Thompson NFA (256 KiB), and hybrid DFA\ncache (64 KiB) bounds.\n- **Exact cross-type numeric comparisons & non-exponential globs**:\nCompares `i64` against `f64` without losing precision above `2^53` and\nmatches `*`/`?` globs without exponential backtracking.\n- **Temporary `#![allow(dead_code)]` in `model.rs`**: Kept strictly to\n`src/model.rs` for crate-internal engine helpers (`parse_re2_hir`,\n`compile_*`, `matches_glob`, `cmp_*`, `apply_regex_redaction*`) until\ndownstream modules wire them up in PRs 2-5.\n\n## Related issue\n\n* Relates to #4726, #4718, #4738, and #4795\n\n## Validation\n\nUnit tests in `crates/policy-engine/src/tests/model.rs` cover\n`i64`/`f64` precision boundaries, predicate ordering, capture-template\nredaction (including reusable `Captures` buffers), glob matching,\nconstructors, RE2 syntax rejections, `\\p{^Name}`/`\\P{^Name}` negation,\n`(?i)\\w` case-folding parity, NFA/length/depth bounds, and HIR\ntranslation across all 206 entries in `RE2_UNICODE_GROUPS`.\n\n## User-facing changes\n\nNone (internal library crate not yet wired into a dataflow processor\nnode; `chore` PR title).\n\n---------\n\nCo-authored-by: albertlockett <a.lockett@f5.com>",
+          "timestamp": "2026-12-01T22:18:48Z",
+          "tree_id": "117a87eb8cd3f5548721d73e1e4a70e5852e7370",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/48fc2f10359f8bcde72046f044b5df8b6ac80aa4"
+        },
+        "date": 1796166368310,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
