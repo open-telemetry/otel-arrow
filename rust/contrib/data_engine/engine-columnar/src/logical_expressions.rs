@@ -95,41 +95,15 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             &execution_context.get_diagnostic_receiver().bind(e),
             execute_scalar_expression(execution_context, e.get_left()),
             execute_scalar_expression(execution_context, e.get_right()),
-            |l, r| match Value::are_values_equal(
-                e.get_query_location(),
-                l,
-                r,
-                e.get_case_insensitive(),
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    execution_context.add_diagnostic_if_enabled(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        e,
-                        || err.into_parts().1,
-                    );
-                    false
-                }
-            },
+            |l, r| Value::are_values_equal(e.get_query_location(), l, r, e.get_case_insensitive()),
         ),
         LogicalExpression::GreaterThan(g) => compare(
             &execution_context.get_diagnostic_receiver().bind(g),
             execute_scalar_expression(execution_context, g.get_left()),
             execute_scalar_expression(execution_context, g.get_right()),
             |l, r| match (l, r) {
-                (Value::Null, _) => false,
-                (_, Value::Null) => false,
-                (l, r) => match Value::compare_values(g.get_query_location(), l, r) {
-                    Ok(v) => v > 0,
-                    Err(err) => {
-                        execution_context.add_diagnostic_if_enabled(
-                            ColumnarEngineDiagnosticLevel::Warn,
-                            g,
-                            || err.into_parts().1,
-                        );
-                        false
-                    }
-                },
+                (Value::Null, _) | (_, Value::Null) => Ok(false),
+                (l, r) => Value::compare_values(g.get_query_location(), l, r).map(|v| v > 0),
             },
         ),
         LogicalExpression::GreaterThanOrEqualTo(g) => compare(
@@ -137,18 +111,8 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             execute_scalar_expression(execution_context, g.get_left()),
             execute_scalar_expression(execution_context, g.get_right()),
             |l, r| match (l, r) {
-                (Value::Null, _) | (_, Value::Null) => false,
-                (l, r) => match Value::compare_values(g.get_query_location(), l, r) {
-                    Ok(v) => v >= 0,
-                    Err(err) => {
-                        execution_context.add_diagnostic_if_enabled(
-                            ColumnarEngineDiagnosticLevel::Warn,
-                            g,
-                            || err.into_parts().1,
-                        );
-                        false
-                    }
-                },
+                (Value::Null, _) | (_, Value::Null) => Ok(false),
+                (l, r) => Value::compare_values(g.get_query_location(), l, r).map(|v| v >= 0),
             },
         ),
         LogicalExpression::Not(n) => {
@@ -236,33 +200,13 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             &execution_context.get_diagnostic_receiver().bind(c),
             execute_scalar_expression(execution_context, c.get_haystack()),
             execute_scalar_expression(execution_context, c.get_needle()),
-            |l, r| match Value::contains(c.get_query_location(), l, r, c.get_case_insensitive()) {
-                Ok(v) => v,
-                Err(err) => {
-                    execution_context.add_diagnostic_if_enabled(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        c,
-                        || err.into_parts().1,
-                    );
-                    false
-                }
-            },
+            |l, r| Value::contains(c.get_query_location(), l, r, c.get_case_insensitive()),
         ),
         LogicalExpression::Matches(m) => compare(
             &execution_context.get_diagnostic_receiver().bind(m),
             execute_scalar_expression(execution_context, m.get_haystack()),
             execute_scalar_expression(execution_context, m.get_pattern()),
-            |l, r| match Value::matches(m.get_query_location(), l, r) {
-                Ok(v) => v,
-                Err(err) => {
-                    execution_context.add_diagnostic_if_enabled(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        m,
-                        || err.into_parts().1,
-                    );
-                    false
-                }
-            },
+            |l, r| Value::matches(m.get_query_location(), l, r),
         ),
     };
 
@@ -312,7 +256,7 @@ fn compare<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
     compare: FCompare,
 ) -> ResolvedLogicalValue
 where
-    FCompare: Fn(&Value, &Value) -> bool,
+    FCompare: Fn(&Value, &Value) -> Result<bool, ExpressionError>,
 {
     let (left_single, left_dictionary) = match left {
         ResolvedScalarValue::Single(s) => (Some(s), None),
@@ -340,9 +284,9 @@ where
 
     let (data_type, compare_result) = if let Some(left) = left_single {
         if let Some(right) = right_single {
-            return ResolvedLogicalValue::Single(Some(compare(
-                &left.to_value(),
-                &right.to_value(),
+            return ResolvedLogicalValue::Single(Some(resolve_comparison_result(
+                diagnostic_receiver,
+                compare(&left.to_value(), &right.to_value()),
             )));
         }
 
@@ -386,7 +330,7 @@ where
             diagnostic_receiver,
             left_dictionary.expect("left is dictionary"),
             right_dictionary.expect("right is dictionary"),
-            compare,
+            |left, right| resolve_comparison_result(diagnostic_receiver, compare(left, right)),
         );
 
         (data_type, BooleanArrayOrValue::Array(compare_result))
@@ -402,13 +346,11 @@ fn compare_dictionary_to_single<'a, TDiagnostics: ColumnarEngineDiagnosticReceiv
     compare: FCompare,
 ) -> BooleanArrayOrValue
 where
-    FCompare: Fn(&Value, &Value) -> bool,
+    FCompare: Fn(&Value, &Value) -> Result<bool, ExpressionError>,
 {
     let right = value.to_value();
 
-    dictionary.transform_into_boolean(diagnostic_receiver, |v| {
-        Some(compare(&v.to_value(), &right))
-    })
+    dictionary.compare_into_boolean(diagnostic_receiver, |v| compare(&v.to_value(), &right))
 }
 
 fn compare_single_to_dictionary<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>, FCompare>(
@@ -418,11 +360,23 @@ fn compare_single_to_dictionary<'a, TDiagnostics: ColumnarEngineDiagnosticReceiv
     compare: FCompare,
 ) -> BooleanArrayOrValue
 where
-    FCompare: Fn(&Value, &Value) -> bool,
+    FCompare: Fn(&Value, &Value) -> Result<bool, ExpressionError>,
 {
     let left = value.to_value();
 
-    dictionary.transform_into_boolean(diagnostic_receiver, |v| Some(compare(&left, &v.to_value())))
+    dictionary.compare_into_boolean(diagnostic_receiver, |v| compare(&left, &v.to_value()))
+}
+
+fn resolve_comparison_result<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    result: Result<bool, ExpressionError>,
+) -> bool {
+    result.unwrap_or_else(|error| {
+        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+            error.into_parts().1
+        });
+        false
+    })
 }
 
 fn compare_dictionary_to_dictionary<
@@ -927,6 +881,83 @@ mod tests {
                     "{:?}",
                     diagnostics.borrow()
                 );
+            }
+        }
+    }
+
+    /// Scenario: Scalar comparisons use compact tables, sparse slices, implicit prefixes, or empty rows with unused invalid patterns or UInt64 values.
+    /// Guarantees: Both scalar operand orientations suppress unused failures, including when speculative results are uniformly false.
+    #[test]
+    fn logical_hybrid_comparisons_ignore_unreferenced_failures() {
+        for (implicit, value_count) in [(false, 3), (false, 128), (true, 128)] {
+            for empty in [false, true] {
+                for matches in [false, true] {
+                    let mut patterns = vec!["["; value_count];
+                    patterns[..2].copy_from_slice(&["^a$", "^a$"]);
+                    let mut numbers = vec![u64::MAX; value_count];
+                    numbers[..2].copy_from_slice(&[3, 3]);
+                    for (dictionary_left, values, scalar) in [
+                        (
+                            false,
+                            DictionaryValueArray::from(&StringArray::from(patterns)),
+                            if matches { "a" } else { "b" },
+                        ),
+                        (
+                            false,
+                            DictionaryValueArray::from(&UInt64Array::from(numbers.clone())),
+                            if matches { "3" } else { "b" },
+                        ),
+                        (
+                            true,
+                            DictionaryValueArray::from(&UInt64Array::from(numbers)),
+                            if matches { "^3$" } else { "^b$" },
+                        ),
+                    ] {
+                        let length = if empty {
+                            0
+                        } else if implicit {
+                            2
+                        } else {
+                            4
+                        };
+                        let keys = if implicit {
+                            DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length)
+                        } else {
+                            Int8Array::from(vec![None, Some(0), Some(0), Some(0), Some(0), None])
+                                .slice(1, length)
+                                .into()
+                        };
+                        let dictionary =
+                            Dictionary::new(keys, values).expect("valid comparison input");
+                        let (left, right) = if dictionary_left {
+                            (source_expression("input"), string_literal(scalar))
+                        } else {
+                            (string_literal(scalar), source_expression("input"))
+                        };
+                        let expression = LogicalExpression::Matches(MatchesLogicalExpression::new(
+                            QueryLocation::new_fake(),
+                            left,
+                            right,
+                        ));
+                        let records = TestRecords::new()
+                            .with_values(HashMap::from([("input".into(), dictionary)]));
+                        let diagnostics = RefCell::new(vec![]);
+                        let pipeline = PipelineExpression::default();
+                        let context = ExecutionContext::new(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            &diagnostics,
+                            &pipeline,
+                            Some(records),
+                        );
+                        let result = execute_logical_expression(&context, &expression);
+                        assert_logical_rows(result.into(), &vec![Some(matches); length]);
+                        assert!(
+                            diagnostics.borrow().is_empty(),
+                            "{:?}",
+                            diagnostics.borrow()
+                        );
+                    }
+                }
             }
         }
     }
