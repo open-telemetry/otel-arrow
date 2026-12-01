@@ -4,7 +4,7 @@
 // These tests live under identity's fixtures to inject faults through the existing store hooks.
 use super::*;
 use crate::receivers::filelog_receiver::delivery::{
-    Blocked, CheckpointOutcome, Delivery, DeliveryError, PendingOwner, SendOutcome,
+    Blocked, CheckpointOutcome, Delivery, DeliveryError, PendingOwner, RetainedBatch, SendOutcome,
     SyncOutcome as DeliverySyncOutcome, send_attempt,
     tests::{Builder, builder, handler},
 };
@@ -31,17 +31,10 @@ fn ack(d: &mut Delivery<Builder>, now: Instant) -> otel_arrow_dfe_engine::contro
     data
 }
 
-/// Scenario: A batch traverses the engine output, returns its matching Ack, and the checkpoint store is reopened afterward.
-/// Guarantees: Durable application precedes release and exact carry promotion; recovered progress includes only authorized bytes.
-#[tokio::test(flavor = "current_thread")]
-async fn ack_commits_before_release_and_recovery() {
-    let f = Fixture::new();
-    let path = f.write("app", b"abcdef");
-    let inputs = f.inputs(|_| {});
-    let mut owner = f.owner(&inputs);
-    let seed = commit(&mut owner, &path, Context::Unrelated);
-    let now = Instant::now();
-    let mut d = Delivery::new(batch(&seed), &inputs).unwrap();
+async fn send_and_ack(
+    d: &mut Delivery<impl RetainedBatch>,
+    now: Instant,
+) -> otel_arrow_dfe_engine::control::CallData {
     let (tx, rx) = otel_arrow_dfe_channel::mpsc::Channel::new(1);
     let handler = handler(tx);
     let attempt = d.next_attempt(now).unwrap().unwrap();
@@ -59,6 +52,21 @@ async fn ack_commits_before_release_and_recovery() {
     let id = received.context_mut().pop_frame().unwrap().route.calldata;
     assert_eq!(id, correlation.calldata());
     assert!(d.complete(&id, true, now).unwrap());
+    id
+}
+
+/// Scenario: A batch traverses the engine output, returns its matching Ack, and the checkpoint store is reopened afterward.
+/// Guarantees: Durable application precedes release and exact carry promotion; recovered progress includes only authorized bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn ack_commits_before_release_and_recovery() {
+    let f = Fixture::new();
+    let path = f.write("app", b"abcdef");
+    let inputs = f.inputs(|_| {});
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let now = Instant::now();
+    let mut d = Delivery::new(batch(&seed), &inputs).unwrap();
+    let id = send_and_ack(&mut d, now).await;
     assert_eq!(
         owner
             .state()
@@ -94,6 +102,98 @@ async fn ack_commits_before_release_and_recovery() {
             .unwrap()
             .committed_offset,
         3
+    );
+}
+
+/// Scenario: A short ASCII line larger than the history window is Acked with the preceding line, then the store reopens.
+/// Guarantees: Both that guard and the next record's guard cover their exact 64-byte suffix, and recovery emits only the next record.
+#[tokio::test(flavor = "current_thread")]
+async fn short_ascii_checkpoint_resumes_at_next_record() {
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use std::task::Waker;
+
+    let f = Fixture::new();
+    let mut bytes = b"first\n".to_vec();
+    bytes.extend((0..255).map(|i| b'!' + (i % 90) as u8));
+    bytes.push(b'\n');
+    let boundary = bytes.len();
+    bytes.extend_from_slice(b"next record\n");
+    let path = f.write("app", &bytes);
+    let inputs = f.inputs(|c| c.batch.max_records = 2);
+    let now = Instant::now();
+    let read_batch = |seed: ReaderSeed| {
+        let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+            open(&path).map_err(AccessFailure::from)
+        });
+        let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+        let (file_id, epoch, offset, resume) = (seed.file_id, seed.epoch, seed.offset, seed.resume);
+        let key = scheduler.admit(seed).unwrap();
+        let mut sink = Batcher::new(&inputs, || now, || 123);
+        sink.register(
+            key,
+            file_id,
+            epoch,
+            offset,
+            resume,
+            &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+        )
+        .unwrap();
+        let _ = scheduler.turn(
+            now,
+            Permission {
+                read: true,
+                process: true,
+                memory: true,
+            },
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        if sink.builder.retained().is_none() {
+            sink.builder.seal().unwrap();
+        }
+        sink
+    };
+
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let file_id = seed.file_id;
+    let sink = read_batch(seed);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 2);
+    let suffix = &bytes[boundary - 64..boundary];
+    let guard = cp::CommittedFrontierGuard::compute(boundary as u64, suffix).unwrap();
+    assert_eq!(batch.progress[0].new_committed_frontier_guard, guard);
+    let mut delivery = Delivery::new(sink, &inputs).unwrap();
+    let _ = send_and_ack(&mut delivery, now).await;
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Applied(_)
+    ));
+    assert_eq!(owner.synced_sequence(), 2);
+    drop(delivery);
+    drop(owner);
+
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    assert_eq!(seed.file_id, file_id);
+    assert_eq!(seed.offset, boundary as u64);
+    assert_eq!(seed.frontier.bytes(), suffix);
+    let sink = read_batch(seed);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1);
+    let range = batch.provenance[0].frame_range;
+    assert_eq!(
+        (range.start, range.end),
+        (boundary as u64, bytes.len() as u64)
+    );
+    assert_eq!(
+        batch.progress[0].new_committed_frontier_guard,
+        cp::CommittedFrontierGuard::compute(range.end, &bytes[bytes.len() - 64..]).unwrap()
     );
 }
 

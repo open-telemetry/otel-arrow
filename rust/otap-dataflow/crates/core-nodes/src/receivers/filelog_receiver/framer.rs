@@ -309,6 +309,59 @@ impl LineFramer {
         })
     }
 
+    /// Standalone line scheduling can spend one step on a complete short ASCII line.
+    /// All other input, including multiline lookahead, uses scalar steps.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn scheduler_step(&mut self, input: &[u8]) -> Result<LineStep, LineFailure> {
+        let Some((body, end)) = self.take_ascii_line(input) else {
+            return self.next(self.next_expected_input_offset(), input);
+        };
+        let consumed = body.len() + 1;
+        self.text
+            .try_reserve_exact(body.len())
+            .map_err(|_| self.failure(LineError::Allocation, consumed))?;
+        self.text.push_str(body);
+        if self.keeps_raw() {
+            self.raw
+                .try_reserve_exact(body.len())
+                .map_err(|_| self.failure(LineError::Allocation, consumed))?;
+            self.raw.extend_from_slice(body.as_bytes());
+        }
+        self.body_range.end = end - 1;
+        let frame = self
+            .emit(end, end - 1, LineEnding::Lf)
+            .map_err(|error| self.failure(error, consumed))?;
+        Ok(LineStep {
+            consumed,
+            advanced: true,
+            frame: Some(frame),
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn take_ascii_line<'a>(&mut self, input: &'a [u8]) -> Option<(&'a str, u64)> {
+        if self.frame_start != self.processed_end
+            || !matches!(self.state, State::Line)
+            || self.pending.is_some()
+            || self.completing.is_some()
+            || self.terminal_error.is_some()
+            || self.config.encoding != Encoding::Utf8
+        {
+            return None;
+        }
+        // The work budget includes LF. The configured body limit excludes it.
+        const LOOKAHEAD: usize = 512;
+        let len = input.len().min(LOOKAHEAD).min(self.limit + 1);
+        let lf = memchr::memchr(b'\n', &input[..len])?;
+        let body = &input[..lf];
+        if !body.is_ascii() {
+            return None;
+        }
+        let text = std::str::from_utf8(body).ok()?;
+        let end = self.decoder.advance_ascii_line(self.frame_start, lf + 1)?;
+        Some((text, end))
+    }
+
     /// Processes at most one decoded unit or retained overflow unit.
     ///
     /// Empty input drains complete pending work, never completes an incomplete
