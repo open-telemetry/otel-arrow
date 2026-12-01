@@ -69,7 +69,7 @@ jobs:
       - name: Build df_engine.exe
         shell: pwsh
         working-directory: ./rust/otap-dataflow
-        run: cargo build --release --no-default-features --features mimalloc,crypto-ring,dev-tools,core-nodes
+        run: cargo build --locked --release --no-default-features --features mimalloc,crypto-ring,dev-tools,core-nodes
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
 
