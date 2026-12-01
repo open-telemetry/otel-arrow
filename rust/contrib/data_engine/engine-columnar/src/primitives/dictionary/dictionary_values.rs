@@ -292,7 +292,7 @@ impl DictionaryArrowValueArray {
     }
 
     fn get_value_at(&self, index: usize) -> Result<ValueOrRef<'static>, DictionaryValueError> {
-        if index >= self.len() || self.nulls().map(|n| n.is_null(index)).unwrap_or(false) {
+        if index >= self.len() || self.is_null(index) {
             return Ok(ValueOrRef::Null);
         }
 

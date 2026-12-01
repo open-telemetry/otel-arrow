@@ -9,12 +9,14 @@ mod benchmark_engine {
 
 use benchmark_engine::*;
 
-use std::{cell::RefCell, hint::black_box};
+use std::{cell::RefCell, collections::HashMap, hint::black_box};
 
-use arrow::array::{StringArray, UInt64Array};
+use arrow::array::{Int64Array, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{
-    AsValue, ExpressionError, NullScalarExpression, QueryLocation, Value,
+    AsValue, EqualToLogicalExpression, ExpressionError, LogicalExpression, NullScalarExpression,
+    PipelineExpression, QueryLocation, ScalarExpression, SourceScalarExpression,
+    StaticScalarExpression, StringScalarExpression, Value, ValueAccessor,
 };
 
 mod common;
@@ -82,6 +84,28 @@ fn bench_compare(c: &mut Criterion) {
         threshold: 8,
         reject_null: false,
     });
+    for (name, rows, referenced) in [
+        ("sparse_nullable_values", common::SLICE_ROWS, 16),
+        (
+            "sparse_nullable_high_cardinality",
+            common::ROWS / 8,
+            common::ROWS / 8,
+        ),
+    ] {
+        let values = Int64Array::from(
+            (0..common::ROWS)
+                .map(|index| {
+                    (index % 4 != 0).then(|| i64::try_from(index).expect("fixture index fits i64"))
+                })
+                .collect::<Vec<_>>(),
+        );
+        cases.push(common::DictionaryCase {
+            name,
+            dictionary: common::indexed(rows, DictionaryValueArray::from(&values), referenced, 0),
+            threshold: i64::try_from(referenced / 2).expect("fixture threshold fits i64"),
+            reject_null: false,
+        });
+    }
 
     let mut group = c.benchmark_group("compare/numeric");
     for case in &cases {
@@ -198,13 +222,92 @@ fn bench_compare(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_compare_dictionaries(c: &mut Criterion) {
+    let source = |name| {
+        ScalarExpression::Source(SourceScalarExpression::new(
+            QueryLocation::new_fake(),
+            ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    name,
+                )),
+            )]),
+        ))
+    };
+    let pipeline = PipelineExpression::default();
+    let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+        QueryLocation::new_fake(),
+        source("left"),
+        source("right"),
+        false,
+    ));
+    let mut group = c.benchmark_group("compare/dictionary");
+    group.throughput(Throughput::Elements(common::ROWS as u64));
+    for (name, nullable, implicit) in [
+        ("implicit_non_null", false, true),
+        ("implicit_nullable", true, true),
+        ("indexed_nullable", true, false),
+    ] {
+        let dictionary = |null_remainder, subtract| {
+            let values = Int64Array::from(
+                (0..=common::ROWS)
+                    .map(|row| {
+                        (!nullable || row % 4 != null_remainder).then(|| {
+                            i64::try_from(row).expect("fixture index fits i64")
+                                - i64::from(subtract && row % 4 == 3)
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .slice(1, common::ROWS);
+            let values = DictionaryValueArray::from(&values);
+            if implicit {
+                Dictionary::new_unique_values(DictionaryKeyType::Int32, values)
+            } else {
+                common::indexed(common::ROWS, values, common::ROWS, 0)
+            }
+        };
+        let records = test_helpers::TestRecords::new().with_values(HashMap::from([
+            ("left".into(), dictionary(0, false)),
+            ("right".into(), dictionary(2, true)),
+        ]));
+        let diagnostics = RefCell::new(Vec::new());
+        let context = execution_context::ExecutionContext::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+            &pipeline,
+            Some(records),
+        );
+        let expected = (1..=common::ROWS)
+            .map(|row| Some(row % 4 != 3 && (!nullable || row % 4 == 1)))
+            .collect::<Vec<_>>();
+        let resolved_value::ResolvedLogicalValue::Array { values, .. } =
+            logical_expressions::execute_logical_expression(&context, &expression)
+        else {
+            panic!("expected dictionary comparison array");
+        };
+        assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(BenchmarkId::new(name, common::ROWS), |b| {
+            b.iter(|| {
+                black_box(logical_expressions::execute_logical_expression(
+                    black_box(&context),
+                    black_box(&expression),
+                ));
+                diagnostics.borrow_mut().clear();
+            });
+        });
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_compare
+        targets = bench_compare, bench_compare_dictionaries
     );
 }
 
