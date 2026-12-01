@@ -154,16 +154,35 @@ impl<'a> Dictionary<'a> {
     /// Only referenced failures emit diagnostics; eager comparison may still visit unused values.
     /// Stored values are compared once; failures retain their original value indexes.
     /// Empty inputs and implicit prefixes never visit retained suffix values.
+    #[inline]
     pub(crate) fn compare_into_boolean<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
         FCompare,
     >(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-        mut compare: FCompare,
+        compare: FCompare,
     ) -> BooleanArrayOrValue
     where
         FCompare: FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    {
+        self.evaluate_into_boolean(diagnostic_receiver, compare)
+    }
+
+    /// Evaluates comparisons or nullable logical casts using the same hybrid traversal.
+    /// Callbacks return errors instead of emitting diagnostics for potentially unused values.
+    /// Failed comparisons become false; failed logical casts remain null.
+    pub(crate) fn evaluate_into_boolean<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FCompare,
+        TResult: BooleanEvaluationResult,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        mut compare: FCompare,
+    ) -> BooleanArrayOrValue
+    where
+        FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
     {
         if self.is_empty() {
             return BooleanArrayOrValue::Array(BooleanArray::new_null(0));
@@ -178,14 +197,17 @@ impl<'a> Dictionary<'a> {
                 &mut failures,
             );
             report_comparison_failures(diagnostic_receiver, failures);
-            return BooleanArrayOrValue::Value(result);
+            return match result.into_nullable() {
+                Some(value) => BooleanArrayOrValue::Value(value),
+                None => BooleanArrayOrValue::Array(BooleanArray::new_null(keys.len())),
+            };
         }
         match keys {
             keys @ DictionaryKeyArray::UniqueValues(_) => BooleanArrayOrValue::Array(
-                values.compare_prefix_into_boolean(diagnostic_receiver, keys.len(), compare),
+                values.evaluate_prefix_into_boolean(diagnostic_receiver, keys.len(), compare),
             ),
             DictionaryKeyArray::BooleanArray { values: keys, .. } => {
-                let outcome = values.compare_into_boolean(&mut compare);
+                let outcome = values.evaluate_into_boolean(&mut compare);
                 report_referenced_comparison_failures(
                     diagnostic_receiver,
                     keys.iter().map(|key| key.map(usize::from)),
@@ -193,19 +215,29 @@ impl<'a> Dictionary<'a> {
                     outcome.failures,
                 );
                 let results = outcome.output;
-                if keys.null_count() == 0 && !results.value(0) && results.value(1) {
-                    return BooleanArrayOrValue::Array(keys);
-                }
                 let mut failures = Vec::new();
+                let mut null_value = None;
+                if results.null_count() == 0 && !results.value(0) && results.value(1) {
+                    if keys.null_count() > 0 {
+                        null_value = Some(
+                            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+                                .into_nullable(),
+                        );
+                    }
+                    if null_value.is_none_or(|value| value.is_none()) {
+                        report_comparison_failures(diagnostic_receiver, failures);
+                        return BooleanArrayOrValue::Array(keys);
+                    }
+                }
                 let result = transform_keys_into_boolean(
                     keys.iter().map(|key| key.map(usize::from)),
                     keys.null_count() > 0,
                     results,
                     || {
-                        Some(record_comparison_result(
-                            compare(&ValueOrRef::Null),
-                            &mut failures,
-                        ))
+                        null_value.unwrap_or_else(|| {
+                            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+                                .into_nullable()
+                        })
                     },
                 );
                 report_comparison_failures(diagnostic_receiver, failures);
@@ -324,11 +356,12 @@ fn compare_primitive_keys<
     'a,
     K: ArrowDictionaryKeyType,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TResult: BooleanEvaluationResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: PrimitiveArray<K>,
     values: DictionaryValueArray<'a>,
-    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
 ) -> BooleanArrayOrValue {
     let indexes = || keys.iter().map(|key| key.map(|key| key.as_usize()));
     // Near-dense tables benefit from typed streaming rather than per-row hashing.
@@ -336,7 +369,7 @@ fn compare_primitive_keys<
         return compare_keys_lazily(diagnostic_receiver, indexes(), &values, compare);
     }
 
-    let outcome = values.compare_into_boolean(&mut compare);
+    let outcome = values.evaluate_into_boolean(&mut compare);
     report_referenced_comparison_failures(
         diagnostic_receiver,
         indexes(),
@@ -346,53 +379,55 @@ fn compare_primitive_keys<
     let mut failures = Vec::new();
     let result =
         transform_keys_into_boolean(indexes(), keys.null_count() > 0, outcome.output, || {
-            Some(record_comparison_result(
-                compare(&ValueOrRef::Null),
-                &mut failures,
-            ))
+            record_comparison_result(compare(&ValueOrRef::Null), &mut failures).into_nullable()
         });
     report_comparison_failures(diagnostic_receiver, failures);
     result
 }
 
-fn compare_keys_lazily<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+fn compare_keys_lazily<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TResult: BooleanEvaluationResult,
+>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: impl ExactSizeIterator<Item = Option<usize>>,
     values: &DictionaryValueArray<'a>,
-    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
 ) -> BooleanArrayOrValue {
     let mut lookup = AHashMap::with_capacity(keys.len().min(values.len()));
     let mut null_value = None;
     let mut failures = Vec::new();
     let results: BooleanArray = keys
         .map(|index| {
-            Some(match index {
+            match index {
                 Some(index) => *lookup.entry(index).or_insert_with(|| {
                     compare_dictionary_value(values, Some(index), &mut compare, &mut failures)
                 }),
                 None => *null_value.get_or_insert_with(|| {
                     record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
                 }),
-            })
+            }
+            .into_nullable()
         })
         .collect();
     report_comparison_failures(diagnostic_receiver, failures);
     let true_count = results.true_count();
     if true_count == results.len() {
         BooleanArrayOrValue::Value(true)
-    } else if true_count == 0 {
+    } else if true_count == 0 && results.null_count() == 0 {
         BooleanArrayOrValue::Value(false)
     } else {
         BooleanArrayOrValue::Array(results)
     }
 }
 
-fn compare_dictionary_value<'a>(
+fn compare_dictionary_value<'a, TResult: Default>(
     values: &DictionaryValueArray<'a>,
     index: Option<usize>,
-    compare: &mut impl FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    compare: &mut impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
     failures: &mut Vec<DictionaryComparisonFailure>,
-) -> bool {
+) -> TResult {
     let value = index.map_or(ValueOrRef::Null, |index| {
         recover_value_conversion(values.get_value_at(index), |error| {
             failures.push(DictionaryComparisonFailure::Conversion(error));
@@ -401,13 +436,13 @@ fn compare_dictionary_value<'a>(
     record_comparison_result(compare(&value), failures)
 }
 
-fn record_comparison_result(
-    result: Result<bool, ExpressionError>,
+fn record_comparison_result<TResult: Default>(
+    result: Result<TResult, ExpressionError>,
     failures: &mut Vec<DictionaryComparisonFailure>,
-) -> bool {
+) -> TResult {
     result.unwrap_or_else(|error| {
         failures.push(DictionaryComparisonFailure::Comparison(error));
-        false
+        TResult::default()
     })
 }
 

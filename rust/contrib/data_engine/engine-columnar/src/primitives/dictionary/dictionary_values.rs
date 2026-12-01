@@ -133,14 +133,15 @@ impl<'a> DictionaryValueArray<'a> {
         outcome.output
     }
 
-    /// Compares stored values once, returning failures indexed before any remapping.
+    /// Evaluates Boolean outcomes once, returning failures indexed before any remapping.
     /// Failure storage remains allocation-free until the first error.
-    pub(crate) fn compare_into_boolean<FCompare>(
+    pub(crate) fn evaluate_into_boolean<FCompare, TResult>(
         &self,
         compare: FCompare,
     ) -> TransformOutcome<BooleanArray>
     where
-        FCompare: FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+        FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+        TResult: BooleanEvaluationResult,
     {
         let mut collector = ComparisonValueCollector(compare);
         match self {
@@ -152,9 +153,10 @@ impl<'a> DictionaryValueArray<'a> {
         }
     }
 
-    pub(crate) fn compare_prefix_into_boolean<
+    pub(crate) fn evaluate_prefix_into_boolean<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
         FCompare,
+        TResult: BooleanEvaluationResult,
     >(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
@@ -162,7 +164,7 @@ impl<'a> DictionaryValueArray<'a> {
         compare: FCompare,
     ) -> BooleanArray
     where
-        FCompare: FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+        FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
     {
         debug_assert!(length <= self.len());
         let outcome = if length == self.len() {
@@ -607,12 +609,39 @@ where
     }
 }
 
-// Comparisons cannot produce nulls, so pack their results without nullable intermediates.
+// Comparisons retain packed non-null output; logical casts also preserve validity.
+pub(crate) trait BooleanEvaluationResult: Copy + Default {
+    fn into_nullable(self) -> Option<bool>;
+
+    fn collect_boolean<F: FnMut(usize) -> Self>(length: usize, value: F) -> BooleanArray;
+}
+
+impl BooleanEvaluationResult for bool {
+    fn into_nullable(self) -> Option<bool> {
+        Some(self)
+    }
+
+    fn collect_boolean<F: FnMut(usize) -> Self>(length: usize, value: F) -> BooleanArray {
+        BooleanArray::new(BooleanBuffer::collect_bool(length, value), None)
+    }
+}
+
+impl BooleanEvaluationResult for Option<bool> {
+    fn into_nullable(self) -> Option<bool> {
+        self
+    }
+
+    fn collect_boolean<F: FnMut(usize) -> Self>(length: usize, value: F) -> BooleanArray {
+        (0..length).map(value).collect()
+    }
+}
+
 struct ComparisonValueCollector<FCompare>(FCompare);
 
-impl<'a, FCompare> DictionaryValueCollector<'a> for ComparisonValueCollector<FCompare>
+impl<'a, FCompare, TResult> DictionaryValueCollector<'a> for ComparisonValueCollector<FCompare>
 where
-    FCompare: FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+    TResult: BooleanEvaluationResult,
 {
     type Output = TransformOutcome<BooleanArray>;
 
@@ -621,7 +650,7 @@ where
         I: Iterator<Item = Result<ValueOrRef<'a>, DictionaryValueError>> + ExactSizeIterator,
     {
         let mut failures = Vec::new();
-        let results = BooleanBuffer::collect_bool(values.len(), |index| {
+        let output = TResult::collect_boolean(values.len(), |index| {
             let value = values.next().expect("exact-size dictionary value iterator");
             let value = recover_value_conversion(value, |error| {
                 record_indexed_failure(
@@ -634,10 +663,7 @@ where
             });
             record_boolean_comparison((self.0)(&value), index, &mut failures)
         });
-        TransformOutcome {
-            output: BooleanArray::new(results, None),
-            failures,
-        }
+        TransformOutcome { output, failures }
     }
 
     fn collect_infallible<I, TValue>(&mut self, mut values: I) -> Self::Output
@@ -646,14 +672,11 @@ where
         TValue: Borrow<ValueOrRef<'a>>,
     {
         let mut failures = Vec::new();
-        let results = BooleanBuffer::collect_bool(values.len(), |index| {
+        let output = TResult::collect_boolean(values.len(), |index| {
             let value = values.next().expect("exact-size dictionary value iterator");
             record_boolean_comparison((self.0)(value.borrow()), index, &mut failures)
         });
-        TransformOutcome {
-            output: BooleanArray::new(results, None),
-            failures,
-        }
+        TransformOutcome { output, failures }
     }
 }
 
@@ -802,11 +825,11 @@ fn collect_array_values<'a, TCollector: DictionaryValueCollector<'a>>(
 }
 
 #[inline]
-fn record_boolean_comparison(
-    result: Result<bool, ExpressionError>,
+fn record_boolean_comparison<TResult: Default>(
+    result: Result<TResult, ExpressionError>,
     source_index: usize,
     failures: &mut Vec<IndexedFailure>,
-) -> bool {
+) -> TResult {
     result.unwrap_or_else(|error| {
         record_indexed_failure(
             failures,
@@ -815,7 +838,7 @@ fn record_boolean_comparison(
                 error: DictionaryComparisonFailure::Comparison(error),
             },
         );
-        false
+        TResult::default()
     })
 }
 

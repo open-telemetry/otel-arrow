@@ -52,31 +52,43 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
 
                     let data_type = keys.data_type();
 
-                    let transform_result = unsafe { Dictionary::new_unvalidated(keys, values) }.transform_into_boolean(
-                        &execution_context.get_diagnostic_receiver().bind(s),
-                        |v| {
+                    let dictionary = unsafe { Dictionary::new_unvalidated(keys, values) };
+                    let receiver = execution_context.get_diagnostic_receiver().bind(s);
+                    let convert = |v: &ValueOrRef<'_>| {
                             match v.to_value() {
-                                Value::Null => None,
-                                Value::Boolean(b) => Some(b.get_value()),
+                                Value::Null => Ok(None),
+                                Value::Boolean(b) => Ok(Some(b.get_value())),
                                 v => {
                                     if let Some(b) = v.convert_to_bool() {
-                                        Some(b)
+                                            Ok(Some(b))
                                     } else {
-                                        execution_context.add_diagnostic_if_enabled(
-                                            ColumnarEngineDiagnosticLevel::Warn,
-                                            s,
-                                            ||
+                                            Err(ExpressionError::TypeMismatch(
+                                                s.get_query_location().clone(),
                                                 format!(
                                                     "Value of '{}' type returned by scalar expression could not be converted to bool",
                                                     v.get_value_type()
                                                 ),
-                                            );
-                                        None
+                                            ))
                                     }
                                 }
                             }
-                        },
-                    );
+                        };
+                    let transform_result = if !dictionary.is_empty()
+                        && matches!(dictionary.keys(), DictionaryKeyArray::SingleValue { .. })
+                    {
+                        // This path already visits only the selected value; preserve its conversion diagnostics.
+                        dictionary.transform_into_boolean(&receiver, |value| {
+                            convert(value).unwrap_or_else(|error| {
+                                receiver.add_diagnostic_if_enabled(
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                    || error.into_parts().1,
+                                );
+                                None
+                            })
+                        })
+                    } else {
+                        dictionary.evaluate_into_boolean(&receiver, convert)
+                    };
 
                     convert_to_resolved(data_type, transform_result)
                 },
@@ -1746,6 +1758,192 @@ mod tests {
                     }
                 },
             );
+        }
+    }
+
+    /// Scenario: Compact and sparse logical columns retain invalid strings, integers, or timestamps that their rows never reference.
+    /// Guarantees: Explicit, Boolean, implicit-prefix, scalar, null, and empty keys ignore unused failures across Arrow, Vec, and Set storage.
+    #[test]
+    fn scalar_logical_cast_ignores_unreferenced_failures() {
+        for value_count in [2, 64] {
+            let strings = DictionaryValueArray::from(&StringArray::from(
+                (0..value_count)
+                    .map(|index| if index == 0 { "true" } else { "invalid" })
+                    .collect::<Vec<_>>(),
+            ));
+            let owned = (0..value_count)
+                .map(|index| strings.get_value_at(index).expect("valid string"))
+                .collect::<Vec<_>>();
+            for values in [
+                strings,
+                owned.clone().into(),
+                owned.into_iter().collect::<ValueOrRefSet<'_>>().into(),
+                DictionaryValueArray::from(&UInt64Array::from(
+                    (0..value_count)
+                        .map(|index| if index == 0 { 1 } else { u64::MAX })
+                        .collect::<Vec<_>>(),
+                )),
+                DictionaryValueArray::from(&TimestampSecondArray::from(
+                    (0..value_count)
+                        .map(|index| if index == 0 { 1 } else { i64::MAX })
+                        .collect::<Vec<_>>(),
+                )),
+            ] {
+                let mut key_arrays = vec![
+                    Int32Array::from(vec![Some(0), None, Some(0)]).into(),
+                    Int32Array::from(vec![None::<i32>; 3]).into(),
+                    Int32Array::from(Vec::<i32>::new()).into(),
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int32, 1),
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int32, 0),
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int32,
+                        length: 3,
+                        value_index: Some(0),
+                    },
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int32,
+                        length: 3,
+                        value_index: None,
+                    },
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int32,
+                        length: 0,
+                        value_index: Some(1),
+                    },
+                ];
+                if values.len() == 2 {
+                    key_arrays.push(DictionaryKeyArray::BooleanArray {
+                        data_type: DictionaryKeyType::Int8,
+                        values: BooleanArray::from(vec![Some(false), None, Some(false)]),
+                    });
+                }
+                for keys in key_arrays {
+                    let expected = (0..keys.len())
+                        .map(|row| keys.get_value_index_for_key_index(row).map(|_| true))
+                        .collect::<Vec<_>>();
+                    let records = TestRecords::new().with_values(HashMap::from([(
+                        "flag".into(),
+                        Dictionary::new(keys, values.clone()).expect("valid retained values"),
+                    )]));
+                    let expression = logical_source_expression("flag");
+                    let diagnostics = RefCell::new(vec![]);
+                    let pipeline = PipelineExpression::default();
+                    let context = ExecutionContext::new(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        &diagnostics,
+                        &pipeline,
+                        Some(records),
+                    );
+
+                    let result = execute_logical_expression(&context, &expression);
+
+                    assert_logical_rows(result.into(), &expected);
+                    assert!(
+                        diagnostics.borrow().is_empty(),
+                        "{:?}",
+                        diagnostics.borrow()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Compact, sparse, implicit, and scalar logical columns reference repeated invalid values alongside false, true, and null rows.
+    /// Guarantees: Failures remain null even without true rows or enabled warnings, and each referenced stored failure warns once on the scalar operand.
+    #[test]
+    fn scalar_logical_cast_preserves_referenced_failures() {
+        for value_count in [4, 64] {
+            let mut strings = vec![Some("invalid"); value_count];
+            strings[1] = Some("true");
+            strings[2] = None;
+            strings[3] = Some("false");
+            let mut integers = vec![Some(u64::MAX); value_count];
+            integers[1] = Some(1);
+            integers[2] = None;
+            integers[3] = Some(0);
+            let mut timestamps = vec![Some(i64::MAX); value_count];
+            timestamps[1] = Some(1);
+            timestamps[2] = None;
+            timestamps[3] = Some(0);
+            for (values, message) in [
+                (
+                    DictionaryValueArray::from(&StringArray::from(strings)),
+                    "Value of 'String' type returned by scalar expression could not be converted to bool",
+                ),
+                (
+                    DictionaryValueArray::from(&UInt64Array::from(integers)),
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                ),
+                (
+                    DictionaryValueArray::from(&TimestampSecondArray::from(timestamps)),
+                    "Encountered 1 Timestamp value(s) which could not be converted into 'DateTime'",
+                ),
+            ] {
+                for keys in [
+                    Int32Array::from(vec![Some(0), Some(0), Some(1), Some(2), Some(3), None])
+                        .into(),
+                    Int32Array::from(vec![Some(0), Some(0), Some(3), None]).into(),
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int32, 4),
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int32,
+                        length: 3,
+                        value_index: Some(0),
+                    },
+                ] {
+                    let message = if matches!(keys, DictionaryKeyArray::SingleValue { .. }) {
+                        match values.get_value_at(0) {
+                            Err(error) => error.to_string(),
+                            Ok(_) => message.to_owned(),
+                        }
+                    } else {
+                        message.to_owned()
+                    };
+                    let expected = (0..keys.len())
+                        .map(|row| {
+                            keys.get_value_index_for_key_index(row)
+                                .and_then(|index| [None, Some(true), None, Some(false)][index])
+                        })
+                        .collect::<Vec<_>>();
+                    for level in [
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        ColumnarEngineDiagnosticLevel::Error,
+                    ] {
+                        let records = TestRecords::new().with_values(HashMap::from([(
+                            "flag".into(),
+                            Dictionary::new(keys.clone(), values.clone())
+                                .expect("valid logical column"),
+                        )]));
+                        let expression = logical_source_expression("flag");
+                        let diagnostics = RefCell::new(vec![]);
+                        let pipeline = PipelineExpression::default();
+                        let context =
+                            ExecutionContext::new(level, &diagnostics, &pipeline, Some(records));
+
+                        let result = execute_logical_expression(&context, &expression);
+
+                        assert_logical_rows(result.into(), &expected);
+                        let diagnostics = diagnostics.borrow();
+                        assert_eq!(
+                            diagnostics.len(),
+                            usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                        );
+                        for diagnostic in diagnostics.iter() {
+                            assert_eq!(diagnostic.get_message(), message);
+                            assert_eq!(
+                                diagnostic.get_diagnostic_level(),
+                                ColumnarEngineDiagnosticLevel::Warn
+                            );
+                            let LogicalExpression::Scalar(scalar) = &expression else {
+                                panic!("expected scalar logical expression");
+                            };
+                            assert!(std::ptr::addr_eq(
+                                diagnostic.get_expression(),
+                                scalar as &dyn Expression,
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
