@@ -1,0 +1,211 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Compile the library here to reach private kernels without widening its API.
+#[allow(dead_code, unused_imports)]
+mod benchmark_engine {
+    include!("../src/lib.rs");
+}
+
+use benchmark_engine::*;
+
+use std::{cell::RefCell, hint::black_box};
+
+use arrow::array::{StringArray, UInt64Array};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use otel_arrow_contrib_data_engine_expressions::{
+    AsValue, ExpressionError, NullScalarExpression, QueryLocation, Value,
+};
+
+mod common;
+
+fn bench_compare(c: &mut Criterion) {
+    // Fixtures and validation are untimed; iterations include clones, drops, and warning cleanup.
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut cases = common::dictionary_cases();
+    for (name, stride) in [
+        ("conversion_none", 0),
+        ("conversion_rare", 4096),
+        ("conversion_half", 2),
+        ("conversion_all", 1),
+    ] {
+        cases.push(common::DictionaryCase {
+            name,
+            dictionary: common::indexed(
+                common::ROWS,
+                common::unsigned(common::ROWS, stride),
+                common::ROWS,
+                0,
+            ),
+            threshold: 32_768,
+            reject_null: false,
+        });
+    }
+    for (name, referenced, null_stride, reject_null) in [
+        ("unused_failure", 1, 0, false),
+        ("referenced_failure", 2, 0, false),
+        ("conversion_and_comparison_failure", 2, 0, true),
+        ("null_key_and_conversion_failure", 2, 4, true),
+    ] {
+        cases.push(common::DictionaryCase {
+            name,
+            dictionary: common::indexed(
+                common::ROWS,
+                DictionaryValueArray::from(&UInt64Array::from(vec![0, u64::MAX])),
+                referenced,
+                null_stride,
+            ),
+            threshold: 1,
+            reject_null,
+        });
+    }
+    cases.push(common::DictionaryCase {
+        name: "sparse_conversion_failure",
+        dictionary: common::indexed(
+            common::SLICE_ROWS,
+            common::unsigned(common::ROWS, 4096),
+            16,
+            0,
+        ),
+        threshold: 8,
+        reject_null: false,
+    });
+    cases.push(common::DictionaryCase {
+        name: "timestamp_conversion_failure",
+        dictionary: common::indexed(common::ROWS, common::timestamps(16, 16), 16, 0),
+        threshold: 8,
+        reject_null: false,
+    });
+
+    let mut group = c.benchmark_group("compare/numeric");
+    for case in &cases {
+        let compare = |value: &ValueOrRef<'_>| {
+            if case.reject_null && matches!(value, ValueOrRef::Null) {
+                Err(ExpressionError::TypeMismatch(
+                    QueryLocation::new_fake(),
+                    "benchmark null comparison failed".into(),
+                ))
+            } else {
+                Ok(common::compare_number(value, case.threshold))
+            }
+        };
+        let (expected, warnings) = common::expected_comparison(&case.dictionary, compare);
+        common::assert_boolean_output(
+            case.dictionary
+                .clone()
+                .compare_into_boolean(&receiver, compare),
+            &expected,
+        );
+        common::assert_diagnostics(&diagnostics, &warnings);
+        group.bench_function(
+            BenchmarkId::new(
+                case.name,
+                format!(
+                    "rows_{}_values_{}",
+                    case.dictionary.len(),
+                    case.dictionary.values().len()
+                ),
+            ),
+            |b| {
+                b.iter(|| {
+                    let result =
+                        black_box(case.dictionary.clone()).compare_into_boolean(&receiver, compare);
+                    black_box(result);
+                    diagnostics.borrow_mut().clear();
+                });
+            },
+        );
+    }
+    group.finish();
+
+    let location = QueryLocation::new_fake();
+    let haystack = String::from("value7");
+    let mut group = c.benchmark_group("compare/regex");
+    for (name, rows, stored, referenced, invalid, precompiled) in [
+        ("cached_dense", common::ROWS, 16, 16, false, false),
+        (
+            "cached_sparse",
+            common::SLICE_ROWS,
+            common::ROWS,
+            16,
+            false,
+            false,
+        ),
+        ("precompiled_dense", common::ROWS, 16, 16, false, true),
+        (
+            "cache_churn_128_patterns",
+            common::ROWS,
+            128,
+            128,
+            false,
+            false,
+        ),
+        ("invalid_referenced", common::ROWS, 16, 16, true, false),
+        ("invalid_unreferenced", common::ROWS, 16, 1, true, false),
+    ] {
+        let patterns = (0..stored)
+            .map(|index| {
+                if invalid && index == stored - 1 {
+                    "[".to_owned()
+                } else {
+                    format!("^value{index}$")
+                }
+            })
+            .collect::<Vec<_>>();
+        let values = if precompiled {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    ValueOrRef::Regex(RegexValueOrRef::new_owned(
+                        regex::Regex::new(pattern).expect("valid compiled fixture pattern"),
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into()
+        } else {
+            DictionaryValueArray::from(&StringArray::from(patterns))
+        };
+        let dictionary = common::indexed(rows, values, referenced, 0);
+        let compare = |value: &ValueOrRef<'_>| {
+            Value::matches(&location, &Value::String(&haystack), &value.to_value())
+        };
+        let (expected, warnings) = common::expected_comparison(&dictionary, compare);
+        // Validation also primes the thread-local cache for cached and invalid-pattern cases.
+        common::assert_boolean_output(
+            dictionary.clone().compare_into_boolean(&receiver, compare),
+            &expected,
+        );
+        common::assert_diagnostics(&diagnostics, &warnings);
+        group.throughput(Throughput::Elements(rows as u64));
+        group.bench_function(
+            BenchmarkId::new(name, format!("rows_{rows}_values_{stored}")),
+            |b| {
+                b.iter(|| {
+                    let result =
+                        black_box(dictionary.clone()).compare_into_boolean(&receiver, compare);
+                    black_box(result);
+                    diagnostics.borrow_mut().clear();
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+mod benches {
+    use super::*;
+
+    criterion_group!(
+        name = benches;
+        config = Criterion::default();
+        targets = bench_compare
+    );
+}
+
+criterion_main!(benches::benches);

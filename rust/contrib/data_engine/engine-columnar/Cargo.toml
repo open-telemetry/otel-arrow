@@ -20,3 +20,14 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 otel-arrow-contrib-data-engine-expressions = { path = "../expressions", version = "=0.1.1" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "transform"
+harness = false
+
+[[bench]]
+name = "compare"
+harness = false

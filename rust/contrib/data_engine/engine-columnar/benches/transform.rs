@@ -1,0 +1,196 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Compile the library here to reach private kernels without widening its API.
+#[allow(dead_code, unused_imports)]
+mod benchmark_engine {
+    include!("../src/lib.rs");
+}
+
+use benchmark_engine::*;
+
+use std::{cell::RefCell, hint::black_box};
+
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use otel_arrow_contrib_data_engine_expressions::{NullScalarExpression, QueryLocation};
+
+mod common;
+
+fn transform_set_value<'a>(value: &ValueOrRef<'a>, deduplicate: bool) -> ValueOrRef<'a> {
+    if deduplicate {
+        common::deduplicate(value)
+    } else {
+        value.clone()
+    }
+}
+
+fn bench_transform(c: &mut Criterion) {
+    // Fixtures and validation are untimed; iterations include clones, drops, and warning cleanup.
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let cases = common::values_cases();
+
+    let mut group = c.benchmark_group("transform/boolean_values");
+    for case in &cases {
+        let mut warnings = common::ExpectedWarnings::default();
+        let expected = (0..case.values.len())
+            .map(|index| {
+                common::boolean_transform(&warnings.convert(case.values.get_value_at(index)))
+            })
+            .collect::<Vec<_>>();
+        let mut calls = 0;
+        let actual = case
+            .values
+            .clone()
+            .transform_into_boolean(&receiver, |value| {
+                calls += 1;
+                common::boolean_transform(value)
+            });
+        assert_eq!(calls, case.values.len());
+        assert_eq!(actual.iter().collect::<Vec<_>>(), expected);
+        common::assert_diagnostics(&diagnostics, &warnings.finish());
+
+        group.bench_function(BenchmarkId::new(case.name, case.values.len()), |b| {
+            b.iter(|| {
+                let result = black_box(case.values.clone())
+                    .transform_into_boolean(&receiver, common::boolean_transform);
+                black_box(result);
+                diagnostics.borrow_mut().clear();
+            });
+        });
+    }
+    group.finish();
+
+    for deduplicate in [false, true] {
+        let name = if deduplicate {
+            "transform/set_deduplicate"
+        } else {
+            "transform/set_identity"
+        };
+        let mut group = c.benchmark_group(name);
+        for case in &cases {
+            let mut warnings = common::ExpectedWarnings::default();
+            let expected = (0..case.values.len())
+                .map(|index| {
+                    transform_set_value(
+                        &warnings.convert(case.values.get_value_at(index)),
+                        deduplicate,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut calls = 0;
+            let (values, lookup) = case.values.clone().transform_into_set(&receiver, |value| {
+                calls += 1;
+                transform_set_value(value, deduplicate)
+            });
+            assert_eq!(calls, case.values.len());
+            if let Some(lookup) = &lookup {
+                assert_eq!(lookup.len(), expected.len());
+            }
+            for (index, expected) in expected.iter().enumerate() {
+                let index = lookup.as_ref().map_or(Some(index), |lookup| lookup[&index]);
+                let actual = index.map_or(&ValueOrRef::Null, |index| {
+                    values.get_index(index).expect("valid transformed index")
+                });
+                assert_eq!(actual, expected);
+            }
+            common::assert_diagnostics(&diagnostics, &warnings.finish());
+
+            group.bench_function(BenchmarkId::new(case.name, case.values.len()), |b| {
+                b.iter(|| {
+                    let result = black_box(case.values.clone())
+                        .transform_into_set(&receiver, |value| {
+                            transform_set_value(value, deduplicate)
+                        });
+                    black_box(result);
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+        group.finish();
+    }
+
+    let cases = common::dictionary_cases();
+    for boolean in [true, false] {
+        let name = if boolean {
+            "transform/dictionary_boolean"
+        } else {
+            "transform/dictionary_deduplicate"
+        };
+        let mut group = c.benchmark_group(name);
+        for case in &cases {
+            let expected = (0..case.dictionary.len())
+                .map(|row| {
+                    case.dictionary
+                        .get_value(row)
+                        .expect("convertible numeric fixture")
+                })
+                .collect::<Vec<_>>();
+            if boolean {
+                let expected = expected
+                    .iter()
+                    .map(common::boolean_transform)
+                    .collect::<Vec<_>>();
+                common::assert_boolean_output(
+                    case.dictionary
+                        .clone()
+                        .transform_into_boolean(&receiver, common::boolean_transform),
+                    &expected,
+                );
+            } else {
+                let actual = case
+                    .dictionary
+                    .clone()
+                    .transform_into_any(&receiver, common::deduplicate);
+                for (row, value) in expected.iter().enumerate() {
+                    assert_eq!(
+                        actual.get_value(row).expect("valid transformed row"),
+                        common::deduplicate(value)
+                    );
+                }
+            }
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(
+                BenchmarkId::new(
+                    case.name,
+                    format!(
+                        "rows_{}_values_{}",
+                        case.dictionary.len(),
+                        case.dictionary.values().len()
+                    ),
+                ),
+                |b| {
+                    b.iter(|| {
+                        let input = black_box(case.dictionary.clone());
+                        if boolean {
+                            black_box(
+                                input.transform_into_boolean(&receiver, common::boolean_transform),
+                            );
+                        } else {
+                            black_box(input.transform_into_any(&receiver, common::deduplicate));
+                        }
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+        group.finish();
+    }
+}
+
+mod benches {
+    use super::*;
+
+    criterion_group!(
+        name = benches;
+        config = Criterion::default();
+        targets = bench_transform
+    );
+}
+
+criterion_main!(benches::benches);
