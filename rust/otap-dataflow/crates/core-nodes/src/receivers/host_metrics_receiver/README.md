@@ -171,7 +171,7 @@ They are replaced by the dimensioned metric sets and shared collection metrics a
 | Legacy Metric | New Metric | Attribute |
 | --- | --- | --- |
 | `receiver.host_metrics.scrapes.started` | `receiver.host_metrics` / `scrapes.started` | -- |
-| `receiver.host_metrics.scrapes.completed` | `receiver.pulled` / `attempts` | `outcome=success` |
+| `receiver.host_metrics.scrapes.completed` | `receiver.host_metrics` / `batches.sent` | -- |
 | `receiver.host_metrics.scrapes.failed` | `receiver.pulled` / `attempts` | `outcome=failure` |
 | `receiver.host_metrics.scrapes.overrun` | `receiver.host_metrics` / `scrapes.skipped` | -- |
 | `receiver.host_metrics.scrapes.overrun` | `receiver.pulled` / `attempts` | `outcome=failure` |
@@ -186,12 +186,25 @@ They are replaced by the dimensioned metric sets and shared collection metrics a
 
 Population notes:
 
+- Shared policy gating: the default `telemetry.runtime_metrics: basic` policy
+  leaves both shared boundary metrics disabled. Enabling
+  `receiver.pulled` / `attempts` requires `telemetry.runtime_metrics: normal`
+  (or `detailed`) or node-level `telemetry.messages: true`. Enabling
+  `receiver.processing.duration` requires `telemetry.runtime_metrics: detailed`
+  or node-level `telemetry.duration: true`.
+- `receiver.host_metrics.scrapes.completed` maps to
+  `receiver.host_metrics` / `batches.sent`, because the legacy counter only
+  incremented when a batch was handed off downstream. A `receiver.pulled` /
+  `attempts` observation with `outcome=success` records local collection and
+  encoding completion even when downstream backpressure drops the batch.
 - Scrape collection attempts are now tracked by the shared `receiver.pulled`
-  boundary with unit `{attempt}` and dimension `outcome`. Successful scrapes map
-  to `outcome=success`. Scrapes that fail, time out, or are cancelled map to
-  `outcome=failure`.
-- Scrape duration is now recorded under the shared `receiver.processing.duration`
-  metric instead of `receiver.host_metrics.scrape.duration.ns`.
+  boundary with unit `{attempt}` and dimension `outcome`. Successful scrapes
+  (before downstream handoff) map to `outcome=success`. Scrapes that fail,
+  time out, or are cancelled map to `outcome=failure`.
+- Scrape duration is now recorded in seconds (`s`) under the shared
+  `receiver.processing.duration` metric instead of nanoseconds (`ns`) under
+  `receiver.host_metrics.scrape.duration.ns`. Convert existing duration alert
+  thresholds from nanoseconds to seconds.
 - The legacy `receiver.host_metrics.scrapes.overrun` counter covered two cases
   that are now recorded separately: ticks skipped because the scraper worker was
   busy map to `receiver.host_metrics` / `scrapes.skipped`, while accepted
