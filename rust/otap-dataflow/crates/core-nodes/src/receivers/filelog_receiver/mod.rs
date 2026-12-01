@@ -45,3 +45,7 @@ pub(crate) mod delivery;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Consumed when the receiver lifecycle is registered.
 mod startup;
+
+#[cfg(all(target_os = "linux", feature = "bench"))]
+#[doc(hidden)]
+pub use scheduler::allocation_test_reader;
