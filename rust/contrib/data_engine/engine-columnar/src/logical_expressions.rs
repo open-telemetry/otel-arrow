@@ -3,6 +3,7 @@
 
 use ahash::AHashMap;
 use arrow::array::*;
+use arrow::buffer::{BooleanBuffer, NullBuffer};
 use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{
@@ -146,7 +147,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                     }
                 },
                 |data_type, left_array| {
-                    if left_array.false_count() == left_array.len() {
+                    if left_array.null_count() == 0 && left_array.true_count() == 0 {
                         ResolvedLogicalValue::Single(Some(false))
                     } else {
                         execute_logical_expression(execution_context, a.get_right())
@@ -182,7 +183,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                     }
                 },
                 |data_type, left_array| {
-                    if left_array.true_count() == left_array.len() {
+                    if left_array.null_count() == 0 && left_array.true_count() == left_array.len() {
                         ResolvedLogicalValue::Single(Some(true))
                     } else {
                         execute_logical_expression(execution_context, o.get_right())
@@ -237,10 +238,15 @@ fn and_with_null(value: ResolvedLogicalValue) -> ResolvedLogicalValue {
             ResolvedLogicalValue::Single(value.filter(|value| !*value))
         }
         ResolvedLogicalValue::Array { data_type, values } => {
-            let nulls = BooleanArray::new_null(values.len());
+            let (bits, nulls) = values.into_parts();
+            // Only valid false inputs remain valid; other value bits are ignored.
+            let valid = match nulls {
+                Some(nulls) => nulls.inner() & &!&bits,
+                None => !&bits,
+            };
             ResolvedLogicalValue::Array {
                 data_type,
-                values: arrow::compute::and_kleene(&values, &nulls).expect("and operation failed"),
+                values: BooleanArray::new(bits, Some(NullBuffer::new(valid))),
             }
         }
     }
@@ -252,10 +258,15 @@ fn or_with_null(value: ResolvedLogicalValue) -> ResolvedLogicalValue {
             ResolvedLogicalValue::Single(value.filter(|value| *value))
         }
         ResolvedLogicalValue::Array { data_type, values } => {
-            let nulls = BooleanArray::new_null(values.len());
+            let (bits, nulls) = values.into_parts();
+            // Only valid true inputs remain valid; reuse their value bits.
+            let valid = match nulls {
+                Some(nulls) => nulls.inner() & &bits,
+                None => bits.clone(),
+            };
             ResolvedLogicalValue::Array {
                 data_type,
-                values: arrow::compute::or_kleene(&values, &nulls).expect("or operation failed"),
+                values: BooleanArray::new(bits, Some(NullBuffer::new(valid))),
             }
         }
     }
@@ -416,8 +427,6 @@ where
     let right_keys = right.keys();
     let right_values = right.values();
 
-    let mut builder = BooleanBuilder::with_capacity(key_len);
-
     // Keep conversion lazy and avoid counts that depend on distinct comparison pairs.
     let mut conversion_failed = false;
     let mut get_value = |values: &DictionaryValueArray<'a>, index: Option<usize>| {
@@ -428,12 +437,12 @@ where
         })
     };
 
-    let value_indices = (0..key_len).map(|key_index| {
+    let value_indices = |key_index| {
         (
             left_keys.get_value_index_for_key_index(key_index),
             right_keys.get_value_index_for_key_index(key_index),
         )
-    });
+    };
     let mut compare_pair = |(left_value_index, right_value_index)| {
         let left_value = get_value(left_values, left_value_index);
         let right_value = get_value(right_values, right_value_index);
@@ -441,24 +450,22 @@ where
         compare(&left_value.to_value(), &right_value.to_value())
     };
 
-    if matches!(left_keys, DictionaryKeyArray::UniqueValues(_))
+    let bits = if matches!(left_keys, DictionaryKeyArray::UniqueValues(_))
         || matches!(right_keys, DictionaryKeyArray::UniqueValues(_))
     {
         // An implicit row index makes every pair unique, so caching cannot produce a hit.
-        for indices in value_indices {
-            builder.append_value(compare_pair(indices));
-        }
+        BooleanBuffer::collect_bool(key_len, |key_index| compare_pair(value_indices(key_index)))
     } else {
         let mut value_lookup = AHashMap::with_capacity(
             key_len.min(std::cmp::max(left_values.len(), right_values.len())),
         );
-        for indices in value_indices {
-            let value = *value_lookup
+        BooleanBuffer::collect_bool(key_len, |key_index| {
+            let indices = value_indices(key_index);
+            *value_lookup
                 .entry(indices)
-                .or_insert_with(|| compare_pair(indices));
-            builder.append_value(value);
-        }
-    }
+                .or_insert_with(|| compare_pair(indices))
+        })
+    };
 
     if conversion_failed {
         diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
@@ -466,7 +473,7 @@ where
         });
     }
 
-    builder.finish()
+    BooleanArray::new(bits, None)
 }
 
 fn convert_to_resolved(
@@ -665,6 +672,81 @@ mod tests {
                     );
                 },
             );
+        }
+    }
+
+    /// Scenario: Sliced explicit or implicit dictionaries produce empty, single-row, and bitmap-word-boundary comparisons.
+    /// Guarantees: Packed results retain every row and tail bit, and pair caching preserves comparison callback counts.
+    #[test]
+    fn dictionary_comparison_preserves_packed_word_boundaries() {
+        for length in [0, 1, 63, 64, 65] {
+            for (left_unique, right_unique) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                run_bound_diagnostic_test_with_level(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    |receiver| {
+                        let dictionary = |unique: bool, right: bool| {
+                            let stored: Vec<i64> =
+                                if right { vec![3, 2, 1] } else { vec![1, 2, 3] };
+                            let index = |row: usize| {
+                                if right { (row / 3) % 3 } else { row % 3 }
+                            };
+                            if unique {
+                                let values = Int64Array::from(
+                                    (0..=length)
+                                        .map(|row| stored[index(row)])
+                                        .collect::<Vec<_>>(),
+                                )
+                                .slice(1, length);
+                                Dictionary::new_unique_values(
+                                    DictionaryKeyType::Int8,
+                                    DictionaryValueArray::from(&values),
+                                )
+                            } else {
+                                let keys = UInt8Array::from(
+                                    (0..=length)
+                                        .map(|row| {
+                                            u8::try_from(index(row)).expect("fixture key fits")
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                                .slice(1, length);
+                                Dictionary::new(
+                                    keys.into(),
+                                    DictionaryValueArray::from(&Int64Array::from(stored)),
+                                )
+                                .expect("valid repeated-pair fixture")
+                            }
+                        };
+                        let calls = Cell::new(0);
+                        let result = compare_dictionary_to_dictionary(
+                            receiver,
+                            dictionary(left_unique, false),
+                            dictionary(right_unique, true),
+                            |left, right| {
+                                calls.set(calls.get() + 1);
+                                Value::compare_values(&QueryLocation::new_fake(), left, right)
+                                    .expect("integer comparison")
+                                    <= 0
+                            },
+                        );
+                        let expected = (1..=length)
+                            .map(|row| Some(row % 3 < 3 - (row / 3) % 3))
+                            .collect::<Vec<_>>();
+                        assert_eq!(result.iter().collect::<Vec<_>>(), expected);
+                        assert_eq!(
+                            calls.get(),
+                            if left_unique || right_unique {
+                                length
+                            } else {
+                                length.min(9)
+                            },
+                        );
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+                );
+            }
         }
     }
 
@@ -1552,12 +1634,12 @@ mod tests {
         }
     }
 
-    /// Scenario: A dominating false AND or true OR operand is a scalar or uniform Boolean column, with an invalid string on the right.
-    /// Guarantees: Dominating operands still short-circuit without evaluating or warning about the right operand.
+    /// Scenario: False AND or true OR left operands are scalars, uniform columns, or nullable columns, with an invalid string on the right.
+    /// Guarantees: Only non-null dominating operands short-circuit; nullable columns preserve null rows and right-operand warnings.
     #[test]
     fn logical_and_or_preserve_dominating_short_circuits() {
         for is_and in [true, false] {
-            for left_array in [true, false] {
+            for (left_array, nullable) in [(true, false), (false, false), (true, true)] {
                 let dominating = !is_and;
                 let left = if left_array {
                     logical_source_expression("flag")
@@ -1587,7 +1669,11 @@ mod tests {
                     "flag".into(),
                     Dictionary::new_boolean(
                         DictionaryKeyType::Int8,
-                        BooleanArray::from(vec![dominating; 3]),
+                        BooleanArray::from(vec![
+                            Some(dominating),
+                            (!nullable).then_some(dominating),
+                            Some(dominating),
+                        ]),
                     ),
                 )]));
                 let diagnostics = RefCell::new(vec![]);
@@ -1599,12 +1685,24 @@ mod tests {
                     Some(records),
                 );
                 let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &[Some(dominating); 3]);
-                assert!(
-                    diagnostics.borrow().is_empty(),
-                    "{:?}",
-                    diagnostics.borrow()
+                assert_logical_rows(
+                    result.into(),
+                    &[
+                        Some(dominating),
+                        (!nullable).then_some(dominating),
+                        Some(dominating),
+                    ],
                 );
+                let diagnostics = diagnostics.borrow();
+                if nullable {
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Value of 'String' type returned by scalar expression could not be converted to bool",
+                    );
+                } else {
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                }
             }
         }
     }
@@ -1654,6 +1752,51 @@ mod tests {
                         ScalarExpression::Logical(expression.into()),
                         |result| assert_logical_rows(result, &expected),
                     );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Scalar-null AND/OR receive empty, sliced, and word-boundary Boolean arrays with independently offset validity buffers or all-null inputs.
+    /// Guarantees: Bitmap specialization preserves Kleene results, row counts, array shape, and key type regardless of unused null-row value bits.
+    #[test]
+    fn logical_scalar_nulls_preserve_sliced_bitmap_rows() {
+        for offset in [0, 1, 7, 63] {
+            for length in [0, 1, 2, 63, 64, 65] {
+                let bits = BooleanBuffer::collect_bool(offset + length, |row| row % 2 != 0)
+                    .slice(offset, length);
+                let validity = BooleanBuffer::collect_bool(offset + length + 3, |row| row % 3 != 0)
+                    .slice(offset + 3, length);
+                for nulls in [
+                    None,
+                    Some(NullBuffer::new(validity)),
+                    Some(NullBuffer::new_null(length)),
+                ] {
+                    let input = BooleanArray::new(bits.clone(), nulls);
+                    for is_and in [true, false] {
+                        let expected = input
+                            .iter()
+                            .map(|value| match (is_and, value) {
+                                (true, Some(false)) => Some(false),
+                                (false, Some(true)) => Some(true),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let value = ResolvedLogicalValue::Array {
+                            data_type: DictionaryKeyType::Int16,
+                            values: input.clone(),
+                        };
+                        let result = if is_and {
+                            and_with_null(value)
+                        } else {
+                            or_with_null(value)
+                        };
+                        let ResolvedLogicalValue::Array { data_type, values } = result else {
+                            panic!("scalar-null array operation must preserve array shape");
+                        };
+                        assert_eq!(data_type, DictionaryKeyType::Int16);
+                        assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+                    }
                 }
             }
         }
