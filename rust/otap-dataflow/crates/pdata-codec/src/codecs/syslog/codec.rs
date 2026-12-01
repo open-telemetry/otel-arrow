@@ -495,6 +495,16 @@ fn validate_decode_limits(count: usize, bytes: usize) -> Result<(), SyslogFramin
     Ok(())
 }
 
+/// Validates the complete encoded batch and borrows its original wire messages.
+/// The bounded list prevents a malformed later frame from causing a partial send.
+pub fn validated_messages(bytes: &[u8]) -> Result<Vec<&[u8]>, SyslogFramingError> {
+    let (count, frames) = validated_frames(bytes)?;
+    validate_decode_limits(count, bytes.len())?;
+    frames
+        .map(|frame| frame.map(|frame| frame.message))
+        .collect()
+}
+
 // Both execution modes share parsing, error translation, and receipt context.
 // Returning the message length lets incremental decoding budget the same frame
 // without retaining parsed data or allocating another envelope.
@@ -503,11 +513,37 @@ fn append_syslog_frame(
     frame: Result<Frame<'_>, SyslogFramingError>,
 ) -> Result<usize, CodecError> {
     let frame = frame.map_err(CodecError::invalid_input)?;
-    let parsed = parser::parse(frame.message)
-        .map_err(|error| framing_error(format!("invalid syslog message: {error:?}")))
-        .map_err(CodecError::invalid_input)?;
-    builder.append_syslog(parsed, frame.observed_time, frame.received_local_year);
-    Ok(frame.message.len())
+    append_syslog_message(
+        builder,
+        frame.message,
+        frame.observed_time,
+        Some(frame.received_local_year),
+    )
+    .map_err(CodecError::invalid_input)
+}
+
+pub(super) fn append_syslog_message(
+    builder: &mut ReceivedArrowRecordsBuilder,
+    message: &[u8],
+    observed_time: i64,
+    received_local_year: Option<i32>,
+) -> Result<usize, SyslogFramingError> {
+    if message.len() > MAX_MESSAGE_SIZE {
+        return Err(framing_error("syslog message exceeds the byte limit"));
+    }
+    let parsed = parser::parse(message)
+        .map_err(|error| framing_error(format!("invalid syslog message: {error:?}")))?;
+    if received_local_year.is_none()
+        && matches!(
+            parsed,
+            parser::parsed_message::ParsedSyslogMessage::Rfc3164(_)
+                | parser::parsed_message::ParsedSyslogMessage::CefWithRfc3164(_, _)
+        )
+    {
+        return Err(framing_error("RFC 3164 decoding requires the receipt year"));
+    }
+    builder.append_syslog(parsed, observed_time, received_local_year.unwrap_or(0));
+    Ok(message.len())
 }
 
 #[derive(Default)]
@@ -1042,6 +1078,30 @@ mod tests {
             bytes.extend_from_slice(message);
         }
         bytes.freeze()
+    }
+
+    /// Scenario: A complete batch contains original messages in multiple receipt-year runs.
+    /// Guarantees: Validation returns the exact borrowed message bytes in order.
+    #[test]
+    fn validated_messages_preserve_wire_bytes() {
+        let mut builder = SyslogBatchBuilder::new();
+        builder.append_with_year(b"<13>first", 2025).unwrap();
+        builder.append_with_year(b"CEF:0|second", 2026).unwrap();
+        let bytes = builder.finish(42).unwrap().bytes;
+        let messages = validated_messages(&bytes).unwrap();
+        assert_eq!(
+            messages,
+            [b"<13>first".as_slice(), b"CEF:0|second".as_slice()]
+        );
+        assert_eq!(messages[0].as_ptr(), bytes[28..].as_ptr());
+    }
+
+    /// Scenario: A later frame is truncated after an otherwise valid first frame.
+    /// Guarantees: Validation rejects the entire batch before exposing any messages.
+    #[test]
+    fn validated_messages_reject_late_corruption() {
+        let bytes = batch(&[b"<13>first", b"<13>second"], 42);
+        assert!(validated_messages(&bytes[..bytes.len() - 1]).is_err());
     }
 
     /// Scenario: One timer-flushed input is undersized or exactly at either decode cap.
