@@ -461,6 +461,7 @@ impl DurableBuffer {
             poll_interval: _,   // DurableBuffer timer, not engine config
             otlp_handling: _,   // DurableBuffer adapter concern
             max_segment_open_duration,
+            wal_flush_interval,
             initial_retry_interval: _, // DurableBuffer retry logic
             max_retry_interval: _,     // DurableBuffer retry logic
             retry_multiplier: _,       // DurableBuffer retry logic
@@ -472,6 +473,7 @@ impl DurableBuffer {
         // OTAP readers (`pdata::arrays`) only support UInt8/UInt16 dictionary keys.
         quiver_config.segment.max_dict_key_width = DictKeyWidth::UInt16;
         quiver_config.retention.max_age = *max_age;
+        quiver_config.wal.flush_interval = *wal_flush_interval;
         quiver_config
     }
 
@@ -892,6 +894,7 @@ impl DurableBuffer {
             per_core_size_cap = per_core_size_cap,
             policy = ?policy,
             max_segment_open_duration = ?self.config.max_segment_open_duration,
+            wal_flush_interval = ?self.config.wal_flush_interval,
             max_age = ?self.config.max_age
         );
 
@@ -1935,6 +1938,7 @@ mod tests {
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
             max_in_flight: 1000,
+            wal_flush_interval: Duration::from_millis(25),
         };
 
         let processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
@@ -2402,6 +2406,7 @@ mod tests {
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
             max_in_flight: 1000,
+            wal_flush_interval: Duration::from_millis(25),
         };
 
         let processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
@@ -2451,6 +2456,7 @@ mod tests {
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
             max_in_flight: 1000,
+            wal_flush_interval: Duration::from_millis(25),
         };
 
         let mut processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
@@ -2511,6 +2517,7 @@ mod tests {
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
             max_in_flight: 1000,
+            wal_flush_interval: Duration::from_millis(25),
         };
 
         let mut processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
@@ -2670,6 +2677,7 @@ mod tests {
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
             max_in_flight: 1000,
+            wal_flush_interval: Duration::from_millis(25),
         };
 
         let mut processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
