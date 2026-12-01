@@ -15,8 +15,7 @@ use arrow::array::{Int64Array, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{
     AsValue, EqualToLogicalExpression, ExpressionError, LogicalExpression, NullScalarExpression,
-    PipelineExpression, QueryLocation, ScalarExpression, SourceScalarExpression,
-    StaticScalarExpression, StringScalarExpression, Value, ValueAccessor,
+    PipelineExpression, QueryLocation, Value,
 };
 
 mod common;
@@ -231,34 +230,35 @@ fn bench_compare(c: &mut Criterion) {
 }
 
 fn bench_compare_dictionaries(c: &mut Criterion) {
-    let source = |name| {
-        ScalarExpression::Source(SourceScalarExpression::new(
-            QueryLocation::new_fake(),
-            ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
-                StaticScalarExpression::String(StringScalarExpression::new(
-                    QueryLocation::new_fake(),
-                    name,
-                )),
-            )]),
-        ))
-    };
     let pipeline = PipelineExpression::default();
     let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
         QueryLocation::new_fake(),
-        source("left"),
-        source("right"),
+        common::source("left"),
+        common::source("right"),
         false,
     ));
     let mut group = c.benchmark_group("compare/dictionary");
     group.throughput(Throughput::Elements(common::ROWS as u64));
-    for (name, nullable, implicit) in [
-        ("implicit_non_null", false, true),
-        ("implicit_nullable", true, true),
-        ("indexed_nullable", true, false),
+    for (name, nullable, implicit, stored, referenced) in [
+        ("implicit_non_null", false, true, common::ROWS, common::ROWS),
+        ("implicit_nullable", true, true, common::ROWS, common::ROWS),
+        ("indexed_non_null", false, false, common::ROWS, common::ROWS),
+        ("indexed_nullable", true, false, common::ROWS, common::ROWS),
+        ("repeated_pairs", false, false, 16, 16),
+        ("independent_pairs", false, false, 16, 16),
+        ("retained_repeated_pairs", false, false, common::ROWS, 16),
+        ("constant_left", false, false, 16, 16),
     ] {
-        let dictionary = |null_remainder, subtract| {
+        let dictionary = |null_remainder: usize, subtract: bool| {
+            if name == "constant_left" && !subtract {
+                return Dictionary::new_scalar(
+                    DictionaryKeyType::Int32,
+                    common::ROWS,
+                    ValueOrRef::Integer(1),
+                );
+            }
             let values = Int64Array::from(
-                (0..=common::ROWS)
+                (0..=stored)
                     .map(|row| {
                         (!nullable || row % 4 != null_remainder).then(|| {
                             i64::try_from(row).expect("fixture index fits i64")
@@ -267,12 +267,22 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
                     })
                     .collect::<Vec<_>>(),
             )
-            .slice(1, common::ROWS);
+            .slice(1, stored);
             let values = DictionaryValueArray::from(&values);
             if implicit {
                 Dictionary::new_unique_values(DictionaryKeyType::Int32, values)
+            } else if name == "independent_pairs" && subtract {
+                let keys = Int64Array::from(
+                    (0..common::ROWS)
+                        .map(|row| {
+                            i64::try_from((row / referenced) % referenced)
+                                .expect("fixture index fits i64")
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                Dictionary::new(keys.into(), values).expect("valid independent fixture")
             } else {
-                common::indexed(common::ROWS, values, common::ROWS, 0)
+                common::indexed(common::ROWS, values, referenced, 0)
             }
         };
         let records = test_helpers::TestRecords::new().with_values(HashMap::from([
@@ -286,15 +296,27 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
             &pipeline,
             Some(records),
         );
-        let expected = (1..=common::ROWS)
-            .map(|row| Some(row % 4 != 3 && (!nullable || row % 4 == 1)))
+        let expected = (0..common::ROWS)
+            .map(|row| {
+                let left_index = row % referenced + 1;
+                let right_index = if name == "independent_pairs" {
+                    (row / referenced) % referenced + 1
+                } else {
+                    left_index
+                };
+                let left = if name == "constant_left" {
+                    1
+                } else {
+                    left_index
+                };
+                let right = right_index - usize::from(right_index % 4 == 3);
+                Some((!nullable || (left_index % 4 != 0 && right_index % 4 != 2)) && left == right)
+            })
             .collect::<Vec<_>>();
-        let resolved_value::ResolvedLogicalValue::Array { values, .. } =
-            logical_expressions::execute_logical_expression(&context, &expression)
-        else {
-            panic!("expected dictionary comparison array");
-        };
-        assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+        common::assert_logical_output(
+            logical_expressions::execute_logical_expression(&context, &expression),
+            &expected,
+        );
         common::assert_diagnostics(&diagnostics, &[]);
         group.bench_function(BenchmarkId::new(name, common::ROWS), |b| {
             b.iter(|| {

@@ -6,12 +6,41 @@
 use std::cell::RefCell;
 
 use arrow::array::{BooleanArray, Int32Array, Int64Array, TimestampSecondArray, UInt64Array};
-use otel_arrow_contrib_data_engine_expressions::ExpressionError;
+use otel_arrow_contrib_data_engine_expressions::{
+    ExpressionError, QueryLocation, ScalarExpression, SourceScalarExpression,
+    StaticScalarExpression, StringScalarExpression, ValueAccessor,
+};
 
 use crate::{dictionary_transform::BooleanArrayOrValue, *};
 
 pub const ROWS: usize = 65_536;
 pub const SLICE_ROWS: usize = 64;
+
+pub fn source(name: &str) -> ScalarExpression {
+    ScalarExpression::Source(SourceScalarExpression::new(
+        QueryLocation::new_fake(),
+        ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+            StaticScalarExpression::String(StringScalarExpression::new(
+                QueryLocation::new_fake(),
+                name,
+            )),
+        )]),
+    ))
+}
+
+pub fn assert_logical_output(
+    actual: resolved_value::ResolvedLogicalValue,
+    expected: &[Option<bool>],
+) {
+    match actual {
+        resolved_value::ResolvedLogicalValue::Single(value) => {
+            assert!(expected.iter().all(|expected| *expected == value));
+        }
+        resolved_value::ResolvedLogicalValue::Array { values, .. } => {
+            assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+        }
+    }
+}
 
 pub struct ValuesCase {
     pub name: &'static str,

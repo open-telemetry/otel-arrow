@@ -13,25 +13,13 @@ use std::{cell::RefCell, collections::HashMap, hint::black_box};
 
 use arrow::array::StringArray;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{
-    LogicalExpression, PipelineExpression, QueryLocation, ScalarExpression, SourceScalarExpression,
-    StaticScalarExpression, StringScalarExpression, ValueAccessor,
-};
+use otel_arrow_contrib_data_engine_expressions::{LogicalExpression, PipelineExpression};
 
 mod common;
 
 fn bench_logical_cast(c: &mut Criterion) {
     let pipeline = PipelineExpression::default();
-    let expression =
-        LogicalExpression::Scalar(ScalarExpression::Source(SourceScalarExpression::new(
-            QueryLocation::new_fake(),
-            ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
-                StaticScalarExpression::String(StringScalarExpression::new(
-                    QueryLocation::new_fake(),
-                    "flag",
-                )),
-            )]),
-        )));
+    let expression = LogicalExpression::Scalar(common::source("flag"));
     let mut group = c.benchmark_group("logical/cast_boolean");
     for (name, rows, stored, referenced, null_stride, invalid) in [
         ("dense", common::ROWS, 16, 16, 0, false),
@@ -104,14 +92,10 @@ fn bench_logical_cast(c: &mut Criterion) {
             &pipeline,
             Some(records),
         );
-        match logical_expressions::execute_logical_expression(&context, &expression) {
-            resolved_value::ResolvedLogicalValue::Single(value) => {
-                assert!(expected.iter().all(|expected| *expected == value));
-            }
-            resolved_value::ResolvedLogicalValue::Array { values, .. } => {
-                assert_eq!(values.iter().collect::<Vec<_>>(), expected);
-            }
-        }
+        common::assert_logical_output(
+            logical_expressions::execute_logical_expression(&context, &expression),
+            &expected,
+        );
         common::assert_diagnostics(&diagnostics, &warnings);
         group.bench_function(
             BenchmarkId::new(name, format!("rows_{rows}_values_{stored}")),
