@@ -134,6 +134,22 @@ pub fn values_cases() -> Vec<ValuesCase> {
                 .collect::<Vec<_>>(),
         )),
     });
+    for (name, last_value) in [("arrow_late_duplicate", Some(0)), ("arrow_late_null", None)] {
+        cases.push(ValuesCase {
+            name,
+            values: DictionaryValueArray::from(&Int64Array::from(
+                (0..ROWS)
+                    .map(|index| {
+                        if index == ROWS - 1 {
+                            last_value
+                        } else {
+                            Some(i64::try_from(index).expect("fixture index fits i64"))
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        });
+    }
     cases.push(ValuesCase {
         name: "owned_quarter_negative",
         values: (0..ROWS)

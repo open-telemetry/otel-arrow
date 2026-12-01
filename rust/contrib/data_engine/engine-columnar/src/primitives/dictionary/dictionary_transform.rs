@@ -588,7 +588,7 @@ where
     for (key_index, value_index) in keys.into_iter().enumerate() {
         if let Some(value_index) = value_index.map(<K as ArrowPrimitiveType>::Native::as_usize) {
             if let Some(value_index_lookup) = value_index_lookup.as_ref() {
-                if let Some(Some(transformed_value_index)) = value_index_lookup.get(&value_index) {
+                if let Some(Some(transformed_value_index)) = value_index_lookup.get(value_index) {
                     if unsafe {
                         key_writer
                             .set_value_index_unchecked(key_index, *transformed_value_index)
@@ -722,7 +722,7 @@ where
     for (key_index, value_index) in keys.into_iter().enumerate() {
         if let Some(value_index) = value_index.map(|v| if v { 1 } else { 0 }) {
             if let Some(value_index_lookup) = value_index_lookup.as_ref() {
-                if let Some(Some(transformed_value_index)) = value_index_lookup.get(&value_index) {
+                if let Some(Some(transformed_value_index)) = value_index_lookup.get(value_index) {
                     if unsafe {
                         key_writer
                             .set_value_index_unchecked(key_index, *transformed_value_index)
@@ -890,7 +890,7 @@ fn transform_unique_values_into_any_typed<'a, K: ArrowDictionaryKeyType>(
     key_data_type: DictionaryKeyType,
     key_length: usize,
     transformed_values: ValueOrRefSet<'a>,
-    value_index_lookup: AHashMap<usize, Option<usize>>,
+    value_index_lookup: Vec<Option<usize>>,
 ) -> Dictionary<'a>
 where
     DictionaryKeyArray: From<PrimitiveArray<K>>,
@@ -900,7 +900,7 @@ where
 
     // Remapping can only decrease the indexes addressed by implicit keys.
     for key_index in 0..key_length {
-        if let Some(Some(transformed_value_index)) = value_index_lookup.get(&key_index) {
+        if let Some(Some(transformed_value_index)) = value_index_lookup.get(key_index) {
             unsafe {
                 key_writer
                     .set_value_index_unchecked(key_index, *transformed_value_index)

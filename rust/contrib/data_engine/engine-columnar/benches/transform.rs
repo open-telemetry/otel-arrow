@@ -93,7 +93,7 @@ fn bench_transform(c: &mut Criterion) {
                 assert_eq!(lookup.len(), expected.len());
             }
             for (index, expected) in expected.iter().enumerate() {
-                let index = lookup.as_ref().map_or(Some(index), |lookup| lookup[&index]);
+                let index = lookup.as_ref().map_or(Some(index), |lookup| lookup[index]);
                 let actual = index.map_or(&ValueOrRef::Null, |index| {
                     values.get_index(index).expect("valid transformed index")
                 });

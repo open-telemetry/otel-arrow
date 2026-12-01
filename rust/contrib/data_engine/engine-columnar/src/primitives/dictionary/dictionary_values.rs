@@ -5,7 +5,7 @@ use std::{borrow::Borrow, marker::PhantomData, rc::Rc};
 
 use arrow::buffer::BooleanBuffer;
 
-use ahash::{AHashMap, RandomState};
+use ahash::RandomState;
 use arrow::{array::*, buffer::*, datatypes::*};
 use chrono::{DateTime, TimeZone, Utc};
 use indexmap::IndexSet;
@@ -16,7 +16,8 @@ use crate::*;
 
 pub(crate) type ValueOrRefSet<'a> = GenericSet<ValueOrRef<'a>>;
 pub(crate) type GenericSet<T> = IndexSet<T, RandomState>;
-pub(crate) type IndexLookup = Option<AHashMap<usize, Option<usize>>>;
+/// Dense source-index remapping, allocated only after the first null or duplicate.
+pub(crate) type IndexLookup = Option<Vec<Option<usize>>>;
 pub(crate) type SetWithLookup<T> = (GenericSet<T>, IndexLookup);
 
 pub(crate) struct TransformOutcome<T, TFailures = Vec<IndexedFailure>> {
@@ -922,11 +923,9 @@ pub(crate) fn report_value_conversion_failures<
     }
 }
 
-fn init_lookup(capacity: usize, fill_count: usize) -> AHashMap<usize, Option<usize>> {
-    let mut lookup = AHashMap::with_capacity(capacity);
-    for value_index in 0..fill_count {
-        lookup.insert(value_index, Some(value_index));
-    }
+fn init_lookup(capacity: usize, fill_count: usize) -> Vec<Option<usize>> {
+    let mut lookup = Vec::with_capacity(capacity);
+    lookup.extend((0..fill_count).map(Some));
     lookup
 }
 
@@ -942,16 +941,16 @@ where
         if matches!(value, ValueOrRef::Null) {
             lookup
                 .get_or_insert_with(|| init_lookup(capacity, value_index))
-                .insert(value_index, None);
+                .push(None);
         } else {
             let (index, inserted) = set.insert_full(value);
 
             if !inserted {
                 lookup
                     .get_or_insert_with(|| init_lookup(capacity, value_index))
-                    .insert(value_index, Some(index));
+                    .push(Some(index));
             } else if let Some(lookup) = lookup.as_mut() {
-                lookup.insert(value_index, Some(index));
+                lookup.push(Some(index));
             }
         }
     }
@@ -1326,10 +1325,7 @@ mod tests {
             outcome.output.0.into_iter().collect::<Vec<_>>(),
             vec![ValueOrRef::Integer(7)]
         );
-        assert_eq!(
-            outcome.output.1,
-            Some((0..4).map(|index| (index, Some(0))).collect())
-        );
+        assert_eq!(outcome.output.1, Some(vec![Some(0); 4]));
         assert_eq!(outcome.failures.integer, 2);
         assert_eq!(outcome.failures.datetime, 0);
         assert!(outcome.failures.other.is_empty());
@@ -1390,8 +1386,8 @@ mod tests {
         );
     }
 
-    /// Scenario: Arrow and owned values are empty, unique, or introduce duplicates and nulls before later values.
-    /// Guarantees: Lookup maps are absent when unnecessary and otherwise contain every original index with exact compacted indexes.
+    /// Scenario: Arrow and owned values are empty, unique, or introduce duplicates and nulls at different source positions.
+    /// Guarantees: Remaps are absent when unnecessary and otherwise contain every original index with exact compacted indexes.
     #[test]
     fn transform_into_set_builds_complete_lookup_only_when_needed() {
         run_bound_diagnostic_test(
@@ -1414,6 +1410,16 @@ mod tests {
                         vec![10, 20],
                         Some(vec![None, Some(0), Some(0), Some(1)]),
                     ),
+                    (
+                        vec![Some(10), Some(20), Some(30), Some(10)],
+                        vec![10, 20, 30],
+                        Some(vec![Some(0), Some(1), Some(2), Some(0)]),
+                    ),
+                    (
+                        vec![Some(10), Some(20), Some(30), None],
+                        vec![10, 20, 30],
+                        Some(vec![Some(0), Some(1), Some(2), None]),
+                    ),
                     (vec![None, None], vec![], Some(vec![None, None])),
                 ];
                 for (input, expected_values, expected_lookup) in cases {
@@ -1421,8 +1427,6 @@ mod tests {
                         .into_iter()
                         .map(|value| ValueOrRef::Integer(i64::from(value)))
                         .collect::<Vec<_>>();
-                    let expected_lookup = expected_lookup
-                        .map(|indexes| indexes.into_iter().enumerate().collect::<AHashMap<_, _>>());
                     for values in [
                         DictionaryValueArray::from(&Int32Array::from(input.clone())),
                         input
