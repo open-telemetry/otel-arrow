@@ -13,7 +13,10 @@ use std::{cell::RefCell, collections::HashMap, hint::black_box};
 
 use arrow::array::StringArray;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{LogicalExpression, PipelineExpression};
+use otel_arrow_contrib_data_engine_expressions::{
+    BooleanScalarExpression, LogicalExpression, NullScalarExpression, PipelineExpression,
+    QueryLocation, ScalarExpression, StaticScalarExpression, StringScalarExpression,
+};
 
 mod common;
 
@@ -113,13 +116,85 @@ fn bench_logical_cast(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_scalar_logical_cast(c: &mut Criterion) {
+    let pipeline = PipelineExpression::default();
+    let mut group = c.benchmark_group("logical/cast_scalar");
+    for (name, value, expected) in [
+        (
+            "boolean",
+            StaticScalarExpression::Boolean(BooleanScalarExpression::new(
+                QueryLocation::new_fake(),
+                true,
+            )),
+            Some(true),
+        ),
+        (
+            "null",
+            StaticScalarExpression::Null(NullScalarExpression::new(QueryLocation::new_fake())),
+            None,
+        ),
+        (
+            "string",
+            StaticScalarExpression::String(StringScalarExpression::new(
+                QueryLocation::new_fake(),
+                "true",
+            )),
+            Some(true),
+        ),
+        (
+            "invalid_string",
+            StaticScalarExpression::String(StringScalarExpression::new(
+                QueryLocation::new_fake(),
+                "invalid",
+            )),
+            None,
+        ),
+    ] {
+        let expression = LogicalExpression::Scalar(ScalarExpression::Static(value));
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            let diagnostics = RefCell::new(Vec::new());
+            let context = execution_context::ExecutionContext::new(
+                level,
+                &diagnostics,
+                &pipeline,
+                Some(test_helpers::TestRecords::new()),
+            );
+            common::assert_logical_output(
+                logical_expressions::execute_logical_expression(&context, &expression),
+                &[expected],
+            );
+            let warnings = if name == "invalid_string"
+                && level == ColumnarEngineDiagnosticLevel::Warn
+            {
+                vec!["Value of 'String' type returned by scalar expression could not be converted to bool".to_owned()]
+            } else {
+                Vec::new()
+            };
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(BenchmarkId::new(name, level.get_name()), |b| {
+                b.iter(|| {
+                    black_box(logical_expressions::execute_logical_expression(
+                        black_box(&context),
+                        black_box(&expression),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_logical_cast
+        targets = bench_logical_cast, bench_scalar_logical_cast
     );
 }
 

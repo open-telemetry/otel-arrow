@@ -615,6 +615,12 @@ pub(crate) trait BooleanEvaluationResult: Copy + Default {
     fn into_nullable(self) -> Option<bool>;
 
     fn collect_boolean<F: FnMut(usize) -> Self>(length: usize, value: F) -> BooleanArray;
+
+    fn collect_boolean_iter<I: ExactSizeIterator<Item = Self>>(mut values: I) -> BooleanArray {
+        Self::collect_boolean(values.len(), |_| {
+            values.next().expect("exact-size Boolean result iterator")
+        })
+    }
 }
 
 impl BooleanEvaluationResult for bool {
@@ -634,6 +640,11 @@ impl BooleanEvaluationResult for Option<bool> {
 
     fn collect_boolean<F: FnMut(usize) -> Self>(length: usize, value: F) -> BooleanArray {
         (0..length).map(value).collect()
+    }
+
+    fn collect_boolean_iter<I: ExactSizeIterator<Item = Self>>(values: I) -> BooleanArray {
+        // Nullable streams need no indexed iterator bookkeeping.
+        values.collect()
     }
 }
 

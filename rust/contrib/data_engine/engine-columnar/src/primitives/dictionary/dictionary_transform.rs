@@ -398,19 +398,14 @@ fn compare_keys_lazily<
     let mut lookup = AHashMap::with_capacity(keys.len().min(values.len()));
     let mut null_value = None;
     let mut failures = Vec::new();
-    let results: BooleanArray = keys
-        .map(|index| {
-            match index {
-                Some(index) => *lookup.entry(index).or_insert_with(|| {
-                    compare_dictionary_value(values, Some(index), &mut compare, &mut failures)
-                }),
-                None => *null_value.get_or_insert_with(|| {
-                    record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
-                }),
-            }
-            .into_nullable()
-        })
-        .collect();
+    let results = TResult::collect_boolean_iter(keys.map(|index| match index {
+        Some(index) => *lookup.entry(index).or_insert_with(|| {
+            compare_dictionary_value(values, Some(index), &mut compare, &mut failures)
+        }),
+        None => *null_value.get_or_insert_with(|| {
+            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+        }),
+    }));
     report_comparison_failures(diagnostic_receiver, failures);
     let true_count = results.true_count();
     if true_count == results.len() {
@@ -1234,6 +1229,67 @@ mod tests {
                             expected.push(None);
                             assert_eq!(calls, expected);
                         }
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+
+    /// Scenario: Sparse comparisons and nullable casts map sliced keys across empty, single-row, and bitmap-word boundaries.
+    /// Guarantees: Packed and nullable outputs preserve tail rows, and repeated source indexes and null keys invoke their callbacks only once.
+    #[test]
+    fn hybrid_comparison_preserves_sparse_bitmap_boundaries() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for length in [0, 1, 63, 64, 65] {
+                    for nullable in [false, true] {
+                        let keys = UInt8Array::from(
+                            (0..=length)
+                                .map(|row| {
+                                    (row % 4 != 0)
+                                        .then(|| u8::try_from(row % 2).expect("fixture key fits"))
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length);
+                        let values = Int64Array::from((0..1024).collect::<Vec<i64>>());
+                        let dictionary =
+                            Dictionary::new(keys.into(), DictionaryValueArray::from(&values))
+                                .expect("valid sparse fixture");
+                        let mut calls = Vec::new();
+                        let mut compare = |value: &ValueOrRef<'_>| {
+                            let value = match value {
+                                ValueOrRef::Integer(value) => Some(*value),
+                                ValueOrRef::Null => None,
+                                other => panic!("unexpected comparison input: {other:?}"),
+                            };
+                            calls.push(value);
+                            value.map(|value| value == 1)
+                        };
+                        let result = if nullable {
+                            dictionary.evaluate_into_boolean(receiver, |value| Ok(compare(value)))
+                        } else {
+                            dictionary.compare_into_boolean(receiver, |value| {
+                                Ok(compare(value).unwrap_or(false))
+                            })
+                        };
+                        let expected = (1..=length)
+                            .map(|row| {
+                                if row % 4 == 0 && nullable {
+                                    None
+                                } else {
+                                    Some(row % 2 != 0)
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        assert_boolean_rows(result, &expected);
+                        let expected_calls = match length {
+                            0 => vec![],
+                            1 => vec![Some(1)],
+                            _ => vec![Some(1), Some(0), None],
+                        };
+                        assert_eq!(calls, expected_calls);
                     }
                 }
             },
