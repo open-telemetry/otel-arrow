@@ -1485,6 +1485,8 @@ const SD_NAME_CASES: &[&str] = &[
     "[[]",
     r#"[1234567890123456789012345678901[ 1234567890123456789012345678901[=""]"#,
     "[a[b broken] tail]",
+    "[a[b][c]",
+    "[a[b][c]]",
 ];
 
 /// Scenario: Structured data includes valid names or a malformed parameter followed by a message.

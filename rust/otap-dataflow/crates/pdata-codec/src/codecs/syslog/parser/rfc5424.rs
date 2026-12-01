@@ -150,9 +150,9 @@ fn after_sd_name(input: &[u8]) -> Option<&[u8]> {
     (len != 0).then_some(&input[len..])
 }
 
-/// Counts the bytes in one structured-data element, including `[` and `]`.
+/// Returns the input remaining after one structured-data element.
 /// If the element doesn't match the expected format, returns `None` so the caller can count brackets instead.
-fn rfc_element_len(input: &[u8]) -> Option<usize> {
+fn after_rfc_element(input: &[u8]) -> Option<&[u8]> {
     let mut rest = after_sd_name(input.strip_prefix(b"[")?)?;
     // Each parameter starts with a space. A '[' can be part of the ID or parameter name.
     while let Some(param) = rest.strip_prefix(b" ") {
@@ -173,9 +173,15 @@ fn rfc_element_len(input: &[u8]) -> Option<usize> {
         // The text between the quotes must be valid UTF-8.
         let _ = std::str::from_utf8(&value[..value.len() - rest.len() - 1]).ok()?;
     }
-    let tail = rest.strip_prefix(b"]")?;
-    // Only a space, another '[', or the end of the input can follow the closing ']'.
-    matches!(tail.first(), None | Some(b' ' | b'[')).then_some(input.len() - tail.len())
+    rest.strip_prefix(b"]")
+}
+
+fn rfc_elements_len(input: &[u8]) -> Option<usize> {
+    let mut rest = after_rfc_element(input)?;
+    while rest.starts_with(b"[") {
+        rest = after_rfc_element(rest)?;
+    }
+    matches!(rest.first(), None | Some(b' ')).then_some(input.len() - rest.len())
 }
 
 pub(crate) fn parse_structured_data(remaining: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
@@ -222,7 +228,7 @@ pub(crate) fn parse_structured_data(remaining: &[u8]) -> (Option<&[u8]>, Option<
                     if bracket_count == 0 {
                         element_start = Some(i);
                     } else if let Some(start) = element_start.take()
-                        && let Some(len) = rfc_element_len(&remaining[start..])
+                        && let Some(len) = rfc_elements_len(&remaining[start..])
                     {
                         i = start + len - 1;
                         continue;
