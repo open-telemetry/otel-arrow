@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use std::{
     io,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -27,11 +27,11 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests;
 
-/// Shared only across the fixed workers and their async owner. The mutex makes
-/// the first cancellation's deadline atomic with respect to peer failure.
+/// Shared only across the fixed workers and their async owner. Publishing the
+/// first shutdown deadline signals synchronous workers before waking async waiters.
 struct Shutdown {
     token: CancellationToken,
-    deadline: Mutex<Option<Instant>>,
+    deadline: OnceLock<Instant>,
     timeout: Duration,
     #[cfg(test)]
     test_now: Mutex<Option<Instant>>,
@@ -51,7 +51,7 @@ impl Cancellation {
         }
         Ok(Self(Arc::new(Shutdown {
             token: CancellationToken::new(),
-            deadline: Mutex::new(None),
+            deadline: OnceLock::new(),
             timeout,
             #[cfg(test)]
             test_now: Mutex::new(None),
@@ -68,21 +68,18 @@ impl Cancellation {
 
     /// Starts one shared deadline. Subsequent requests return the original one.
     pub(crate) fn cancel(&self) -> Instant {
-        let deadline = {
-            let mut deadline = self.0.deadline.lock();
-            *deadline.get_or_insert_with(|| {
-                self.now()
-                    .checked_add(self.0.timeout)
-                    .expect("validated filelog worker shutdown timeout")
-            })
-        };
+        let deadline = *self.0.deadline.get_or_init(|| {
+            self.now()
+                .checked_add(self.0.timeout)
+                .expect("validated filelog worker shutdown timeout")
+        });
         self.0.token.cancel();
         deadline
     }
 
     /// Check between bounded scanner, source, and checkpoint work units.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.token.is_cancelled()
+        self.0.deadline.get().is_some()
     }
 
     /// Interrupt async work when either worker or its owner requests shutdown.
