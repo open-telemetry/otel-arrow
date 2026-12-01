@@ -1031,6 +1031,28 @@ fn transform_keys_into_boolean(
     }
 
     let mut null_value = None;
+    if values.null_count() == 0 {
+        let null_result = if has_null_keys {
+            let result = transform_null();
+            null_value = Some(result);
+            result
+        } else {
+            // Without null keys, the fallback bit is never read.
+            Some(false)
+        };
+        if let Some(null_result) = null_result {
+            let mut keys = keys;
+            return BooleanArrayOrValue::Array(BooleanArray::new(
+                BooleanBuffer::collect_bool(keys.len(), |_| {
+                    keys.next()
+                        .expect("exact-size dictionary key iterator")
+                        .map_or(null_result, |index| values.value(index))
+                }),
+                None,
+            ));
+        }
+    }
+
     BooleanArrayOrValue::Array(
         keys.map(|value_index| match value_index {
             Some(value_index) => {
@@ -1476,6 +1498,54 @@ mod tests {
             },
             |diagnostics| assert!(diagnostics.is_empty()),
         );
+    }
+
+    /// Scenario: Sliced value bitmaps and 65 sliced keys combine nullable results with every null-key replacement.
+    /// Guarantees: Row values and validity cross bitmap boundaries correctly, and only original null keys evaluate their replacement once.
+    #[test]
+    fn boolean_row_mapping_preserves_validity_and_null_callback_count() {
+        for nullable_values in [false, true] {
+            let expected_values = [Some(false), Some(true), (!nullable_values).then_some(false)];
+            let values = BooleanArray::from(vec![
+                Some(true),
+                expected_values[0],
+                expected_values[1],
+                expected_values[2],
+            ])
+            .slice(1, 3);
+            for nullable_keys in [false, true] {
+                let keys = Int32Array::from(
+                    (0..66)
+                        .map(|row| {
+                            if nullable_keys && row % 5 == 0 {
+                                None
+                            } else {
+                                Some(row % 3)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .slice(1, 65);
+                for null_result in [Some(false), Some(true), None] {
+                    let expected = keys
+                        .iter()
+                        .map(|key| key.map_or(null_result, |index| expected_values[index as usize]))
+                        .collect::<Vec<_>>();
+                    let mut calls = 0;
+                    let actual = transform_keys_into_boolean(
+                        keys.iter().map(|key| key.map(|index| index as usize)),
+                        nullable_keys,
+                        values.clone(),
+                        || {
+                            calls += 1;
+                            null_result
+                        },
+                    );
+                    assert_boolean_rows(actual, &expected);
+                    assert_eq!(calls, usize::from(nullable_keys));
+                }
+            }
+        }
     }
 
     /// Scenario: Every integer key type uses primitive, Boolean, or implicit keys with repeated and null rows.

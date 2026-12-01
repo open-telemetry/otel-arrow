@@ -31,6 +31,14 @@ fn bench_compare(c: &mut Criterion) {
     );
     let receiver = receiver.bind(&expression);
     let mut cases = common::dictionary_cases();
+    for (name, null_stride) in [("word_boundary", 0), ("word_boundary_nullable_keys", 4)] {
+        cases.push(common::DictionaryCase {
+            name,
+            dictionary: common::indexed(65, common::integers(16), 16, null_stride),
+            threshold: 8,
+            reject_null: false,
+        });
+    }
     for (name, stride) in [
         ("conversion_none", 0),
         ("conversion_rare", 4096),

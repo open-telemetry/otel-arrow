@@ -115,7 +115,24 @@ fn bench_transform(c: &mut Criterion) {
         group.finish();
     }
 
-    let cases = common::dictionary_cases();
+    let mut cases = common::dictionary_cases();
+    cases.push(common::DictionaryCase {
+        name: "nullable_results",
+        dictionary: common::indexed(
+            common::ROWS,
+            vec![
+                ValueOrRef::Integer(0),
+                ValueOrRef::Integer(-1),
+                ValueOrRef::Integer(1),
+                ValueOrRef::Integer(2),
+            ]
+            .into(),
+            4,
+            4,
+        ),
+        threshold: 0,
+        reject_null: false,
+    });
     for boolean in [true, false] {
         let name = if boolean {
             "transform/dictionary_boolean"
