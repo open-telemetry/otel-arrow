@@ -36,6 +36,9 @@ use wiremock::{
 #[serde(deny_unknown_fields)]
 pub struct PipelineNodeProbe {
     pub role: String,
+    /// Verify that the TCP listener on the stage's `{{ address }}` opens and retires.
+    #[serde(default)]
+    pub check_tcp_listener: bool,
     #[serde(default)]
     peers: Value,
     #[serde(default)]

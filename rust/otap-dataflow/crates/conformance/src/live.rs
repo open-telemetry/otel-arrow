@@ -6,7 +6,7 @@
 //! the desired graph, [`FixtureSession::rollout`] commits it, and [`observe`] checks the effect.
 use super::{
     fixture_session::{FixtureSession, http_probe, output_path},
-    fixtures::{Fixture, Listener, Probe, Service},
+    fixtures::{Fixture, Probe, Service},
     pipeline_node::{self, ProbeContext},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -173,13 +173,11 @@ fn candidate_pipeline(
             Probe::OtlpAuthorization => {
                 candidate["extensions"] = json!({"subject":subject});
             }
-            Probe::SyslogTcp { connections, .. } | Probe::JsonlFile { connections, .. } => {
-                if matches!(fixture.probe, Probe::JsonlFile { .. }) {
-                    let _ = candidate["nodes"]
-                        .as_object_mut()
-                        .context("nodes")?
-                        .remove("out");
-                }
+            Probe::JsonlFile { connections, .. } => {
+                let _ = candidate["nodes"]
+                    .as_object_mut()
+                    .context("nodes")?
+                    .remove("out");
                 candidate["nodes"]["subject"] = subject;
                 candidate["connections"] = json!(connections);
             }
@@ -244,6 +242,14 @@ async fn observe(
             .await
         }
         Probe::PipelineNode(node_probe) => {
+            if node_probe.check_tcp_listener {
+                check_tcp_listener(
+                    operation,
+                    session.add_listener.port,
+                    session.change_listener.port,
+                )
+                .await?;
+            }
             if !present {
                 return session
                     .probe(
@@ -263,20 +269,6 @@ async fn observe(
                     port,
                     server: capture,
                 })
-                .await
-        }
-        Probe::SyslogTcp { expect, .. } => {
-            let port_for = |listener: Listener| match listener {
-                Listener::Baseline => session.input,
-                Listener::Add => session.add_listener.port,
-                Listener::Change => session.change_listener.port,
-            };
-            let check = expect.at(operation);
-            if let Some(retired) = check.closed {
-                closed(port_for(retired)).await?;
-            }
-            session
-                .probe(port_for(check.delivers_on), "main", &marker, None)
                 .await
         }
         Probe::JsonlFile { expect, .. } => {
@@ -312,9 +304,58 @@ async fn observe(
     }
 }
 
-async fn closed(port: u16) -> Result<()> {
-    match TcpStream::connect(("127.0.0.1", port)).await {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(()),
-        _ => bail!("retired listener {port} still accepts connections or could not be verified"),
+/// Probe each installed address while it is active, then require connection
+/// refusal at that same address when the next rollout retires it.
+async fn check_tcp_listener(operation: Operation, add_port: u16, change_port: u16) -> Result<()> {
+    let (active, retired) = match operation {
+        Operation::Add => (Some(add_port), None),
+        Operation::Change => (Some(change_port), Some(add_port)),
+        Operation::Remove => (None, Some(change_port)),
+    };
+    if let Some(port) = active {
+        let _connection = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .with_context(|| {
+                format!("active TCP listener on port {port} did not accept a connection")
+            })?;
+    }
+    if let Some(port) = retired {
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("could not verify retired TCP listener on port {port}")
+                });
+            }
+            Ok(_) => bail!("retired TCP listener on port {port} still accepts connections"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Scenario: Both stage addresses still accept connections after a rollout.
+    /// Guarantees: Change and removal each flag the specific listener that should have closed.
+    #[tokio::test]
+    async fn detects_a_listener_left_open_after_retirement() -> Result<()> {
+        let first = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let second = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let add = first.local_addr()?.port();
+        let change = second.local_addr()?.port();
+        check_tcp_listener(Operation::Add, add, change).await?;
+        for (operation, retired) in [(Operation::Change, add), (Operation::Remove, change)] {
+            let error = check_tcp_listener(operation, add, change)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("retired TCP listener on port {retired} still accepts connections")
+            );
+        }
+        Ok(())
     }
 }

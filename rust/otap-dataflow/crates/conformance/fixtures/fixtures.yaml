@@ -106,6 +106,7 @@
   probe:
     kind: pipeline-node
     role: receiver
+    check_tcp_listener: true
     peers:
       writer:
         type: exporter:otap
@@ -123,6 +124,7 @@
   probe:
     kind: pipeline-node
     role: receiver
+    check_tcp_listener: true
     peers:
       writer:
         type: exporter:otlp_grpc
@@ -161,14 +163,18 @@
     scrape_timeout: 100ms
 - urn: urn:otel:receiver:syslog_cef
   probe:
-    kind: syslog-tcp
+    kind: pipeline-node
+    role: receiver
+    check_tcp_listener: true
+    peers:
+      writer:
+        type: exporter:syslog_cef
+        config:
+          protocol:
+            tcp: { endpoint: '{{ address }}' }
     connections:
-      - { from: input, to: out }
+      - { from: input, to: writer }
       - { from: subject, to: out }
-    expect:
-      add: { delivers_on: add }
-      change: { delivers_on: change, closed: add }
-      remove: { delivers_on: baseline, closed: change }
   config:
     batch:
       max_size: 1
@@ -761,6 +767,23 @@
     frequency: 1
   change_config:
     frequency: 2
+- urn: urn:otel:exporter:syslog_cef
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:syslog_cef
+        config:
+          batch: { max_size: 1 }
+          protocol:
+            tcp: { listening_addr: '{{ address }}' }
+    connections:
+      - { from: input, to: subject }
+      - { from: reader, to: out }
+  config:
+    protocol:
+      tcp: { endpoint: '{{ address }}' }
 - urn: urn:otel:exporter:topic
   services: [topics]
   probe:
