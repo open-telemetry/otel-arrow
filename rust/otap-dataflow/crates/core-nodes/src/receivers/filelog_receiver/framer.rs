@@ -320,6 +320,7 @@ impl LineFramer {
         let Some((body, end)) = self.take_ascii_line(input) else {
             return self.next(self.next_expected_input_offset(), input);
         };
+        debug_assert!(self.raw.is_empty());
         let consumed = body.len() + 1;
         self.text
             .try_reserve_exact(body.len())
