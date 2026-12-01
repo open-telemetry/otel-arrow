@@ -1359,7 +1359,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
     }
 
     /// Validate output fanout and combine topic requirements for directly connected destinations.
-    fn resolve_connection_wiring_contracts(
+    pub fn resolve_connection_wiring_contracts(
         &self,
         config: &PipelineConfig,
     ) -> Result<HashMap<NodeName, wiring_contract::TopicRequirements>, Error> {

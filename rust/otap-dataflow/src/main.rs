@@ -279,7 +279,7 @@ fn validate_engine_config_for_startup(
     engine_cfg: &OtelDataflowSpec,
     run_options: &ControllerRunOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    startup::validate_engine_components(engine_cfg, &OTAP_PIPELINE_FACTORY)?;
+    Controller::new(&OTAP_PIPELINE_FACTORY).validate_engine_components(engine_cfg)?;
     startup::validate_controller_extensions(engine_cfg, &run_options.extensions)?;
     _ = OTAP_PIPELINE_FACTORY.compile_initial_context(&engine_cfg.resolve())?;
     Ok(())

@@ -5,7 +5,9 @@
 
 use crate::error::Error;
 use crate::node::NodeName;
-use otel_arrow_dfe_config::PortName;
+use otel_arrow_dfe_config::{
+    PortName, TopicName, error::Error as ConfigError, topic::TopicAckPropagationMode,
+};
 
 /// Per-output fanout rule for a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +27,33 @@ bitflags::bitflags! {
         const SUBSCRIBER_ACK = 1 << 0;
         /// Deliver each publication to at most one subscriber.
         const SINGLE_SUBSCRIBER = 1 << 1;
+    }
+}
+
+impl TopicRequirements {
+    /// Check the effective guarantees of a direct topic route, before publishing.
+    pub fn validate_topic(
+        self,
+        destination: &NodeName,
+        topic: &TopicName,
+        ack_mode: TopicAckPropagationMode,
+        single_subscriber: bool,
+    ) -> Result<(), ConfigError> {
+        if self.contains(Self::SUBSCRIBER_ACK) && ack_mode == TopicAckPropagationMode::Disabled {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!(
+                    "topic exporter `{destination}` has a direct source that requires subscriber acknowledgements; set policies.ack_propagation.mode to auto for topic `{topic}`"
+                ),
+            });
+        }
+        if self.contains(Self::SINGLE_SUBSCRIBER) && !single_subscriber {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!(
+                    "topic exporter `{destination}` has a direct source requiring at most one subscriber per publication on topic `{topic}`. For balanced-only delivery, set `impl_selection: auto` on the topic and configure its receivers with `subscription.mode: balanced` and the same `subscription.group`"
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
