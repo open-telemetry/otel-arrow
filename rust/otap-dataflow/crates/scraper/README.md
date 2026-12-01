@@ -203,9 +203,20 @@ successful checkpoint write advances the durable revision. The cursor is JSON
 The next poll starts after `interval`, regardless of catch-up budgets. An empty
 snapshot emits nothing, leaves the checkpoint unchanged, and waits the interval.
 
-Adapters must return a complete bounded snapshot or fail. They must detect
-results exceeding `max_rows_per_poll` or the normalized-byte limit, rather than
-silently return a prefix. The shared encoder rejects snapshots exceeding the
+Adapters must return a complete bounded snapshot or fail. `QueryPage.completion`
+must be `QueryCompletion::Complete` only after a fetch proves exhaustion,
+including for an empty result. Reaching a row limit is not proof: adapters must
+probe for an extra row. A deferred successor or an early byte-bound stop leaves
+the result `Incomplete`. The shared receiver rejects incomplete snapshots before
+encoding or registering an ACK/checkpoint candidate; incremental keyset pages
+may remain incomplete only when they retain a row whose cursor resumes the query.
+An empty `Incomplete` page is invalid in every mode: it neither proves exhaustion
+nor supplies a resumable cursor. Both encoder entry points return
+`OtlpMappingError::EmptyIncompletePage` for this case; the receiver also rejects
+empty incomplete keyset pages as non-advancing. Only complete empty results
+return successful empty output.
+Adapters must detect results exceeding `max_rows_per_poll` or the normalized-byte
+limit, rather than silently return a prefix. The shared encoder rejects snapshots exceeding the
 serialized-byte limit; it never emits or checkpoints a prefix. Split an oversized
 source into independently configured queries or increase the supported bounds.
 An adapter can classify deterministic overflow as source-pausing: the receiver
@@ -225,6 +236,9 @@ rejection policy, and worker cleanup rules still apply.
 Vendor receivers must explicitly support
 and validate a mode before executing it; these examples are shared contract
 values, not complete runnable receiver configurations.
+
+See the [SQL watermark compatibility inventory](WATERMARK_COMPATIBILITY.md) for
+adapter-specific native types, precision, and checkpoint compatibility boundaries.
 
 ```yaml
 # A WatermarkConfig value.
@@ -532,6 +546,28 @@ support does not by itself implement database login.
 The page's vectors are not intrinsically bounded. The adapter must enforce
 fetch, row, and normalized-byte limits while reading/converting, not after
 materializing an arbitrary result set.
+
+PostgreSQL, Oracle, and SQL Server use shared bounded helpers for
+normalized-row admission. Its payload counter includes `row_heap_bytes` for
+accepted rows and any adapter-accounted fixed overhead; outer `CursorRow`
+vector slots are charged separately using actual capacity. It grows storage
+within both ceilings and releases speculative spare slots when a wider row
+would otherwise be deferred. Row-value vectors, text/binary values, and textual
+cursors are charged by retained capacity, not length; inline row headers are
+not counted twice.
+
+`database::push_bounded_row` validates normalized cursor ordering by default.
+PostgreSQL uses `database::push_bounded_row_with_validation` to check decoded
+native positions without reparsing timestamp cursor text. Its validator runs
+before admission or deferral, including the first row against committed progress;
+the native position advances only after a row is retained.
+
+The helper rejects invalid successor cursors before either limit can defer
+them. A first-row overflow is an error; subsequent overflow returns only a
+fitting prefix. Adapters still validate against the committed cursor, translate
+any snapshot deferral into an all-or-nothing error, and own native fetching,
+decoding, cancellation, and cleanup. This helper does not change `QueryPage`
+or impose a bound on native driver buffers.
 
 ### Values, Metadata, and Pages
 
