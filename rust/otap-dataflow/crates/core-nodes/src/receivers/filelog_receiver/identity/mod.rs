@@ -271,7 +271,14 @@ struct FingerprintGrowth {
     new_fingerprint: Vec<u8>,
 }
 
+/// Operations rejected before append remain owned here until lossless compaction succeeds.
+struct CompactionWrite {
+    operations: Vec<cp::Operation>,
+    durability: Durability,
+}
+
 struct PendingWrite {
+    compaction: Option<CompactionWrite>,
     next_revision: u64,
     admissions: Vec<Completion>,
     purpose: WritePurpose,

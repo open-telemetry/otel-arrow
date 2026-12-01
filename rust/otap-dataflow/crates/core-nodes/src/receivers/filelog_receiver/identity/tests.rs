@@ -569,39 +569,78 @@ fn stale_plan_does_not_mutate() {
     assert!(f.registry.is_empty().unwrap());
 }
 
-/// Scenario: WAL transaction capacity is exhausted before an admission commit.
-/// Guarantees: CompactionRequired stops visibly before writing and releases the uncommitted source lease.
+/// Scenario: Registration fills the WAL before a second file is admitted.
+/// Guarantees: Compaction retains both registrations and the owner can reopen the new generation.
 #[test]
-fn compaction_rejection_stops_owner_without_retaining_lease() {
+fn compaction_preserves_registrations_at_transaction_capacity() {
     let f = Fixture::new();
-    let a = f.write("a", b"aaa");
-    let b = f.write("b", b"bbb");
-    let inputs = f.inputs(|_| {});
-    let mut config = inputs.store_config().unwrap();
-    config.max_wal_transactions = 1;
-    let store = CheckpointStore::open(&f.root, inputs.checkpoint_id(), config).unwrap();
-    let leases = f
-        .registry
-        .owner(
-            "bounded",
-            IdentityOwner::required_lease_capacity(&inputs).unwrap(),
-        )
-        .unwrap();
-    let mut owner = IdentityOwner::new(store, leases, &inputs).unwrap();
-    let _ = commit(&mut owner, &a, Context::Unrelated);
-    let plan = ready(prepare(&mut owner, &b, Context::Unrelated).unwrap());
-    assert!(matches!(
-        owner.commit(plan),
-        Err(IdentityError::AppendRejected(
-            StoreError::CompactionRequired
-        ))
-    ));
-    assert!(matches!(owner.state(), Err(IdentityError::Stopped)));
-    assert!(f.registry.is_empty().unwrap());
+    let inputs = f.inputs(|c| c.checkpoint.compact_after_transactions = 1);
+    let mut owner = f.owner(&inputs);
+    let first = commit(&mut owner, &f.write("a", b"aaa"), Context::Unrelated);
+    let generation = owner.state().unwrap().generation();
+    let second = commit(&mut owner, &f.write("b", b"bbb"), Context::Unrelated);
+    assert_eq!(owner.state().unwrap().generation(), generation + 1);
     drop(owner);
-    assert!(f.registry.is_empty().unwrap());
-    let owner = f.owner(&inputs);
-    assert_eq!(owner.state().unwrap().records().len(), 1);
+    let reopened = f.owner(&inputs);
+    let state = reopened.state().unwrap();
+    assert_eq!(state.records().len(), 2);
+    assert!(state.get(&first.file_id).is_some());
+    assert!(state.get(&second.file_id).is_some());
+}
+
+/// Scenario: A WAL rollover loses a partial temporary write before the second registration can append.
+/// Guarantees: Resolution keeps the lease, recovers under the original lock and publishes the registration exactly once.
+#[test]
+fn interrupted_compaction_resolves_original_admission() {
+    let f = Fixture::new();
+    let inputs = f.inputs(|c| c.checkpoint.compact_after_transactions = 1);
+    let mut owner = f.owner(&inputs);
+    let first = commit(&mut owner, &f.write("a", b"aaa"), Context::Unrelated);
+    let second = ready(prepare(&mut owner, &f.write("b", b"bbb"), Context::Unrelated).unwrap());
+    let generation = owner.state().unwrap().generation();
+    owner.store.inject_write_failure_after(12);
+    assert!(matches!(
+        owner.commit(second),
+        Err(IdentityError::PendingWrite(StoreError::Io { .. }))
+    ));
+    assert!(owner.store.has_unresolved_compaction());
+    assert!(!owner.store.has_unresolved_append());
+    let result = owner.resolve_pending().unwrap();
+    assert!(result.receipt.synced);
+    let [CommittedAdmission::Reader(second)] = result.admissions.as_slice() else {
+        panic!("expected original reader admission");
+    };
+    let state = owner.state().unwrap();
+    assert_eq!(state.generation(), generation + 1);
+    assert_eq!(state.last_sequence(), 1);
+    assert!(state.get(&first.file_id).is_some());
+    assert!(state.get(&second.file_id).is_some());
+    assert!(matches!(
+        owner.resolve_pending(),
+        Err(IdentityError::NoPendingWrite)
+    ));
+}
+
+/// Scenario: The snapshot sync fails while compacting a full WAL for a required registration.
+/// Guarantees: The owner stops without admitting the new file or retrying a poisoned store.
+#[test]
+fn compaction_sync_failure_stops_required_write() {
+    let f = Fixture::new();
+    let inputs = f.inputs(|c| c.checkpoint.compact_after_transactions = 1);
+    let mut owner = f.owner(&inputs);
+    let _ = commit(&mut owner, &f.write("a", b"aaa"), Context::Unrelated);
+    let second = ready(prepare(&mut owner, &f.write("b", b"bbb"), Context::Unrelated).unwrap());
+    owner.store.inject_sync_failure("compaction file sync");
+    assert!(matches!(
+        owner.commit(second),
+        Err(IdentityError::Store(StoreError::SyncFailed { .. }))
+    ));
+    assert!(matches!(
+        owner.resolve_pending(),
+        Err(IdentityError::Stopped)
+    ));
+    drop(owner);
+    assert_eq!(f.owner(&inputs).state().unwrap().records().len(), 1);
 }
 
 /// Scenario: A file at nonzero progress grows within its evidence window and is reopened.

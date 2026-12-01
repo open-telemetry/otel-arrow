@@ -252,6 +252,48 @@ fn checkpoint_failure_resolves_original_transaction_once() {
     }
 }
 
+/// Scenario: The destination Acked a batch, but pre-append compaction failed while writing the snapshot.
+/// Guarantees: The batch stays retained during backoff; recovery applies the original progress once without another send.
+#[test]
+fn interrupted_rollover_keeps_acked_batch_until_checkpoint() {
+    let f = Fixture::new();
+    let inputs = f.inputs(|c| c.checkpoint.compact_after_transactions = 1);
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &f.write("app", b"abc"), Context::Unrelated);
+    let now = Instant::now();
+    let mut delivery = Delivery::new(batch(&seed), &inputs).unwrap();
+    let id = ack(&mut delivery, now);
+    owner.store.inject_write_failure_after(12);
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Blocked(Blocked {
+            owner: PendingOwner::Batch,
+            cause: Some(_)
+        })
+    ));
+    assert!(owner.store.has_unresolved_compaction());
+    assert!(!delivery.builder().released);
+    assert!(delivery.next_attempt(now).unwrap().is_none());
+    let at = delivery.next_deadline().unwrap();
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, at).unwrap(),
+        CheckpointOutcome::Applied(_)
+    ));
+    assert!(delivery.builder().released);
+    assert!(!delivery.complete(&id, true, at).unwrap());
+    assert_eq!(owner.synced_sequence(), 1);
+    drop(owner);
+    assert_eq!(
+        f.owner(&inputs)
+            .state()
+            .unwrap()
+            .get(&seed.file_id)
+            .unwrap()
+            .committed_offset,
+        3
+    );
+}
+
 /// Scenario: Required file synchronization fails after an Acked append.
 /// Guarantees: Neither retries nor later completions release the batch or certify progress; the authority stays stopped.
 #[test]

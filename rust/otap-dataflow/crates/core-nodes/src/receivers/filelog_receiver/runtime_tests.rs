@@ -556,6 +556,33 @@ fn single_file_engine_return_path() {
     assert_eq!(fixture.saved_offset(), 6);
 }
 
+/// Scenario: Each acknowledged line needs a fresh WAL generation under a one-transaction cap.
+/// Guarantees: Held Acks do not advance the checkpoint, rollover never resends a batch, and restart resumes at the last Ack.
+#[test]
+fn acked_progress_survives_checkpoint_compaction() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let one = pipeline.next("one");
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    one.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    let two = pipeline.next("two");
+    assert_eq!(pipeline.snapshot(), (4, 2));
+    two.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+    fixture.append(b"three\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("three").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 14);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 14);
+}
+
 /// Scenario: shutdown reaches the worker while the downstream node holds an accepted batch.
 /// Guarantees: drain commits its Ack, and a new pipeline on the same file emits only subsequent bytes.
 #[test]
