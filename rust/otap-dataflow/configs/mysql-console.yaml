@@ -44,6 +44,7 @@ groups:
                 interval: 1m
                 timeout: 30s
                 max_rows_per_poll: 1000
+                # Cooperative decode/yield chunk, not a MySQL network fetch size.
                 fetch_size_rows: 300
                 max_batch_bytes: 4 MiB
                 catch_up:
