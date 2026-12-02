@@ -634,9 +634,10 @@ where
     }) {
         Ok(formed) => formed,
         Err(e) => {
-            // Release the rejected batch and its slot before waiting for the client.
             drop(batch);
             drop(cancel_rx);
+            // This stream is closing; release its IPC readers and their wire buffers.
+            *consumer = Consumer::default();
             if let Some(metrics) = receiver_metrics {
                 metrics.record_item_rejection(ReceiverRejectionErrorType::Internal);
             }
@@ -811,13 +812,17 @@ mod tests {
     }
 
     /// Scenario: A logs batch cannot form its arrival context and its response channel is full.
-    /// Guarantees: The ACK slot is released before the wait, no pdata is sent, and the stream
-    /// handler receives a close result after the client gets an Internal status for that batch.
+    /// Guarantees: The IPC reader and ACK slot are released before the wait, no pdata is sent,
+    /// and the stream handler receives a close result after sending Internal for that batch.
     #[tokio::test]
     async fn context_failure_reports_batch_before_closing_stream() {
         use otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel;
         use otel_arrow_dfe_engine::shared::message::SharedSender;
         use otel_arrow_dfe_engine::testing::{test_node, test_pipeline_runtime_services};
+        use otel_arrow_dfe_pdata::Producer;
+        use otel_arrow_dfe_pdata::testing::{
+            fixtures::logs_with_no_attributes, round_trip::encode_logs,
+        };
         use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
         use tokio::sync::mpsc;
 
@@ -837,15 +842,40 @@ mod tests {
             .expect("fill channel");
         let state = SharedState::new(1);
         let mut consumer = Consumer::default();
+        let logs = encode_logs(&logs_with_no_attributes());
+        let mut producer = Producer::new();
+        let mut next_batch = || {
+            producer
+                .produce_bar(&mut logs.clone())
+                .expect("encode logs")
+        };
+
+        // After the first decoded batch drops, only the IPC reader owns its schema.
+        let reader_schema = {
+            let records = consumer
+                .consume_bar(&mut next_batch())
+                .expect("decode logs");
+            let decoded =
+                OtapArrowRecords::Logs(from_record_messages(records).expect("valid logs"));
+            Arc::downgrade(
+                decoded
+                    .root_record_batch()
+                    .expect("logs payload")
+                    .schema_ref(),
+            )
+        };
+        assert!(
+            reader_schema.upgrade().is_some(),
+            "expected a live IPC reader"
+        );
+        let batch = next_batch();
+        let batch_id = batch.batch_id;
         let admission = SharedReceiverAdmissionState::default();
         let accept = accept_data(
             OtapArrowRecords::Logs,
             SignalType::Logs,
             &mut consumer,
-            BatchArrowRecords {
-                batch_id: 42,
-                ..Default::default()
-            },
+            batch,
             &handler,
             Some(state.clone()),
             &admission,
@@ -856,11 +886,15 @@ mod tests {
         tokio::pin!(accept);
 
         assert!(accept.as_mut().now_or_never().is_none());
+        assert!(
+            reader_schema.upgrade().is_none(),
+            "rejection retained the IPC reader"
+        );
         assert!(state.is_empty(), "rejection retained the ACK slot");
         let _ = rx.try_recv().expect("prefilled response").expect("status");
         assert!(accept.await.is_err(), "stream must close after rejection");
         let status = rx.try_recv().expect("batch rejection").expect("status");
-        assert_eq!(status.batch_id, 42);
+        assert_eq!(status.batch_id, batch_id);
         assert_eq!(status.status_code, StatusCode::Internal as i32);
         assert!(matches!(
             pdata_rx.try_recv(),
