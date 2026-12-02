@@ -18,10 +18,12 @@ use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
 use otel_arrow_dfe_config::context::transport_headers::{TransportHeaders, TransportHeadersData};
 use otel_arrow_dfe_config::{PortName, SignalType};
 use otel_arrow_dfe_engine::_private::AckNackRouting;
+#[cfg(test)]
 use otel_arrow_dfe_engine::capability::auth::AuthorizedIdentity;
 use otel_arrow_dfe_engine::control::{
     AckMsg, CallData, Frame, NackMsg, NodeControlMsg, RouteData, nanos_since_birth,
@@ -457,6 +459,7 @@ impl Context {
         self.metadata.authorized_identity_entries()
     }
 
+    #[cfg(test)]
     fn capture_authorized_identity(
         &mut self,
         policy: &AuthorizedIdentityPolicy,
@@ -1007,6 +1010,7 @@ impl OtapPdata {
         self.context.resolve_materialized_context(plan, projection)
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_authorized_identity(
         &mut self,
         policy: &AuthorizedIdentityPolicy,
@@ -1701,7 +1705,6 @@ mod test {
     use otel_arrow_dfe_config::ContextEntryName;
     use otel_arrow_dfe_config::context::policy::{
         ContextEntryDeclaration, ContextEntryDefinition, ContextEntryPart, ContextRandomnessKind,
-        ContextScope,
     };
     use otel_arrow_dfe_config::context::transport_headers::{TransportHeader, ValueKind};
     use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -1732,7 +1735,6 @@ mod test {
         parts: Vec<ContextEntryPart>,
     ) -> (ContextMaterializationPlan, ContextProjection) {
         let declaration = ContextEntryDeclaration {
-            scope: ContextScope::Engine,
             name: ContextEntryName::try_from("request").expect("valid composite name"),
             definition: ContextEntryDefinition(parts),
         };
@@ -1747,11 +1749,11 @@ mod test {
     }
 
     /// Scenario: Queued and native-capability pdata are built for a 64-bit target.
-    /// Guarantees: Unified transport and materialized context storage keeps pdata compact.
+    /// Guarantees: Receipt metadata stays inline in a 168-byte queued message, with native-capability storage no larger.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn legacy_otap_pdata_layout_is_stable() {
-        assert_eq!(size_of::<OtapPdata>(), 152);
+        assert_eq!(size_of::<OtapPdata>(), 168);
         assert!(size_of::<OtapArrowPdata>() <= size_of::<OtapPdata>());
         assert_eq!(size_of::<PdataDelivery>(), size_of::<OtapPdata>());
     }

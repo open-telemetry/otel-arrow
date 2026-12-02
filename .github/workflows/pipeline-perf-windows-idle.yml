@@ -1,0 +1,136 @@
+# Windows idle-state benchmark. Builds df_engine.exe and a Windows container
+# image on a GitHub-hosted runner, then runs the idle-state suite repeatedly
+# and reports idle memory and CPU variance in the job summary.
+#
+# Called by the nightly pipeline perf workflow, and by Pipeline Perf Dedicated
+# for pull requests labeled 'pipelineperf'. Results are uploaded as artifacts
+# and do not update the benchmark charts.
+name: Pipeline Perf Windows Idle
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+
+jobs:
+  windows-idle-state:
+    name: Windows idle state benchmark
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          Write-Host "disk usage before"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name='Used(GB)';Expression={[math]::Round($_.Used/1GB,2)}}, @{Name='Free(GB)';Expression={[math]::Round($_.Free/1GB,2)}}
+          if (Test-Path "C:\Android") { Remove-Item -Recurse -Force "C:\Android" }
+          if (Test-Path "C:\SeleniumWebDrivers") { Remove-Item -Recurse -Force "C:\SeleniumWebDrivers" }
+          if (Test-Path "C:\imagemagick") { Remove-Item -Recurse -Force "C:\imagemagick" }
+          Write-Host "disk usage after"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name='Used(GB)';Expression={[math]::Round($_.Used/1GB,2)}}, @{Name='Free(GB)';Expression={[math]::Round($_.Free/1GB,2)}}
+
+      - name: Set up protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Start Docker service
+        shell: pwsh
+        run: |
+          Start-Service docker
+          docker info
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      # Hosted runners are not a fixed hardware generation, so native codegen
+      # would pollute the variance this job measures. The static CRT allows the
+      # binary to run in a minimal Windows container. The required features are
+      # listed explicitly because the default jemalloc feature conflicts with
+      # mimalloc.
+      - name: Build df_engine.exe
+        shell: pwsh
+        working-directory: ./rust/otap-dataflow
+        run: cargo build --locked --release --no-default-features --features mimalloc,crypto-ring,dev-tools,core-nodes
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+
+      - name: Build Windows Docker image
+        shell: pwsh
+        working-directory: ./rust/otap-dataflow
+        run: docker build -f Dockerfile.windows -t df_engine_win .
+
+      - name: Verify Windows Docker image
+        shell: pwsh
+        run: |
+          docker images df_engine_win
+          docker run --rm df_engine_win --version
+
+      - name: Install orchestrator dependencies
+        run: |
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/orchestrator/requirements.lock.txt
+
+      - name: Install load generator dependencies
+        run: |
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/load_generator/requirements.lock.txt
+
+      # The runner records runner metadata, runs the warm-up and measured
+      # iterations, and reports idle memory and CPU variance (memory sets the
+      # stability verdict against --max-cv-percent; CPU is context only).
+      # Each iteration observes the idle engine for 55-65 s.
+      - name: Run idle state variance test (1 core)
+        shell: pwsh
+        working-directory: ./tools/pipeline_perf_test
+        env:
+          PYTHONUTF8: "1"
+        run: >-
+          python scripts/run_idle_state_variance.py
+          --config test_suites/integration/continuous/idle-state-windows-docker.yaml
+          --results-dir results/windows_idle_state_1core/gh-actions-benchmark
+          --output-dir results/windows_idle_variance
+          --warmup-iterations 1
+          --measured-iterations 5
+          --max-cv-percent 15
+          --summary-title "Windows idle state variance (1 core)"
+
+      # The runner writes variance.json only when every measured run succeeds
+      # and the analysis is valid. It is uploaded alone, by exact path, so a
+      # successful run without a summary fails here instead of passing with
+      # only metadata or iteration files.
+      - name: Upload idle state variance summary
+        if: ${{ success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-idle-state-variance
+          path: tools/pipeline_perf_test/results/windows_idle_variance/variance.json
+          if-no-files-found: error
+
+      # Runner metadata, per-iteration samples, and raw reports, uploaded even
+      # when an earlier step fails so partial runs can be diagnosed.
+      - name: Upload idle state diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-idle-state-diagnostics
+          path: |
+            tools/pipeline_perf_test/results/windows_idle_variance/runner-metadata.json
+            tools/pipeline_perf_test/results/windows_idle_variance/iter_*/*.json
+            tools/pipeline_perf_test/results/windows_idle_state_*/gh-actions-benchmark/*.json

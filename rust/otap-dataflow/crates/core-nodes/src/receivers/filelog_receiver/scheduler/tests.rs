@@ -467,7 +467,12 @@ fn descriptor_exhaustion_uses_bounded_global_backoff() {
     assert_eq!(s.deadlines.len(), 2);
     assert_eq!(s.slots, 0);
     frames(&mut s, &mut sink, 2, now + Duration::from_millis(250));
-    assert!(s.readers.iter().flatten().all(|r| !r.halted));
+    assert!(
+        s.readers
+            .iter()
+            .flatten()
+            .all(|r| r.read_state == ReadState::Running)
+    );
 }
 
 /// Scenario: One partial slot serves multiple continuously backlogged readers.
@@ -904,7 +909,7 @@ fn environmental_retry_saturates_without_quarantine() {
         now = deadline;
     }
     let r = s.readers[0].as_ref().unwrap();
-    assert!(!r.halted);
+    assert!(r.read_state == ReadState::Running);
     assert_eq!(r.evidence.applied_offset, 0);
     assert_eq!(r.epoch, 7);
 }
@@ -1938,7 +1943,7 @@ fn halted_reader_releases_empty_slot_for_waiter() {
             Reason::Transition(Transition::Replaced)
         ));
         let reader = s.readers[0].as_ref().unwrap();
-        assert!(reader.halted);
+        assert!(reader.read_state == ReadState::Halted);
         assert!(reader.partial.is_none());
         assert!(!s.grants.contains(&0));
         assert_eq!(reader.lease.locator(), locator);
@@ -2595,3 +2600,62 @@ fn concrete_carry_over_freezes_projected_metadata() {
 
 mod disappearance;
 mod lifecycle;
+
+/// Scenario: A ready reader has many buffered short ASCII lines and its peer has one marker.
+/// Guarantees: A small step budget yields the backlog after the first turn and delivers the marker on the second.
+#[test]
+fn short_ascii_backlog_yields_to_marker_on_second_turn() {
+    let mut hot = vec![b'\n'];
+    hot.extend(b"backlog\n".repeat(100));
+    let mut s = scheduler(&[&hot, b"!\n"], 512, 12, 2, 2, FramingConfig::Line(line()));
+    let mut sink = Sink::default();
+    let now = Instant::now();
+    let hot_turn = tick(&mut s, &mut sink, now);
+    assert_eq!(hot_turn.steps, 12);
+    assert_eq!(hot_turn.key, Some(ReaderKey(0, 0)));
+    assert!(sink.frames.len() >= 2);
+    assert_eq!(body(sink.frames.last().unwrap()), b"backlog");
+    let before = sink.frames.len();
+    let marker_turn = tick(&mut s, &mut sink, now);
+    assert_eq!(marker_turn.key, Some(ReaderKey(1, 0)));
+    assert_eq!(sink.frames.len(), before + 1);
+    assert_eq!(body(&sink.frames[before]), b"!");
+}
+
+/// Scenario: A turn leaves complete ASCII records buffered as cancellation arrives and the open batch expires.
+/// Guarantees: Cancellation preserves the unread bytes and expiry seals only records framed before the deadline.
+#[test]
+fn short_ascii_buffered_input_respects_cancel_and_flush_deadline() {
+    let mut input = vec![b'\n'];
+    input.extend(b"abc\n".repeat(100));
+    let mut s = scheduler(&[&input], 512, 12, 1, 1, FramingConfig::Line(line()));
+    let now = Instant::now();
+    let clock = Rc::new(Cell::new(now));
+    let mut sink = batcher(
+        &s,
+        Rc::clone(&clock),
+        4096,
+        super::super::config::FileMetadata::None,
+    );
+    let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(turn.reason, Reason::Progress));
+    fn buffered(s: &Scheduler<FakeIo>) -> &[u8] {
+        let p = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        &p.input[p.cursor..]
+    }
+    let consumed = input.len() - buffered(&s).len();
+    assert!(consumed >= 5 && consumed < input.len());
+    let cancelled = s.turn(now, permission(), &mut sink, Waker::noop(), || true);
+    assert!(matches!(cancelled.reason, Reason::Cancelled));
+    assert_eq!(buffered(&s), &input[consumed..]);
+
+    clock.set(sink.builder.next_deadline().unwrap());
+    let expired = s.turn(clock.get(), permission(), &mut sink, Waker::noop(), || {
+        false
+    });
+    assert!(matches!(expired.reason, Reason::Paused));
+    assert_eq!(buffered(&s), &input[consumed..]);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1 + (consumed - 1) / 4);
+    assert_eq!(batch.progress[0].new_committed_offset, consumed as u64);
+}

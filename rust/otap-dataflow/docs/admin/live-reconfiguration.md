@@ -29,6 +29,7 @@ pipeline groups, and deleting committed pipelines or groups.
 - Accept an effectively identical update as a `noop`.
 - Track rollout progress with a rollout id.
 - Shutdown a logical pipeline and track shutdown progress with a shutdown id.
+- Change the running engine's internal log level.
 - Read the full controller-owned engine config snapshot.
 - Reconcile the running engine against a desired full engine config.
 - Read, create, and delete committed pipeline groups.
@@ -453,6 +454,16 @@ Status codes:
 - `200 OK`: full config snapshot returned
 - `500 Internal Server Error`: the active control plane does not expose full
   config snapshots or failed unexpectedly
+
+### Change the internal log level
+
+`PUT /telemetry/logs/level` accepts a JSON body such as
+`{"level":"info,otel.receiver.otlp=debug"}`. It applies the same directives as
+`engine.telemetry.logs.level` and updates only that field in the live config.
+`DELETE /telemetry/logs/level` clears the field and restores the startup
+`RUST_LOG` filter or built-in default. Both return the effective filter as
+`{"level":"..."}` on success. An incompatible live operation returns
+`409 Conflict`.
 
 ### Reconcile full engine config
 
@@ -909,11 +920,21 @@ original state.
 
 ## Transport Header Context Limitation
 
-Any live update that changes the effective context declarations or
-transport-header capture/propagation policy of a deployed pipeline is rejected
-and requires a full engine restart. This includes changes local to the pipeline
-being replaced because its old and new generations can overlap during rollout,
-as well as changes that would alter another pipeline's compiled bindings.
+Live updates may add, remove, or change nodes with context declarations and
+may change transport-header capture or propagation policy. Each pipeline
+generation runs on its own compiled context bindings, so old and new
+generations that overlap during a rollout keep their own behavior. A change
+to a composite context definition that a pipeline uses, at any policy scope,
+replaces that pipeline even when its node configuration is unchanged. Changes
+to unused definitions, moving a definition between scopes, and reordering a
+definition's parts do not.
+
+The one engine-wide restriction is original transport-header name retention.
+The engine decides at startup whether captured headers keep their original
+wire names, which header propagation with `name: preserve` requires. A live
+update that would require original names the running engine does not retain is
+rejected and requires a full engine restart. Removing the last consumer of
+original names is accepted, and the engine keeps retaining them until restart.
 
 Dependency-aware live context-policy updates remain follow-up work tracked in
 [issue #3917](https://github.com/open-telemetry/otel-arrow/issues/3917).
