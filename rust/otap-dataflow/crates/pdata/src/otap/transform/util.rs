@@ -7,9 +7,10 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, AsArray, MutableArrayData, RecordBatch, StructArray, UInt32Array, make_array,
 };
+use arrow::buffer::NullBuffer;
 use arrow::compute::partition_validity;
 use arrow::datatypes::{ArrowNativeType, UInt16Type, UInt32Type};
-use arrow_schema::{DataType, FieldRef, Schema, SortOptions};
+use arrow_schema::{DataType, FieldRef, Schema};
 
 use crate::error::{Error, Result};
 use crate::otap::raw_batch_store::{POSITION_LOOKUP, UNUSED_INDEX};
@@ -159,18 +160,57 @@ fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
         },
     );
 
-    let options = Some(SortOptions {
-        descending: false,
-        nulls_first: true,
-    });
-    let indices = arrow::compute::sort_to_indices(col, options, None)
-        .map_err(|e| Error::Batching { source: e })?;
+    let nulls = col.logical_nulls();
+    let indices = id_column_dispatch!(
+        col,
+        Native[T] => {
+            let vals = col.as_primitive::<T>().values();
+            stable_sort_indices(nulls.as_ref(), vals.len(), |i| vals[i].as_usize())
+        },
+        Dictionary[KType, VType] => {
+            // safety: id_column_dispatch! matched the dictionary key/value types
+            let dict = col.as_dictionary::<KType>();
+            let keys = dict.keys().values();
+            let vals = dict.values().as_primitive::<VType>().values();
+            stable_sort_indices(nulls.as_ref(), keys.len(), |i| {
+                vals[keys[i].as_usize()].as_usize()
+            })
+        },
+        _ => {
+            return Err(Error::UnsupportedParentIdType {
+                actual: col.data_type().clone(),
+            });
+        },
+    );
 
     if indices.values().is_sorted() {
         return Ok(rb);
     }
 
     sort_record_batch_by_indices(rb, &indices)
+}
+
+/// Stable sort of row indices by a u16/u32 id value, nulls first.
+///
+/// Rows sharing an id keep their input order (e.g. each parent's attributes, see #3074): the row
+/// index is packed into the low 32 bits of a u64 key, so a plain unstable sort is stable.
+fn stable_sort_indices(
+    nulls: Option<&NullBuffer>,
+    len: usize,
+    value: impl Fn(usize) -> usize,
+) -> UInt32Array {
+    let mut indices: Vec<u32> = Vec::with_capacity(len);
+    let mut packed: Vec<u64> = Vec::with_capacity(len);
+    for i in 0..len {
+        if nulls.is_none_or(|n| n.is_valid(i)) {
+            packed.push((value(i) as u64) << 32 | i as u64);
+        } else {
+            indices.push(i as u32);
+        }
+    }
+    packed.sort_unstable();
+    indices.extend(packed.iter().map(|&k| k as u32));
+    UInt32Array::from(indices)
 }
 
 /// Two-column sort. Packs parent_id and id into u64 sort keys for a single-pass sort.
@@ -251,8 +291,8 @@ fn sort_two_columns_packed<T: ArrowNativeType>(
     // and valid_indices contains all row indices - the merge becomes a pass-through.
     let (mut valid_indices, mut null_indices) = partition_validity(id_col);
 
-    // Sort null-id rows by parent_id only.
-    null_indices.sort_unstable_by_key(|&i| resolve_pid(i));
+    // Sort null-id rows by parent_id only; row index tie-breaker keeps input order.
+    null_indices.sort_unstable_by_key(|&i| (resolve_pid(i), i));
 
     // Precompute packed keys for sorting. Only valid row slots are populated
     let mut packed = vec![0u64; len];
