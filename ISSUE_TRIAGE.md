@@ -75,6 +75,14 @@ See [GitHub's status documentation][statuses].
 - **Planning:** Workstream is an optional primary lane, not a replacement
   for area labels. Milestones are optional.
 
+### Sub-issues
+
+Break larger Accepted work into independently deliverable sub-issues with
+clear scope and acceptance criteria. Keep the parent focused on the outcome;
+label suitable unassigned sub-issues `help wanted` or `good first issue`.
+Managing parent/sub-issue links requires repository Triage access; ask a
+triager if needed.
+
 ## Shared views
 
 These views share the same Project items:
@@ -82,9 +90,9 @@ These views share the same Project items:
 | View | Configuration |
 | --- | --- |
 | [Issue Triage][triage-view] | Board grouped by Triage; `is:issue is:open`; include blank No Triage and all five values. |
-| [Active Work][active-view] | Board grouped by Status; `is:issue is:open status:Todo,"In progress","In review"`; optional Workstream swimlanes. |
 | [Stale][stale-view] | Table; `is:issue is:open label:stale`; Updated descending. |
-| [Open backlog][backlog-view] | Table; `is:issue is:open`; show assignees, labels, Priority, Triage, Status, Created, Updated. |
+| [Active Work][active-view] | Board grouped by Status; `is:issue is:open status:Todo,"In progress","In review"`; optional Workstream swimlanes. |
+| [Open backlog][backlog-view] | Table; `is:issue is:open`; show assignees, labels, Priority, Triage, Status, Parent issue, Sub-issue progress, Created, Updated. |
 
 Triage cards show Assignees, Priority, and Updated; active-work cards show
 Assignees, Priority, and Linked pull requests. Updated includes comments and
