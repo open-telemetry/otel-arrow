@@ -688,7 +688,7 @@ impl Processor<OtapPdata> for RetryProcessor {
             Message::Control(control_msg) => match control_msg {
                 NodeControlMsg::Ack(ack) => self.handle_ack(ack, effect_handler).await,
                 NodeControlMsg::Nack(nack) => self.handle_nack(nack, effect_handler).await,
-                NodeControlMsg::ResumeData { when, data } => {
+                NodeControlMsg::ResumeData { when, data, .. } => {
                     if let Some(calldata) = data.source_route() {
                         let _rstate: RetryState = calldata.calldata.try_into()?;
                         self.handle_resumed(when, data, effect_handler).await?;
@@ -1358,9 +1358,9 @@ mod test {
             .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpsc(input_rx)))
             .expect("set input receiver");
 
-        let (runtime, local_tasks) = setup_test_runtime();
+        let runtime = setup_test_runtime();
         let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(16);
-        runtime.block_on(local_tasks.run_until(async move {
+        runtime.block_on(async move {
             let processor_runtime = processor
                 .prepare_runtime(
                     metrics_reporter,
@@ -1386,7 +1386,7 @@ mod test {
                     ..RetryMetricSummary::default()
                 }
             );
-        }));
+        });
     }
 
     /// Scenario: The processor-local delayed-resume queue is full when a second transient

@@ -7,8 +7,7 @@
 use std::sync::Arc;
 
 use arrow::array::{BooleanArray, BooleanBuilder, RecordBatch, UInt16Array};
-use arrow::buffer::BooleanBuffer;
-use arrow::compute::{and, filter_record_batch, not, or};
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::UInt16Type;
 use async_trait::async_trait;
 use datafusion::config::ConfigOptions;
@@ -17,7 +16,7 @@ use datafusion::prelude::SessionContext;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 
 use otel_arrow_dfe_pdata::otap::filter::{
-    ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool, filter_otap_batch,
+    ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool, otap_batch_selections,
 };
 use otel_arrow_dfe_pdata::otap::transform::concatenate::ConcatOptions;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -25,7 +24,7 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::Result;
 use crate::pipeline::concat::{
-    concatenate_attrs_record_batches, concatenate_logs, concatenate_metrics, concatenate_traces,
+    concatenate_attrs_record_batches, concatenate_metrics, concatenate_selected,
 };
 use crate::pipeline::expr::eval::{EvalContext, align_attrs_to_record, align_value_to_record};
 use crate::pipeline::expr::types::MetricDataPointType;
@@ -33,9 +32,7 @@ use crate::pipeline::expr::{ChildRecordKind, DataScope, RecordScope, ScopedExpr}
 use crate::pipeline::filter::data_points::{
     filter_metric_data_points, remove_all_metric_data_points,
 };
-use crate::pipeline::filter::{
-    RowSelection, align_selection_to_root, scoped_value_to_boolean_array,
-};
+use crate::pipeline::filter::{RowSelection, align_selection_to_root};
 use crate::pipeline::planner::RecordType;
 use crate::pipeline::state::ExecutionState;
 use crate::pipeline::{BoxedPipelineStage, ParentBehavior, PipelineStage};
@@ -119,20 +116,14 @@ fn remove_payload_from_branches(
     }
 }
 
-/// Returns the rows of `otap_batch` that are not selected by `already_selected_vec`.
-fn filter_unselected_rows(
-    already_selected_vec: &BooleanArray,
-    otap_batch: &OtapArrowRecords,
-    pool: &mut IdBitmapPool,
-) -> Result<OtapArrowRecords> {
-    if already_selected_vec.true_count() == 0 {
-        // no rows have been selected, so every row remains and there is no need to materialize
-        // an all-true selection vector
-        return Ok(otap_batch.clone());
+/// Returns the rows that are considered already selected before any branch is evaluated. If
+/// there are no rows, there are none left for the branches to select.
+fn initial_selection(num_rows: usize) -> RowSelection {
+    if num_rows == 0 {
+        RowSelection::All
+    } else {
+        RowSelection::None
     }
-
-    let unselected_vec = not(already_selected_vec)?;
-    Ok(filter_otap_batch(&unselected_vec, otap_batch, pool)?)
 }
 
 fn build_parent_selection(
@@ -267,19 +258,14 @@ impl PipelineStage for ConditionalPipelineStage {
         };
 
         // keep track of the rows that were selected by previous branches
-        let mut already_selected_vec =
-            BooleanArray::new(BooleanBuffer::new_unset(root_batch.num_rows()), None);
-
-        // set when a branch's condition passes for every row, in which case that branch selects
-        // all rows not selected by previous branches without updating `already_selected_vec`
-        let mut all_rows_selected = false;
+        let mut already_selected = initial_selection(root_batch.num_rows());
 
         let mut branch_results = Vec::with_capacity(
             self.branches.len() + if self.default_branch.is_some() { 1 } else { 0 },
         );
         let mut reindex_branch_results = false;
         for branch in &mut self.branches {
-            if all_rows_selected || already_selected_vec.true_count() == root_batch.num_rows() {
+            if matches!(already_selected, RowSelection::All) {
                 // all rows have been selected by previous branches, so there is no need to continue
                 // executing the next branches with empty batches
                 break;
@@ -294,30 +280,33 @@ impl PipelineStage for ConditionalPipelineStage {
             // batch specifically containing the rows that have not already been selected and
             // feeding that into next iterations. This is extra overhead, but the resulting batch
             // would have less rows which could make filter faster.
-            let eval_ctx = EvalContext::new(session_ctx);
+            let eval_ctx = EvalContext::new(session_ctx, exec_state);
             let predicate_result = branch.condition.execute_as_value(&otap_batch, &eval_ctx)?;
 
             let predicate_selection = match predicate_result {
-                None => RowSelection::Empty,
+                None => RowSelection::None,
                 Some(scoped_value) => {
                     if !(matches!(
                         scoped_value.scope,
                         DataScope::Record(_) | DataScope::RootParent(_)
                     )) && scoped_value.scope != DataScope::StaticScalar
                     {
-                        RowSelection::Rows(align_selection_to_root(
-                            Some(scoped_value),
-                            &otap_batch,
-                            &eval_ctx,
-                        )?)
+                        align_selection_to_root(Some(scoped_value), &otap_batch, &eval_ctx)?
                     } else {
-                        RowSelection::from_aligned_values(
-                            scoped_value.values,
-                            root_batch.num_rows(),
-                        )?
+                        RowSelection::from_values(scoped_value.values)?
                     }
                 }
             };
+
+            let branch_selection = predicate_selection.and_not(&already_selected)?;
+
+            // update the list of rows that were already selected by branches
+            already_selected = already_selected.or(&predicate_selection)?;
+
+            if matches!(branch_selection, RowSelection::None) {
+                // no rows selected - no sense executing the branch on zero rows
+                continue;
+            }
 
             // create a batch with only the rows that match the condition
             //
@@ -327,37 +316,8 @@ impl PipelineStage for ConditionalPipelineStage {
             // branch for every batch. For example, if the branch doesn't read or write some child
             // batch, we could avoid materializing it and sync up the rows once all branches have
             // been evaluated.
-            let mut branch_otap_batch = match predicate_selection {
-                RowSelection::Empty => {
-                    // no rows selected - no sense executing the branch on zero rows
-                    continue;
-                }
-                RowSelection::All => {
-                    // the condition passes for every row, so this branch selects all the rows that
-                    // were not selected by previous branches, and no rows remain for subsequent
-                    // branches or the default branch
-                    all_rows_selected = true;
-                    filter_unselected_rows(
-                        &already_selected_vec,
-                        &otap_batch,
-                        &mut self.id_bitmap_pool,
-                    )?
-                }
-                RowSelection::Rows(predicate_selection_vec) => {
-                    let branch_selection_vec =
-                        and(&predicate_selection_vec, &not(&already_selected_vec)?)?;
-
-                    // update the list of rows that were already selected by branches
-                    already_selected_vec = or(&already_selected_vec, &predicate_selection_vec)?;
-
-                    if branch_selection_vec.true_count() == 0 {
-                        // no rows selected - no sense executing the branch on zero rows
-                        continue;
-                    }
-
-                    filter_otap_batch(&branch_selection_vec, &otap_batch, &mut self.id_bitmap_pool)?
-                }
-            };
+            let mut branch_otap_batch =
+                branch_selection.filter_otap_batch(&otap_batch, &mut self.id_bitmap_pool)?;
 
             for stage in &mut branch.pipeline_stages {
                 branch_otap_batch = stage
@@ -377,28 +337,49 @@ impl PipelineStage for ConditionalPipelineStage {
 
         // handle the default branch - e.g. the rows that did not match the condition from any of
         // the previous branches
-        if !all_rows_selected && already_selected_vec.true_count() != root_batch.num_rows() {
-            let mut default_branch_batch = filter_unselected_rows(
-                &already_selected_vec,
-                &otap_batch,
-                &mut self.id_bitmap_pool,
-            )?;
-
-            if let Some(default_branch) = self.default_branch.as_mut() {
-                for stage in default_branch.iter_mut() {
-                    default_branch_batch = stage
-                        .execute(
-                            default_branch_batch,
-                            session_ctx,
-                            config_options,
-                            task_context.clone(),
-                            exec_state,
-                        )
-                        .await?;
-                }
-                reindex_branch_results |= stages_require_parent_reindex(default_branch);
+        let mut branch_selections = None;
+        match already_selected.not()? {
+            RowSelection::None => {
+                // all rows were selected by previous branches
             }
-            branch_results.push(default_branch_batch);
+            RowSelection::All if self.default_branch.is_none() => {
+                branch_results.push(otap_batch.clone());
+            }
+            RowSelection::Rows(default_selection_vec)
+                if self.default_branch.is_none() && !reindex_branch_results =>
+            {
+                let mut default_input = otap_batch.clone();
+                let _ = default_input.remove(ArrowPayloadType::ScopeAttrs);
+                let _ = default_input.remove(ArrowPayloadType::ResourceAttrs);
+                let default_masks = otap_batch_selections(
+                    &default_selection_vec,
+                    &default_input,
+                    &mut self.id_bitmap_pool,
+                )?;
+                let mut masks = vec![None; branch_results.len()];
+                masks.push(Some(default_masks));
+                branch_selections = Some(masks);
+                branch_results.push(default_input);
+            }
+            default_selection => {
+                let mut default_branch_batch =
+                    default_selection.filter_otap_batch(&otap_batch, &mut self.id_bitmap_pool)?;
+                if let Some(default_branch) = self.default_branch.as_mut() {
+                    for stage in default_branch.iter_mut() {
+                        default_branch_batch = stage
+                            .execute(
+                                default_branch_batch,
+                                session_ctx,
+                                config_options,
+                                task_context.clone(),
+                                exec_state,
+                            )
+                            .await?;
+                    }
+                    reindex_branch_results |= stages_require_parent_reindex(default_branch);
+                }
+                branch_results.push(default_branch_batch);
+            }
         }
 
         if !reindex_branch_results {
@@ -429,11 +410,12 @@ impl PipelineStage for ConditionalPipelineStage {
         } else {
             ConcatOptions::preserve_ids()
         };
-        let mut result = match otap_batch.root_payload_type() {
-            ArrowPayloadType::Logs => concatenate_logs(&mut branch_results, concat_options)?,
-            ArrowPayloadType::Spans => concatenate_traces(&mut branch_results, concat_options)?,
-            _ => concatenate_metrics(&mut branch_results, concat_options)?,
-        };
+        let mut result = concatenate_selected(
+            &mut branch_results,
+            otap_batch.root_payload_type(),
+            concat_options,
+            branch_selections,
+        )?;
 
         if !reindex_branch_results {
             for payload_type in [
@@ -458,7 +440,7 @@ impl PipelineStage for ConditionalPipelineStage {
         session_ctx: &SessionContext,
         config_options: &ConfigOptions,
         task_context: Arc<TaskContext>,
-        exec_options: &mut ExecutionState,
+        exec_state: &mut ExecutionState,
     ) -> Result<RecordBatch> {
         if attrs_record_batch.num_rows() == 0 {
             // no branches would handle any rows, so nothing to do
@@ -466,40 +448,37 @@ impl PipelineStage for ConditionalPipelineStage {
         }
 
         // keep track of the rows that were selected by previous branches
-        let mut already_selected_vec = BooleanArray::new(
-            BooleanBuffer::new_unset(attrs_record_batch.num_rows()),
-            None,
-        );
+        let mut already_selected = RowSelection::None;
 
         let mut branch_results = Vec::with_capacity(
             self.branches.len() + if self.default_branch.is_some() { 1 } else { 0 },
         );
 
         for branch in &mut self.branches {
-            if already_selected_vec.true_count() == attrs_record_batch.num_rows() {
+            if matches!(already_selected, RowSelection::All) {
                 // all rows have been selected by previous branches, so there is no need to continue
                 // executing the next branches with empty batches
                 break;
             }
 
             // evaluate the branch condition directly on the attributes record batch
-            let predicate = branch
-                .condition
-                .evaluate_on_attrs_batch(&attrs_record_batch, &EvalContext::new(session_ctx))?;
-            let predicate_selection_vec =
-                scoped_value_to_boolean_array(predicate, attrs_record_batch.num_rows())?;
+            let predicate = branch.condition.evaluate_on_attrs_batch(
+                &attrs_record_batch,
+                &EvalContext::new(session_ctx, exec_state),
+            )?;
+            let predicate_selection = RowSelection::from_values(predicate)?;
 
             // select only the rows that match this branch AND were not already selected
             // by a previous branch
-            let branch_selection_vec = and(&predicate_selection_vec, &not(&already_selected_vec)?)?;
+            let branch_selection = predicate_selection.and_not(&already_selected)?;
 
             // update the list of rows that were already selected by branches
-            already_selected_vec = or(&already_selected_vec, &predicate_selection_vec)?;
+            already_selected = already_selected.or(&predicate_selection)?;
 
             // create a record batch with only the rows that match the condition and execute
             // the branch's pipeline stages on it
             let mut branch_record_batch =
-                filter_record_batch(&attrs_record_batch, &branch_selection_vec)?;
+                branch_selection.filter_record_batch(&attrs_record_batch)?;
             for stage in &mut branch.pipeline_stages {
                 branch_record_batch = stage
                     .execute_on_attributes(
@@ -507,7 +486,7 @@ impl PipelineStage for ConditionalPipelineStage {
                         session_ctx,
                         config_options,
                         task_context.clone(),
-                        exec_options,
+                        exec_state,
                     )
                     .await?;
             }
@@ -517,9 +496,10 @@ impl PipelineStage for ConditionalPipelineStage {
 
         // handle the default branch - e.g. the rows that did not match the condition from any of
         // the previous branches
-        if already_selected_vec.true_count() != attrs_record_batch.num_rows() {
+        let default_selection = already_selected.not()?;
+        if !matches!(default_selection, RowSelection::None) {
             let mut default_branch_batch =
-                filter_record_batch(&attrs_record_batch, &not(&already_selected_vec)?)?;
+                default_selection.filter_record_batch(&attrs_record_batch)?;
 
             if let Some(default_branch) = self.default_branch.as_mut() {
                 for stage in default_branch {
@@ -529,7 +509,7 @@ impl PipelineStage for ConditionalPipelineStage {
                             session_ctx,
                             config_options,
                             task_context.clone(),
-                            exec_options,
+                            exec_state,
                         )
                         .await?;
                 }
@@ -553,14 +533,11 @@ impl PipelineStage for ConditionalPipelineStage {
     ) -> Result<OtapArrowRecords> {
         // Track which data point rows been selected by previous branches, per data point type
         // None means the dp type is absent
-        let mut already_selected: [Option<BooleanArray>; 4] = [const { None }; 4];
+        let mut already_selected: [Option<RowSelection>; 4] = [const { None }; 4];
         let mut any_present = false;
         for dp_type in MetricDataPointType::all() {
             if let Some(rb) = otap_batch.get(dp_type.payload_type()) {
-                already_selected[dp_type as usize] = Some(BooleanArray::new(
-                    BooleanBuffer::new_unset(rb.num_rows()),
-                    None,
-                ));
+                already_selected[dp_type as usize] = Some(initial_selection(rb.num_rows()));
                 any_present = true;
             }
         }
@@ -577,7 +554,7 @@ impl PipelineStage for ConditionalPipelineStage {
             // branches. If so, we can skip processing current and subsequent branches
             let all_selected = already_selected
                 .iter()
-                .all(|sel| sel.as_ref().is_none_or(|s| s.true_count() == s.len()));
+                .all(|sel| sel.as_ref().is_none_or(|s| matches!(s, RowSelection::All)));
             if all_selected {
                 break;
             }
@@ -592,14 +569,14 @@ impl PipelineStage for ConditionalPipelineStage {
                     continue;
                 };
 
-                let num_dp_rows = already_sel.len();
-                if already_sel.true_count() == num_dp_rows {
+                if matches!(already_sel, RowSelection::All) {
                     // all rows already claimed by previous branches
                     remove_all_metric_data_points(&mut branch_otap_batch, &dp_type);
                     continue;
                 }
 
-                let eval_ctx = EvalContext::new_for_metrics_data_points(dp_type, session_ctx);
+                let eval_ctx =
+                    EvalContext::new_for_metrics_data_points(dp_type, session_ctx, exec_state);
                 let predicate_result = branch.condition.execute_as_value(&otap_batch, &eval_ctx)?;
 
                 match predicate_result {
@@ -636,27 +613,32 @@ impl PipelineStage for ConditionalPipelineStage {
                             }
                         };
 
-                        let predicate_selection_vec =
-                            scoped_value_to_boolean_array(scoped_value.values, num_dp_rows)?;
-                        let branch_selection_vec =
-                            and(&predicate_selection_vec, &not(already_sel)?)?;
+                        let predicate_selection = RowSelection::from_values(scoped_value.values)?;
+                        let branch_selection = predicate_selection.and_not(already_sel)?;
 
                         // update already-selected tracking for this dp type
-                        *already_sel = or(already_sel, &predicate_selection_vec)?;
+                        *already_sel = already_sel.or(&predicate_selection)?;
 
-                        if branch_selection_vec.true_count() == 0 {
-                            remove_all_metric_data_points(&mut branch_otap_batch, &dp_type);
-                        } else {
-                            let mut id_bitmap = self.id_bitmap_pool.acquire();
-                            let result = filter_metric_data_points(
-                                &mut branch_otap_batch,
-                                &dp_type,
-                                &branch_selection_vec,
-                                &mut id_bitmap,
-                            );
-                            self.id_bitmap_pool.release(id_bitmap);
-                            result?;
-                            any_selected = true;
+                        match branch_selection {
+                            RowSelection::None => {
+                                remove_all_metric_data_points(&mut branch_otap_batch, &dp_type);
+                            }
+                            RowSelection::All => {
+                                // every data point of this type is selected, so none are removed
+                                any_selected = true;
+                            }
+                            RowSelection::Rows(branch_selection_vec) => {
+                                let mut id_bitmap = self.id_bitmap_pool.acquire();
+                                let result = filter_metric_data_points(
+                                    &mut branch_otap_batch,
+                                    &dp_type,
+                                    &branch_selection_vec,
+                                    &mut id_bitmap,
+                                );
+                                self.id_bitmap_pool.release(id_bitmap);
+                                result?;
+                                any_selected = true;
+                            }
                         }
                     }
                 }
@@ -683,7 +665,7 @@ impl PipelineStage for ConditionalPipelineStage {
         let has_remaining = MetricDataPointType::all().any(|dp_type| {
             already_selected[dp_type as usize]
                 .as_ref()
-                .is_some_and(|sel| sel.true_count() < sel.len())
+                .is_some_and(|sel| !matches!(sel, RowSelection::All))
         });
 
         if has_remaining {
@@ -695,24 +677,27 @@ impl PipelineStage for ConditionalPipelineStage {
                     continue;
                 };
 
-                if already_sel.true_count() == already_sel.len() {
-                    // all rows were claimed by conditional branches
-                    remove_all_metric_data_points(&mut default_otap_batch, &dp_type);
-                } else if already_sel.true_count() == 0 {
-                    // no rows were claimed -- all rows go to default, no filtering needed
-                    default_has_data = true;
-                } else {
-                    let remaining_selection = not(already_sel)?;
-                    let mut id_bitmap = self.id_bitmap_pool.acquire();
-                    let result = filter_metric_data_points(
-                        &mut default_otap_batch,
-                        &dp_type,
-                        &remaining_selection,
-                        &mut id_bitmap,
-                    );
-                    self.id_bitmap_pool.release(id_bitmap);
-                    result?;
-                    default_has_data = true;
+                match already_sel.not()? {
+                    RowSelection::None => {
+                        // all rows were claimed by conditional branches
+                        remove_all_metric_data_points(&mut default_otap_batch, &dp_type);
+                    }
+                    RowSelection::All => {
+                        // no rows were claimed -- all rows go to default, no filtering needed
+                        default_has_data = true;
+                    }
+                    RowSelection::Rows(remaining_selection) => {
+                        let mut id_bitmap = self.id_bitmap_pool.acquire();
+                        let result = filter_metric_data_points(
+                            &mut default_otap_batch,
+                            &dp_type,
+                            &remaining_selection,
+                            &mut id_bitmap,
+                        );
+                        self.id_bitmap_pool.release(id_bitmap);
+                        result?;
+                        default_has_data = true;
+                    }
                 }
             }
 
@@ -788,7 +773,7 @@ mod test {
     use arrow::array::UInt16Array;
     use otel_arrow_contrib_data_engine_parser_abstractions::Parser;
     use otel_arrow_dfe_pdata::{
-        otap::Logs,
+        otap::{Logs, filter::filter_otap_batch, raw_batch_store::POSITION_LOOKUP},
         proto::opentelemetry::{
             arrow::v1::ArrowPayloadType,
             metrics::v1::Metric,
@@ -851,6 +836,146 @@ mod test {
                 .zip(actual.columns())
                 .all(|(expected, actual)| Arc::ptr_eq(expected, actual))
         );
+    }
+
+    /// Scenario: Selections split log, trace, and metric batches with shared parents.
+    /// Guarantees: Selected payload rows agree with materialized OTAP filtering.
+    #[test]
+    fn test_implicit_default_selections_match_filtering() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            Exemplar, Gauge, NumberDataPoint,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::span::Event;
+
+        let logs = LogsData::new(vec![ResourceLogs::new(
+            shared_resource(),
+            vec![ScopeLogs::new(
+                shared_scope(),
+                vec![
+                    LogRecord::build()
+                        .severity_text("a")
+                        .attributes(vec![KeyValue::new("key", AnyValue::new_string("one"))])
+                        .finish(),
+                    LogRecord::build()
+                        .severity_text("b")
+                        .attributes(vec![KeyValue::new("key", AnyValue::new_string("two"))])
+                        .finish(),
+                ],
+            )],
+        )]);
+        let metrics = MetricsData::new(vec![ResourceMetrics::new(
+            shared_resource(),
+            vec![ScopeMetrics::new(
+                shared_scope(),
+                vec![
+                    Metric::build()
+                        .name("a")
+                        .data_gauge(Gauge {
+                            data_points: vec![
+                                NumberDataPoint::build()
+                                    .value_int(1)
+                                    .attributes(vec![KeyValue::new("dp", AnyValue::new_int(1))])
+                                    .exemplars(vec![
+                                        Exemplar::build()
+                                            .filtered_attributes(vec![KeyValue::new(
+                                                "ex",
+                                                AnyValue::new_int(1),
+                                            )])
+                                            .finish(),
+                                    ])
+                                    .finish(),
+                            ],
+                        })
+                        .finish(),
+                    Metric::build()
+                        .name("b")
+                        .data_gauge(Gauge {
+                            data_points: vec![
+                                NumberDataPoint::build()
+                                    .value_int(2)
+                                    .attributes(vec![KeyValue::new("dp", AnyValue::new_int(2))])
+                                    .finish(),
+                            ],
+                        })
+                        .finish(),
+                ],
+            )],
+        )]);
+        let traces = otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::TracesData::new(vec![
+            ResourceSpans::new(
+                shared_resource(),
+                vec![ScopeSpans::new(
+                    shared_scope(),
+                    vec![
+                        Span::build()
+                            .name("a")
+                            .span_id([1; 8])
+                            .trace_id([1; 16])
+                            .events(vec![
+                                Event::build()
+                                    .name("event")
+                                    .attributes(vec![KeyValue::new("event", AnyValue::new_int(1))])
+                                    .finish(),
+                            ])
+                            .finish(),
+                        Span::build()
+                            .name("b")
+                            .span_id([2; 8])
+                            .trace_id([2; 16])
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+
+        for message in [
+            OtlpProtoMessage::Logs(logs),
+            OtlpProtoMessage::Metrics(metrics),
+            OtlpProtoMessage::Traces(traces),
+        ] {
+            let input = otlp_to_otap(&message);
+            for values in [[true, false], [false, true], [true, true], [false, false]] {
+                let selection = BooleanArray::from(values.to_vec());
+                let mut pool = IdBitmapPool::new();
+                let selections = otap_batch_selections(&selection, &input, &mut pool).unwrap();
+                let expected = filter_otap_batch(&selection, &input, &mut pool).unwrap();
+                assert_eq!(selections.len(), input.allowed_payload_types().len());
+                for &payload_type in input.allowed_payload_types() {
+                    let actual = input.get(payload_type).and_then(|batch| {
+                        selections[POSITION_LOOKUP[payload_type as usize]]
+                            .as_ref()
+                            .map(|mask| filter_record_batch(batch, mask).unwrap())
+                    });
+                    assert_eq!(
+                        actual.as_ref(),
+                        expected.get(payload_type),
+                        "{payload_type:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: An implicit default branch receives every log record.
+    /// Guarantees: Records and shared parent attributes are preserved unchanged.
+    #[tokio::test]
+    async fn test_implicit_default_with_no_matching_rows() {
+        let input = LogsData::new(vec![ResourceLogs::new(
+            shared_resource(),
+            vec![ScopeLogs::new(
+                shared_scope(),
+                vec![
+                    LogRecord::build().severity_text("a").finish(),
+                    LogRecord::build().severity_text("b").finish(),
+                ],
+            )],
+        )]);
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | if (severity_text == "missing") { set severity_text = "changed" }"#,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(result, input);
     }
 
     /// Scenario: Every parent attribute row remains referenced after branch merging.
@@ -1479,6 +1604,34 @@ mod test {
         ];
 
         pretty_assertions::assert_eq!(result.resource_logs[0].scope_logs[0].log_records, expected)
+    }
+
+    /// Scenario: Alternating log records with attributes enter a conditional without an else.
+    /// Guarantees: Branch updates and default records retain their associated attributes.
+    #[tokio::test]
+    async fn test_conditional_alternating_default_with_attributes() {
+        let make_record = |index: i64, severity: &str| {
+            LogRecord::build()
+                .severity_text(severity)
+                .attributes(vec![KeyValue::new("index", AnyValue::new_int(index))])
+                .finish()
+        };
+        let input = (0..1024)
+            .map(|index| make_record(index, if index % 2 == 0 { "a" } else { "b" }))
+            .collect();
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | if (severity_text == "a") { set severity_text = "changed" }"#,
+            to_logs_data(input),
+        )
+        .await;
+        let expected: Vec<_> = (0..1024)
+            .map(|index| make_record(index, if index % 2 == 0 { "changed" } else { "b" }))
+            .collect();
+        let actual = &result.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "record {index}");
+        }
     }
 
     /// Scenario: Evaluate a conditional branch using a nested serialized attribute leaf.

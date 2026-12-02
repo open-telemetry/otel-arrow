@@ -12,7 +12,8 @@ use futures::{
     io::{AsyncRead, AsyncWrite},
 };
 use otel_arrow_dfe_scraper::database::{
-    ColumnMetadata, CompiledQuery, Cursor, CursorRow, QueryPage,
+    ColumnMetadata, CompiledQuery, Cursor, CursorRow, QueryCompletion, QueryPage,
+    RowAdmissionError, push_bounded_row,
 };
 use std::mem::size_of;
 use tiberius::{Client, QueryItem};
@@ -45,21 +46,23 @@ pub(super) async fn describe<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let mut request = tiberius::Query::new(DESCRIBE);
+    request.bind(statement.canonical_sql());
     let declarations = statement
         .parameters()
         .iter()
+        .filter(|role| **role != SqlServerParameter::PageLimit)
         .enumerate()
         .map(|(index, role)| {
-            let kind = match role {
-                SqlServerParameter::Timestamp => "datetime2(7)",
-                _ => "bigint",
+            let ty = if *role == SqlServerParameter::Timestamp {
+                "datetime2(7)"
+            } else {
+                "bigint"
             };
-            format!("@P{} {kind}", index + 1)
+            format!("@P{} {ty}", index + 1)
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let mut request = tiberius::Query::new(DESCRIBE);
-    request.bind(statement.driver_sql());
     request.bind(declarations);
     // Adapter-owned state survives an outer timeout dropping even the submission future.
     *response_pending = true;
@@ -144,7 +147,7 @@ where
         }
     }
     *response_pending = false;
-    ResultPlan::new(columns, query)
+    ResultPlan::new(columns, query, statement)
 }
 
 pub(super) async fn fetch<S>(
@@ -161,12 +164,17 @@ where
     let request = plan.request(statement, query, cursor)?;
     *response_pending = true;
     let mut stream = response_result(request.query(client).await, response_pending)?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<CursorRow> = Vec::new();
     let mut bytes = 0u64;
     let snapshot = matches!(cursor, Cursor::Snapshot);
+    let mut successor_seen = false;
+    let mut completion = QueryCompletion::Incomplete;
     loop {
         let Some(item) = response_result(stream.try_next().await, response_pending)? else {
             *response_pending = false;
+            if !successor_seen {
+                completion = QueryCompletion::Complete;
+            }
             break;
         };
         match item {
@@ -174,60 +182,52 @@ where
                 plan.check_columns(metadata.columns())?
             }
             QueryItem::Row(row) if row.result_index() == 0 => {
+                if successor_seen {
+                    return Err(Error::Driver);
+                }
+                // Shared admission checks successors, including byte-limit deferrals.
+                // Only the committed lower bound and unnormalized row-limit probe need checking here.
+                if !snapshot
+                    && (rows.is_empty() || rows.len() == query.max_rows())
+                    && plan
+                        .row_cursor(&row)?
+                        .compare(rows.last().map_or(cursor, |row| &row.cursor))
+                        .map_err(|_| Error::Cursor)?
+                        != std::cmp::Ordering::Greater
+                {
+                    return Err(Error::Cursor);
+                }
                 if rows.len() == query.max_rows() {
-                    return Err(if snapshot {
-                        Error::SnapshotLimit
-                    } else {
-                        Error::Driver
-                    });
+                    if snapshot {
+                        return Err(Error::SnapshotLimit);
+                    }
+                    // TOP bounds this to the last row. Drain the bounded response
+                    // tail rather than cancelling a query that may already be done.
+                    successor_seen = true;
+                    continue;
                 }
                 // Tiberius already allocated the native row. This bounds the normalized
                 // page, not driver-internal buffers or process RSS.
                 let row = plan.row(row)?;
-                let row_bytes = row
-                    .row
-                    .normalized_size()
-                    .saturating_add(cursor_bytes(&row.cursor));
-                let retained_bytes = |capacity: usize| {
-                    bytes
-                        .saturating_add(row_bytes)
-                        .saturating_add((capacity * size_of::<CursorRow>()) as u64)
-                };
-                let required_capacity = rows.len() + 1;
-                let mut future_capacity = if required_capacity > rows.capacity() {
-                    required_capacity
-                        .max(rows.capacity().saturating_mul(2))
-                        .min(query.max_rows())
-                } else {
-                    rows.capacity()
-                };
-                if retained_bytes(future_capacity) > query.max_normalized_bytes() {
-                    // Spare growth slots must not reject a page that fits at minimum capacity.
-                    future_capacity = required_capacity.max(rows.capacity());
-                }
-                if retained_bytes(future_capacity) > query.max_normalized_bytes() {
-                    if snapshot {
-                        return Err(Error::SnapshotLimit);
+                match push_bounded_row(
+                    &mut rows,
+                    &mut bytes,
+                    row,
+                    query.max_rows(),
+                    query.max_normalized_bytes(),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) if !snapshot => break,
+                    Err(RowAdmissionError::InvalidCursor) => return Err(Error::Cursor),
+                    Ok(false) | Err(RowAdmissionError::Limit { .. }) => {
+                        return Err(if snapshot {
+                            Error::SnapshotLimit
+                        } else {
+                            Error::OversizeRow
+                        });
                     }
-                    if rows.is_empty() {
-                        return Err(Error::OversizeRow);
-                    }
-                    break;
                 }
-                if future_capacity > rows.capacity() {
-                    rows.try_reserve_exact(future_capacity - rows.len())
-                        .map_err(|_| Error::OversizeRow)?;
-                }
-                if retained_bytes(rows.capacity()) > query.max_normalized_bytes() {
-                    return Err(if snapshot {
-                        Error::SnapshotLimit
-                    } else {
-                        Error::OversizeRow
-                    });
-                }
-                bytes += row_bytes;
-                rows.push(row);
-                if rows.len() % query.fetch_size_rows() == 0 {
+                if rows.len().is_multiple_of(query.fetch_size_rows()) {
                     tokio::task::yield_now().await;
                 }
             }
@@ -235,17 +235,8 @@ where
         }
     }
     Ok(QueryPage {
+        completion,
         columns: plan.metadata(),
         rows,
     })
-}
-
-fn cursor_bytes(cursor: &Cursor) -> u64 {
-    match cursor {
-        Cursor::Composite(value) => value.timestamp.capacity() as u64,
-        Cursor::Scalar(otel_arrow_dfe_scraper::database::ScalarValue::Timestamp(value)) => {
-            value.capacity() as u64
-        }
-        _ => 0,
-    }
 }
