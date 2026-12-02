@@ -9,6 +9,7 @@
 //! to conflict detection and bounded history retention.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Each non-noop rollout owns an OS thread, even when pipelines share cores.
 const MAX_RECONCILE_WORKERS: usize = 4;
@@ -32,15 +33,19 @@ struct ReconcileSchedule {
     waiting: Vec<usize>,
     successors: Vec<Vec<usize>>,
     active: usize,
+    // Startup workers close admission directly; rollback can delay their completion message.
+    startup_admission_closed: Option<Arc<AtomicBool>>,
 }
 
 impl ReconcileSchedule {
-    fn new(topics: impl ExactSizeIterator<Item = Vec<TopicName>>) -> Self {
+    fn new(topics: impl ExactSizeIterator<Item = Vec<TopicName>>, origin: ReconcileOrigin) -> Self {
         let mut schedule = Self {
             ready: VecDeque::new(),
             waiting: vec![0; topics.len()],
             successors: vec![Vec::new(); topics.len()],
             active: 0,
+            startup_admission_closed: matches!(origin, ReconcileOrigin::Startup)
+                .then(|| Arc::new(AtomicBool::new(false))),
         };
         // Chain uses of each broker topic in existing plan order, not
         // publisher/consumer order: two pipelines can have disconnected paths.
@@ -62,7 +67,12 @@ impl ReconcileSchedule {
     }
 
     fn admit(&mut self) -> Option<usize> {
-        if self.active == MAX_RECONCILE_WORKERS {
+        if self.active == MAX_RECONCILE_WORKERS
+            || self
+                .startup_admission_closed
+                .as_ref()
+                .is_some_and(|closed| closed.load(Ordering::Acquire))
+        {
             return None;
         }
         let index = self.ready.pop_front()?;
@@ -72,9 +82,11 @@ impl ReconcileSchedule {
 
     fn finish(&mut self, index: usize, succeeded: bool) {
         self.active -= 1;
-        // A failed predecessor leaves its successors waiting. They are reported
-        // as skipped once all independently runnable plans have finished.
         if !succeeded {
+            // Live reconciliation can still admit independent plans; startup only drains.
+            if let Some(closed) = &self.startup_admission_closed {
+                closed.store(true, Ordering::Release);
+            }
             return;
         }
         for &next in &self.successors[index] {
@@ -2195,7 +2207,7 @@ impl<
         origin: ReconcileOrigin,
     ) -> Result<Vec<ConfigChangeStatus>, ControlPlaneError> {
         let mut schedule =
-            ReconcileSchedule::new(plans.iter().map(|plan| self.rollout_topics(plan)));
+            ReconcileSchedule::new(plans.iter().map(|plan| self.rollout_topics(plan)), origin);
         let requested: Vec<_> = plans
             .iter()
             .map(|plan| {
@@ -2211,10 +2223,11 @@ impl<
         let mut plans: Vec<_> = plans
             .into_iter()
             .map(|plan| {
-                let mode = match origin {
-                    ReconcileOrigin::Startup if plan.action == RolloutAction::Create => {
-                        CreateMode::Startup(self.startup_topic_sets(&plan.target_deployment)?)
-                    }
+                let mode = match &schedule.startup_admission_closed {
+                    Some(closed) if plan.action == RolloutAction::Create => CreateMode::Startup {
+                        topics: self.startup_topic_sets(&plan.target_deployment)?,
+                        admission_closed: Arc::clone(closed),
+                    },
                     _ => CreateMode::Live,
                 };
                 Ok(Some((plan, mode)))
@@ -2266,6 +2279,10 @@ impl<
                 let (state, detail) = match &rollout {
                     Some(status) if Self::rollout_succeeded(status) => ("succeeded", None),
                     Some(status) => ("failed", status.failure_reason.clone()),
+                    None if matches!(origin, ReconcileOrigin::Startup) => (
+                        "skipped",
+                        Some("startup stopped after a rollout failed".to_owned()),
+                    ),
                     None => (
                         "skipped",
                         Some("an earlier rollout in the shared-topic chain failed".to_owned()),
@@ -2693,16 +2710,6 @@ impl<
                         .cmp(right_key.pipeline_id().as_ref())
                 })
         });
-        let desired_key_set: HashSet<_> = target_config
-            .groups
-            .iter()
-            .flat_map(|(pipeline_group_id, group)| {
-                group.pipelines.keys().map(|pipeline_id| {
-                    PipelineKey::new(pipeline_group_id.clone(), pipeline_id.clone())
-                })
-            })
-            .collect();
-
         let mut projected_exclusive_core_ids = BTreeSet::new();
         let mut projected_controller_chosen_core_ids = BTreeSet::new();
         let mut rollout_plans = Vec::new();
@@ -2781,9 +2788,14 @@ impl<
             return Ok(status);
         }
 
-        if request.delete_missing {
+        // Cold start has no prior deployments to delete.
+        if matches!(origin, ReconcileOrigin::Live) && request.delete_missing {
             for pipeline_key in self.live_pipeline_keys() {
-                if desired_key_set.contains(&pipeline_key) {
+                if target_config
+                    .groups
+                    .get(pipeline_key.pipeline_group_id())
+                    .is_some_and(|group| group.pipelines.contains_key(pipeline_key.pipeline_id()))
+                {
                     continue;
                 }
                 let delete = self.request_delete_pipeline_for_engine_operation(
@@ -2812,9 +2824,8 @@ impl<
                 }
             }
 
-            let desired_group_ids: HashSet<_> = target_config.groups.keys().cloned().collect();
             for pipeline_group_id in self.live_group_ids() {
-                if desired_group_ids.contains(&pipeline_group_id) {
+                if target_config.groups.contains_key(&pipeline_group_id) {
                     continue;
                 }
                 let delete = self.request_delete_group_for_engine_operation(
@@ -2998,12 +3009,54 @@ impl<
 mod tests {
     use super::*;
 
+    /// Scenario: core two fails to launch while core one is held in rollback; an admitted sibling finishes.
+    /// Guarantees: its freed slot cannot admit queued work before the failed worker reports completion.
+    #[test]
+    fn startup_stops_admitting_rollouts_before_partial_launch_rollback_finishes() {
+        let mut schedule = ReconcileSchedule::new(
+            (0..MAX_RECONCILE_WORKERS + 1).map(|_| Vec::new()),
+            ReconcileOrigin::Startup,
+        );
+        let started: Vec<_> = std::iter::from_fn(|| schedule.admit()).collect();
+        assert_eq!(started.len(), MAX_RECONCILE_WORKERS);
+        let mode = CreateMode::Startup {
+            topics: HashMap::new(),
+            admission_closed: Arc::clone(schedule.startup_admission_closed.as_ref().unwrap()),
+        };
+        super::super::tests::during_partial_startup_rollback(mode, || {
+            schedule.finish(started[1], true);
+            assert_eq!(
+                schedule.admit(),
+                None,
+                "queued rollout admitted during rollback"
+            );
+        });
+    }
+
+    /// Scenario: a rollout fails with independent work queued, then an in-flight sibling succeeds.
+    /// Guarantees: startup never admits the queued work; live reconciliation still admits it.
+    #[test]
+    fn startup_stops_admitting_rollouts_after_failure() {
+        for origin in [ReconcileOrigin::Startup, ReconcileOrigin::Live] {
+            let mut schedule =
+                ReconcileSchedule::new((0..MAX_RECONCILE_WORKERS + 1).map(|_| Vec::new()), origin);
+            let started: Vec<_> = std::iter::from_fn(|| schedule.admit()).collect();
+            schedule.finish(started[0], false);
+            schedule.finish(started[1], true);
+            assert_eq!(
+                schedule.admit(),
+                matches!(origin, ReconcileOrigin::Live).then_some(MAX_RECONCILE_WORKERS)
+            );
+        }
+    }
+
     /// Scenario: more independent plans are ready than there are slots and the first rollout is slow.
     /// Guarantees: admission stops at the limit and finishing a later rollout admits exactly one more.
     #[test]
     fn reconcile_schedule_refills_one_slot_without_waiting_for_the_batch() {
         let count = MAX_RECONCILE_WORKERS + 2;
-        let mut schedule = ReconcileSchedule::new((0..count).map(|_| Vec::new()));
+        let mut schedule =
+            ReconcileSchedule::new((0..count).map(|_| Vec::new()), ReconcileOrigin::Live);
         let started: Vec<_> = std::iter::from_fn(|| schedule.admit()).collect();
         assert_eq!(started, (0..MAX_RECONCILE_WORKERS).collect::<Vec<_>>());
         schedule.finish(started[1], true);

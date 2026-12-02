@@ -61,7 +61,10 @@ pub(crate) use self::state::{
 /// Cold start hands launched instances to runtime recovery. Live Creates
 /// instead own their candidates until they are ready or have rolled back.
 enum CreateMode<T: Send + Sync + 'static> {
-    Startup(HashMap<usize, TopicSet<T>>),
+    Startup {
+        topics: HashMap<usize, TopicSet<T>>,
+        admission_closed: Arc<std::sync::atomic::AtomicBool>,
+    },
     Live,
 }
 
@@ -123,6 +126,8 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    #[cfg(test)]
+    fail_pipeline_launch: Option<DeployedPipelineKey>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -202,6 +207,7 @@ impl<
         telemetry_reporting_interval: Duration,
         memory_pressure_tx: tokio::sync::watch::Sender<MemoryPressureChanged>,
         live_config: OtelDataflowSpec,
+        #[cfg(test)] fail_pipeline_launch: Option<DeployedPipelineKey>,
     ) -> Self {
         log_filter_handle.apply(live_config.engine.telemetry.logs.level.as_ref());
         Self {
@@ -253,6 +259,8 @@ impl<
                 controller_telemetry_pending: false,
             }),
             state_changed: Condvar::new(),
+            #[cfg(test)]
+            fail_pipeline_launch,
         }
     }
 

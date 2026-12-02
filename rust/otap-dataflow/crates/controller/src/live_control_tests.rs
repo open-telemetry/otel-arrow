@@ -794,6 +794,7 @@ fn test_runtime_with_supplied_log_filter_and_topology(
             Duration::from_secs(1),
             memory_pressure_tx,
             config.clone(),
+            None,
         )),
         log_filter_handle,
         log_filter,
@@ -8556,12 +8557,6 @@ struct TrackedStartupReceiver {
     exited: std::sync::mpsc::Sender<PipelineId>,
 }
 
-impl Drop for TrackedStartupReceiver {
-    fn drop(&mut self) {
-        let _ = self.exited.send(self.pipeline_id.clone());
-    }
-}
-
 #[async_trait(?Send)]
 impl receiver::Receiver<()> for TrackedStartupReceiver {
     async fn start(
@@ -8569,9 +8564,9 @@ impl receiver::Receiver<()> for TrackedStartupReceiver {
         ctrl: receiver::ControlChannel<()>,
         effects: receiver::EffectHandler<()>,
     ) -> Result<TerminalState, EngineError> {
-        let result = Box::new(RecoveryTestReceiver).start(ctrl, effects).await;
-        drop(self);
-        result
+        let terminal = Box::new(RecoveryTestReceiver).start(ctrl, effects).await?;
+        let _ = self.exited.send(self.pipeline_id);
+        Ok(terminal)
     }
 }
 
@@ -8607,7 +8602,14 @@ struct StartupControllerGuard {
 }
 
 impl StartupControllerGuard {
-    fn start(mut config: OtelDataflowSpec) -> Self {
+    fn start(config: OtelDataflowSpec) -> Self {
+        Self::start_with_launch_failure(config, None)
+    }
+
+    fn start_with_launch_failure(
+        mut config: OtelDataflowSpec,
+        fail_pipeline_launch: Option<PipelineKey>,
+    ) -> Self {
         use otel_arrow_dfe_config::engine::HttpAdminSettings;
         use otel_arrow_dfe_config::policy::{CoreRange, ResourcesPolicy};
 
@@ -8672,6 +8674,9 @@ connections: [{from: internal, to: sink}]
                     config,
                     ControllerRunOptions {
                         extensions,
+                        fail_pipeline_launch: fail_pipeline_launch.map(|key| {
+                            deployed_key(key.pipeline_group_id(), key.pipeline_id(), core, 0)
+                        }),
                         ..Default::default()
                     },
                 );
@@ -8729,6 +8734,49 @@ fn wait_for_startup_condition(mut condition: impl FnMut() -> bool, message: &str
         assert!(Instant::now() < deadline, "{message}");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+pub(super) fn during_partial_startup_rollback(mode: CreateMode<()>, observe: impl FnOnce()) {
+    let _lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    reset_delayed_ready_receiver();
+    let mut runtime = test_runtime_with_factory(
+        &empty_pipeline_group_config(),
+        &DELAYED_READY_PIPELINE_FACTORY,
+    );
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(2, false), 1, 30);
+    let first = deployed_key("g1", "p1", plan.target_assigned_cores[0], 0);
+    Arc::get_mut(&mut runtime).unwrap().fail_pipeline_launch =
+        Some(deployed_key("g1", "p1", plan.target_assigned_cores[1], 0));
+
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| runtime.run_create_rollout(&plan, mode));
+        struct ReleaseReceiver;
+        impl Drop for ReleaseReceiver {
+            fn drop(&mut self) {
+                DELAYED_READY_RECEIVER_RELEASED.store(true, Ordering::SeqCst);
+            }
+        }
+        let release = ReleaseReceiver;
+        wait_for_startup_condition(
+            || {
+                let state = runtime.state.lock().unwrap();
+                state.runtime_instances.get(&first).is_some_and(|instance| {
+                    instance.control_sender.is_none()
+                        && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                })
+            },
+            "rollback should dispatch shutdown to the held first core",
+        );
+        observe();
+        drop(release);
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(RolloutExecutionError::Failed(reason)) if reason.contains("simulated thread spawn failure")
+        ));
+    });
+    assert_eq!(runtime.state.lock().unwrap().active_instances, 0);
 }
 
 /// Scenario: startup mixes explicit, controller-selected, and shared core allocations.
@@ -8839,6 +8887,59 @@ fn startup_reconciliation_starts_extensions_after_launch_without_waiting_for_rea
     controller.finish().unwrap();
 }
 
+/// Scenario: three startup pipelines share a topic and the second cannot launch.
+/// Guarantees: startup reports the second pipeline's error, drains the first and observability,
+/// and starts neither the queued third pipeline nor the prepared controller extension.
+#[test]
+fn startup_launch_failure_drains_launched_pipelines_without_starting_extensions() {
+    let _lock = DELAYED_READY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let config = reconcile_topic_config(
+        r#"
+      a_first:
+        nodes:
+          src: {type: "urn:test:receiver:startup_tracked", config: null}
+          dst: {type: "urn:otel:exporter:topic", config: {topic: t1}}
+        connections: [{from: src, to: dst}]
+      b_fails:
+        nodes:
+          src: {type: "urn:otel:receiver:topic", config: {topic: t1}}
+          dst: {type: "urn:test:exporter:example", config: null}
+        connections: [{from: src, to: dst}]
+      c_queued:
+        nodes:
+          src: {type: "urn:test:receiver:startup_tracked", config: null}
+          dst: {type: "urn:otel:exporter:topic", config: {topic: t1}}
+        connections: [{from: src, to: dst}]"#,
+    );
+    let mut controller = StartupControllerGuard::start_with_launch_failure(
+        config,
+        Some(PipelineKey::new("g1".into(), "b_fails".into())),
+    );
+    let error = controller.finish().unwrap_err();
+    assert!(
+        matches!(&error, Error::StartupReconciliationFailed { message }
+        if message.contains("g1:b_fails") && message.contains("simulated thread spawn failure")),
+        "{error}"
+    );
+    assert_eq!(
+        controller
+            .receiver_exits
+            .try_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            PipelineId::from("a_first"),
+            PipelineId::from(SYSTEM_OBSERVABILITY_PIPELINE_ID),
+        ])
+    );
+    assert!(!controller.context.control_plane.has_active_instances());
+    assert_eq!(
+        controller.extension_started.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
 /// Scenario: a cold-start receiver fails before readiness but its replacement can start.
 /// Guarantees: runtime recovery promotes the replacement without interrupting a healthy
 /// sibling pipeline or tearing down the engine.
@@ -8889,7 +8990,7 @@ fn startup_reconciliation_recovers_an_initial_instance_failure() {
             PipelineId::from("b_good"),
             PipelineId::from(SYSTEM_OBSERVABILITY_PIPELINE_ID),
         ]),
-        "healthy regular and system observability receivers must be dropped before return"
+        "healthy regular and system observability receivers must drain before return"
     );
 }
 

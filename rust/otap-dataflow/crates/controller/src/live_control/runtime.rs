@@ -215,6 +215,13 @@ impl<
             pipeline_key.core_id,
             pipeline_key.deployment_generation
         );
+        #[cfg(test)]
+        if self.fail_pipeline_launch.as_ref() == Some(&pipeline_key) {
+            return Err(Error::ThreadSpawnError {
+                thread_name,
+                source: io::Error::other("simulated thread spawn failure"),
+            });
+        }
         let run_key = pipeline_key.clone();
         let runtime_key = pipeline_key.clone();
         let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));

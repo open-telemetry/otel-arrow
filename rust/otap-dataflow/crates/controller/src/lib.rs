@@ -328,6 +328,8 @@ pub struct ControllerRunOptions {
     pub handle_os_signals: bool,
     #[cfg(test)]
     fail_final_console_metrics: bool,
+    #[cfg(test)]
+    fail_pipeline_launch: Option<DeployedPipelineKey>,
 }
 
 /// Build-time identity of the collector binary.
@@ -1724,6 +1726,8 @@ impl<
             telemetry_reporting_interval,
             memory_pressure_tx.clone(),
             engine_config.clone(),
+            #[cfg(test)]
+            options.fail_pipeline_launch.clone(),
         ));
 
         let controller_telemetry_guard = runtime.hold_controller_telemetry();

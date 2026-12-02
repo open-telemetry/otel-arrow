@@ -528,6 +528,8 @@ Live updates retain their normal subscription timing.
 
 After launching the regular pipeline threads, the controller starts extension
 tasks and then HTTP admin. It does not wait for all receivers to become ready.
+If a thread cannot launch, the controller stops admitting rollouts, waits for
+in-flight rollouts, and shuts down without starting extensions or HTTP admin.
 If a launched instance fails, even before it reports ready, its pipeline's
 `runtime_recovery` policy applies. Live creates still wait for readiness before
 committing.

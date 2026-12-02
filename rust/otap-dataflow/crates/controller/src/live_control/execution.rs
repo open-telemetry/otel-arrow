@@ -9,6 +9,7 @@
 //! performs best-effort rollback when a multi-step rollout fails.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 impl<
     PData: 'static + Clone + Send + Sync + std::fmt::Debug + ReceivedAtNode + Unwindable + FlowMetricHook,
@@ -322,7 +323,7 @@ impl<
         let mut launched = Vec::new();
         let readiness_deadline = match mode {
             CreateMode::Live => Some(Instant::now() + Duration::from_secs(plan.step_timeout_secs)),
-            CreateMode::Startup(_) => None,
+            CreateMode::Startup { .. } => None,
         };
         for core_id in &plan.target_assigned_cores {
             self.update_rollout_core_state(
@@ -337,12 +338,18 @@ impl<
                 *core_id,
                 plan.target_deployment.baseline_generation,
                 match &mut mode {
-                    CreateMode::Startup(topics) => topics.remove(core_id),
+                    CreateMode::Startup { topics, .. } => topics.remove(core_id),
                     CreateMode::Live => None,
                 },
             ) {
                 Ok(deployed_key) => deployed_key,
                 Err(err) => {
+                    if let CreateMode::Startup {
+                        admission_closed, ..
+                    } = &mode
+                    {
+                        admission_closed.store(true, Ordering::Release);
+                    }
                     let reason = err.to_string();
                     self.update_rollout_core_state(
                         &plan.pipeline_key,
