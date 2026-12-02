@@ -35,6 +35,14 @@ positively confirms runtime disposal and an off-pipeline native-thread join.
 Cancellation or a timed-out shutdown is not cleanup evidence and does not
 permit replacement; local completion does not prove remote query cancellation.
 
+Known offline/idle server responses and transport failures report availability.
+A stale packet sequence reports availability only during the idempotent
+pre-query session probe, before the query callback runs; sequence failures
+during queries remain protocol errors. Connection-establishment deadlines also
+report availability, but query/metadata deadlines remain deadline errors and
+explicit cancellation stays cancellation. Availability is retryable only after
+successful shutdown and joined disposal; this stage has no reconnect controller.
+
 Before any driver use, establish and never mutate the process-wide
 `MYSQL_ASYNC_BUFFER_POOL_CAP`, `MYSQL_ASYNC_BUFFER_SIZE_CAP`, and
 `MYSQL_ASYNC_BUFFER_INIT_CAP` environment. Missing values default to 128,
