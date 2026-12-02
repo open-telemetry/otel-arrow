@@ -394,6 +394,13 @@ may differ. Additional result sets and deferred drain errors fail the page.
 Only bounded normalized data leaves the worker; native objects and futures
 remain inside it.
 
+Like SQL Server, MySQL uses `fetch_size_rows` as a cooperative streamed-decode
+chunk size, not a native network fetch size. The worker yields after each
+configured number of decoded rows, including the successor probe and discarded
+suffix rows after a byte-limited page, then rechecks the original cancellation
+and deadline before reading another row. This does not change packet sizes,
+issue extra SELECTs, reset operation budgets or weaken row/byte limits.
+
 Each source has a dedicated current-thread runtime, a join-supervisor thread,
 at most one additional blocking thread, and a capacity-one queue. The blocking
 thread cannot idle-expire before shutdown: an active-thread cap alone does not
