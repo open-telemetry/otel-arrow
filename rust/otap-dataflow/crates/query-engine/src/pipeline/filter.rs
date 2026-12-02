@@ -5388,6 +5388,45 @@ mod test {
         );
     }
 
+    /// Scenario: the expressions on either side of the case insensitive equals operator in a
+    /// binary expression are not literals
+    /// Guarantees: this is evaluated correctly without returning an error
+    #[tokio::test]
+    async fn test_filter_two_non_literal_fields_case_insensitive_equals() {
+        let log_records = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("world"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("woRlD"))
+                .event_name("WOrld")
+                .finish(),
+        ];
+
+        let query = "logs | where body =~ event_name";
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records)).await;
+
+        let expected = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("woRlD"))
+                .event_name("WOrld")
+                .finish(),
+        ];
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &expected
+        );
+    }
+
     #[tokio::test]
     async fn test_filter_by_attributes_case_insensitive_equals_opl_parser() {
         test_filter_by_attributes_case_insensitive_equals::<OplParser>().await

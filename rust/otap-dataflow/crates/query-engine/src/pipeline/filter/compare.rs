@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, Datum, UInt8Array, make_array};
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct};
-use arrow::compute::{and, not, or};
+use arrow::compute::{and, eq_ignore_ascii_case, not, or};
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 use arrow::{array::BooleanArray, buffer::BooleanBuffer};
@@ -48,10 +48,16 @@ use crate::pipeline::project::anyval::{
 /// This function also does not, currently, perform any type coercion internally. It is the
 /// responsibility of the caller to have already coerced the types for comparison if necessary.
 ///
+/// The `case_sensitive` parameter is only used when the operator is `Eq`. If this parameter has
+/// the value `false` then this function will compare any string like arguments using a
+/// case-insensitive equality check (non-string parameters are evaluated as a regular equality
+/// check in this case).
+///
 pub(crate) fn compare(
     left: &ColumnarValue,
     operator: Operator,
     right: &ColumnarValue,
+    case_sensitive: bool,
 ) -> Result<BooleanArray> {
     let left_data_type = left.data_type();
     let right_data_type = right.data_type();
@@ -86,7 +92,13 @@ pub(crate) fn compare(
                         // as `eq` and `neq` kernels, except internally they handle nulls with the
                         // behaviour we want which is `null == null` produces true and
                         // `null != null` produces false.
-                        Operator::Eq => apply_cmp(left, right, not_distinct),
+                        Operator::Eq => {
+                            if case_sensitive {
+                                apply_cmp(left, right, not_distinct)
+                            } else {
+                                apply_cmp(left, right, case_insensitive_equals)
+                            }
+                        }
                         Operator::NotEq => apply_cmp(left, right, distinct),
 
                         Operator::Gt => apply_cmp(left, right, gt),
@@ -139,7 +151,7 @@ pub(crate) fn compare(
 
             let left_val_to_compare =
                 extract_values_column_for_comparison(value_field_name, &left_arr)?;
-            let values_cmp_result = compare(&left_val_to_compare, operator, right)?;
+            let values_cmp_result = compare(&left_val_to_compare, operator, right, case_sensitive)?;
 
             let result = match operator {
                 // when not equal - consider not equal if the types don't match
@@ -175,7 +187,7 @@ pub(crate) fn compare(
 
             let right_val_to_compare =
                 extract_values_column_for_comparison(value_field_name, &right_arr)?;
-            let values_cmp_result = compare(left, operator, &right_val_to_compare)?;
+            let values_cmp_result = compare(left, operator, &right_val_to_compare, case_sensitive)?;
 
             let result = match operator {
                 // when not equal - consider not equal if the types don't match
@@ -219,14 +231,19 @@ pub(crate) fn compare(
                     &ColumnarValue::Array(Arc::clone(values_col)),
                     operator,
                     right,
+                    case_sensitive,
                 )?;
                 value_type_comparisons.push(type_compare_result);
             }
 
             // compare all the nulls on the left side with right side
             if let Some(nulls_and_empties) = anyval_validity(&left_arr)? {
-                let right_compare_with_null =
-                    compare(&ColumnarValue::Scalar(ScalarValue::Null), operator, right)?;
+                let right_compare_with_null = compare(
+                    &ColumnarValue::Scalar(ScalarValue::Null),
+                    operator,
+                    right,
+                    case_sensitive,
+                )?;
 
                 let compare_nulls = match operator {
                     Operator::NotEq => or(&nulls_and_empties, &right_compare_with_null),
@@ -616,6 +633,103 @@ fn merge_validity(
     Ok(result)
 }
 
+/// Perform a case insensitive equals comparison.
+///
+/// If the types of the datum are not String-like, this degenerates into a regular equality
+/// check as case-insensitivity for these non string types is not meaningful.
+fn case_insensitive_equals(
+    left: &dyn Datum,
+    right: &dyn Datum,
+) -> std::result::Result<BooleanArray, ArrowError> {
+    // check if the types we're comparing are valid to be compared using the case insensitive
+    // string kernel. If not we defer to a non-string equality compare
+    if !is_stringlike_for_case_insensitive_compare(left) {
+        // we use not_distinct to do the equality compare because it has the null equality
+        // semantics we want (`null == null` produces `true`)
+        return not_distinct(left, right);
+    }
+
+    let str_compare = eq_ignore_ascii_case(left, right)?;
+    let Some(cmp_nulls) = str_compare.nulls() else {
+        // if there are no nulls, we can simply return the result of case insensitive comparison
+        // since there are no nulls that need to be coerced
+        return Ok(str_compare);
+    };
+
+    let cmp_validity = if cmp_nulls.null_count() > 0 {
+        cmp_nulls.inner()
+    } else {
+        // there are no nulls, we can skip comparing them
+        return Ok(str_compare);
+    };
+
+    // initialize result values as boolean buffer containing the comparison results
+    // with `false` in any position where either side was null.
+    let mut result_vals = str_compare.values() & cmp_validity;
+
+    let (l, l_s) = left.get();
+    let (r, r_s) = right.get();
+
+    // create a boolean buffer containing the result of `null == null` for the two inputs
+    let both_sides_null = match (l_s, r_s) {
+        (true, true) => (l.is_null(0) && r.is_null(0)).then(|| BooleanBuffer::new_set(1)),
+        (false, true) => {
+            if r.is_null(0)
+                && let Some(l_nulls) = l.nulls()
+            {
+                Some(!l_nulls.inner())
+            } else {
+                // either the left has no nulls, or the scalar isn't null
+                // so it means both sides can't be null
+                None
+            }
+        }
+        (true, false) => {
+            if l.is_null(0)
+                && let Some(r_nulls) = r.nulls()
+            {
+                Some(!r_nulls.inner())
+            } else {
+                // either the right has no nulls, or the scalar isn't null
+                // so it means both sides can't be null
+                None
+            }
+        }
+        (false, false) => match (l.nulls(), r.nulls()) {
+            (Some(l_nulls), Some(r_nulls)) => {
+                // l_null == r_null -> !l_valid & !r_valid -> !(l_valid | r_valid)
+                Some(!&(l_nulls.inner() | r_nulls.inner()))
+            }
+            _ => {
+                // one side or the other has no nulls, so both sides cannot be null
+                None
+            }
+        },
+    };
+
+    // combine the comparison result of null == null
+    if let Some(both_sides_null) = both_sides_null {
+        result_vals |= &both_sides_null;
+    }
+
+    Ok(BooleanArray::new(result_vals, None))
+}
+
+/// Check if this datum is a type that will be accepted by the [`eq_ignore_ascii_case`] kernel
+fn is_stringlike_for_case_insensitive_compare(dataum: &dyn Datum) -> bool {
+    let (arr, _) = dataum.get();
+    let arr_v = arr.as_any_dictionary_opt();
+    let arr = arr_v.map(|d| d.values().as_ref()).unwrap_or(arr);
+    matches!(
+        arr.data_type(),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -641,11 +755,11 @@ mod test {
         right: ColumnarValue,
         expected: BooleanArray,
     ) {
-        let result = compare(&left, operator, &right).unwrap();
+        let result = compare(&left, operator, &right, true).unwrap();
         assert_eq!(&result, &expected);
 
         // check that it returns expected when the operators are on the other side
-        let result = compare(&right, operator, &left).unwrap();
+        let result = compare(&right, operator, &left, true).unwrap();
         assert_eq!(&result, &expected);
     }
 
@@ -703,6 +817,7 @@ mod test {
                 &ColumnarValue::Array(Arc::new(left.clone())),
                 operator,
                 &ColumnarValue::Scalar(ScalarValue::Null),
+                true,
             )
             .unwrap();
             assert_eq!(&result, &expected);
@@ -712,6 +827,7 @@ mod test {
                 &ColumnarValue::Array(Arc::new(left.clone())),
                 operator,
                 &ColumnarValue::Array(Arc::new(NullArray::new(3))),
+                true,
             )
             .unwrap();
             assert_eq!(&result, &expected);
@@ -815,6 +931,7 @@ mod test {
                 &ColumnarValue::Scalar(ScalarValue::Null),
                 operator,
                 &ColumnarValue::Scalar(ScalarValue::Int64(Some(5))),
+                true,
             )
             .unwrap();
             let expected = BooleanArray::from(vec![false]);
@@ -824,6 +941,7 @@ mod test {
                 &ColumnarValue::Scalar(ScalarValue::Int64(Some(5))),
                 operator,
                 &ColumnarValue::Scalar(ScalarValue::Null),
+                true,
             )
             .unwrap();
             let expected = BooleanArray::from(vec![false]);
@@ -878,6 +996,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left)),
             Operator::Gt,
             &ColumnarValue::Array(Arc::new(right)),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -895,6 +1014,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left)),
             Operator::GtEq,
             &ColumnarValue::Array(Arc::new(right)),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -913,6 +1033,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left)),
             Operator::Lt,
             &ColumnarValue::Array(Arc::new(right)),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -930,6 +1051,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left)),
             Operator::LtEq,
             &ColumnarValue::Array(Arc::new(right)),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -941,6 +1063,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(StringArray::from_iter_values(["a", "b", "c"]))),
             Operator::Eq,
             &ColumnarValue::Array(Arc::new(Int64Array::from_iter_values([1, 2, 3]))),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, false, false]);
@@ -953,6 +1076,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(StringArray::from_iter_values(["a", "b", "c"]))),
             Operator::And,
             &ColumnarValue::Array(Arc::new(StringArray::from_iter_values(["a", "b", "c"]))),
+            true,
         )
         .unwrap_err();
         assert!(
@@ -998,6 +1122,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(NullArray::new(5))),
             Operator::Eq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, false, true, true, true]);
@@ -1008,6 +1133,7 @@ mod test {
             &ColumnarValue::Scalar(ScalarValue::Null),
             Operator::Eq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -1017,6 +1143,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(NullArray::new(5))),
             Operator::NotEq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = not(&expected).unwrap();
@@ -1026,6 +1153,7 @@ mod test {
             &ColumnarValue::Scalar(ScalarValue::Null),
             Operator::NotEq,
             &ColumnarValue::Array(Arc::new(right)),
+            true,
         )
         .unwrap();
         assert_eq!(&result, &expected);
@@ -1158,6 +1286,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::Gt,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![true, false, false]);
@@ -1167,6 +1296,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::GtEq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![true, true, false]);
@@ -1176,6 +1306,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::Lt,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, false, false]);
@@ -1185,6 +1316,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::LtEq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, true, false]);
@@ -1226,6 +1358,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::Gt,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![true, false, false, false, false]);
@@ -1236,6 +1369,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(right.clone())),
             Operator::Gt,
             &ColumnarValue::Array(Arc::new(left.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, false, false, false, false]);
@@ -1245,6 +1379,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::GtEq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![true, true, false, false, false]);
@@ -1254,6 +1389,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(right.clone())),
             Operator::GtEq,
             &ColumnarValue::Array(Arc::new(left.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, true, false, false, false]);
@@ -1263,6 +1399,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::Lt,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, false, false, false, false]);
@@ -1272,6 +1409,7 @@ mod test {
             &ColumnarValue::Array(Arc::new(left.clone())),
             Operator::LtEq,
             &ColumnarValue::Array(Arc::new(right.clone())),
+            true,
         )
         .unwrap();
         let expected = BooleanArray::from(vec![false, true, false, false, false]);
@@ -1549,5 +1687,78 @@ mod test {
             ColumnarValue::Array(Arc::new(right.clone())),
             not(&expected).unwrap(),
         );
+    }
+
+    #[test]
+    fn test_case_insensitive_equals_null_comparison() {
+        // Test two arrays, both have some nulls
+        let l = StringArray::from_iter([Some("a"), Some("A"), Some("b"), None, Some("A"), None]);
+        let r = StringArray::from_iter([Some("a"), Some("A"), Some("A"), Some("A"), None, None]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(
+            BooleanBuffer::from(vec![true, true, false, false, false, true]),
+            None,
+        );
+
+        assert_eq!(result, expected);
+
+        // Test only one side has nulls
+        let l = StringArray::from_iter([Some("a"), Some("A"), Some("b"), None]);
+        let r = StringArray::from_iter([Some("a"), Some("A"), Some("A"), Some("A")]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true, false, false]), None);
+
+        assert_eq!(result, expected);
+
+        // Test one side (left) is a null scalar
+        let l = ScalarValue::Utf8(None).to_scalar().unwrap();
+        let r = StringArray::from_iter([Some("a"), None]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![false, true]), None);
+        assert_eq!(result, expected);
+
+        // Test one side (left) is a non-null scalar
+        let l = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
+        let r = StringArray::from_iter([Some("a"), None]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, false]), None);
+        assert_eq!(result, expected);
+
+        // Test one side (right) is a null scalar
+        let l = StringArray::from_iter([Some("a"), None]);
+        let r = ScalarValue::Utf8(None).to_scalar().unwrap();
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![false, true]), None);
+        assert_eq!(result, expected);
+
+        // Test one side (right) is a non-null scalar
+        let l = StringArray::from_iter([Some("a"), None]);
+        let r = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, false]), None);
+        assert_eq!(result, expected);
+
+        // Test both sides nulls scalar
+        let l = ScalarValue::Utf8(None).to_scalar().unwrap();
+        let r = ScalarValue::Utf8(None).to_scalar().unwrap();
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true]), None);
+        assert_eq!(result, expected);
+
+        // Test both scalars, one side null
+        let l = ScalarValue::Utf8(None).to_scalar().unwrap();
+        let r = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![false]), None);
+        assert_eq!(result, expected);
+        let result = case_insensitive_equals(&r, &l).unwrap();
+        assert_eq!(result, expected);
+
+        // test both sides not null scalar
+        let l = ScalarValue::Utf8(Some("a".into())).to_scalar().unwrap();
+        let r = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true]), None);
+        assert_eq!(result, expected);
     }
 }
