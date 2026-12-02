@@ -6750,9 +6750,8 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mysql_async"
-version = "0.37.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40d11da0e2d9fad4640c9f9198ee431c6d68444568f83ef1f10f3367270071e4"
+version = "0.37.0"
+source = "git+https://github.com/blackbeam/mysql_async.git?rev=0c88ee27cd1e1eef77e2db4c66edc254a64f545b#0c88ee27cd1e1eef77e2db4c66edc254a64f545b"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -6764,7 +6763,7 @@ dependencies = [
  "futures-util",
  "keyed_priority_queue",
  "lru 0.18.5",
- "mysql_common 0.37.3",
+ "mysql_common",
  "percent-encoding",
  "rand 0.10.4",
  "rustls",
@@ -6777,32 +6776,6 @@ dependencies = [
  "twox-hash 2.1.5",
  "url",
  "webpki-roots",
-]
-
-[[package]]
-name = "mysql_common"
-version = "0.37.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f27695f286b461da077b8c2f72f47feaa04ce3c3f9c0976257410e90e21208a"
-dependencies = [
- "base64 0.22.1",
- "bitflags 2.13.2",
- "btoi",
- "byteorder",
- "bytes",
- "crc32fast",
- "flate2",
- "getrandom 0.3.4",
- "num-bigint 0.4.8",
- "num-traits",
- "regex",
- "saturating",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]
@@ -7717,7 +7690,7 @@ dependencies = [
  "itoa",
  "linkme",
  "mysql_async",
- "mysql_common 0.38.2",
+ "mysql_common",
  "one_collect",
  "opentelemetry-proto",
  "oracle",
