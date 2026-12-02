@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796243347946,
+  "lastUpdate": 1796247607361,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -101993,6 +101993,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.21,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "161134993+Dipanshusinghh@users.noreply.github.com",
+            "name": "Dipanshu singh",
+            "username": "Dipanshusinghh"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5c17f106b55fc5b42d93777387c29862dec3c72f",
+          "message": "refactor(metrics): Migrate host_metrics_receiver telemetry to enum attributes (#4353)\n\n# Change summary\n\nMigrate `receiver:host_metrics` internal telemetry to enum-dimensioned\nmetric sets and adopt shared collection boundary metrics\n(`receiver.pulled` and `receiver.processing.duration`) as part of the\nmetric naming and instrumentation alignment in #3530.\n\n### Metrics Migration Summary\n\n1. **Shared Collection Boundary Metrics** (adopting PRs #4554, #4555,\n#4570):\n- `receiver.pulled` (instrument `attempts`, `{attempt}`) with `outcome`\nattribute (`success`, `failure`). Replaces legacy\n`receiver.host_metrics.scrapes.{completed,failed,overrun}`.\n- `receiver.processing.duration` (`s`, histogram). Replaces legacy\n`receiver.host_metrics.scrape.duration.ns`.\n- Each accepted scrape collection counts as one attempt; skipped ticks\n(worker busy) and startup do not count as attempts. Dropping an\nin-flight attempt unfinished automatically records `outcome=failure`.\n\n2. **Dimensioned Error Metrics**:\n   - Scope: `receiver.host_metrics.errors`\n   - Instrument: `errors` (`{error}`)\n   - Attribute: `error.type` with enum values:\n     - `scraper_failure`: Scraper background worker stopped or failed.\n- `partial_error`: Individual metric family read errors skipped while\nothers succeeded.\n     - `source_read_error`: Read errors during scrape ticks.\n- `send_failure`: Downstream backpressure (dropped) or channel failure.\n\n3. **General Operational Metrics**:\n   - Scope: `receiver.host_metrics`\n- `scrapes.started` (`{scrape}`): Number of accepted scrape ticks\nstarted.\n- `scrapes.skipped` (`{scrape}`): Scheduled ticks skipped because worker\nwas busy.\n- `families.scraped` (`{family}`): Number of due metric families\nprocessed.\n   - `batches.sent` (`{batch}`): Number of batches forwarded downstream.\n- `scrape.lag.ns` (`ns`): Delay between scheduled and actual scrape\nstart.\n\nFull documentation and migration mapping tables have been updated in\n`rust/otap-dataflow/crates/core-nodes/src/receivers/host_metrics_receiver/README.md`.\n\n## Related issue\n\n* Fixes part of #3530\n\n## Validation\n\n- `cargo fmt --all -- --check`\n- `cargo clippy -p otel-arrow-dfe-core-nodes --all-targets -- -D\nwarnings`\n- `cargo test -p otel-arrow-dfe-core-nodes --lib\nreceivers::host_metrics_receiver` (21 passed, 0 failed)\n- Lifecycle and reporter tests assert attempt outcomes\n(`outcome=success`, `outcome=failure`) on drop.\n- Verified strict ASCII-only encoding, no trailing whitespace, and LF\nline endings across all changed files.\n- Added changelog entry in\n`rust/otap-dataflow/.chloggen/host-metrics-receiver-metrics.yaml`.\n\n## User-facing changes\n\nBreaking changes to `receiver:host_metrics` internal telemetry naming\nand attributes. See changelog entry and README migration table for\ndetails.",
+          "timestamp": "2026-12-02T20:55:55Z",
+          "tree_id": "6801c58bee863cabe66ad2a0981bd2ff05b1dee6",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/5c17f106b55fc5b42d93777387c29862dec3c72f"
+        },
+        "date": 1796247584697,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.68,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.29,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.28,
             "unit": "MB"
           }
         ]
