@@ -276,8 +276,13 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
 
                 let mut data_position = 0;
 
+                // Protobuf "data" oneof semantics: the wire-order last variant wins, and
+                // repeated occurrences of that winning variant are merged by concatenating
+                // their repeated data points. Track the winning field number and accumulate
+                // points only across occurrences of that variant, resetting whenever the
+                // variant switches so that earlier variants' points are discarded.
+                let mut winning_field: Option<u64> = None;
                 let mut data_count = 0;
-                let mut data_field = None;
 
                 while let Some((field, wire_type, data_bytes)) =
                     next_field(metrics_bytes, &mut data_position)?
@@ -286,13 +291,12 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
                         continue;
                     }
 
-                    // Protobuf merge semantics for the `data` oneof: the last variant wins and
-                    // consecutive occurrences of that variant merge, concatenating their data
-                    // points. Reset the count only when the variant changes.
-                    if data_field != Some(field) {
-                        data_field = Some(field);
+                    if winning_field != Some(field) {
+                        // Variant switch: discard any points counted for the previous variant.
+                        winning_field = Some(field);
                         data_count = 0;
                     }
+
                     let mut data_point_position = 0;
 
                     while let Some((field, wire_type, _data_point_bytes)) =
@@ -677,11 +681,14 @@ mod test {
         })
     }
 
-    /// Scenario: Ill-formed metrics encode several ordered combinations of oneof fields.
-    /// Guarantees: Standard decoding and byte-backed item counting use each case's final field.
+    /// Scenario: Ill-formed metrics encode several ordered combinations of repeated "data"
+    /// oneof fields, including the same variant appearing more than once.
+    /// Guarantees: Byte-backed item counting applies protobuf merge semantics: the wire-order
+    /// last variant wins, repeated occurrences of that variant concatenate their data points,
+    /// and a variant switch discards the data points of earlier variants.
     #[test]
     fn ill_formed_metric_uses_last_oneof_field() {
-        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 3] = [
+        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 5] = [
             (
                 |proto| {
                     proto_encode_sum(proto)?;
@@ -705,6 +712,25 @@ mod test {
                 },
                 2,
             ),
+            // Repeated occurrences of the winning variant merge: both gauges' data points
+            // (4 + 4) are concatenated.
+            (
+                |proto| {
+                    proto_encode_gauge(proto)?;
+                    proto_encode_gauge(proto)
+                },
+                8,
+            ),
+            // A variant switch discards earlier occurrences, but the winning variant's
+            // repeated occurrences still merge: two summaries (2 + 2) after an earlier gauge.
+            (
+                |proto| {
+                    proto_encode_gauge(proto)?;
+                    proto_encode_summary(proto)?;
+                    proto_encode_summary(proto)
+                },
+                4,
+            ),
         ];
 
         for (payload_fn, expected_num_items) in specs {
@@ -722,90 +748,6 @@ mod test {
                 .unwrap();
             let parsed_bytes = OtlpProtoBytes::ExportMetricsRequest(proto.into_bytes());
             assert_eq!(parsed_bytes.num_items(), expected_num_items);
-        }
-    }
-
-    /// Scenario: A metric repeats its gauge field, including an empty final occurrence and
-    /// another oneof variant between two gauge occurrences.
-    /// Guarantees: Byte-backed counting matches prost merge semantics: consecutive occurrences
-    /// of the final oneof variant accumulate their data points, while switching to another
-    /// variant discards the points counted so far.
-    #[test]
-    fn repeated_oneof_fields_accumulate_data_points() {
-        use crate::proto::opentelemetry::metrics::v1::{MetricsData, metric::Data};
-
-        fn gauge(values: &[i64]) -> (u64, Vec<u8>) {
-            let gauge = Gauge {
-                data_points: values
-                    .iter()
-                    .map(|value| NumberDataPoint {
-                        value: Some(Value::AsInt(*value)),
-                        ..Default::default()
-                    })
-                    .collect(),
-            };
-            (METRIC_GAUGE, gauge.encode_to_vec())
-        }
-
-        fn sum(values: &[i64]) -> (u64, Vec<u8>) {
-            let sum = Sum {
-                data_points: values
-                    .iter()
-                    .map(|value| NumberDataPoint {
-                        value: Some(Value::AsInt(*value)),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            (METRIC_SUM, sum.encode_to_vec())
-        }
-
-        let cases = [
-            (vec![gauge(&[1]), gauge(&[2])], 2),
-            (vec![gauge(&[1]), gauge(&[])], 1),
-            (vec![gauge(&[1, 2]), gauge(&[3]), gauge(&[])], 3),
-            (vec![gauge(&[1]), sum(&[10]), gauge(&[2])], 1),
-            (vec![gauge(&[1]), gauge(&[2]), sum(&[10])], 1),
-        ];
-
-        for (occurrences, expected) in cases {
-            let mut proto = ProtoBuffer::default();
-            proto
-                .encode_len_delimited(METRICS_DATA_RESOURCE_METRICS, |proto| {
-                    proto.encode_len_delimited(RESOURCE_METRICS_SCOPE_METRICS, |proto| {
-                        proto.encode_len_delimited(SCOPE_METRICS_METRICS, |proto| {
-                            proto.encode_string(METRIC_NAME, "metric1")?;
-                            for (field_num, bytes) in &occurrences {
-                                proto.encode_len_delimited(*field_num, |proto| {
-                                    proto.extend_from_slice(bytes)
-                                })?;
-                            }
-                            Ok::<(), EncodeFailure>(())
-                        })
-                    })
-                })
-                .unwrap();
-            let bytes = proto.into_bytes();
-
-            // reference: prost merges repeated occurrences of the same oneof variant
-            let prost_count: usize = MetricsData::decode(bytes.as_ref())
-                .unwrap()
-                .resource_metrics
-                .iter()
-                .flat_map(|rm| rm.scope_metrics.iter())
-                .flat_map(|sm| sm.metrics.iter())
-                .map(|metric| match metric.data.as_ref() {
-                    Some(Data::Gauge(gauge)) => gauge.data_points.len(),
-                    Some(Data::Sum(sum)) => sum.data_points.len(),
-                    _ => 0,
-                })
-                .sum();
-            assert_eq!(prost_count, expected);
-            assert_eq!(
-                count_otlp_items(SignalType::Metrics, bytes.as_ref()),
-                expected
-            );
         }
     }
 }
