@@ -55,6 +55,23 @@ fn execution(sql: &str, mode: &str, system: DatabaseSystem) -> String {
         .unwrap()
 }
 
+/// Scenario: A MySQL plan is passed to the shared compiler for the other database dialects.
+/// Guarantees: It fails explicitly rather than using another dialect's escaping, binds, or checkpoint identity.
+#[test]
+fn mysql_requires_its_native_query_compiler() {
+    let query = query("SELECT id FROM events", "snapshot");
+    assert!(matches!(
+        SourceQuery::compile(&query, DatabaseSystem::MySql),
+        Err(SourceQueryError::Dialect)
+    ));
+    for sql in ["SELECT id FROM events", "SELECT id FROM events;"] {
+        assert_eq!(
+            SourceQuery::trim_statement(sql, DatabaseSystem::MySql),
+            Err(SourceQueryError::Dialect)
+        );
+    }
+}
+
 /// Scenario: Each dialect keeps the explicit scalar bind, ORDER BY, and native business expressions.
 /// Guarantees: Only parameter spelling and fetch bounds change; no null predicates or order modifiers are added.
 #[test]
@@ -94,12 +111,14 @@ fn explicit_native_queries_share_one_path() {
             }
             DatabaseSystem::Oracle => sql.clone(),
             DatabaseSystem::PostgreSQL => format!("{}\nLIMIT 3", sql.replace(":last_id", "$1")),
+            DatabaseSystem::MySql => unreachable!("MySQL has its own compiler"),
         };
         assert_eq!(plan, expected);
         let dialect: &dyn Dialect = match system {
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => unreachable!("MySQL has its own compiler"),
         };
         assert_eq!(Parser::parse_sql(dialect, &plan).unwrap().len(), 1);
     }
@@ -876,6 +895,7 @@ fn nested_pagination_preserves_independent_sources() {
                 DatabaseSystem::PostgreSQL => sql.replace(bind, "$1"),
                 DatabaseSystem::SqlServer => sql.replace(bind, "@P1"),
                 DatabaseSystem::Oracle => sql.clone(),
+                DatabaseSystem::MySql => unreachable!("MySQL has its own compiler"),
             };
             assert_eq!(compiled.sql(), expected);
         }

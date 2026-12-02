@@ -53,6 +53,9 @@ impl SourceQuery {
     /// Removes one real final statement terminator before applying an adapter's
     /// legacy trimmed-input bound, without stripping semicolons inside literals.
     pub fn trim_statement(sql: &str, system: DatabaseSystem) -> Result<String, SourceQueryError> {
+        if system == DatabaseSystem::MySql {
+            return Err(SourceQueryError::Dialect);
+        }
         let sql = sql.trim();
         let Some(before_terminator) = sql.strip_suffix(';') else {
             if sql.is_empty() || sql.len() > MAX_QUERY_BYTES {
@@ -68,6 +71,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
         };
         // Tokenize only the bounded body, not arbitrarily long whitespace before
         // its terminator. A trailing line comment may itself end in a semicolon.
@@ -97,6 +101,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
         };
         let authored = query.sql();
         if authored.trim().is_empty() || authored.len() > MAX_QUERY_BYTES {
@@ -107,6 +112,7 @@ impl SourceQuery {
             DatabaseSystem::PostgreSQL => authored.to_owned(),
             DatabaseSystem::Oracle => authored.trim().trim_end_matches(';').trim().to_owned(),
             DatabaseSystem::SqlServer => canonical_tsql(&tokens),
+            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
         };
         let (names, roles, string_key) = match query.watermark() {
             CompiledWatermark::Snapshot => (vec![], vec![], false),
@@ -310,12 +316,17 @@ fn byte_range(
     Ok(start..end)
 }
 
-fn native_bind(system: DatabaseSystem, roles: &[&str], index: usize) -> String {
-    match system {
+fn native_bind(
+    system: DatabaseSystem,
+    roles: &[&str],
+    index: usize,
+) -> Result<String, SourceQueryError> {
+    Ok(match system {
         DatabaseSystem::Oracle => format!(":{}", roles[index]),
         DatabaseSystem::SqlServer => format!("@P{}", index + 1),
         DatabaseSystem::PostgreSQL => format!("${}", index + 1),
-    }
+        DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
+    })
 }
 
 struct ParameterLocations {
@@ -469,7 +480,7 @@ fn compile_parameters(
             };
             edits.push(Edit {
                 range,
-                text: native_bind(system, roles, role),
+                text: native_bind(system, roles, role)?,
             });
         }
         index += 1;
@@ -744,7 +755,7 @@ fn compile_keyset(
         .iter()
         .enumerate()
         .map(|(i, _)| native_bind(system, roles, i))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     pagination::validate(query, &binds, system)?;
     let mut found = Vec::new();
     guards(
@@ -878,6 +889,9 @@ impl Visitor for ReadOnly {
 /// Redacted failures of the native query and checkpoint contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SourceQueryError {
+    /// MySQL has a separate compiler with its own native binding and identity contract.
+    #[error("MySQL requires its dialect-specific query compiler")]
+    Dialect,
     /// Missing or oversized query.
     #[error("query.statement must be nonempty and at most 16 KiB")]
     Size,
