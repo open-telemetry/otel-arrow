@@ -84,6 +84,27 @@ class EntityMapTest(unittest.TestCase):
         edge = svg.find(".//*[@data-from='otap.engine']")
         self.assertEqual((edge.get("data-to"), edge.get("class")), ("otap.node", "entity-edge parent-scope"))
 
+    # Scenario: two signals refine the same native any key without renaming it.
+    # Guarantees: the inspector gets the event integer and the metric enum, not a global union.
+    def test_signal_specific_types(self):
+        self.model["attributes"].append({"key": "attempt", "type": "any",
+                                         "brief": "Attempt.", "stability": "development"})
+        enum = {"members": [{"id": k, "value": k, "brief": k, "stability": "development"}
+                            for k in ["initial", "retry"]]}
+        for signal, typ in [("events", "int"), ("metrics", enum)]:
+            self.model[signal][0]["attributes"] = [{
+                "ref": "attempt", "requirement_level": "required",
+                "annotations": {"otap_dataflow": {"value_type": typ}},
+            }]
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        svg = ET.parse(self.root / "entity-signal-graph.svg")
+        schema = json.loads(svg.find(".//*[@id='signal-schema']").text)
+        self.assertEqual(schema["attributes"]["attempt"]["type"], "any")
+        self.assertEqual(schema["events"]["engine.started"][0], ["attempt", "required", {"type": "int"}])
+        self.assertEqual(schema["metrics"]["node.requests"][0],
+                         ["attempt", "required", {"type": "enum", "values": ["initial", "retry"]}])
+
     # Scenario: the registry adds a type without adding its presentation coordinates.
     # Guarantees: generation fails rather than silently dropping that type from the map.
     def test_missing_position_rejected(self):

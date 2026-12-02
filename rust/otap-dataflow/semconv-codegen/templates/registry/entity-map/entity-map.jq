@@ -6,7 +6,13 @@ def scope: .annotations.otap_dataflow;
 # The OTAP registry defaults an omitted producing scope to the engine
 # (not the resource association). An explicit scope list takes precedence.
 def producers: scope.scope_entities // ["otap.engine"];
-def attribute_refs: map([.key, .requirement_level]);
+def type_summary:
+  if type == "string" then {type: .}
+  else {type: "enum", values: [.members[].value]} end;
+# Most uses inherit their native type. Only contextual refinements need
+# a third tuple entry; keep the standalone catalog compact.
+def attribute_refs: map([.key, .requirement_level] +
+  (if scope.value_type == null then [] else [(scope.value_type | type_summary)] end));
 def signal_refs: map({key: .name, value: ((.attributes // []) | attribute_refs)}) | from_entries;
 
 # A resource is not a producing scope. Display a shared resource only if all
@@ -26,8 +32,7 @@ def inspector_schema($signals; $resources):
   | {
       attributes: ([$used[] as $key | $definitions[$key]
         | if . == null then error("missing attribute definition for \($key)") else . end
-        | {key: $key, value: (if (.type | type) == "string" then {brief, type}
-            else {brief, type: "enum", values: [.type.members[].value]} end)}] | from_entries),
+        | {key: $key, value: ({brief} + (.type | type_summary))}] | from_entries),
       entities: ([.entities[] | {key: .type, value: {
         description: ((.description // []) | attribute_refs),
         dynamic: (scope.dynamic_identity // false),

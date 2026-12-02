@@ -488,8 +488,8 @@
       if (!uses.length) body.append(html("p","None declared on this signal. See Shared context for entity and resource attributes."));
       else {
         const dl=html("dl");
-        for (const [key,requirement] of uses) {
-          const spec=schema.attributes[key], dt=html("dt"), dd=html("dd",spec.brief);
+        for (const [key,requirement,refined] of uses) {
+          const spec=refined || schema.attributes[key], dt=html("dt"), dd=html("dd",schema.attributes[key].brief);
           dt.append(html("code",key)," ",html("small",[spec.type,requirement].filter(Boolean).join(" · ")));
           if (spec.values) {
             const enumeration=html("details"); enumeration.className="enum-values";
