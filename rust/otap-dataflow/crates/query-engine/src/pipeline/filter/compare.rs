@@ -726,6 +726,7 @@ fn is_stringlike_for_case_insensitive_compare(dataum: &dyn Datum) -> bool {
             | DataType::LargeUtf8
             | DataType::Utf8View
             | DataType::LargeBinary
+            | DataType::Binary
             | DataType::BinaryView
     )
 }
@@ -1689,6 +1690,8 @@ mod test {
         );
     }
 
+    /// Scenario: test case_insensitive_equals receives arguments with nulls
+    /// Guarantees: nulls comparison results are correctly coerced to compare result
     #[test]
     fn test_case_insensitive_equals_null_comparison() {
         // Test two arrays, both have some nulls
@@ -1759,6 +1762,22 @@ mod test {
         let r = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
         let result = case_insensitive_equals(&l, &r).unwrap();
         let expected = BooleanArray::new(BooleanBuffer::from(vec![true]), None);
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` is invoked with non-string-like inputs (integers),
+    /// including null entries on both sides.
+    /// Guarantees: it falls back to a plain equality comparison where equal values compare true
+    /// and, matching the `null == null` -> true semantics, two null entries also compare true.
+    #[test]
+    fn test_case_insensitive_equals_non_stringlike_degenerates_to_eq() {
+        let l = Int64Array::from_iter([Some(1), Some(2), Some(3), None, Some(5), None]);
+        let r = Int64Array::from_iter([Some(1), Some(9), Some(3), Some(4), None, None]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(
+            BooleanBuffer::from(vec![true, false, true, false, false, true]),
+            None,
+        );
         assert_eq!(result, expected);
     }
 }
