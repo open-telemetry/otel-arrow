@@ -8,6 +8,22 @@ lexemes, bind cursor values separately, and include a bounded extra-row probe.
 Diagnostics and Debug output redact operator-provided values. Preparation does
 not open files or connect to MySQL.
 
+Incremental `INTERSECT`/`EXCEPT` queries reject any operand subtree containing
+both cursor binds and window functions, even when the window is independent of
+the binds. This conservative restriction prevents cursor-dependent set
+membership from losing rows between pages. Compute a fixed derived set first,
+then apply the cursor filter and ordering outside it, for example:
+
+```sql
+SELECT id, n FROM (
+  SELECT id, COUNT(*) OVER () AS n FROM events
+  INTERSECT SELECT id, 3 FROM events
+) fixed WHERE id > :last_id ORDER BY id
+```
+
+Snapshots, ordinary safe set queries, and a fixed window-only opposite operand
+remain supported.
+
 Pure value conversion validates prepared-result metadata and preserves integer
 signedness, exact decimals and JSON text, binary/text distinctions, and temporal
 precision. Invalid values and unsupported metadata fail closed. Normalized
