@@ -1672,3 +1672,45 @@ pub(crate) fn align_value_to_record(
         record_rb,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: a negated attribute predicate produces null or boolean results.
+    /// Guarantees: null passes under negation and each non-null boolean is inverted.
+    #[test]
+    fn invert_nullable_attribute_predicates() {
+        for value in [ScalarValue::Null, ScalarValue::Boolean(None)] {
+            assert!(matches!(
+                invert_attrs_predicate(ColumnarValue::Scalar(value)).unwrap(),
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+            ));
+        }
+        for (input, expected) in [
+            (vec![Some(true), None, Some(false)], vec![false, true, true]),
+            (vec![Some(false), Some(true)], vec![true, false]),
+        ] {
+            let values = ColumnarValue::Array(Arc::new(BooleanArray::from(input)));
+            let ColumnarValue::Array(result) = invert_attrs_predicate(values).unwrap() else {
+                panic!("expected an array");
+            };
+            assert_eq!(result.as_boolean(), &BooleanArray::from(expected));
+        }
+    }
+
+    /// Scenario: a non-boolean scalar or array reaches attribute predicate negation.
+    /// Guarantees: evaluation rejects the operand and reports its data type.
+    #[test]
+    fn reject_non_boolean_attribute_predicates() {
+        for value in [
+            ColumnarValue::Scalar(ScalarValue::UInt8(Some(1))),
+            ColumnarValue::Array(Arc::new(UInt8Array::from(vec![1]))),
+        ] {
+            assert!(matches!(
+                invert_attrs_predicate(value),
+                Err(Error::ExecutionError { cause }) if cause.contains("UInt8")
+            ));
+        }
+    }
+}

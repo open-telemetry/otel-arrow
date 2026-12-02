@@ -571,6 +571,23 @@ async fn test_conditional_and_assign_nested_attrs_by_transport_header() {
     }
 }
 
+/// Scenario: an attribute assignment casts a disjunction of a batch predicate and a key check.
+/// Guarantees: every assigned value is a string, including when the batch predicate makes
+/// the disjunction true for every attribute.
+#[tokio::test]
+async fn test_cast_short_circuit_result_in_nested_attrs() {
+    let query = r#"signals | apply attributes { set value = (has_transport_header("foo") or key == "a") as String }"#;
+    for (with_header, expected_b) in [(true, "true"), (false, "false")] {
+        assert_eq!(
+            execute_on_log_attrs(query, with_header).await,
+            vec![
+                KeyValue::new("a", AnyValue::new_string("true")),
+                KeyValue::new("b", AnyValue::new_string(expected_b)),
+            ]
+        );
+    }
+}
+
 /// Scenario: the signal type check ("is Log"/"is Span") is the predicate of a filter in a nested
 /// attributes pipeline, on its own and combined with a predicate on the attribute key
 /// Guarantees: the check is evaluated on the signal type of the batch containing the attributes
