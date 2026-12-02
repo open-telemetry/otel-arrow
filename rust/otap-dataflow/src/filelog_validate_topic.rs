@@ -2,15 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! CLI validation of the direct Filelog-to-topic contract.
-#![cfg(all(
-    target_os = "linux",
-    feature = "experimental-filelog",
-    any(feature = "topic", feature = "core-nodes")
-))]
 
-use std::process::{Command, Output};
+use super::{ControllerRunOptions, OtelDataflowSpec, validate_engine_config_for_startup};
 
-fn validate(mode: &str, selection: &str) -> Output {
+fn validate(mode: &str, selection: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = format!(
         r#"
 version: otel_dataflow/v1
@@ -44,24 +39,17 @@ groups:
         connections: [{{ from: reader, to: sink }}]
 "#
     );
-    Command::new(env!("CARGO_BIN_EXE_df_engine"))
-        .args([
-            "--validate-and-exit",
-            "--config",
-            "env:FILELOG_VALIDATE_CONFIG",
-        ])
-        .env("FILELOG_VALIDATE_CONFIG", config)
-        .output()
-        .expect("run df_engine validation")
+    let spec = OtelDataflowSpec::from_yaml(&config).expect("valid Filelog-to-topic fixture");
+    validate_engine_config_for_startup(&spec, &ControllerRunOptions::default())
 }
 
 /// Scenario: Filelog publishes to a balanced-only topic with subscriber Ack propagation disabled.
 /// Guarantees: CLI validation fails before startup and identifies the Ack policy to change.
 #[test]
 fn validate_rejects_disabled_subscriber_ack() {
-    let output = validate("disabled", "auto");
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
+    let diagnostic = validate("disabled", "auto")
+        .expect_err("subscriber Ack must be enabled")
+        .to_string();
     assert!(
         diagnostic.contains("policies.ack_propagation.mode"),
         "{diagnostic}"
@@ -72,9 +60,9 @@ fn validate_rejects_disabled_subscriber_ack() {
 /// Guarantees: CLI validation rejects force_mixed even with auto Ack propagation.
 #[test]
 fn validate_rejects_force_mixed_topic() {
-    let output = validate("auto", "force_mixed");
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
+    let diagnostic = validate("auto", "force_mixed")
+        .expect_err("topic must be balanced-only")
+        .to_string();
     assert!(diagnostic.contains("balanced-only"), "{diagnostic}");
 }
 
@@ -82,10 +70,5 @@ fn validate_rejects_force_mixed_topic() {
 /// Guarantees: CLI validation uses the same scoped declaration and effective selection as runtime.
 #[test]
 fn validate_accepts_balanced_group_local_topic_with_auto_ack() {
-    let output = validate("auto", "auto");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    validate("auto", "auto").expect("group-local balanced topic with subscriber Ack");
 }

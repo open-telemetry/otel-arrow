@@ -383,6 +383,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     startup::shutdown_console_and_exit(&result)
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "experimental-filelog",
+    any(feature = "topic", feature = "core-nodes")
+))]
+mod filelog_validate_topic;
+
 #[cfg(test)]
 mod tests {
     use super::*;
