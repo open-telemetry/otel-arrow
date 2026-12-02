@@ -196,6 +196,7 @@ impl From<mysql_async::Error> for MySqlSessionError {
                         | ErrorKind::NotConnected
                         | ErrorKind::HostUnreachable
                         | ErrorKind::NetworkUnreachable
+                        | ErrorKind::NetworkDown
                         | ErrorKind::TimedOut
                         | ErrorKind::BrokenPipe
                         | ErrorKind::UnexpectedEof
@@ -209,7 +210,7 @@ impl From<mysql_async::Error> for MySqlSessionError {
                 1044 | 1045 | 1142 | 1143 | 1227 | 1251 | 1524 | 1698 | 3118 => {
                     Self::Authentication
                 }
-                1040 | 1053 | 1158..=1161 | 1203 => Self::Unavailable,
+                1040 | 1053 | 1158..=1161 | 1203 | 3032 | 4031 => Self::Unavailable,
                 1049 => Self::Configuration,
                 1153 => Self::Limit,
                 1317 | 3024 => Self::StatementDeadline,
@@ -227,6 +228,20 @@ impl From<mysql_async::Error> for MySqlSessionError {
             // Metadata and other protocol failures are permanent, never availability retries.
             _ => Self::Protocol,
         }
+    }
+}
+
+fn probe_error(error: mysql_async::Error) -> MySqlSessionError {
+    // No operator SQL has been submitted. An idle server can send an ERR at
+    // sequence zero while this idempotent setup probe expects sequence one.
+    // Keep sequence failures during the actual query permanently classified.
+    if matches!(&error, mysql_async::Error::Io(IoError::Io(error))
+        if matches!(error.get_ref().and_then(|error| error.downcast_ref::<PacketCodecError>()),
+            Some(PacketCodecError::PacketsOutOfSync)))
+    {
+        MySqlSessionError::Unavailable
+    } else {
+        error.into()
     }
 }
 
@@ -351,7 +366,7 @@ impl MySqlSession {
                     let millis = native_millis(timeout.min(scope.remaining()?));
                     conn.query_drop(format!("SET SESSION max_execution_time = {millis}"))
                         .await
-                        .map_err(MySqlSessionError::from)?;
+                        .map_err(probe_error)?;
                     callback(conn).await
                 })
             })

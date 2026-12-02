@@ -323,6 +323,8 @@ fn native_errors_are_redacted_and_classified() {
         (1045, MySqlSessionError::Authentication),
         (1049, MySqlSessionError::Configuration),
         (1040, MySqlSessionError::Unavailable),
+        (3032, MySqlSessionError::Unavailable),
+        (4031, MySqlSessionError::Unavailable),
         (1153, MySqlSessionError::Limit),
         (3024, MySqlSessionError::StatementDeadline),
         (1064, MySqlSessionError::Statement),
@@ -334,7 +336,10 @@ fn native_errors_are_redacted_and_classified() {
         }));
         assert_eq!(error, expected);
         assert!(!format!("{error:?} {error}").contains("secret"));
-        assert_eq!(error.is_transient_availability(), code == 1040);
+        assert_eq!(
+            error.is_transient_availability(),
+            matches!(code, 1040 | 3032 | 4031)
+        );
     }
     let tls = std::io::Error::new(
         ErrorKind::InvalidData,
@@ -368,6 +373,79 @@ fn native_errors_are_redacted_and_classified() {
         ))),
         MySqlSessionError::Unavailable
     );
+    for kind in [ErrorKind::NetworkDown, ErrorKind::TimedOut] {
+        assert_eq!(
+            MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
+                kind, "private"
+            ))),
+            MySqlSessionError::Unavailable,
+        );
+    }
+    let sequence_error = || {
+        mysql_async::Error::from(std::io::Error::new(
+            ErrorKind::InvalidData,
+            PacketCodecError::PacketsOutOfSync,
+        ))
+    };
+    assert_eq!(
+        MySqlSessionError::from(sequence_error()),
+        MySqlSessionError::Protocol
+    );
+    assert_eq!(
+        probe_error(sequence_error()),
+        MySqlSessionError::Unavailable
+    );
+}
+
+/// Scenario: An idle connection returns an offline/idle ERR with sequence zero or an ordinary reply sequence.
+/// Guarantees: Only the pre-query probe treats stale sequence failures as availability; the callback is not run and the owner must join.
+#[tokio::test]
+async fn idle_probe_disconnects_are_availability() {
+    use super::super::worker::tests::{Fixture, closed, command, listen, packet};
+    tokio::time::timeout(LIMIT, async {
+        for code in [1053_u16, 3032, 4031] {
+            for sequence in [0, 1] {
+                let fixture = Fixture::new("localhost");
+                let (listener, port) = listen().await;
+                let options = fixture.options(port);
+                let mut session = Owned::new(LIMIT);
+                let server = async {
+                    let mut stream = fixture.authenticated(&listener).await;
+                    assert!(
+                        command(&mut stream, 3).await[1..]
+                            .starts_with(b"SET SESSION max_execution_time")
+                    );
+                    let mut bytes = vec![0xff];
+                    bytes.extend_from_slice(&code.to_le_bytes());
+                    bytes.extend_from_slice(b"#HY000private");
+                    packet(&mut stream, sequence, &bytes).await;
+                    closed(stream.get_mut().0).await;
+                };
+                let client = async {
+                    session
+                        .worker
+                        .run::<_, MySqlSessionError>(&operation(), move |slot| {
+                            Box::pin(async move {
+                                *slot = Some(Conn::new(options).await?);
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .unwrap();
+                    let result = session
+                        .run::<(), MySqlSessionError>(&operation(), |_| {
+                            Box::pin(async { panic!("failed probe must not execute the query") })
+                        })
+                        .await;
+                    assert_eq!(result, Err(MySqlSessionError::Unavailable));
+                    session.shutdown().await.expect("failed idle owner joined");
+                };
+                tokio::join!(server, client);
+            }
+        }
+    })
+    .await
+    .expect("bounded idle probe scenarios");
 }
 
 /// Scenario: No crypto provider has been installed in an isolated process.
