@@ -45,9 +45,10 @@ service that lazily creates and reuses decoder, encoder, and batcher instances.
 Nodes access that service through effect handlers; stateless item counters do
 not require an instance.
 
-The `syslog-batch` codec is available when the `syslog-cef` feature of
-`otel-arrow-dfe-pdata-codec` is enabled. The syslog/CEF receiver and Kafka enable
-this feature transitively; direct codec consumers do not need to link the receiver.
+The `syslog-batch` and `syslog-in-json` codecs are available when the `syslog-cef`
+feature of `otel-arrow-dfe-pdata-codec` is enabled. The syslog/CEF receiver and
+Kafka enable this feature transitively; direct codec consumers do not need to
+link the receiver.
 Native OTAP is the common processing representation, not a registered byte codec.
 
 ## Design model
@@ -59,7 +60,9 @@ Native OTAP is the common processing representation, not a registered byte codec
   descriptive metadata.
 - `CodecRegistration` supplies decoder, encoder, item-counter, and native
   batching capabilities. A codec may be decode-only or encode-only. A decoder
-  must provide an item counter so requested flow metrics remain available.
+  must provide an item-counter capability. If counting needs prepared
+  configuration, it may return `None` to retain an unknown count until
+  materialization; never substitute document count for selected-record count.
   Native item batching also requires a counter, including for encode-only codecs.
 - `CodecRegistry` distinguishes encoding identities from implementation IDs.
   Duplicate implementation IDs and conflicting distribution defaults fail
@@ -77,6 +80,21 @@ Native OTAP is the common processing representation, not a registered byte codec
 Every encoded payload must be independently decodable. Stream-relative state,
 such as a dictionary shared across batches, is not a pdata encoding unless each
 payload contains everything needed to reconstruct that state.
+
+Receivers may attach `DecodeContext` through
+`EncodedPdata::with_decode_context`. `DecodeContext::with_receipt` preserves the
+observation timestamp and local year from one receipt instant. Both remain
+inline, without per-message allocation, in an 80-byte payload on 64-bit targets.
+Clones, failure recovery, native fallback views, and cooperative materialization
+retain this context. Implementations needing it override `decode_with_context`
+and `start_decode_with_context`; legacy decoders continue using their existing
+methods. Byte-only `decode_parts` and `view_parts` have no receipt context.
+An `EncodedView` exposes the context separately from its unchanged bytes.
+
+`selector::CompiledSelector` provides a format-independent, bounded subset of
+root, nested-field, and array-iteration selectors. Format adapters enforce
+container types and typed extraction while traversing; the JSON syslog adapter
+does so incrementally without building an intermediate document tree.
 
 ```mermaid
 flowchart LR
@@ -232,6 +250,14 @@ forwarding satisfies every output setting. Size limits still apply. The built-in
 factory permits forwarding. Borrowed-view and format matching compare encoding
 identity, not configuration names or implementation pointers.
 
+In-process topics use the publisher's decoder binding to materialize records
+before publication. A codec registration can opt into forwarding encoded pdata
+with `with_cross_pipeline_forwarding()` when the bytes and attached metadata
+determine the records for every decoder configuration. The topic exporter
+forwards the original buffer when all linked decoders for that encoding and
+signal opt in, including when the publisher selects an encode-only binding.
+The built-in `otlp-bytes` and `syslog-batch` decoders opt in.
+
 Decoder authors must honor `Strict`; `BestEffort` permits, but does not require,
 a relaxed parser. Select strategies when creating instances rather than branching
 per field. The runtime keeps the exact original bytes for recovery; repeated
@@ -277,6 +303,8 @@ instance lazily per pipeline runtime.
 Decoder implementations must:
 
 - Treat the input as untrusted and return `CodecError` instead of panicking.
+- Use `CodecError::invalid_input` for malformed bytes or input that exceeds
+  decoder limits. The topic exporter reports these as permanent client refusals.
 - Preserve the signal supplied by the caller.
 - Recover after an error so the same instance can decode a later valid batch.
 - Avoid retaining input `Bytes` in the decoder instance. An owned incremental
