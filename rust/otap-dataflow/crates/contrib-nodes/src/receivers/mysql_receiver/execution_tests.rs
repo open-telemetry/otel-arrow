@@ -84,6 +84,98 @@ async fn assert_retired(session: &mut MySqlSession) {
     );
 }
 
+/// Scenario: All decoded rows are immediately ready, including a byte-deferred probe and discarded suffix.
+/// Guarantees: Configured chunks yield without more reads, preserve page limits, and recheck cancellation or the original deadline before resuming.
+#[tokio::test(start_paused = true)]
+async fn ready_rows_yield_in_configured_chunks() {
+    use mysql_async::{
+        Column, Value as NativeValue,
+        consts::{ColumnFlags, ColumnType},
+    };
+    use std::{cell::Cell, task::Poll};
+    let columns = [Column::new(ColumnType::MYSQL_TYPE_LONGLONG)
+        .with_name(b"event_id")
+        .with_flags(ColumnFlags::NOT_NULL_FLAG)
+        .with_character_set(63)
+        .with_column_length(20)];
+    let mut input = raw("scalar");
+    input["query"]["statement"] =
+        json!("SELECT event_id FROM scalar_events WHERE event_id > :id ORDER BY event_id");
+    input["query"]["max_rows_per_poll"] = json!(4);
+    input["watermark"]["initial"]["value"] = json!(0);
+    let mut baseline = input.clone();
+    baseline["query"]["max_rows_per_poll"] = json!(1);
+    let generous = plan(baseline);
+    let initial = generous.query().watermark().initial();
+    let mut single = MySqlResult::prepare(&generous, &columns, 2)
+        .unwrap()
+        .page(&columns, &initial)
+        .unwrap();
+    assert!(
+        single
+            .push(vec![Some(NativeValue::Int(1))])
+            .unwrap()
+            .is_continue()
+    );
+    let one_row = page_bytes(&single.finish(MySqlResultEnd::Eof).unwrap());
+    for chunk in [1, 2, 4] {
+        for stop in 0..3 {
+            input["query"]["fetch_size_rows"] = json!(chunk);
+            input["query"]["max_batch_bytes"] = json!(one_row);
+            let plan = plan(input.clone());
+            let page = MySqlResult::prepare(&plan, &columns, 2)
+                .unwrap()
+                .page(&columns, &initial)
+                .unwrap();
+            let read = Cell::new(0);
+            let operation = MySqlOperation::new(Duration::from_secs(30)).unwrap();
+            let mut work = Box::pin(collect_rows(
+                async || {
+                    let index = read.get() + 1;
+                    read.set(index);
+                    Ok((index <= 5).then(|| vec![Some(NativeValue::Int(index))]))
+                },
+                page,
+                &plan,
+                &operation,
+            ));
+            assert!(matches!(futures::poll!(work.as_mut()), Poll::Pending));
+            assert_eq!(read.get(), chunk as i64, "no read past the decode handoff");
+            if stop == 1 {
+                operation.cancel();
+            } else if stop == 2 {
+                tokio::time::advance(Duration::from_secs(31)).await;
+            }
+            if stop != 0 {
+                let result = work.await;
+                let expected = if stop == 1 {
+                    MySqlWorkerError::Cancelled
+                } else {
+                    MySqlWorkerError::Deadline
+                };
+                assert!(
+                    matches!(result, Err(MySqlExecutionError::Session(MySqlSessionError::Worker(error))) if error == expected)
+                );
+                assert_eq!(
+                    read.get(),
+                    chunk as i64,
+                    "expired work cannot fetch another row"
+                );
+            } else {
+                let (page, stopped) = work.await.unwrap();
+                assert!(stopped);
+                let page = page.finish(MySqlResultEnd::Stopped).unwrap();
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(
+                    read.get(),
+                    6,
+                    "bounded probe and discarded suffix reached EOF"
+                );
+            }
+        }
+    }
+}
+
 #[path = "execution_live_tests.rs"]
 pub(in super::super) mod live;
 #[path = "execution_protocol_tests.rs"]

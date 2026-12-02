@@ -202,7 +202,7 @@ impl CompiledQuery {
         self.max_rows
     }
 
-    /// Returns the target number of rows per native driver fetch, not bytes.
+    /// Returns the native-fetch or cooperative-decode row chunk size, not bytes.
     #[must_use]
     pub const fn fetch_size_rows(&self) -> usize {
         self.fetch_size_rows

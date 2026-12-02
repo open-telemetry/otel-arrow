@@ -16,7 +16,7 @@
 
 use super::{
     MySqlOperation, MySqlQueryPlan, MySqlSessionError, MySqlWorkerError,
-    result::{MySqlResult, MySqlResultEnd, MySqlResultError},
+    result::{MySqlPageBuilder, MySqlResult, MySqlResultEnd, MySqlResultError},
 };
 use mysql_async::{Conn, Params, prelude::Queryable};
 use otel_arrow_dfe_scraper::database::{ColumnMetadata, Cursor, QueryPage};
@@ -76,19 +76,18 @@ pub async fn execute(
     let prepared = MySqlResult::prepare(plan, &prepared_columns, statement.num_params().into())?;
     let parameters = Params::Positional(prepared.parameters(cursor)?);
     let mut result = native(operation, conn.exec_iter(statement, parameters)).await?;
-    let mut page = prepared.page(result.columns_ref(), cursor)?;
-    let mut stopped = false;
-    let mut count = 0;
-    while let Some(row) = native(operation, result.next()).await? {
-        count += 1;
-        if count > plan.page_limit() {
-            return Err(MySqlSessionError::Protocol.into());
-        }
-        if !stopped {
-            stopped = page.push(row.unwrap_raw())?.is_break();
-        }
-        _ = operation.remaining()?;
-    }
+    let page = prepared.page(result.columns_ref(), cursor)?;
+    let (page, stopped) = collect_rows(
+        async || {
+            Ok(native(operation, result.next())
+                .await?
+                .map(|row| row.unwrap_raw()))
+        },
+        page,
+        plan,
+        operation,
+    )
+    .await?;
     // next()==None ends ONE set and may already have loaded another, even an
     // empty OK set. columns() detects that case when is_empty() alone cannot.
     if !result.is_empty() || result.columns().is_some() {
@@ -103,6 +102,30 @@ pub async fn execute(
     })?;
     _ = operation.remaining()?;
     Ok(page)
+}
+
+async fn collect_rows<'a>(
+    mut next: impl AsyncFnMut() -> Result<Option<Vec<Option<mysql_async::Value>>>>,
+    mut page: MySqlPageBuilder<'a>,
+    plan: &MySqlQueryPlan,
+    operation: &MySqlOperation,
+) -> Result<(MySqlPageBuilder<'a>, bool)> {
+    let mut stopped = false;
+    let mut count = 0;
+    while let Some(row) = next().await? {
+        count += 1;
+        if count > plan.page_limit() {
+            return Err(MySqlSessionError::Protocol.into());
+        }
+        if !stopped {
+            stopped = page.push(row)?.is_break();
+        }
+        if count % plan.query().fetch_size_rows() == 0 {
+            tokio::task::yield_now().await;
+        }
+        _ = operation.remaining()?;
+    }
+    Ok((page, stopped))
 }
 
 async fn native<T>(
