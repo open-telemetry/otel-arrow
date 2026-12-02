@@ -35,6 +35,8 @@ use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
 #[cfg(target_os = "linux")]
 use otel_arrow_dfe_otap::pdata::Context;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
+#[cfg(target_os = "linux")]
+use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
 #[cfg(target_os = "linux")]
@@ -62,11 +64,13 @@ mod config;
 mod otap_builder;
 #[cfg(target_os = "linux")]
 mod procfs;
-#[cfg(target_os = "linux")]
+mod selection;
 mod semconv;
 
 #[cfg(target_os = "linux")]
-use procfs::{HostSnapshot, ProcfsConfig, ProcfsFamilies, ProcfsScrapeWorker, StartScrapeError};
+use procfs::{
+    HostSnapshot, ProcfsConfig, ProcfsFamilies, ProcfsOptions, ProcfsScrapeWorker, StartScrapeError,
+};
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use config::CompiledFilter;
@@ -76,9 +80,10 @@ use config::validate_config;
 pub use config::{
     Config, CpuFamilyConfig, DeviceFilterConfig, DiskFamilyConfig, FamiliesConfig, FamilyConfig,
     FilesystemFamilyConfig, FilesystemTypeFilterConfig, HostViewConfig, HostViewValidationMode,
-    InterfaceFilterConfig, LoadFamilyConfig, MatchType, MemoryFamilyConfig, MountPointFilterConfig,
-    NetworkFamilyConfig, PerProcessConfig, ProcessFilterConfig, ProcessLabelsConfig,
-    ProcessMetricsConfig, ProcessMode, ProcessesFamilyConfig,
+    InterfaceFilterConfig, LoadFamilyConfig, MatchType, MemoryFamilyConfig, MetricsSelectionConfig,
+    MountPointFilterConfig, NetworkFamilyConfig, PerProcessConfig, ProcessFilterConfig,
+    ProcessLabelsConfig, ProcessMetricsConfig, ProcessMode, ProcessResourceLabelsConfig,
+    ProcessesFamilyConfig,
 };
 #[cfg(target_os = "linux")]
 use config::{RuntimeFamily, effective_root_path, normalized_root_path};
@@ -113,6 +118,14 @@ pub struct HostMetricsReceiverMetrics {
     /// Number of source read errors seen during scrapes.
     #[metric(unit = "{error}")]
     pub source_read_errors: Counter<u64>,
+    /// Number of per-process reads skipped because the process exited, access
+    /// was denied or the per-batch process limit was reached.
+    #[metric(unit = "{read}")]
+    pub process_reads_skipped: Counter<u64>,
+    /// Number of optional kernel sources skipped because they are absent, for
+    /// example conntrack when its module is not loaded.
+    #[metric(unit = "{source}")]
+    pub optional_sources_skipped: Counter<u64>,
     /// Number of due metric families processed.
     #[metric(unit = "{family}")]
     pub families_scraped: Counter<u64>,
@@ -210,8 +223,13 @@ impl HostMetricsReceiver {
     /// Creates a new host metrics receiver.
     pub fn new(config: Config) -> Result<Self, otel_arrow_dfe_config::error::Error> {
         let root_path = normalized_root_path(Some(effective_root_path(&config)?))?;
-        let lease = HostMetricsLease::acquire(root_path)?;
         let config = RuntimeConfig::try_from(config)?;
+        // Several receivers may collect one root only when explicitly allowed.
+        let lease = if config.allow_multiple_instances {
+            HostMetricsLease::unguarded()
+        } else {
+            HostMetricsLease::acquire(root_path)?
+        };
         Ok(Self {
             config,
             _lease: lease,
@@ -235,6 +253,23 @@ impl HostMetricsReceiver {
 fn unsupported_platform_error() -> otel_arrow_dfe_config::error::Error {
     otel_arrow_dfe_config::error::Error::InvalidUserConfig {
         error: "host_metrics receiver is supported only on Linux".to_owned(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimeConfig {
+    /// Collection options derived from the exact metric selection and the
+    /// Collector-compatible family options.
+    fn procfs_options(&self) -> ProcfsOptions {
+        ProcfsOptions {
+            selection: Some(self.selection),
+            cpu_per_cpu: self.cpu_per_cpu,
+            cpu_collector_compat: self.cpu_collector_compat,
+            memory_collector_compat: self.memory_collector_compat,
+            filesystem_collector_compat: self.families.filesystem.collector_compat,
+            process_status_breakdown: self.families.processes.status_breakdown,
+            process_resource: self.families.processes.resource,
+        }
     }
 }
 
@@ -471,7 +506,7 @@ static HOST_METRICS_LEASES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 struct HostMetricsLease {
-    key: PathBuf,
+    key: Option<PathBuf>,
 }
 
 impl HostMetricsLease {
@@ -484,19 +519,26 @@ impl HostMetricsLease {
         if !leases.insert(key.clone()) {
             return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                 error: format!(
-                    "another host_metrics receiver already collects host root {}",
+                    "another host_metrics receiver already collects host root {}; set allow_multiple_instances: true to run several receivers",
                     key.display()
                 ),
             });
         }
-        Ok(Self { key })
+        Ok(Self { key: Some(key) })
+    }
+
+    /// A lease that does not reserve the host root.
+    fn unguarded() -> Self {
+        Self { key: None }
     }
 }
 
 impl Drop for HostMetricsLease {
     fn drop(&mut self) {
-        if let Ok(mut leases) = HOST_METRICS_LEASES.lock() {
-            let _ = leases.remove(&self.key);
+        if let Some(key) = &self.key
+            && let Ok(mut leases) = HOST_METRICS_LEASES.lock()
+        {
+            let _ = leases.remove(key);
         }
     }
 }
@@ -514,7 +556,7 @@ impl local::Receiver<OtapPdata> for HostMetricsReceiver {
             _lease,
             mut metrics,
         } = *self;
-        let scrape_worker = ProcfsScrapeWorker::new(
+        let scrape_worker = ProcfsScrapeWorker::new_with_options(
             Some(config.root_path.clone()),
             ProcfsConfig {
                 cpu: config.families.cpu.enabled,
@@ -560,6 +602,7 @@ impl local::Receiver<OtapPdata> for HostMetricsReceiver {
                 process_metrics: config.families.processes.metrics,
                 validation: config.validation,
             },
+            config.procfs_options(),
         )
         .map_err(|err| Error::ReceiverError {
             receiver: effect_handler.receiver_id(),
@@ -658,10 +701,22 @@ impl local::Receiver<OtapPdata> for HostMetricsReceiver {
                             if let Some(metrics) = metrics.as_mut() {
                                 metrics.partial_errors.add(scrape.partial_errors);
                                 metrics.source_read_errors.add(scrape.partial_errors);
+                                metrics.process_reads_skipped.add(scrape.skipped_process_reads);
+                                metrics
+                                    .optional_sources_skipped
+                                    .add(scrape.skipped_optional_sources);
                             }
                             tokio::task::consume_budget().await;
                             let pdata = match encode_snapshot(scrape.snapshot) {
-                                Ok(pdata) => pdata,
+                                Ok(Some(pdata)) => pdata,
+                                Ok(None) => {
+                                    // The metric selection left nothing to send.
+                                    if let Some(metrics) = metrics.as_mut() {
+                                        metrics.scrapes_completed.add(1);
+                                        metrics.scrape_duration_ns.record(elapsed_nanos(started));
+                                    }
+                                    continue;
+                                }
                                 Err(err) => {
                                     if let Some(metrics) = metrics.as_mut() {
                                         metrics.scrapes_failed.add(1);
@@ -758,9 +813,12 @@ impl local::Receiver<OtapPdata> for HostMetricsReceiver {
 }
 
 #[cfg(target_os = "linux")]
-fn encode_snapshot(snapshot: HostSnapshot) -> Result<OtapPdata, arrow::error::ArrowError> {
+fn encode_snapshot(snapshot: HostSnapshot) -> Result<Option<OtapPdata>, arrow::error::ArrowError> {
     let records = snapshot.into_otap_records()?;
-    Ok(OtapPdata::new(Context::default(), records.into()))
+    if records.get(ArrowPayloadType::UnivariateMetrics).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(OtapPdata::new(Context::default(), records.into())))
 }
 
 #[cfg(test)]
@@ -830,8 +888,10 @@ mod tests {
         ));
     }
 
+    /// Scenario: `families.network.include_connection_count` is enabled.
+    /// Guarantees: the option is accepted and selects the TCP connection metric.
     #[test]
-    fn rejects_v1_network_connection_counts() {
+    fn accepts_network_connection_counts() {
         let config = Config {
             families: FamiliesConfig {
                 network: NetworkFamilyConfig {
@@ -843,10 +903,103 @@ mod tests {
             ..Config::default()
         };
 
-        assert!(matches!(
-            validate_config(&config),
-            Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
-        ));
+        validate_config(&config).expect("valid config");
+        let runtime = RuntimeConfig::try_from(config).expect("runtime config");
+        assert!(
+            runtime
+                .selection
+                .contains(semconv::metric::NETWORK_CONNECTION_COUNT)
+        );
+    }
+
+    /// Scenario: two receivers collect the same host root in one process.
+    /// Guarantees: the second receiver is rejected by default, and accepted
+    /// when `allow_multiple_instances` is set, so one receiver per request is
+    /// possible only by explicit opt-in.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multiple_instances_require_explicit_opt_in() {
+        let root = PathBuf::from("/tmp/otap-host-metrics-multi-instance-test");
+        let config = |allow| Config {
+            root_path: Some(root.clone()),
+            allow_multiple_instances: allow,
+            ..Config::default()
+        };
+
+        let first = HostMetricsReceiver::new(config(false)).expect("first receiver");
+        assert!(HostMetricsReceiver::new(config(false)).is_err());
+        drop(first);
+
+        let first = HostMetricsReceiver::new(config(true)).expect("first receiver");
+        let second = HostMetricsReceiver::new(config(true)).expect("second receiver");
+        // An opted-in receiver does not reserve the root for default receivers.
+        let third = HostMetricsReceiver::new(config(false)).expect("guarded receiver");
+        drop((first, second, third));
+    }
+
+    /// Scenario: per-process modes with unlimited processes, the Resource
+    /// labels, and process metrics that need the Resource mode.
+    /// Guarantees: unlimited processes and Collector labels are accepted only
+    /// in the Resource mode, and Resource-mode-only metrics are rejected in the
+    /// data-point mode.
+    #[test]
+    fn per_process_resource_mode_validation() {
+        let resource: Config = serde_json::from_value(serde_json::json!({
+            "families": { "processes": {
+                "mode": "summary_and_per_process_resource",
+                "process": { "max_processes": 0, "resource_labels": { "cgroup": true } }
+            } },
+            "metrics": { "enable": ["process.paging.faults"] }
+        }))
+        .expect("valid config");
+        validate_config(&resource).expect("resource mode config");
+        let runtime = RuntimeConfig::try_from(resource).expect("runtime");
+        assert!(runtime.families.processes.resource);
+        assert_eq!(runtime.families.processes.max_processes, usize::MAX);
+        assert!(runtime.families.processes.labels.executable_path);
+        assert!(runtime.families.processes.labels.cgroup);
+
+        for invalid in [
+            serde_json::json!({ "families": { "processes": {
+                "mode": "summary_and_per_process", "process": { "max_processes": 0 } } } }),
+            serde_json::json!({
+                "families": { "processes": { "mode": "summary_and_per_process" } },
+                "metrics": { "enable": ["process.paging.faults"] }
+            }),
+            serde_json::json!({
+                "families": { "processes": { "mode": "summary_and_per_process", "process": {
+                    "labels": { "owner": true } } } }
+            }),
+        ] {
+            let config: Config = serde_json::from_value(invalid.clone()).expect("shape");
+            assert!(
+                RuntimeConfig::try_from(config).is_err(),
+                "expected rejection for {invalid}"
+            );
+        }
+    }
+
+    /// Scenario: the default configuration is compiled to the runtime config.
+    /// Guarantees: every family and option flag keeps its historical value,
+    /// so adding exact metric selection does not change default behavior.
+    #[test]
+    fn default_runtime_config_keeps_historical_family_flags() {
+        let runtime = RuntimeConfig::try_from(Config::default()).expect("runtime");
+
+        assert!(runtime.families.cpu.enabled);
+        assert!(runtime.families.memory.enabled);
+        assert!(runtime.families.paging.enabled);
+        assert!(runtime.families.system.enabled);
+        assert!(runtime.families.disk.enabled);
+        assert!(runtime.families.filesystem.enabled);
+        assert!(runtime.families.network.enabled);
+        assert!(runtime.families.processes.enabled);
+        assert!(!runtime.families.load.enabled);
+        assert!(!runtime.families.processes.per_process);
+        assert!(!runtime.cpu_utilization);
+        assert!(!runtime.cpu_per_cpu);
+        assert!(!runtime.memory_limit && !runtime.memory_shared && !runtime.memory_hugepages);
+        assert!(!runtime.families.disk.limit && !runtime.families.filesystem.limit);
     }
 
     #[test]
@@ -1054,8 +1207,10 @@ mod tests {
         validate_config(&config).expect("valid config");
     }
 
+    /// Scenario: `families.cpu.per_cpu` is enabled.
+    /// Guarantees: the option is accepted and recorded in the runtime config.
     #[test]
-    fn rejects_v1_cpu_per_cpu() {
+    fn accepts_cpu_per_cpu() {
         let config = Config {
             families: FamiliesConfig {
                 cpu: CpuFamilyConfig {
@@ -1067,10 +1222,12 @@ mod tests {
             ..Config::default()
         };
 
-        assert!(matches!(
-            validate_config(&config),
-            Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
-        ));
+        validate_config(&config).expect("valid config");
+        assert!(
+            RuntimeConfig::try_from(config)
+                .expect("runtime")
+                .cpu_per_cpu
+        );
     }
 
     #[test]

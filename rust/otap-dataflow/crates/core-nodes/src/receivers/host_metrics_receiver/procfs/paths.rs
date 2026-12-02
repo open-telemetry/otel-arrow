@@ -17,6 +17,12 @@ pub(super) struct ProcfsPaths {
     pub(super) mountinfo: PathBuf,
     pub(super) sys_block: PathBuf,
     pub(super) net_dev: PathBuf,
+    net_tcp: PathBuf,
+    net_tcp6: PathBuf,
+    conntrack_count: PathBuf,
+    conntrack_max: PathBuf,
+    filesystems: PathBuf,
+    passwd: PathBuf,
     machine_id: PathBuf,
     dbus_machine_id: PathBuf,
     hostname: PathBuf,
@@ -50,6 +56,20 @@ impl ProcfsPaths {
             } else {
                 root.join("proc/net/dev")
             },
+            net_tcp: if host_root {
+                root.join("proc/1/net/tcp")
+            } else {
+                root.join("proc/net/tcp")
+            },
+            net_tcp6: if host_root {
+                root.join("proc/1/net/tcp6")
+            } else {
+                root.join("proc/net/tcp6")
+            },
+            conntrack_count: root.join("proc/sys/net/netfilter/nf_conntrack_count"),
+            conntrack_max: root.join("proc/sys/net/netfilter/nf_conntrack_max"),
+            filesystems: root.join("proc/filesystems"),
+            passwd: root.join("etc/passwd"),
         }
     }
 
@@ -65,6 +85,12 @@ impl ProcfsPaths {
             PathKind::Diskstats => &self.diskstats,
             PathKind::Mountinfo => &self.mountinfo,
             PathKind::NetDev => &self.net_dev,
+            PathKind::NetTcp => &self.net_tcp,
+            PathKind::NetTcp6 => &self.net_tcp6,
+            PathKind::ConntrackCount => &self.conntrack_count,
+            PathKind::ConntrackMax => &self.conntrack_max,
+            PathKind::Filesystems => &self.filesystems,
+            PathKind::Passwd => &self.passwd,
             PathKind::MachineId => &self.machine_id,
             PathKind::DbusMachineId => &self.dbus_machine_id,
             PathKind::Hostname => &self.hostname,
@@ -76,6 +102,12 @@ impl ProcfsPaths {
             .strip_prefix('/')
             .unwrap_or(host_absolute_path);
         self.root.join(relative)
+    }
+
+    /// Converts a resolved path under the host root back to a host path.
+    pub(super) fn host_relative(&self, resolved: &Path) -> Option<String> {
+        let relative = resolved.strip_prefix(&self.root).ok()?;
+        Some(format!("/{}", relative.to_string_lossy()))
     }
 
     pub(super) fn proc_path(&self) -> PathBuf {
@@ -95,6 +127,12 @@ pub(super) enum PathKind {
     Diskstats,
     Mountinfo,
     NetDev,
+    NetTcp,
+    NetTcp6,
+    ConntrackCount,
+    ConntrackMax,
+    Filesystems,
+    Passwd,
     MachineId,
     DbusMachineId,
     Hostname,

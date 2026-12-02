@@ -1,0 +1,241 @@
+version: otel_dataflow/v1
+engine: { }
+groups:
+  default:
+    pipelines:
+      main:
+        # Collector-compatible host metrics.
+        #
+        # Collects host and per-process metrics with receiver:host_metrics and
+        # reshapes them into the series of the Collector hostmetricsreceiver
+        # (Linux), using only processor:transform. The mapping behind the
+        # queries is in
+        # crates/core-nodes/src/receivers/host_metrics_receiver/compat/collector_mapping.yaml
+        # and a test runs this exact file against a fixture host.
+        #
+        # The receiver needs a single-core source pipeline:
+        #
+        #   df_engine --config configs/host-metrics-collector-compat.yaml --num-cores 1
+        #
+        # Linux only. Metric names listed under `metrics.enable` are the names
+        # the receiver emits; the transform renames them to the Collector names.
+
+        policies:
+          channel_capacity:
+            control:
+              node: 100
+              pipeline: 100
+            pdata: 128
+
+        nodes:
+          receiver:
+            type: receiver:host_metrics
+            config:
+              collection_interval: 60s
+              families:
+                cpu:
+                  per_cpu: true
+                  collector_compat: true
+                memory:
+                  collector_compat: true
+                filesystem:
+                  collector_compat: true
+                processes:
+                  mode: summary_and_per_process_resource
+                  status_breakdown: true
+                  process:
+                    max_processes: 0
+              metrics:
+                exclusive: true
+                enable:
+                  - system.cpu.time
+                  - system.cpu.utilization
+                  - system.cpu.frequency
+                  - system.cpu.logical.count
+                  - system.cpu.physical.count
+                  - system.cpu.load_average.1m
+                  - system.cpu.load_average.5m
+                  - system.cpu.load_average.15m
+                  - system.disk.io
+                  - system.disk.io_time
+                  - system.disk.merged
+                  - system.disk.operation_time
+                  - system.disk.operations
+                  - system.disk.pending_operations
+                  - system.disk.weighted_io_time
+                  - system.filesystem.usage
+                  - system.filesystem.utilization
+                  - system.filesystem.inodes.usage
+                  - system.memory.usage
+                  - system.memory.utilization
+                  - system.memory.limit
+                  - system.memory.page_size
+                  - system.memory.linux.available
+                  - system.linux.memory.dirty
+                  - system.paging.faults
+                  - system.paging.operations
+                  - system.paging.usage
+                  - system.paging.utilization
+                  - system.network.io
+                  - system.network.errors
+                  - system.network.packet.count
+                  - system.network.packet.dropped
+                  - system.network.connection.count
+                  - system.network.conntrack.count
+                  - system.network.conntrack.max
+                  - system.process.count
+                  - system.process.created
+                  - system.uptime
+                  - process.cpu.time
+                  - process.cpu.utilization
+                  - process.disk.io
+                  - process.disk.operations
+                  - process.memory.usage
+                  - process.memory.virtual
+                  - process.memory.utilization
+                  - process.thread.count
+                  - process.unix.file_descriptor.count
+                  - process.signals_pending
+                  - process.paging.faults
+                  - process.context_switches
+                  - process.uptime
+
+          collector_series:
+            type: processor:transform
+            config:
+              opl_query: |
+                metrics
+                | apply data_points {
+                    rename attributes
+                      "system.device" as "device",
+                      "cpu.mode" as "state",
+                      "disk.io.direction" as "direction",
+                      "system.filesystem.type" as "type",
+                      "system.filesystem.mode" as "mode",
+                      "system.filesystem.mountpoint" as "mountpoint",
+                      "process.state" as "status",
+                      "network.transport" as "protocol"
+                  }
+                | apply data_points {
+                    rename attributes
+                      "network.interface.name" as "device",
+                      "system.memory.state" as "state",
+                      "network.io.direction" as "direction",
+                      "system.paging.fault.type" as "type"
+                  }
+                | apply data_points {
+                    rename attributes
+                      "system.paging.state" as "state",
+                      "system.paging.direction" as "direction",
+                      "process.context_switch.type" as "type"
+                  }
+                | apply data_points { rename attributes "system.filesystem.state" as "state" }
+                | apply data_points { rename attributes "network.connection.state" as "state" }
+                | apply data_points {
+                    if (not(attributes["cpu.logical_number"] == null)) {
+                      set attributes["cpu"] = concat("cpu", attributes["cpu.logical_number"] as String)
+                    }
+                  }
+                | apply data_points { remove attributes["cpu.logical_number"] }
+                | apply data_points {
+                    if (attributes["state"] == "iowait") {
+                      set attributes["state"] = "wait"
+                    } else if (attributes["state"] == "buffers") {
+                      set attributes["state"] = "buffered"
+                    } else if (attributes["state"] == "established") {
+                      set attributes["state"] = "ESTABLISHED"
+                    } else if (attributes["state"] == "syn_sent") {
+                      set attributes["state"] = "SYN_SENT"
+                    } else if (attributes["state"] == "syn_recv") {
+                      set attributes["state"] = "SYN_RECV"
+                    } else if (attributes["state"] == "fin_wait_1") {
+                      set attributes["state"] = "FIN_WAIT1"
+                    } else if (attributes["state"] == "fin_wait_2") {
+                      set attributes["state"] = "FIN_WAIT2"
+                    } else if (attributes["state"] == "time_wait") {
+                      set attributes["state"] = "TIME_WAIT"
+                    } else if (attributes["state"] == "closed") {
+                      set attributes["state"] = "CLOSE"
+                    } else if (attributes["state"] == "close_wait") {
+                      set attributes["state"] = "CLOSE_WAIT"
+                    } else if (attributes["state"] == "last_ack") {
+                      set attributes["state"] = "LAST_ACK"
+                    } else if (attributes["state"] == "listen") {
+                      set attributes["state"] = "LISTEN"
+                    } else if (attributes["state"] == "closing") {
+                      set attributes["state"] = "CLOSING"
+                    }
+                  }
+                | apply data_points {
+                    if (attributes["direction"] == "in") {
+                      set attributes["direction"] = "page_in"
+                    } else if (attributes["direction"] == "out") {
+                      set attributes["direction"] = "page_out"
+                    }
+                  }
+                | apply data_points {
+                    if (attributes["status"] == "defunct") {
+                      set attributes["status"] = "zombies"
+                    }
+                  }
+                | if (name == "system.process.count") {
+                    set name = "system.processes.count" | set unit = "{processes}"
+                  } else if (name == "system.process.created") {
+                    set name = "system.processes.created" | set unit = "{processes}"
+                  } else if (name == "system.network.packet.count") {
+                    set name = "system.network.packets" | set unit = "{packets}"
+                  } else if (name == "system.network.packet.dropped") {
+                    set name = "system.network.dropped" | set unit = "{packets}"
+                  } else if (name == "system.network.errors") {
+                    set unit = "{errors}"
+                  } else if (name == "system.network.connection.count") {
+                    set name = "system.network.connections" | set unit = "{connections}"
+                  } else if (name == "system.memory.linux.available") {
+                    set name = "system.linux.memory.available"
+                  } else if (name == "system.disk.merged" or name == "system.disk.operations") {
+                    set unit = "{operations}"
+                  } else if (name == "system.paging.faults" or name == "process.paging.faults") {
+                    set unit = "{faults}"
+                  } else if (name == "system.paging.operations") {
+                    set unit = "{operations}"
+                  } else if (name == "process.thread.count") {
+                    set name = "process.threads" | set unit = "{threads}"
+                  } else if (name == "process.unix.file_descriptor.count") {
+                    set name = "process.open_file_descriptors" | set unit = "{count}"
+                  } else if (name == "process.context_switches") {
+                    set unit = "{count}"
+                  }
+                | if (name == "system.paging.faults" or name == "system.paging.operations") {
+                    scale_metric 4096
+                  } else if (name == "process.memory.utilization") {
+                    scale_metric 100
+                  }
+                | remove resource.attributes["host.id"],
+                    resource.attributes["host.name"],
+                    resource.attributes["host.arch"],
+                    resource.attributes["os.type"]
+                | rename resource.attributes "process.linux.cgroup" as "process.cgroup"
+
+          collector_value_types:
+            type: processor:transform
+            config:
+              opl_query: |
+                gauges
+                | if (name == "system.cpu.frequency") {
+                    apply data_points {
+                      set double_value = int_value as Double | set int_value = null
+                    }
+                  }
+
+          exporter:
+            type: exporter:otlp_grpc
+            config:
+              grpc_endpoint: "http://127.0.0.1:4317"
+
+        connections:
+          - from: receiver
+            to: collector_series
+          - from: collector_series
+            to: collector_value_types
+          - from: collector_value_types
+            to: exporter

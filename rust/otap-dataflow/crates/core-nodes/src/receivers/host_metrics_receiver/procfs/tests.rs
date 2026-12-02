@@ -2441,6 +2441,7 @@ fn projection_fixture_request() -> MetricsData {
                 wait: 5.0,
                 interrupt: 6.0,
                 steal: 7.0,
+                ..CpuTimes::default()
             }),
             cpu_utilization: Some(CpuTimes {
                 user: 0.1,
@@ -2450,6 +2451,7 @@ fn projection_fixture_request() -> MetricsData {
                 wait: 0.1,
                 interrupt: 0.1,
                 steal: 0.1,
+                ..CpuTimes::default()
             }),
             cpuinfo: CpuInfo {
                 logical_count: 2,
@@ -2479,6 +2481,7 @@ fn projection_fixture_request() -> MetricsData {
                     surplus: 1,
                     page_size_bytes: 2 * BYTES_PER_KIB,
                 },
+                ..MemoryStats::default()
             }),
             uptime_seconds: Some(42.0),
             paging: Some(PagingStats {
@@ -2519,6 +2522,7 @@ fn projection_fixture_request() -> MetricsData {
                 write_bytes: Some(20),
                 threads: 3,
                 uptime_seconds: 10.0,
+                ..ProcessMetrics::default()
             }],
             disks: vec![DiskStats {
                 name: "sda".to_owned(),
@@ -2532,6 +2536,7 @@ fn projection_fixture_request() -> MetricsData {
                 read_time_seconds: 0.5,
                 write_time_seconds: 0.6,
                 io_time_seconds: 0.7,
+                ..DiskStats::default()
             }],
             filesystems: vec![FilesystemStats {
                 device: "/dev/sda1".to_owned(),
@@ -2542,6 +2547,7 @@ fn projection_fixture_request() -> MetricsData {
                 free: 30,
                 reserved: 10,
                 limit_bytes: Some(100),
+                ..FilesystemStats::default()
             }],
             networks: vec![NetworkStats {
                 name: "eth0".to_owned(),
@@ -2559,6 +2565,7 @@ fn projection_fixture_request() -> MetricsData {
                 host_name: Some("host-name".to_owned()),
                 host_arch: Some("amd64"),
             },
+            ..HostSnapshot::default()
         }
         .into_otap_records()
         .expect("encode ok"),

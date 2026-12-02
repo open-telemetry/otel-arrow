@@ -231,7 +231,12 @@ Rules:
 - `interval` must be greater than zero.
 - `initial_delay` defaults to zero if omitted.
 - Unknown fields must be rejected with `serde(deny_unknown_fields)`.
-- `include_connection_count: true` is invalid in v1.
+- `include_connection_count: true` enables `system.network.connection.count`
+  for TCP connections. It is equivalent to listing that metric in
+  `metrics.enable`.
+- `cpu.per_cpu: true` replaces the host aggregate `system.cpu.time` (and
+  `system.cpu.utilization`) with one series per logical CPU, using the
+  `cpu.logical_number` attribute.
 - `processes.mode` defaults to `summary`. `summary_and_per_process` enables
   per-process Linux metrics in addition to the aggregate summary.
 - `processes.mode: summary` emits `system.process.count` and
@@ -276,6 +281,70 @@ Rules:
   Collector-style configurations. Use Rust's `regex` crate or another
   linear-time engine for `regexp`.
 - At least one family must be enabled.
+
+### Exact metric selection
+
+The optional `metrics` section selects the emitted metrics by the names the
+receiver emits:
+
+```yaml
+metrics:
+  exclusive: true
+  enable: ["system.cpu.time", "system.disk.pending_operations"]
+  disable: []
+```
+
+- Without a `metrics` section the effective selection is the set of metrics
+  that the family and option flags already emit, so default output is
+  unchanged.
+- `enable` adds metrics to the defaults, including opt-in measurements, and
+  enables the family that collects them. `disable` removes metrics.
+- `exclusive: true` emits only the metrics listed in `enable`. It requires a
+  non-empty `enable` and cannot be combined with `disable`. Families without a
+  selected metric are not read.
+- Unknown names, a name in both lists, a selection that enables nothing, and
+  per-process metrics without a per-process `processes.mode` are config errors.
+- The selection is resolved once at startup into a catalog-indexed bit set. The
+  OTAP builder drops unselected metrics, so projection code does not branch on
+  the selection for default metrics. Opt-in measurements are read only when
+  they are selected.
+- A scrape whose selection leaves no metric rows (for example utilization on
+  the first scrape) sends nothing and still counts as completed.
+
+### Collector-compatible options
+
+Users migrating from the Collector `hostmetricsreceiver` can opt in to values
+that a rename cannot reproduce. All options default to `false` and are
+documented, with the transform pipeline that maps the remaining names and
+attributes, in the [migration guide](host-metrics-receiver-migration.md).
+
+- `cpu.collector_compat`: `user` and `nice` keep guest time, `interrupt` is
+  hardware interrupts only and `softirq` is a separate state; utilization uses
+  the same eight states.
+- `memory.collector_compat`: `slab_reclaimable` and `slab_unreclaimable` states
+  are added to usage and utilization and `cached` includes reclaimable slab.
+- `filesystem.collector_compat`: mounts are selected like gopsutil
+  `disk.Partitions(all=false)` (block-device filesystems from
+  `/proc/filesystems`, no bind mounts), `/dev/mapper/*` and `/dev/root` resolve
+  to kernel device names, the read-only mode rule uses both mount and super
+  options, and utilization is `used / (used + free)` with no `state`.
+- `processes.status_breakdown`: counts every process status. `running` and
+  `blocked` come from `/proc/stat`; each other status comes from the state
+  character of every `/proc/<pid>/stat`; the remainder of the `/proc` entry
+  count is `unknown`.
+- `processes.mode: summary_and_per_process_resource`: one OTAP Resource per
+  process carries the identity attributes (`process.pid`, `process.parent_pid`,
+  `process.executable.name`, `process.executable.path`, `process.command`,
+  `process.command_line`, `process.owner`, optional `process.linux.cgroup`,
+  selected by `process.resource_labels`, whose defaults match the Collector).
+  Metrics carry only their own attributes, cumulative series start at the
+  create time truncated to whole seconds, `process.cpu.time` adds the `wait`
+  mode, `process.disk.io` reports `rchar` and `wchar`, and six more per-process
+  metrics become available. `max_processes: 0` means unlimited, bounded only by
+  the OTAP batch limit of 65,535 metric rows; processes beyond the bound are
+  dropped and counted.
+- `allow_multiple_instances: true` lets several receivers collect the same host
+  root in one process (see Duplicate Lease).
 
 Use `humantime_serde` or the repo's existing duration parsing convention if one
 is already established for node configs.
@@ -329,9 +398,9 @@ Read only the sources required by the due family set for a scrape tick.
 | Paging/swap | `/proc/vmstat`, `/proc/meminfo`, `/proc/swaps` |
 | System uptime | `/proc/uptime`; `/proc/stat` `btime` for counter start timestamps |
 | Disk | `/proc/diskstats`, `/sys/block` |
-| Filesystem | mountinfo, `statfs` |
-| Network | `/proc/net/dev` or host-view `/proc/1/net/dev` |
-| Processes | `/proc/stat` |
+| Filesystem | mountinfo, `statfs`; with `collector_compat` also `/proc/filesystems` and device links under `/dev/mapper` and `/sys/dev/block` |
+| Network | `/proc/net/dev` or host-view `/proc/1/net/dev`; opt-in `/proc/1/net/tcp`, `/proc/1/net/tcp6`, `/proc/sys/net/netfilter/nf_conntrack_{count,max}` |
+| Processes | `/proc/stat`; opt-in status breakdown reads `/proc/<pid>/stat` of every process |
 
 If several due families need the same source, read it once and share the parsed
 result through the snapshot. For example, `/proc/stat` can feed CPU, process
@@ -482,6 +551,15 @@ protects against accidental runtime duplication, for example if live
 reconfiguration introduces a second host metrics receiver for the same host
 root.
 
+The lease is only a guard. It does not protect shared state: every receiver owns
+its scrape worker thread, its statvfs worker thread, its counter tracking and its
+previous-sample maps, and nothing is shared between receivers. Setting
+`allow_multiple_instances: true` therefore skips the lease for that receiver.
+Each receiver still scrapes independently, so receivers whose selections overlap
+produce duplicate series. The supported way to run several receivers is one
+receiver per pipeline with disjoint `metrics.exclusive` selections (for example
+one per collection interval), each in its own one-core source pipeline.
+
 ## Projection And Semantic Conventions
 
 Projection must be table-driven enough that tests can verify metric shape.
@@ -553,6 +631,30 @@ The exact final list must be confirmed against the OpenTelemetry
 semantic-conventions registry during implementation. If a source value cannot
 be mapped cleanly, do not invent a generic `system.*` metric name in the hot
 path. Add an explicit projection decision and test.
+
+Opt-in measurements added for users migrating from the Collector
+`hostmetricsreceiver`. None is emitted unless it is selected with
+`metrics.enable` (or `include_connection_count`):
+
+| Metric | Registered in 1.41.0 | Notes |
+| ------ | -------------------- | ----- |
+| `system.network.connection.count` | yes | TCP connections by `network.connection.state`, with `network.transport=tcp`; all eleven states are reported, including zeros |
+| `process.unix.file_descriptor.count` | yes | Entries in `/proc/<pid>/fd` |
+| `process.context_switches` | yes | `process.context_switch.type`; summed over every thread |
+| `process.paging.faults` | yes | `system.paging.fault.type` from `majflt` and `minflt` |
+| `system.disk.pending_operations`, `system.disk.weighted_io_time` | no | Collector-compatible names, development stability |
+| `system.filesystem.inodes.usage` | no | `used` and `free` states from `statvfs` |
+| `system.memory.page_size`, `system.linux.memory.dirty` | no | Collector-compatible names |
+| `system.network.conntrack.count`, `system.network.conntrack.max` | no | Skipped quietly when the files are absent |
+| `process.disk.operations`, `process.signals_pending` | no | `syscr`/`syscw`; numeric value of the `ShdPnd` mask, as gopsutil reports it |
+| `process.memory.utilization` | no | Ratio from 0 to 1, like the other utilization metrics |
+
+Unregistered metrics follow the load average precedent: Collector-compatible
+name and unit, development stability, opt-in, and documented as unregistered.
+The six per-process measurements in this table (`process.unix.file_descriptor.count`,
+`process.context_switches`, `process.paging.faults`, `process.disk.operations`,
+`process.signals_pending` and `process.memory.utilization`) need
+`processes.mode: summary_and_per_process_resource`.
 
 ## Projection Shape
 
@@ -693,6 +795,8 @@ Initial metric set:
 | `scrape_duration_ns` | Mmsc | `ns` | Scrape duration distribution. |
 | `scrape_lag_ns` | Mmsc | `ns` | Scheduled time to actual start. |
 | `source_read_errors` | Counter | `{error}` | Total source read errors seen during scrapes. |
+| `process_reads_skipped` | Counter | `{read}` | Per-process reads skipped because the process exited, access was denied or the batch limit was reached. |
+| `optional_sources_skipped` | Counter | `{source}` | Optional kernel sources that were absent, for example conntrack when its module is not loaded. |
 | `partial_errors` | Counter | `{error}` | Source read errors skipped because other families succeeded. |
 | `batches_sent` | Counter | `{batch}` | Downstream sends. |
 | `send_failures` | Counter | `{error}` | Downstream send failures. |

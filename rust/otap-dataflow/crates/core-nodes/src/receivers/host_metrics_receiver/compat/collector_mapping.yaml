@@ -1,0 +1,437 @@
+# Mapping from `receiver:host_metrics` output to the series of the Collector
+# hostmetricsreceiver (Linux), for users migrating from the Collector.
+#
+# Reference: Collector-Contrib hostmetricsreceiver v0.166.0 with its default
+# feature gates, and gopsutil v4.26.
+#
+# Every Collector metric below is produced by the receiver options listed in
+# `receiver`, then renamed and reshaped by the `processor:transform` queries in
+# `configs/host-metrics-collector-compat.yaml`. A test runs that pipeline on a
+# fixture host and compares the result with the Collector metric definitions.
+#
+# Fields:
+#   go          Collector metric name.
+#   rust        Receiver metric name. Omitted when it is the same.
+#   status      same        - emitted by default, only attributes differ.
+#               renamed     - emitted by default under another name.
+#               implemented - new opt-in measurement.
+#   unit        Collector unit and, when it differs, `rust_unit` is the unit
+#               the receiver emits; the transform sets the Collector unit.
+#   type        `value_type` is the Collector value type; `rust_value_type` is
+#               given when the receiver emits another type that the transform
+#               converts.
+#   scale       Factor the transform applies to the values (default 1).
+#   attributes  `keys` maps receiver attribute keys to Collector keys;
+#               `values` maps receiver values to Collector values per key.
+#   receiver    Receiver options the Collector series depend on, beyond
+#               listing the metric in `metrics.enable`.
+#   notes       Remaining semantic differences.
+
+version: 1
+reference: Collector-Contrib hostmetricsreceiver v0.166.0
+
+# Receiver options a Collector-compatible deployment sets.
+receiver_options:
+  families.cpu.per_cpu: true
+  families.cpu.collector_compat: true
+  families.memory.collector_compat: true
+  families.filesystem.collector_compat: true
+  families.processes.mode: summary_and_per_process_resource
+  families.processes.status_breakdown: true
+  families.processes.process.max_processes: 0
+  metrics.exclusive: true
+
+resource:
+  host:
+    # The receiver adds host.* and os.type; the Collector scraper adds none.
+    remove: [host.id, host.name, host.arch, os.type]
+  process:
+    # Collector value of the cgroup attribute (disabled by default).
+    rename: { process.linux.cgroup: process.cgroup }
+
+start_time:
+  host: "Boot time for cumulative host series, as the Collector."
+  process: "Process create time (whole seconds) for per-process series, as the Collector."
+
+metrics:
+  # ---- CPU ----------------------------------------------------------------
+  - go: system.cpu.time
+    status: same
+    unit: s
+    type: { value_type: double }
+    attributes:
+      keys: { cpu.logical_number: cpu, cpu.mode: state }
+      values: { cpu.mode: { iowait: wait } }
+      derived: { cpu: "'cpu' followed by cpu.logical_number" }
+    receiver: [families.cpu.per_cpu, families.cpu.collector_compat]
+  - go: system.cpu.utilization
+    status: same
+    unit: "1"
+    type: { value_type: double }
+    attributes:
+      keys: { cpu.logical_number: cpu, cpu.mode: state }
+      values: { cpu.mode: { iowait: wait } }
+      derived: { cpu: "'cpu' followed by cpu.logical_number" }
+    receiver: [families.cpu.per_cpu, families.cpu.collector_compat, families.cpu.utilization]
+  - go: system.cpu.frequency
+    status: same
+    unit: Hz
+    type: { value_type: double, rust_value_type: int }
+    attributes:
+      keys: { cpu.logical_number: cpu }
+      derived: { cpu: "'cpu' followed by cpu.logical_number" }
+    notes: "The receiver rounds the frequency to whole Hz."
+  - go: system.cpu.logical.count
+    status: same
+    unit: "{cpu}"
+    type: { value_type: int }
+  - go: system.cpu.physical.count
+    status: same
+    unit: "{cpu}"
+    type: { value_type: int }
+  - go: system.cpu.load_average.1m
+    status: same
+    unit: "{thread}"
+    type: { value_type: double }
+    receiver: [families.load.enabled]
+    notes: "cpu_average normalization is not supported."
+  - go: system.cpu.load_average.5m
+    status: same
+    unit: "{thread}"
+    type: { value_type: double }
+    receiver: [families.load.enabled]
+    notes: "cpu_average normalization is not supported."
+  - go: system.cpu.load_average.15m
+    status: same
+    unit: "{thread}"
+    type: { value_type: double }
+    receiver: [families.load.enabled]
+    notes: "cpu_average normalization is not supported."
+
+  # ---- Disk ---------------------------------------------------------------
+  - go: system.disk.io
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device, disk.io.direction: direction }
+  - go: system.disk.io_time
+    status: same
+    unit: s
+    type: { value_type: double }
+    attributes:
+      keys: { system.device: device }
+  - go: system.disk.merged
+    status: same
+    unit: "{operations}"
+    rust_unit: "{operation}"
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device, disk.io.direction: direction }
+  - go: system.disk.operation_time
+    status: same
+    unit: s
+    type: { value_type: double }
+    attributes:
+      keys: { system.device: device, disk.io.direction: direction }
+  - go: system.disk.operations
+    status: same
+    unit: "{operations}"
+    rust_unit: "{operation}"
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device, disk.io.direction: direction }
+  - go: system.disk.pending_operations
+    status: implemented
+    unit: "{operations}"
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device }
+  - go: system.disk.weighted_io_time
+    status: implemented
+    unit: s
+    type: { value_type: double }
+    attributes:
+      keys: { system.device: device }
+
+  # ---- Filesystem ---------------------------------------------------------
+  - go: system.filesystem.usage
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys:
+        system.device: device
+        system.filesystem.mode: mode
+        system.filesystem.mountpoint: mountpoint
+        system.filesystem.type: type
+        system.filesystem.state: state
+    receiver: [families.filesystem.collector_compat]
+    notes: "Mount selection follows gopsutil Partitions(all=false); see the migration guide."
+  - go: system.filesystem.utilization
+    status: same
+    unit: "1"
+    type: { value_type: double }
+    attributes:
+      keys:
+        system.device: device
+        system.filesystem.mode: mode
+        system.filesystem.mountpoint: mountpoint
+        system.filesystem.type: type
+    receiver: [families.filesystem.collector_compat]
+    notes: "used / (used + free) with no state; empty filesystems are not reported."
+  - go: system.filesystem.inodes.usage
+    status: implemented
+    unit: "{inodes}"
+    type: { value_type: int }
+    attributes:
+      keys:
+        system.device: device
+        system.filesystem.mode: mode
+        system.filesystem.mountpoint: mountpoint
+        system.filesystem.type: type
+        system.filesystem.state: state
+    receiver: [families.filesystem.collector_compat]
+
+  # ---- Memory -------------------------------------------------------------
+  - go: system.memory.usage
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys: { system.memory.state: state }
+      values: { system.memory.state: { buffers: buffered } }
+    receiver: [families.memory.collector_compat]
+  - go: system.memory.utilization
+    status: same
+    unit: "1"
+    type: { value_type: double }
+    attributes:
+      keys: { system.memory.state: state }
+      values: { system.memory.state: { buffers: buffered } }
+    receiver: [families.memory.collector_compat]
+  - go: system.memory.limit
+    status: same
+    unit: By
+    type: { value_type: int }
+  - go: system.memory.page_size
+    status: implemented
+    unit: By
+    type: { value_type: int }
+  - go: system.linux.memory.available
+    rust: system.memory.linux.available
+    status: renamed
+    unit: By
+    type: { value_type: int }
+  - go: system.linux.memory.dirty
+    status: implemented
+    unit: By
+    type: { value_type: int }
+
+  # ---- Paging -------------------------------------------------------------
+  - go: system.paging.faults
+    status: same
+    unit: "{faults}"
+    rust_unit: "{fault}"
+    type: { value_type: int }
+    scale: 4096
+    attributes:
+      keys: { system.paging.fault.type: type }
+    notes: "gopsutil multiplies every /proc/vmstat counter by 4096; the transform reproduces it."
+  - go: system.paging.operations
+    status: same
+    unit: "{operations}"
+    rust_unit: "{operation}"
+    type: { value_type: int }
+    scale: 4096
+    attributes:
+      keys: { system.paging.direction: direction, system.paging.fault.type: type }
+      values: { system.paging.direction: { in: page_in, out: page_out } }
+    notes: "gopsutil multiplies every /proc/vmstat counter by 4096; the transform reproduces it."
+  - go: system.paging.usage
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device, system.paging.state: state }
+  - go: system.paging.utilization
+    status: same
+    unit: "1"
+    type: { value_type: double }
+    attributes:
+      keys: { system.device: device, system.paging.state: state }
+
+  # ---- Network ------------------------------------------------------------
+  - go: system.network.io
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys: { network.interface.name: device, network.io.direction: direction }
+  - go: system.network.errors
+    status: same
+    unit: "{errors}"
+    rust_unit: "{error}"
+    type: { value_type: int }
+    attributes:
+      keys: { network.interface.name: device, network.io.direction: direction }
+  - go: system.network.packets
+    rust: system.network.packet.count
+    status: renamed
+    unit: "{packets}"
+    rust_unit: "{packet}"
+    type: { value_type: int }
+    attributes:
+      keys: { system.device: device, network.io.direction: direction }
+  - go: system.network.dropped
+    rust: system.network.packet.dropped
+    status: renamed
+    unit: "{packets}"
+    rust_unit: "{packet}"
+    type: { value_type: int }
+    attributes:
+      keys: { network.interface.name: device, network.io.direction: direction }
+  - go: system.network.connections
+    rust: system.network.connection.count
+    status: implemented
+    unit: "{connections}"
+    rust_unit: "{connection}"
+    type: { value_type: int }
+    attributes:
+      keys: { network.transport: protocol, network.connection.state: state }
+      values:
+        network.connection.state:
+          established: ESTABLISHED
+          syn_sent: SYN_SENT
+          syn_recv: SYN_RECV
+          fin_wait_1: FIN_WAIT1
+          fin_wait_2: FIN_WAIT2
+          time_wait: TIME_WAIT
+          closed: CLOSE
+          close_wait: CLOSE_WAIT
+          last_ack: LAST_ACK
+          listen: LISTEN
+          closing: CLOSING
+  - go: system.network.conntrack.count
+    status: implemented
+    unit: "{entries}"
+    type: { value_type: int }
+    notes: "Skipped quietly when the conntrack module is not loaded."
+  - go: system.network.conntrack.max
+    status: implemented
+    unit: "{entries}"
+    type: { value_type: int }
+    notes: "Skipped quietly when the conntrack module is not loaded."
+
+  # ---- Process summary ----------------------------------------------------
+  - go: system.processes.count
+    rust: system.process.count
+    status: renamed
+    unit: "{processes}"
+    rust_unit: "{process}"
+    type: { value_type: int }
+    attributes:
+      keys: { process.state: status }
+      values: { process.state: { defunct: zombies } }
+    receiver: [families.processes.status_breakdown]
+  - go: system.processes.created
+    rust: system.process.created
+    status: renamed
+    unit: "{processes}"
+    rust_unit: "{process}"
+    type: { value_type: int }
+  - go: system.uptime
+    status: same
+    unit: s
+    type: { value_type: double }
+    notes: "The Collector reports whole seconds; the receiver reports the fractional /proc/uptime value."
+
+  # ---- Per-process (identity on the Resource) -----------------------------
+  - go: process.cpu.time
+    status: same
+    unit: s
+    type: { value_type: double }
+    attributes:
+      keys: { cpu.mode: state }
+    receiver: [families.processes.mode]
+  - go: process.cpu.utilization
+    status: same
+    unit: "1"
+    type: { value_type: double }
+    attributes:
+      keys: { cpu.mode: state }
+    receiver: [families.processes.mode]
+  - go: process.disk.io
+    status: same
+    unit: By
+    type: { value_type: int }
+    attributes:
+      keys: { disk.io.direction: direction }
+    receiver: [families.processes.mode]
+    notes: "In the Resource mode the receiver reports rchar and wchar, as gopsutil does."
+  - go: process.disk.operations
+    status: implemented
+    unit: "{operations}"
+    type: { value_type: int }
+    attributes:
+      keys: { disk.io.direction: direction }
+    receiver: [families.processes.mode]
+  - go: process.memory.usage
+    status: same
+    unit: By
+    type: { value_type: int }
+    receiver: [families.processes.mode]
+  - go: process.memory.virtual
+    status: same
+    unit: By
+    type: { value_type: int }
+    receiver: [families.processes.mode]
+  - go: process.memory.utilization
+    status: implemented
+    unit: "1"
+    type: { value_type: double }
+    scale: 100
+    receiver: [families.processes.mode]
+    notes: "The receiver reports a ratio from 0 to 1; the Collector reports a percentage from 0 to 100."
+  - go: process.threads
+    rust: process.thread.count
+    status: renamed
+    unit: "{threads}"
+    rust_unit: "{thread}"
+    type: { value_type: int }
+    receiver: [families.processes.mode]
+  - go: process.open_file_descriptors
+    rust: process.unix.file_descriptor.count
+    status: implemented
+    unit: "{count}"
+    rust_unit: "{file_descriptor}"
+    type: { value_type: int }
+    receiver: [families.processes.mode]
+  - go: process.signals_pending
+    status: implemented
+    unit: "{signals}"
+    type: { value_type: int }
+    receiver: [families.processes.mode]
+    notes: "gopsutil reports the numeric value of the ShdPnd signal mask; the receiver does the same."
+  - go: process.paging.faults
+    status: implemented
+    unit: "{faults}"
+    rust_unit: "{fault}"
+    type: { value_type: int }
+    attributes:
+      keys: { system.paging.fault.type: type }
+    receiver: [families.processes.mode]
+  - go: process.context_switches
+    status: implemented
+    unit: "{count}"
+    rust_unit: "{context_switch}"
+    type: { value_type: int }
+    attributes:
+      keys: { process.context_switch.type: type }
+    receiver: [families.processes.mode]
+    notes: "Summed over every thread of the process, as the Collector does."
+  - go: process.uptime
+    status: same
+    unit: s
+    type: { value_type: double }
+    receiver: [families.processes.mode]

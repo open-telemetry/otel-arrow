@@ -1,0 +1,734 @@
+{
+  "source": "Collector-Contrib hostmetricsreceiver v0.166.0",
+  "metric_count": 51,
+  "metrics": {
+    "process.context_switches": {
+      "scraper": "process",
+      "unit": "{count}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {
+        "type": [
+          "involuntary",
+          "voluntary"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "process.cpu.time": {
+      "scraper": "process",
+      "unit": "s",
+      "kind": "sum",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {
+        "state": [
+          "system",
+          "user",
+          "wait"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "process.cpu.utilization": {
+      "scraper": "process",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "state": [
+          "system",
+          "user",
+          "wait"
+        ]
+      }
+    },
+    "process.disk.io": {
+      "scraper": "process",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "process.disk.operations": {
+      "scraper": "process",
+      "unit": "{operations}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "process.memory.usage": {
+      "scraper": "process",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "process.memory.utilization": {
+      "scraper": "process",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {}
+    },
+    "process.memory.virtual": {
+      "scraper": "process",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "process.open_file_descriptors": {
+      "scraper": "process",
+      "unit": "{count}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "process.paging.faults": {
+      "scraper": "process",
+      "unit": "{faults}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {
+        "type": [
+          "major",
+          "minor"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "process.signals_pending": {
+      "scraper": "process",
+      "unit": "{signals}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "process.threads": {
+      "scraper": "process",
+      "unit": "{threads}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "process.uptime": {
+      "scraper": "process",
+      "unit": "s",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {}
+    },
+    "system.cpu.frequency": {
+      "scraper": "cpu",
+      "unit": "Hz",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "cpu": []
+      }
+    },
+    "system.cpu.load_average.15m": {
+      "scraper": "load",
+      "unit": "{thread}",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {}
+    },
+    "system.cpu.load_average.1m": {
+      "scraper": "load",
+      "unit": "{thread}",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {}
+    },
+    "system.cpu.load_average.5m": {
+      "scraper": "load",
+      "unit": "{thread}",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {}
+    },
+    "system.cpu.logical.count": {
+      "scraper": "cpu",
+      "unit": "{cpu}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.cpu.physical.count": {
+      "scraper": "cpu",
+      "unit": "{cpu}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.cpu.time": {
+      "scraper": "cpu",
+      "unit": "s",
+      "kind": "sum",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {
+        "cpu": [],
+        "state": [
+          "idle",
+          "interrupt",
+          "nice",
+          "softirq",
+          "steal",
+          "system",
+          "user",
+          "wait"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.cpu.utilization": {
+      "scraper": "cpu",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "cpu": [],
+        "state": [
+          "idle",
+          "interrupt",
+          "nice",
+          "softirq",
+          "steal",
+          "system",
+          "user",
+          "wait"
+        ]
+      }
+    },
+    "system.disk.io": {
+      "scraper": "disk",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.disk.io_time": {
+      "scraper": "disk",
+      "unit": "s",
+      "kind": "sum",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": []
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.disk.merged": {
+      "scraper": "disk",
+      "unit": "{operations}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.disk.operation_time": {
+      "scraper": "disk",
+      "unit": "s",
+      "kind": "sum",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.disk.operations": {
+      "scraper": "disk",
+      "unit": "{operations}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "read",
+          "write"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.disk.pending_operations": {
+      "scraper": "disk",
+      "unit": "{operations}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": []
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.disk.weighted_io_time": {
+      "scraper": "disk",
+      "unit": "s",
+      "kind": "sum",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": []
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.filesystem.inodes.usage": {
+      "scraper": "filesystem",
+      "unit": "{inodes}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "mode": [],
+        "mountpoint": [],
+        "type": [],
+        "state": [
+          "free",
+          "reserved",
+          "used"
+        ]
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.filesystem.usage": {
+      "scraper": "filesystem",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "mode": [],
+        "mountpoint": [],
+        "type": [],
+        "state": [
+          "free",
+          "reserved",
+          "used"
+        ]
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.filesystem.utilization": {
+      "scraper": "filesystem",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "device": [],
+        "mode": [],
+        "mountpoint": [],
+        "type": []
+      }
+    },
+    "system.linux.memory.available": {
+      "scraper": "memory",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.linux.memory.dirty": {
+      "scraper": "memory",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.memory.limit": {
+      "scraper": "memory",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.memory.page_size": {
+      "scraper": "memory",
+      "unit": "By",
+      "kind": "gauge",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {}
+    },
+    "system.memory.usage": {
+      "scraper": "memory",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "state": [
+          "buffered",
+          "cached",
+          "free",
+          "inactive",
+          "slab_reclaimable",
+          "slab_unreclaimable",
+          "used"
+        ]
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.memory.utilization": {
+      "scraper": "memory",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "state": [
+          "buffered",
+          "cached",
+          "free",
+          "inactive",
+          "slab_reclaimable",
+          "slab_unreclaimable",
+          "used"
+        ]
+      }
+    },
+    "system.network.connections": {
+      "scraper": "network",
+      "unit": "{connections}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "protocol": [
+          "tcp"
+        ],
+        "state": []
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.network.conntrack.count": {
+      "scraper": "network",
+      "unit": "{entries}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.network.conntrack.max": {
+      "scraper": "network",
+      "unit": "{entries}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": false,
+      "attributes": {},
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.network.dropped": {
+      "scraper": "network",
+      "unit": "{packets}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "receive",
+          "transmit"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.network.errors": {
+      "scraper": "network",
+      "unit": "{errors}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "receive",
+          "transmit"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.network.io": {
+      "scraper": "network",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "receive",
+          "transmit"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.network.packets": {
+      "scraper": "network",
+      "unit": "{packets}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "direction": [
+          "receive",
+          "transmit"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.paging.faults": {
+      "scraper": "paging",
+      "unit": "{faults}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "type": [
+          "major",
+          "minor"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.paging.operations": {
+      "scraper": "paging",
+      "unit": "{operations}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "direction": [
+          "page_in",
+          "page_out"
+        ],
+        "type": [
+          "major",
+          "minor"
+        ]
+      },
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.paging.usage": {
+      "scraper": "paging",
+      "unit": "By",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "device": [],
+        "state": [
+          "cached",
+          "free",
+          "used"
+        ]
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.paging.utilization": {
+      "scraper": "paging",
+      "unit": "1",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": false,
+      "attributes": {
+        "device": [],
+        "state": [
+          "cached",
+          "free",
+          "used"
+        ]
+      }
+    },
+    "system.processes.count": {
+      "scraper": "processes",
+      "unit": "{processes}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {
+        "status": [
+          "blocked",
+          "daemon",
+          "detached",
+          "idle",
+          "locked",
+          "orphan",
+          "paging",
+          "running",
+          "sleeping",
+          "stopped",
+          "system",
+          "unknown",
+          "zombies"
+        ]
+      },
+      "monotonic": false,
+      "temporality": "cumulative"
+    },
+    "system.processes.created": {
+      "scraper": "processes",
+      "unit": "{processes}",
+      "kind": "sum",
+      "value_type": "int",
+      "enabled_by_default": true,
+      "attributes": {},
+      "monotonic": true,
+      "temporality": "cumulative"
+    },
+    "system.uptime": {
+      "scraper": "system",
+      "unit": "s",
+      "kind": "gauge",
+      "value_type": "double",
+      "enabled_by_default": true,
+      "attributes": {}
+    }
+  },
+  "process_resource_attributes": {
+    "process.cgroup": {
+      "type": "string",
+      "enabled_by_default": false
+    },
+    "process.command": {
+      "type": "string",
+      "enabled_by_default": true
+    },
+    "process.command_line": {
+      "type": "string",
+      "enabled_by_default": true
+    },
+    "process.executable.name": {
+      "type": "string",
+      "enabled_by_default": true
+    },
+    "process.executable.path": {
+      "type": "string",
+      "enabled_by_default": true
+    },
+    "process.linux.cgroup": {
+      "type": "string",
+      "enabled_by_default": false
+    },
+    "process.owner": {
+      "type": "string",
+      "enabled_by_default": true
+    },
+    "process.parent_pid": {
+      "type": "int",
+      "enabled_by_default": true
+    },
+    "process.pid": {
+      "type": "int",
+      "enabled_by_default": true
+    }
+  }
+}
