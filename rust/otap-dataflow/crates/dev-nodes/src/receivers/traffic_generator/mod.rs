@@ -1810,7 +1810,7 @@ groups:
                     let pdata = ctx.recv().await.expect("generator emits two payloads");
                     let member = materialized_member(pdata.metadata(), "idempotency", "id")
                         .expect("payload carries the idempotency composite");
-                    ids.push(member.values()[0].bytes().to_vec());
+                    ids.push(member.values[0].bytes.clone());
                 }
                 ctx.send_control_msg(NodeControlMsg::Shutdown {
                     deadline: std::time::Instant::now(),

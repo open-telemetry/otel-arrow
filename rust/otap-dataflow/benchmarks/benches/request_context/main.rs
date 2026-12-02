@@ -298,6 +298,9 @@ struct LegacyTransportHeader {
     value: Box<[u8]>,
 }
 
+/// Measures raw receiver header capture with a compiled capture policy.
+/// No arrival binding runs, so composites are not formed here; see
+/// `arrival_form` for the binding path.
 fn bench_receive(c: &mut Criterion) {
     let mut group = c.benchmark_group("request_context/receive_grpc");
     for header_count in HEADER_COUNTS {

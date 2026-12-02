@@ -100,6 +100,11 @@ impl ContextPolicy {
 pub struct ContextEntryDefinition(pub Vec<ContextEntryPart>);
 
 impl ContextEntryDefinition {
+    /// Sorts the parts into the canonical order that resolved policies use.
+    pub fn normalize(&mut self) {
+        self.0.sort_unstable();
+    }
+
     /// Returns configuration-local definition errors.
     #[must_use]
     pub fn validation_errors(&self, path_prefix: &str) -> Vec<String> {

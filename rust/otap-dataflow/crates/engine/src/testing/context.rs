@@ -16,8 +16,9 @@ use crate::capability::auth::ClaimValue;
 use crate::context::PipelineContext;
 use crate::pdata_context::{
     Arrival, ArrivalBinding, ArrivalHeaders, ContextConsumerSelector, ContextDeclaration,
-    ContextDeclarationProvider, ContextEntrySelector, MaterializedContextValues, Metadata,
-    NodeBindings, NodeContextDeclarations,
+    ContextDeclarationProvider, ContextEntrySelector, ContextMaterializationPlan,
+    ContextValueCardinality, ContextValueKind, Metadata, NodeBindings, NodeContextDeclarations,
+    ValueRead,
 };
 use otel_arrow_dfe_config::ContextEntryName;
 use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
@@ -238,8 +239,9 @@ impl ContextFixtureBuilder {
     /// Captures exactly the given headers at arrival.
     ///
     /// Derives one capture rule per wire name that stores the header under
-    /// its name and kind, with limits large enough for the input. Retains
-    /// original wire names when any header has one. Use
+    /// its name and kind, with limits large enough for the input. Original
+    /// wire names are kept only when a node in the pipeline requests them;
+    /// see [`Self::retain_original_names`]. Use
     /// [`ContextFixture::form_captured`] to form context from the headers.
     ///
     /// # Panics
@@ -290,16 +292,19 @@ impl ContextFixtureBuilder {
                 "headers": rules,
             }),
         );
-        if headers
-            .iter()
-            .any(|header| header.value.original_name.is_some())
-        {
-            self = self.sink(
-                RETAIN_NODE,
-                json!({ "default": { "selector": { "type": "all_captured" } } }),
-            );
-        }
         self
+    }
+
+    /// Adds a compile-only sink that propagates every captured header under
+    /// its original name, so capture keeps original wire names.
+    ///
+    /// Use it only when no node under test requests original names itself;
+    /// otherwise the test cannot detect that node no longer requesting them.
+    pub fn retain_original_names(self) -> Self {
+        self.sink(
+            RETAIN_NODE,
+            json!({ "default": { "selector": { "type": "all_captured" } } }),
+        )
     }
 
     /// Adds a node from its configuration form, for example
@@ -355,6 +360,9 @@ impl ContextFixtureBuilder {
 
     /// Compiles the fixture pipeline with `factory`'s components.
     ///
+    /// Each call leaks a copy of `factory`'s component slices; compile once
+    /// per test rather than in a loop.
+    ///
     /// # Panics
     ///
     /// Panics if the pipeline does not compile.
@@ -363,14 +371,15 @@ impl ContextFixtureBuilder {
         self,
         factory: &PipelineFactory<PData>,
     ) -> ContextFixture {
-        self.try_compile(factory)
+        self.compile_extended(&with_fixture_factories(factory))
             .expect("context fixture pipeline compiles")
     }
 
     /// Compiles the fixture pipeline with only compile-only components.
     ///
-    /// The compile-only factory is built once and shared, so this can be
-    /// called repeatedly without growing memory.
+    /// The compile-only factory is built once and reused. Each
+    /// [`Self::consumer`] or [`Self::declaring`] node still registers its
+    /// declarations for the rest of the test process.
     ///
     /// # Panics
     ///
@@ -379,21 +388,6 @@ impl ContextFixtureBuilder {
     pub fn compile_standalone(self) -> ContextFixture {
         self.compile_extended(standalone_factory())
             .expect("context fixture pipeline compiles")
-    }
-
-    /// Compiles the fixture pipeline with `factory`'s components.
-    ///
-    /// Each call leaks a copy of `factory`'s component slices; compile once
-    /// per test rather than in a loop.
-    ///
-    /// # Errors
-    ///
-    /// Returns the configuration or declaration error of the pipeline.
-    pub fn try_compile<PData: 'static + Clone + std::fmt::Debug>(
-        self,
-        factory: &PipelineFactory<PData>,
-    ) -> Result<ContextFixture, crate::error::Error> {
-        self.compile_extended(&with_fixture_factories(factory))
     }
 
     /// Compiles the fixture pipeline with a factory that already contains
@@ -480,6 +474,19 @@ impl ContextFixture {
             .expect("arrival receiver has an arrival binding")
     }
 
+    /// Returns the pipeline's plan for the composites that nodes select.
+    ///
+    /// Composite reads from this fixture accept only context materialized
+    /// with this plan.
+    #[must_use]
+    pub fn materialization_plan(&self) -> ContextMaterializationPlan {
+        self.pipeline_ctx
+            .compiled_context_bindings()
+            .context_materialization_plan(&self.pipeline_ctx.pipeline_key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Forms context for one arrival.
     ///
     /// # Panics
@@ -528,11 +535,13 @@ impl ContextFixture {
     }
 }
 
-/// Returns context that holds exactly `headers`, as captured at arrival.
+/// Returns context that holds exactly `headers`, as captured at arrival,
+/// including their original wire names.
 #[must_use]
 pub fn headers_metadata(headers: &TransportHeaders) -> Metadata {
     ContextFixture::builder()
         .capture(headers)
+        .retain_original_names()
         .compile_standalone()
         .form_captured(headers, None)
 }
@@ -590,6 +599,42 @@ pub fn identity_claim_names(metadata: &Metadata) -> Vec<String> {
         .collect()
 }
 
+/// One context value, as plain data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberValue {
+    /// Original transport wire name, when retained.
+    pub original_name: Option<String>,
+    /// Whether the value is text or binary.
+    pub kind: ValueKind,
+    /// Raw value bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl MemberValue {
+    /// Returns the value as UTF-8 when valid.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes).ok()
+    }
+}
+
+/// The values of one context member, as plain data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberValues {
+    /// Whether the source is multi-valued, even with one or no values.
+    pub many: bool,
+    /// Values in source order.
+    pub values: Vec<MemberValue>,
+}
+
+/// Converts a stored value kind to its configuration form.
+fn value_kind(kind: ContextValueKind) -> ValueKind {
+    match kind {
+        ContextValueKind::Text => ValueKind::Text,
+        ContextValueKind::Binary => ValueKind::Binary,
+    }
+}
+
 /// Returns the materialized values of one composite member.
 ///
 /// # Panics
@@ -600,14 +645,52 @@ pub fn materialized_member(
     metadata: &Metadata,
     composite: &str,
     member: &str,
-) -> Option<MaterializedContextValues> {
+) -> Option<MemberValues> {
     let composite = ContextEntryName::try_from(composite).expect("valid composite name");
     let member = ContextEntryName::try_from(member).expect("valid member name");
-    metadata
+    let values = metadata
         .materialized_context()?
         .entry(&composite)?
-        .member(&member)
-        .map(|member| member.values().clone())
+        .member(&member)?
+        .values();
+    Some(MemberValues {
+        many: values.cardinality() == ContextValueCardinality::Many,
+        values: values
+            .values()
+            .iter()
+            .map(|value| MemberValue {
+                original_name: value.original_name().map(str::to_owned),
+                kind: value_kind(value.kind()),
+                bytes: value.bytes().to_vec(),
+            })
+            .collect(),
+    })
+}
+
+/// Reads `metadata` through a compiled read and returns each member with its
+/// values, in read order, or `None` when the target is absent.
+///
+/// # Panics
+///
+/// Panics if `read` was compiled for a different context layout.
+#[must_use]
+pub fn read_members(read: &ValueRead, metadata: &Metadata) -> Option<Vec<(String, MemberValues)>> {
+    let read = read.read(metadata).expect("read matches context")?;
+    let mut members = Vec::new();
+    read.visit_members(|member| {
+        let name = member.name.to_owned();
+        let many = member.cardinality == ContextValueCardinality::Many;
+        let values = member
+            .values()
+            .map(|value| MemberValue {
+                original_name: value.original_name.map(str::to_owned),
+                kind: value_kind(value.kind),
+                bytes: value.bytes.to_vec(),
+            })
+            .collect();
+        members.push((name, MemberValues { many, values }));
+    });
+    Some(members)
 }
 
 #[cfg(test)]
@@ -864,8 +947,71 @@ mod tests {
         let metadata = fixture.form_empty();
 
         let route = materialized_member(&metadata, "tenant", "route").expect("route member");
-        assert_eq!(route.values().len(), 1);
-        assert_eq!(route.values()[0].as_str(), Some("dedicated"));
+        assert_eq!(
+            route,
+            MemberValues {
+                many: false,
+                values: vec![MemberValue {
+                    original_name: None,
+                    kind: ValueKind::Text,
+                    bytes: b"dedicated".to_vec(),
+                }],
+            }
+        );
         assert_eq!(materialized_member(&metadata, "tenant", "missing"), None);
+    }
+
+    /// Scenario: a consumer reads a whole composite through a read compiled
+    /// with the same pipeline as the formed context.
+    /// Guarantees: every member is returned in policy order with its values,
+    /// and the fixture plan describes the selected composite.
+    #[test]
+    fn composite_read_returns_members_in_order() {
+        let selector = ContextEntrySelector {
+            target: ContextEntryTarget::Composite {
+                name: name("tenant"),
+            },
+            form: ContextEntrySelectorForm::Value,
+            take: ContextEntryTake::All,
+        };
+        let fixture = ContextFixture::builder()
+            .policy(
+                "context",
+                json!({ "entries": { "tenant": [
+                    { "type": "constant", "name": "route", "value": "dedicated" },
+                    { "type": "constant", "name": "zone", "value": "west" }
+                ] } }),
+            )
+            .consumer("reader", [selector.clone()])
+            .compile_standalone();
+        assert!(
+            fixture
+                .materialization_plan()
+                .layout()
+                .resolve_composite(&name("tenant"))
+                .is_ok(),
+            "plan holds the selected composite"
+        );
+
+        let metadata = fixture.form_empty();
+        let reader = fixture.node_bindings("reader");
+        let members = read_members(reader.value(&selector).expect("compiled read"), &metadata)
+            .expect("composite is present");
+
+        let text = |value: &str| MemberValues {
+            many: false,
+            values: vec![MemberValue {
+                original_name: None,
+                kind: ValueKind::Text,
+                bytes: value.as_bytes().to_vec(),
+            }],
+        };
+        assert_eq!(
+            members,
+            vec![
+                ("route".to_owned(), text("dedicated")),
+                ("zone".to_owned(), text("west")),
+            ]
+        );
     }
 }

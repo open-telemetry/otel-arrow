@@ -75,11 +75,12 @@ mod tests {
     use crate::common::kafka::MessageFormat;
     use crate::exporters::kafka_exporter::config::SignalConfig;
     use crate::exporters::kafka_exporter::exporter::test_support::{
-        exporter_context, kafka_test_config_builder, pipeline_context,
+        EXPORTER_NODE, exporter_fixture, kafka_test_config_builder,
     };
     use otel_arrow_dfe_config::context::transport_headers::{
         TransportHeader, TransportHeaders, ValueKind,
     };
+    use otel_arrow_dfe_engine::testing::context::ContextFixture;
 
     fn context_name(raw: &str) -> otel_arrow_dfe_config::ContextEntryName {
         raw.try_into().expect("valid test context entry name")
@@ -117,9 +118,9 @@ mod tests {
         partition_key_from_transport_headers(headers.iter().map(HeaderValue::from))
     }
 
-    /// Returns the all-headers read the compiler binds for a signal that
-    /// partitions by transport headers.
-    fn headers_read() -> HeadersRead {
+    /// Compiles a pipeline that captures exactly `headers` and contains a
+    /// Kafka exporter whose logs signal partitions by transport headers.
+    fn partition_fixture(headers: &TransportHeaders) -> ContextFixture {
         let config = kafka_test_config_builder("unused:9092")
             .with_logs(
                 SignalConfig::new("logs".into(), MessageFormat::OtlpProto)
@@ -127,9 +128,15 @@ mod tests {
             )
             .try_into()
             .expect("partitioning test config");
-        exporter_context(pipeline_context(), &config)
-            .node_bindings()
-            .and_then(|bindings| bindings.headers().cloned())
+        exporter_fixture(&config, headers)
+    }
+
+    /// Returns the all-headers read the compiler binds for the exporter.
+    fn headers_read(fixture: &ContextFixture) -> HeadersRead {
+        fixture
+            .node_bindings(EXPORTER_NODE)
+            .headers()
+            .cloned()
             .expect("headers read")
     }
 
@@ -316,7 +323,6 @@ mod tests {
     // ---- partition_key_for_signal tests ----
 
     use otel_arrow_dfe_engine::testing::context::headers_metadata;
-    use otel_arrow_dfe_otap::pdata::Context;
 
     /// Scenario: a context carries captured headers but the signal does not
     /// partition by transport headers (no compiled headers read).
@@ -330,10 +336,13 @@ mod tests {
         assert!(key.is_none());
     }
 
+    /// Scenario: a signal partitions by transport headers and the request
+    /// carries no headers.
+    /// Guarantees: the compiled headers read derives no partition key.
     #[test]
     fn test_partition_key_for_signal_enabled_no_headers_returns_none() {
-        let context = Context::default();
-        let key = partition_key_for_signal(Some(&headers_read()), context.metadata());
+        let fixture = partition_fixture(&TransportHeaders::new());
+        let key = partition_key_for_signal(Some(&headers_read(&fixture)), &fixture.form_empty());
         assert!(key.is_none());
     }
 
@@ -350,8 +359,9 @@ mod tests {
             b"tenant-123",
         ));
 
-        let metadata = headers_metadata(&headers);
-        let key = partition_key_for_signal(Some(&headers_read()), &metadata);
+        let fixture = partition_fixture(&headers);
+        let metadata = fixture.form_captured(&headers, None);
+        let key = partition_key_for_signal(Some(&headers_read(&fixture)), &metadata);
 
         // Should match what partition_key_from_transport_headers produces.
         let expected = key_of(&headers);

@@ -134,7 +134,7 @@ pub(crate) fn install_bindings_with_context_policy<PData: 'static + Clone + std:
     let mut policies = Policies::resolve(pipeline.policies());
     if let Some(mut context) = context {
         for definition in context.entries.values_mut() {
-            definition.0.sort_unstable();
+            definition.normalize();
         }
         policies.context = context;
     }

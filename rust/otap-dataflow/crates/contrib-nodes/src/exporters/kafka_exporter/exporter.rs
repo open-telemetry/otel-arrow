@@ -1459,7 +1459,9 @@ pub mod test_support {
     use super::*;
     use crate::exporters::kafka_exporter::config::KafkaExporterConfigBuilder;
     use bytes::Bytes;
+    use otel_arrow_dfe_config::context::transport_headers::TransportHeaders;
     use otel_arrow_dfe_engine::context::ControllerContext;
+    use otel_arrow_dfe_engine::testing::context::ContextFixture;
     use otel_arrow_dfe_otap::pdata::Context;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use std::sync::{Arc, Mutex};
@@ -1472,16 +1474,15 @@ pub mod test_support {
         controller_ctx.pipeline_context_with("test-group".into(), "test-pipeline".into(), 0, 1, 0)
     }
 
-    /// Returns `pipeline_ctx` scoped to a Kafka exporter node, carrying the
-    /// bindings the context compiler produces for `config`.
+    /// Node id of the Kafka exporter in test pipelines.
+    pub const EXPORTER_NODE: &str = "kafka-exporter";
+
+    /// Returns the exporter node config the context compiler sees for
+    /// `config`.
     ///
-    /// The exporter config is not serializable, so the compiled node config
-    /// carries only the signal fields that determine context declarations.
-    #[must_use]
-    pub fn exporter_context(
-        pipeline_ctx: PipelineContext,
-        config: &KafkaExporterConfig,
-    ) -> PipelineContext {
+    /// The exporter config is not serializable, so the node config carries
+    /// only the signal fields that determine context declarations.
+    fn exporter_node_config(config: &KafkaExporterConfig) -> serde_json::Value {
         let signal = |signal: Option<&SignalConfig>| {
             signal.map(|signal| {
                 serde_json::json!({
@@ -1491,21 +1492,54 @@ pub mod test_support {
                 })
             })
         };
-        let mut node_config = NodeUserConfig::new_exporter_config(KAFKA_EXPORTER_URN);
-        node_config.config = serde_json::json!({
+        serde_json::json!({
             "brokers": "unused:9092",
             "client_id": "test-client",
             "traces": signal(config.traces()),
             "metrics": signal(config.metrics()),
             "logs": signal(config.logs()),
-        });
+        })
+    }
+
+    /// Returns `pipeline_ctx` scoped to a Kafka exporter node, carrying the
+    /// bindings the context compiler produces for `config`.
+    #[must_use]
+    pub fn exporter_context(
+        pipeline_ctx: PipelineContext,
+        config: &KafkaExporterConfig,
+    ) -> PipelineContext {
+        let mut node_config = NodeUserConfig::new_exporter_config(KAFKA_EXPORTER_URN);
+        node_config.config = exporter_node_config(config);
         otel_arrow_dfe_engine::testing::single_node_test_context(
             pipeline_ctx,
             &otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY,
-            "kafka-exporter",
+            EXPORTER_NODE,
             &node_config,
         )
         .expect("exporter test context bindings should compile")
+    }
+
+    /// Compiles one pipeline that captures exactly `headers` at arrival and
+    /// contains a Kafka exporter, named [`EXPORTER_NODE`], configured with
+    /// `config`.
+    ///
+    /// Context formed by the fixture and the exporter's reads come from the
+    /// same compile.
+    #[must_use]
+    pub fn exporter_fixture(
+        config: &KafkaExporterConfig,
+        headers: &TransportHeaders,
+    ) -> ContextFixture {
+        ContextFixture::builder()
+            .capture(headers)
+            .node(
+                EXPORTER_NODE,
+                serde_json::json!({
+                    "type": KAFKA_EXPORTER_URN,
+                    "config": exporter_node_config(config),
+                }),
+            )
+            .compile(&otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY)
     }
 
     /// Creates an exporter whose context reads bind to the bindings compiled
@@ -1574,9 +1608,7 @@ pub mod test_support {
         header_wire_name: &str,
         header_value: &str,
     ) -> OtapPdata {
-        use otel_arrow_dfe_config::context::transport_headers::{
-            TransportHeader, TransportHeaders,
-        };
+        use otel_arrow_dfe_config::context::transport_headers::TransportHeader;
 
         let bytes = Bytes::from_static(b"payload");
         let proto = match signal_type {

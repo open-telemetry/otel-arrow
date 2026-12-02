@@ -262,9 +262,12 @@ fn arrival_form_benchmarks(c: &mut Criterion) {
             .collect::<Vec<_>>();
         let mut builder = capture(ContextFixture::builder(), &headers);
         if composite_count > 0 {
-            // A sink selecting each composite makes arrival materialize it.
-            let propagation =
-                named_policy((0..composite_count).map(|index| format!("composite_{index}:route")));
+            // A sink selecting every member of each composite makes arrival
+            // materialize the header, constant and randomness parts.
+            let propagation = named_policy((0..composite_count).flat_map(|index| {
+                ["workspace", "route", "correlation"]
+                    .map(|member| format!("composite_{index}:{member}"))
+            }));
             builder = builder
                 .policy("context", ContextPolicy::from_iter(declarations))
                 .sink(SINK, &propagation);

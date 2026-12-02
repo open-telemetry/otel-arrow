@@ -2053,8 +2053,8 @@ groups:
             assert_eq!(context::peer(pdata.metadata()), peer);
             let route = context::materialized_member(pdata.metadata(), "tenant", "route")
                 .expect("route member");
-            assert_eq!(route.values().len(), 1);
-            assert_eq!(route.values()[0].as_str(), Some("dedicated"));
+            assert_eq!(route.values.len(), 1);
+            assert_eq!(route.values[0].as_str(), Some("dedicated"));
         }
     }
 

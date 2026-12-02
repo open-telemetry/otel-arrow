@@ -2797,6 +2797,7 @@ mod test {
                 .with_metadata(
                     ContextFixture::builder()
                         .capture(&headers)
+                        .retain_original_names()
                         .compile_standalone()
                         .form_captured(&headers, Some(peer_addr)),
                 );
