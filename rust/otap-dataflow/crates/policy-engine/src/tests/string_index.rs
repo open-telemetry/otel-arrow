@@ -366,3 +366,38 @@ fn test_string_scan_scratch_monotonic_generation_and_wraparound() {
         vec![10]
     );
 }
+
+/// Scenario: Evaluate overlapping nested `contains` n-grams (`"aa"`..=`"a"*65`) alongside a
+/// 1-byte fallback `contains("z")` on a 64 KiB repetitive `"a"` haystack (with and without a
+/// trailing `"z"`).
+/// Guarantees: Stopping the Aho-Corasick scan once all distinct n-grams are seen still emits
+/// every indexed predicate exactly once and continues evaluating fallback patterns on the full
+/// haystack.
+#[test]
+fn test_field_string_index_early_stop_on_repetitive_input_preserves_fallbacks() {
+    let mut builder = FieldStringIndexBuilder::default();
+    for len in 2..=65usize {
+        builder.add_contains(len - 2, &"a".repeat(len));
+    }
+    builder.add_contains(100, "z");
+    let index = builder.build().unwrap();
+    assert_eq!(index.dimensions_for_test(), (64, 64));
+
+    let mut scratch = StringScanScratch::default();
+    index.prepare_scratch(&mut scratch);
+
+    let repeated = "a".repeat(64 * 1024);
+    let mut expected_indexed: Vec<usize> = (0..64).collect();
+    assert_eq!(
+        eval_sorted(&index, &repeated, &mut scratch),
+        expected_indexed
+    );
+
+    let mut with_tail_fallback = repeated;
+    with_tail_fallback.push('z');
+    expected_indexed.push(100);
+    assert_eq!(
+        eval_sorted(&index, &with_tail_fallback, &mut scratch),
+        expected_indexed
+    );
+}

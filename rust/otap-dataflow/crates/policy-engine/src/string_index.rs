@@ -305,12 +305,14 @@ impl FieldStringIndex {
         if let Some(ac) = &self.ac {
             self.prepare_scratch(scratch);
             let generation = scratch.next_generation();
+            let mut remaining_ngrams = self.ngram_postings.len();
             for mat in ac.find_overlapping_iter(haystack) {
                 let ngram_id = mat.pattern().as_usize();
                 if scratch.ngram_seen_gen[ngram_id] == generation {
                     continue;
                 }
                 scratch.ngram_seen_gen[ngram_id] = generation;
+                remaining_ngrams -= 1;
 
                 for &pat_idx_u32 in &self.ngram_postings[ngram_id] {
                     let pat_idx = pat_idx_u32 as usize;
@@ -328,6 +330,10 @@ impl FieldStringIndex {
                     {
                         on_match(pat.pred_id);
                     }
+                }
+
+                if remaining_ngrams == 0 {
+                    break;
                 }
             }
         }
