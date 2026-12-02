@@ -29,6 +29,7 @@ otel-arrow-dfe-telemetry = { workspace = true }
 otel-arrow-dfe-telemetry-macros = { workspace = true }
 
 arrow.workspace = true
+parquet = { workspace = true, features = ["zstd"], optional = true }
 async-trait.workspace = true
 futures.workspace = true
 bytes.workspace = true
@@ -236,6 +237,7 @@ user-events = [
 windows-perf-counters = ["dep:humantime-serde", "dep:windows-sys"]
 
 # Processors.
+log-analytics-columnar = ["dep:parquet", "dep:uuid"]
 condense-attributes = []
 condense-attributes-bench = ["condense-attributes"]
 recordset-kql = [

@@ -1,0 +1,6 @@
+change_type: new_component
+component: pipeline
+note: "Add an opt-in experimental processor that batches logs into flat Parquet payloads for Log Analytics."
+# Fill in the public tracking issue or PR number before upstream submission.
+issues: []
+subtext: "Enable the log-analytics-columnar build feature. Outputs require a consumer that accepts the encoded bytes directly."

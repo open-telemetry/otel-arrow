@@ -388,6 +388,7 @@ windows-perf-counters = ["otel-arrow-dfe-contrib-nodes/windows-perf-counters"]
 condense-attributes = ["otel-arrow-dfe-contrib-nodes/condense-attributes"]
 recordset-kql = ["otel-arrow-dfe-contrib-nodes/recordset-kql"]
 resource-validator = ["otel-arrow-dfe-contrib-nodes/resource-validator"]
+log-analytics-columnar = ["otel-arrow-dfe-contrib-nodes/log-analytics-columnar"]
 
 # Contrib exporters.
 azure-data-explorer = [
