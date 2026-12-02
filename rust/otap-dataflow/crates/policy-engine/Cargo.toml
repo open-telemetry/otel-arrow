@@ -13,6 +13,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+ahash.workspace = true
+aho-corasick.workspace = true
+arrow.workspace = true
 memchr.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true
