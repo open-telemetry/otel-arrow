@@ -330,7 +330,13 @@ impl MySqlSession {
                 .await
                 .map_err(|_| MySqlSessionError::Worker(MySqlWorkerError::Deadline))?
             })
-            .await;
+            .await
+            .map_err(|error| match error {
+                MySqlSessionError::Worker(MySqlWorkerError::Deadline) => {
+                    MySqlSessionError::Unavailable
+                }
+                error => error,
+            });
         guard.succeeded = result.is_ok();
         result
     }
