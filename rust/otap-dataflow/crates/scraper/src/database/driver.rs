@@ -88,10 +88,18 @@ pub trait DriverAdapter {
 
     /// Returns whether a terminal operation failure should pause only this source.
     ///
+    /// Checked before retry classification for `validate_query` (including
+    /// revalidation), `reconnect`, `execute`, and their `begin_operation` errors.
+    /// The failed operation must have stopped and released partial results.
+    /// This policy does not apply to cancellation or shutdown failures.
+    ///
     /// A paused source emits and checkpoints nothing, remains responsive to
-    /// lifecycle control, and resumes only after receiver restart or
-    /// reconfiguration. Use this for deterministic source-local conditions
-    /// whose pipeline-wide failure would unnecessarily stop unrelated sources.
+    /// telemetry, memory-pressure and lifecycle controls, and retains its lease
+    /// without further automatic connection, validation, or execution attempts.
+    /// It resumes only after receiver restart or reconfiguration; shutdown still
+    /// requires bounded, confirmed cleanup before ownership can be released.
+    /// Use this for deterministic source-local conditions whose pipeline-wide
+    /// failure would unnecessarily stop unrelated sources.
     fn should_pause_source(_error: &Self::Error) -> bool {
         false
     }
@@ -111,8 +119,10 @@ pub trait DriverAdapter {
 
     /// Validates SQL and cursor metadata before polling starts.
     ///
-    /// Each adapter must use [`super::SourceQuery`] before executing any SQL,
-    /// including during preparation or metadata inspection:
+    /// Each adapter must validate SQL before execution, including preparation or
+    /// metadata inspection. Oracle, PostgreSQL, and SQL Server use
+    /// [`super::SourceQuery`]; MySQL retains its dialect-specific query compiler
+    /// and checkpoint identity. Both paths must enforce the following contract:
     ///
     /// - Require one read-only tabular source; reject extra statements and row-locking
     ///   forms such as `SELECT ... FOR UPDATE`.

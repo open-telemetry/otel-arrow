@@ -70,6 +70,24 @@ impl Drop for Owned {
     }
 }
 
+pub(in super::super) fn observe_retirement(worker: &MySqlWorker) -> watch::Receiver<bool> {
+    worker.stop.0.subscribe()
+}
+
+pub(in super::super) fn after_current_job(
+    worker: &MySqlWorker,
+) -> impl FnOnce() -> oneshot::Receiver<()> + use<> {
+    let jobs = worker.jobs.as_ref().expect("worker admission").clone();
+    move || {
+        let (done, observed) = oneshot::channel();
+        let job: Job = Box::new(move |_| {
+            Box::pin(async move { done.send(()).expect("queue barrier observed") })
+        });
+        assert!(jobs.try_send(job).is_ok(), "bounded queue barrier admitted");
+        observed
+    }
+}
+
 fn scenario(future: impl Future<Output = ()>) {
     // Real TLS/socket progress cannot use a paused clock. Deadlines below are
     // failure guards; protocol/channel handoffs select the cancellation point.

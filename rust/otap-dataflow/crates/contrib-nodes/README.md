@@ -100,8 +100,9 @@ Enable `oracle` or `postgresql` explicitly to include those integrations.
 Oracle requires separately provisioned Oracle Client libraries.
 
 The `mysql` feature is explicitly opt-in and excluded from all aggregates and
-default features. It currently enables only a module placeholder
-and published dependencies, not an operational receiver or runtime factory.
+default features. Its polling receiver uses a pinned upstream driver for
+metadata-admission APIs not yet available in published `mysql_async 0.37.1`;
+see the [receiver build contract](src/receivers/mysql_receiver/README.md).
 The root feature also enables `flat-file-user-pass-auth`.
 
 The `sql-server` feature is also explicitly opt-in and excluded from all

@@ -1,0 +1,75 @@
+# Cargo fetches the pinned upstream driver; no local source patch is needed.
+# Use crypto-ring or the platform's selected crypto-* provider.
+# Build with --locked --no-default-features --features mysql,crypto-ring.
+# Set MYSQL_CHECKPOINT_DIR to a private absolute directory on every platform.
+version: otel_dataflow/v1
+engine: {}
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        extensions:
+          mysql-credentials:
+            type: urn:otel:extension:flat_file_user_pass_auth
+            config:
+              username_file: '${env:MYSQL_USERNAME_FILE:-secrets/mysql-username}'
+              password_secret_file: '${env:MYSQL_PASSWORD_FILE:-secrets/mysql-password}'
+              password_secret_file_refresh: 1m
+        nodes:
+          mysql:
+            type: urn:otel:receiver:mysql
+            capabilities:
+              basic_auth_provider: mysql-credentials
+            config:
+              source_id: mysql-events
+              connection:
+                host: '${env:MYSQL_HOST:-localhost}'
+                port: 3306
+                database: telemetry
+                connect_timeout: 10s
+                tls:
+                  # Omit ca_file to use real platform trust. Verification is mandatory.
+                  ca_file: '${env:MYSQL_CA_FILE:-secrets/mysql-ca.pem}'
+              query:
+                statement: >
+                  SELECT event_ts, event_id, payload FROM events
+                  WHERE event_ts > :last_timestamp
+                    OR (event_ts = :last_timestamp AND event_id > :last_id)
+                  ORDER BY event_ts ASC, event_id ASC
+                interval: 1m
+                timeout: 30s
+                max_rows_per_poll: 1000
+                fetch_size_rows: 300
+                max_batch_bytes: 4 MiB
+                catch_up:
+                  max_pages: 32
+                  max_duration: 10s
+              watermark:
+                mode: composite
+                timestamp:
+                  column: event_ts
+                  bind: last_timestamp
+                  initial: "2026-01-01T00:00:00.000000Z"
+                  timezone: UTC
+                tie_breaker:
+                  column: event_id
+                  bind: last_id
+                  initial: 0
+              checkpoint:
+                directory: '${env:MYSQL_CHECKPOINT_DIR}'
+                on_nack: rewind
+                on_permanent_nack: pause
+                nack_backoff: 1s
+                max_consecutive_failures: 5
+          console:
+            type: exporter:console
+            config:
+              format: pretty
+        connections:
+          - from: mysql
+            to: console
