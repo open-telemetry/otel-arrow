@@ -96,6 +96,15 @@ until scope exit:
 }
 ```
 
+Enter `running_fixture()` on Python's main thread; other threads fail before
+resources are created. Importing the module changes no signal handlers.
+Each scope temporarily replaces the SIGTERM handler with a `KeyboardInterrupt`
+handler, including during startup, so termination unwinds owned cleanup.
+The prior handler (including custom handlers) is restored after cleanup, even
+on failure; nested scopes restore the outer scope's handler. Custom SIGTERM
+policy is suspended while a fixture scope is active. The standalone CLI uses
+the same scope and retains interrupt exit status 130.
+
 The port above is illustrative, not reserved. Credentials are UTF-8/ASCII files
 without trailing newlines; the JSON contains paths, never credential values.
 Use `host`/`port` with CA and hostname verification. The certificate covers

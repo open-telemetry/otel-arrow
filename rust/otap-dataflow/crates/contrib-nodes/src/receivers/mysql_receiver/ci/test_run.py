@@ -9,7 +9,10 @@ from pathlib import Path
 import ssl
 import struct
 import subprocess
+import sys
 import tarfile
+import textwrap
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -30,7 +33,153 @@ def metadata(name, owner, *, state="running", address="127.0.0.1", port="49152")
     }
 
 
+def run_probe(source, *arguments):
+    return subprocess.run(
+        [sys.executable, "-B", "-c", textwrap.dedent(source),
+         str(Path(__file__).with_name("run.py")), *arguments],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+
+
 class FixtureTests(unittest.TestCase):
+    # Scenario: An imported fixture receives SIGTERM during startup or its consumer body.
+    # Guarantees: Both default and custom prior policies unwind owned cleanup before restoration.
+    def test_imported_sigterm_cleans_up_startup_and_body(self):
+        for phase in ("startup", "body"):
+            for policy in ("default", "custom"):
+                with self.subTest(phase=phase, policy=policy):
+                    probe = run_probe("""
+                        import importlib.util
+                        import signal
+                        import sys
+                        spec = importlib.util.spec_from_file_location("fixture", sys.argv[1])
+                        fixture = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(fixture)
+                        def previous_handler(*_args):
+                            raise AssertionError("prior handler ran before cleanup")
+                        previous = (previous_handler if sys.argv[3] == "custom"
+                                    else signal.SIG_DFL)
+                        signal.signal(signal.SIGTERM, previous)
+                        class FakeFixture:
+                            def start(self):
+                                print("start", flush=True)
+                                if sys.argv[2] == "startup":
+                                    signal.raise_signal(signal.SIGTERM)
+                            def close(self):
+                                assert signal.getsignal(signal.SIGTERM) is fixture.interrupt
+                                print("close", flush=True)
+                        fixture.Fixture = FakeFixture
+                        try:
+                            with fixture.running_fixture():
+                                signal.raise_signal(signal.SIGTERM)
+                        except KeyboardInterrupt:
+                            assert signal.getsignal(signal.SIGTERM) == previous
+                            print("restored", flush=True)
+                        else:
+                            raise AssertionError("SIGTERM did not interrupt the scope")
+                    """, phase, policy)
+                    self.assertEqual(probe.returncode, 0, probe.stderr)
+                    self.assertEqual(probe.stdout.splitlines(), ["start", "close", "restored"])
+
+    # Scenario: Nested imported scopes exit normally or fail during construction, start, body, or close.
+    # Guarantees: Inner scopes preserve outer handling, and all exits restore the original custom policy.
+    def test_nested_scopes_restore_handlers_on_all_exits(self):
+        probe = run_probe("""
+            import importlib.util
+            import signal
+            import sys
+            spec = importlib.util.spec_from_file_location("fixture", sys.argv[1])
+            fixture = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fixture)
+            original = signal.getsignal(signal.SIGTERM)
+            def previous_handler(*_args):
+                raise AssertionError("unexpected prior handler call")
+            signal.signal(signal.SIGTERM, previous_handler)
+            mode = "normal"
+            events = []
+            class FakeFixture:
+                def __init__(self):
+                    if mode == "construct":
+                        raise RuntimeError(mode)
+                def start(self):
+                    if mode == "start":
+                        raise RuntimeError(mode)
+                def close(self):
+                    assert signal.getsignal(signal.SIGTERM) is fixture.interrupt
+                    events.append("close")
+                    if mode == "close":
+                        raise RuntimeError(mode)
+            fixture.Fixture = FakeFixture
+            try:
+                for mode in ("normal", "construct", "start", "body", "close"):
+                    events.clear()
+                    try:
+                        with fixture.running_fixture():
+                            with fixture.running_fixture():
+                                if mode == "body":
+                                    raise RuntimeError(mode)
+                            assert signal.getsignal(signal.SIGTERM) is fixture.interrupt
+                    except RuntimeError as error:
+                        assert str(error) == mode
+                        assert mode != "normal"
+                    else:
+                        assert mode == "normal"
+                    assert signal.getsignal(signal.SIGTERM) is previous_handler
+                    assert len(events) == (0 if mode == "construct" else
+                                           1 if mode == "start" else 2)
+            finally:
+                signal.signal(signal.SIGTERM, original)
+        """)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    # Scenario: A worker thread tries to acquire an imported fixture.
+    # Guarantees: The main-thread constraint fails explicitly before any fixture resources are created.
+    def test_threaded_scope_rejected_before_resource_creation(self):
+        errors = []
+
+        def acquire():
+            try:
+                with fixture.running_fixture():
+                    self.fail("worker thread acquired a fixture")
+            except Exception as error:
+                errors.append(error)
+
+        with patch.object(fixture, "Fixture") as create:
+            worker = threading.Thread(target=acquire)
+            worker.start()
+            worker.join(timeout=15)
+        self.assertFalse(worker.is_alive())
+        create.assert_not_called()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], fixture.FixtureError)
+        self.assertIn("main thread", str(errors[0]))
+
+    # Scenario: The CLI main routine receives SIGTERM while preflight owns a fixture.
+    # Guarantees: It retains interrupt status 130, redacted reporting, and cleanup before handler restoration.
+    def test_main_sigterm_retains_interrupt_status(self):
+        probe = run_probe("""
+            import importlib.util
+            import signal
+            import sys
+            spec = importlib.util.spec_from_file_location("fixture", sys.argv[1])
+            fixture = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fixture)
+            previous = signal.getsignal(signal.SIGTERM)
+            class FakeFixture:
+                def start(self):
+                    pass
+                def preflight(self):
+                    signal.raise_signal(signal.SIGTERM)
+                def close(self):
+                    print("close")
+            fixture.Fixture = FakeFixture
+            assert fixture.main() == 130
+            assert signal.getsignal(signal.SIGTERM) == previous
+        """)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout, "close\n")
+        self.assertEqual(probe.stderr, "MySQL fixture interrupted; owned cleanup attempted\n")
+
     # Scenario: Docker rejects a command whose stdin and output contain sensitive text.
     # Guarantees: Secrets are never argv content or exception diagnostics.
     def test_docker_redacts_failures(self):

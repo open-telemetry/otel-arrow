@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 
@@ -316,12 +317,19 @@ class Fixture:
 
 @contextlib.contextmanager
 def running_fixture():
-    fixture = Fixture()
+    """Own fixture resources and scoped SIGTERM handling on the main thread."""
+    require(threading.current_thread() is threading.main_thread(),
+            "fixture.signal: running_fixture requires the main thread")
+    previous_handler = signal.signal(signal.SIGTERM, interrupt)
     try:
-        fixture.start()
-        yield fixture
+        fixture = Fixture()
+        try:
+            fixture.start()
+            yield fixture
+        finally:
+            fixture.close()
     finally:
-        fixture.close()
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 def main():
@@ -346,5 +354,4 @@ def interrupt(_signal, _frame):
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupt)
     sys.exit(main())
