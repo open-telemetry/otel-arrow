@@ -497,6 +497,12 @@ repository](https://github.com/open-telemetry/community/blob/main/guides/contrib
 
 ### Triagers
 
+- [Ben Du](https://github.com/bendu), Microsoft
+- [c1ly](https://github.com/c1ly), F5
+- [Dipanshu Singh](https://github.com/Dipanshusinghh)
+- [Maksat Maratov](https://github.com/maksmara), Microsoft
+- [pmariani](https://github.com/pmariani), Microsoft
+
 For more information about the triager role, see the [community
 repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#triager).
 
