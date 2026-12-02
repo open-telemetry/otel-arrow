@@ -16,6 +16,7 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBufferBuilder, RecordBatch, UInt16Array, UInt32Array,
 };
 use arrow::buffer::BooleanBuffer;
+use arrow::compute::kernels::boolean;
 use arrow::compute::{filter_record_batch, take};
 use arrow::datatypes::UInt16Type;
 use async_trait::async_trait;
@@ -25,12 +26,13 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::arrays::MaybeDictArrayAccessor;
 use otel_arrow_dfe_pdata::otap::filter::{
     ChildBatchFilterIdHelper, IdBitmapPool, filter_otap_batch,
 };
 use otel_arrow_dfe_pdata::otap::{Logs, Metrics, Traces};
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 pub(crate) mod compare;
 pub(crate) mod data_points;
@@ -78,7 +80,7 @@ impl PipelineStage for FilterPipelineStage {
         let selection = match result {
             None => {
                 // expression data was absent -- no rows pass the filter
-                RowSelection::Empty
+                RowSelection::None
             }
             Some(scoped_value) => {
                 // if not root-scoped, align to root
@@ -86,13 +88,9 @@ impl PipelineStage for FilterPipelineStage {
                     && !(matches!(scoped_value.scope, DataScope::RootParent(_)))
                     && scoped_value.scope != DataScope::StaticScalar
                 {
-                    RowSelection::Rows(align_selection_to_root(
-                        Some(scoped_value),
-                        &otap_batch,
-                        &eval_context,
-                    )?)
+                    align_selection_to_root(Some(scoped_value), &otap_batch, &eval_context)?
                 } else {
-                    RowSelection::from_aligned_values(scoped_value.values, num_rows)?
+                    RowSelection::from_values(scoped_value.values)?
                 }
             }
         };
@@ -101,13 +99,13 @@ impl PipelineStage for FilterPipelineStage {
         // can observe genuine drops without inferring them from batch sizes.
         match selection {
             RowSelection::All => Ok(otap_batch),
-            RowSelection::Empty => {
+            RowSelection::None => {
                 exec_state.add_filtered(num_rows);
-                Ok(empty_otap_batch_like(&otap_batch))
+                Ok(empty_otap_batch(otap_batch.signal_type()))
             }
             RowSelection::Rows(selection_vec) => {
                 // Rows whose predicate result is null are treated as not passing (see
-                // `scoped_value_to_boolean_array`), so `true_count` is exactly the rows
+                // `RowSelection::from_values`), so `true_count` is exactly the rows
                 // kept.
                 exec_state.add_filtered(num_rows.saturating_sub(selection_vec.true_count()));
 
@@ -137,10 +135,7 @@ impl PipelineStage for FilterPipelineStage {
             &EvalContext::new(session_context, exec_state),
         )?;
 
-        let selection_vec = scoped_value_to_boolean_array(result, attrs_record_batch.num_rows())?;
-        let new_batch = filter_record_batch(&attrs_record_batch, &selection_vec)?;
-
-        Ok(new_batch)
+        RowSelection::from_values(result)?.filter_record_batch(&attrs_record_batch)
     }
 
     async fn execute_on_metric_data_points(
@@ -248,43 +243,22 @@ impl FilterPipelineStage {
             }
         }
 
-        match &predicate_eval_value.values {
-            ColumnarValue::Scalar(scalar) => {
-                match scalar {
-                    ScalarValue::Boolean(Some(true)) => {
-                        // all rows pass, nothing to be filtered
-                        Ok(())
-                    }
-                    ScalarValue::Boolean(_) => {
-                        // no rows pass, data points must be removed
-                        data_points::remove_all_metric_data_points(
-                            otap_batch,
-                            metric_data_point_type,
-                        );
-                        Ok(())
-                    }
-                    _ => Err(Error::ExecutionError {
-                        cause: format!(
-                            "Received scalar of type {:?} when filtering metric data points. expected boolean",
-                            scalar.data_type(),
-                        ),
-                    }),
-                }
+        match RowSelection::from_values(predicate_eval_value.values)? {
+            RowSelection::All => {
+                // all rows pass, nothing to be filtered
+                Ok(())
             }
-            ColumnarValue::Array(arr) => {
-                let selection_vec =
-                    as_boolean_array(arr.as_ref()).map_err(|_| Error::ExecutionError {
-                        cause: format!(
-                            "expected boolean array for filter selection, found {}",
-                            arr.data_type()
-                        ),
-                    })?;
-
+            RowSelection::None => {
+                // no rows pass, data points must be removed
+                data_points::remove_all_metric_data_points(otap_batch, metric_data_point_type);
+                Ok(())
+            }
+            RowSelection::Rows(selection_vec) => {
                 let mut id_bitmap = self.id_bitmap_pool.acquire();
                 let result = data_points::filter_metric_data_points(
                     otap_batch,
                     metric_data_point_type,
-                    selection_vec,
+                    &selection_vec,
                     &mut id_bitmap,
                 );
                 self.id_bitmap_pool.release(id_bitmap);
@@ -294,122 +268,147 @@ impl FilterPipelineStage {
     }
 }
 
-/// The rows of a batch that pass a predicate.
+/// The rows of a batch that are selected by a predicate.
 #[derive(Debug)]
 pub(crate) enum RowSelection {
-    /// Every row passes the predicate.
+    /// Every row is selected.
     All,
-    /// No row passes the predicate.
-    Empty,
-    /// The rows for which the selection vector is `true` pass the predicate.
+    /// No row is selected.
+    None,
+    /// The rows for which the selection vector is `true` are selected.
     Rows(BooleanArray),
 }
 
 impl RowSelection {
-    /// Determine which rows pass a predicate from its result, which must already be aligned to
-    /// the `num_rows` rows being selected.
-    ///
-    /// A scalar result applies to every row, so it selects all or none of the rows without
-    /// materializing a selection vector. Other results are converted with
-    /// [`scoped_value_to_boolean_array`].
-    pub(crate) fn from_aligned_values(values: ColumnarValue, num_rows: usize) -> Result<Self> {
+    /// Determine which rows are selected by the result of evaluating a predicate. Rows for which
+    /// the result is null are not selected.
+    pub(crate) fn from_values(values: ColumnarValue) -> Result<Self> {
         match values {
-            ColumnarValue::Scalar(scalar) => Ok(if scalar_predicate_passes(&scalar)? {
-                Self::All
-            } else {
-                Self::Empty
-            }),
-            values => scoped_value_to_boolean_array(values, num_rows).map(Self::Rows),
-        }
-    }
-}
-
-/// Returns whether the rows for which a predicate evaluated to the scalar `value` pass the
-/// predicate. A null result is treated as not passing.
-fn scalar_predicate_passes(value: &ScalarValue) -> Result<bool> {
-    match value {
-        ScalarValue::Boolean(Some(passes)) => Ok(*passes),
-        ScalarValue::Boolean(None) | ScalarValue::Null => Ok(false),
-        other => Err(Error::ExecutionError {
-            cause: format!(
-                "expected boolean scalar for filter selection, found {:?}",
-                other.data_type()
-            ),
-        }),
-    }
-}
-
-/// Returns an OTAP batch with the same signal type as `otap_batch` that contains no records.
-fn empty_otap_batch_like(otap_batch: &OtapArrowRecords) -> OtapArrowRecords {
-    match otap_batch {
-        OtapArrowRecords::Logs(_) => OtapArrowRecords::Logs(Logs::default()),
-        OtapArrowRecords::Metrics(_) => OtapArrowRecords::Metrics(Metrics::default()),
-        OtapArrowRecords::Traces(_) => OtapArrowRecords::Traces(Traces::default()),
-    }
-}
-
-/// Convert a `ColumnarValue` into a `BooleanArray` selection vector of the given number of rows.
-///
-/// Handles:
-/// - `ColumnarValue::Array` -- casts to `BooleanArray`, strips null buffer by ANDing values with
-///   the null buffer (null predicate results are treated as false)
-/// - `ColumnarValue::Scalar(Boolean(true))` -- all-true array
-/// - `ColumnarValue::Scalar(Boolean(false))` or `Scalar(Null)` -- all-false array
-///
-/// Callers that can handle a scalar result without a selection vector should use
-/// [`RowSelection::from_aligned_values`] instead.
-pub(crate) fn scoped_value_to_boolean_array(
-    values: ColumnarValue,
-    num_rows: usize,
-) -> Result<BooleanArray> {
-    match values {
-        ColumnarValue::Scalar(scalar) => {
-            let selected = if scalar_predicate_passes(&scalar)? {
-                BooleanBuffer::new_set(num_rows)
-            } else {
-                BooleanBuffer::new_unset(num_rows)
-            };
-            Ok(BooleanArray::new(selected, None))
-        }
-        ColumnarValue::Array(arr) => {
-            let boolean_arr = as_boolean_array(&arr).map_err(|_| Error::ExecutionError {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => Ok(Self::All),
+            ColumnarValue::Scalar(ScalarValue::Boolean(_) | ScalarValue::Null) => Ok(Self::None),
+            ColumnarValue::Scalar(other) => Err(Error::ExecutionError {
                 cause: format!(
-                    "expected boolean array for filter selection, found {}",
-                    arr.data_type()
+                    "expected boolean scalar for filter selection, found {:?}",
+                    other.data_type()
                 ),
-            })?;
+            }),
+            ColumnarValue::Array(arr) => {
+                let boolean_arr = as_boolean_array(&arr).map_err(|_| Error::ExecutionError {
+                    cause: format!(
+                        "expected boolean array for filter selection, found {}",
+                        arr.data_type()
+                    ),
+                })?;
 
-            Ok(match arr.nulls() {
-                // treat "nulls" as false
-                Some(nulls) => BooleanArray::new(boolean_arr.values() & nulls.inner(), None),
-                None => boolean_arr.clone(),
-            })
+                Ok(Self::Rows(match arr.nulls() {
+                    // treat "nulls" as false
+                    Some(nulls) => BooleanArray::new(boolean_arr.values() & nulls.inner(), None),
+                    None => boolean_arr.clone(),
+                }))
+            }
         }
+    }
+
+    /// Select the rows for which `selection_vec`, which must not contain nulls, is `true`.
+    fn from_selection_vec(selection_vec: BooleanArray) -> Self {
+        match selection_vec.true_count() {
+            0 => Self::None,
+            selected if selected == selection_vec.len() => Self::All,
+            _ => Self::Rows(selection_vec),
+        }
+    }
+
+    /// Returns the rows that are not selected by `self`.
+    pub(crate) fn not(&self) -> Result<Self> {
+        Ok(match self {
+            Self::All => Self::None,
+            Self::None => Self::All,
+            Self::Rows(selection_vec) => Self::Rows(boolean::not(selection_vec)?),
+        })
+    }
+
+    /// Returns the rows that are selected by `self` and not by `other`.
+    pub(crate) fn and_not(&self, other: &Self) -> Result<Self> {
+        Ok(match (self, other) {
+            (Self::None, _) | (_, Self::All) => Self::None,
+            (Self::All, Self::None) => Self::All,
+            (Self::All, Self::Rows(other_vec)) => {
+                Self::from_selection_vec(boolean::not(other_vec)?)
+            }
+            (Self::Rows(selection_vec), Self::None) => {
+                Self::from_selection_vec(selection_vec.clone())
+            }
+            (Self::Rows(selection_vec), Self::Rows(other_vec)) => {
+                Self::from_selection_vec(boolean::and_not(selection_vec, other_vec)?)
+            }
+        })
+    }
+
+    /// Returns the rows that are selected by `self`, `other`, or both.
+    pub(crate) fn or(&self, other: &Self) -> Result<Self> {
+        Ok(match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::None, Self::None) => Self::None,
+            (Self::None, Self::Rows(selection_vec)) | (Self::Rows(selection_vec), Self::None) => {
+                Self::from_selection_vec(selection_vec.clone())
+            }
+            (Self::Rows(left_vec), Self::Rows(right_vec)) => {
+                Self::from_selection_vec(boolean::or(left_vec, right_vec)?)
+            }
+        })
+    }
+
+    /// Returns the selected rows of `record_batch`.
+    pub(crate) fn filter_record_batch(&self, record_batch: &RecordBatch) -> Result<RecordBatch> {
+        Ok(match self {
+            Self::All => record_batch.clone(),
+            Self::None => RecordBatch::new_empty(record_batch.schema()),
+            Self::Rows(selection_vec) => filter_record_batch(record_batch, selection_vec)?,
+        })
+    }
+
+    /// Returns the selected rows of `otap_batch`, along with their child records.
+    pub(crate) fn filter_otap_batch(
+        &self,
+        otap_batch: &OtapArrowRecords,
+        id_bitmap_pool: &mut IdBitmapPool,
+    ) -> Result<OtapArrowRecords> {
+        Ok(match self {
+            Self::All => otap_batch.clone(),
+            Self::None => empty_otap_batch(otap_batch.signal_type()),
+            Self::Rows(selection_vec) => {
+                filter_otap_batch(selection_vec, otap_batch, id_bitmap_pool)?
+            }
+        })
     }
 }
 
-/// Align a predicate evaluation result to the root signal batch and produce a `BooleanArray`
-/// selection vector
+/// Returns an OTAP batch of the given signal type that contains no records.
+fn empty_otap_batch(signal_type: SignalType) -> OtapArrowRecords {
+    match signal_type {
+        SignalType::Logs => OtapArrowRecords::Logs(Logs::default()),
+        SignalType::Metrics => OtapArrowRecords::Metrics(Metrics::default()),
+        SignalType::Traces => OtapArrowRecords::Traces(Traces::default()),
+    }
+}
+
+/// Align a predicate evaluation result to the root signal batch and determine which root rows
+/// it selects
 ///
 /// This is the standard way for filter and conditional consumers to convert a `ScopedValue`
-/// (which may be in any scope) into a root-aligned boolean selection vector:
+/// (which may be in any scope) into a root-aligned [`RowSelection`]:
 ///
-/// - If the result is already root-scoped or scalar, extracts the boolean directly
+/// - If the result is already root-scoped or scalar, extracts the selection directly
 /// - If the result is child-scoped (attributes), aligns to root using the `align` function
 ///   which maps child parent_ids to root ids via `IdBitmap`
-/// - If the result is `None` (missing data), returns an all-false selection vector
+/// - If the result is `None` (missing data), selects no rows
 pub(crate) fn align_selection_to_root(
     result: Option<ScopedValue>,
     otap_batch: &OtapArrowRecords,
     eval_context: &EvalContext<'_>,
-) -> Result<BooleanArray> {
-    let num_rows = otap_batch
-        .root_record_batch()
-        .map(|rb| rb.num_rows())
-        .unwrap_or(0);
-
+) -> Result<RowSelection> {
     match result {
-        None => Ok(BooleanArray::new(BooleanBuffer::new_unset(num_rows), None)),
+        None => Ok(RowSelection::None),
         Some(scoped_value) => {
             let aligned = if !matches!(scoped_value.scope, DataScope::Record(RecordScope::Signal))
                 && scoped_value.scope != DataScope::StaticScalar
@@ -439,7 +438,7 @@ pub(crate) fn align_selection_to_root(
             } else {
                 scoped_value
             };
-            scoped_value_to_boolean_array(aligned.values, num_rows)
+            RowSelection::from_values(aligned.values)
         }
     }
 }
@@ -943,17 +942,13 @@ mod test {
         }
     }
 
-    /// Scenario: A predicate result aligned to the rows being filtered is a boolean, typed null,
-    /// or untyped null scalar.
-    /// Guarantees: `true` selects every row and `false` or null selects no rows, without
-    /// materializing a selection vector the length of the batch.
+    /// Scenario: A predicate result is a boolean, typed null, or untyped null scalar.
+    /// Guarantees: `true` selects every row and `false` or null selects no rows.
     #[test]
     fn test_row_selection_from_scalar_predicate_result() {
-        let selection = RowSelection::from_aligned_values(
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))),
-            3,
-        )
-        .unwrap();
+        let selection =
+            RowSelection::from_values(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+                .unwrap();
         assert!(matches!(selection, RowSelection::All), "{selection:?}");
 
         for scalar in [
@@ -961,29 +956,24 @@ mod test {
             ScalarValue::Boolean(None),
             ScalarValue::Null,
         ] {
-            let selection =
-                RowSelection::from_aligned_values(ColumnarValue::Scalar(scalar), 3).unwrap();
-            assert!(matches!(selection, RowSelection::Empty), "{selection:?}");
+            let selection = RowSelection::from_values(ColumnarValue::Scalar(scalar)).unwrap();
+            assert!(matches!(selection, RowSelection::None), "{selection:?}");
         }
     }
 
-    /// Scenario: A predicate result aligned to the rows being filtered is a non-boolean scalar.
+    /// Scenario: A predicate result is a non-boolean scalar.
     /// Guarantees: Determining the selected rows fails with an execution error instead of
     /// selecting all or no rows.
     #[test]
     fn test_row_selection_rejects_non_boolean_scalar_predicate_result() {
-        let result = RowSelection::from_aligned_values(
-            ColumnarValue::Scalar(ScalarValue::Int64(Some(1))),
-            3,
-        );
+        let result = RowSelection::from_values(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))));
         assert!(
             matches!(result, Err(Error::ExecutionError { .. })),
             "{result:?}"
         );
     }
 
-    /// Scenario: A predicate result aligned to the rows being filtered is a boolean array
-    /// containing true, false, and null values.
+    /// Scenario: A predicate result is a boolean array containing true, false, and null values.
     /// Guarantees: The selection vector selects exactly the rows whose result is true, treating
     /// null as not passing.
     #[test]
@@ -993,7 +983,7 @@ mod test {
             Some(false),
             None,
         ])));
-        let selection = RowSelection::from_aligned_values(values, 3).unwrap();
+        let selection = RowSelection::from_values(values).unwrap();
         let expected = BooleanArray::from(vec![true, false, false]);
         assert!(
             matches!(&selection, RowSelection::Rows(selection_vec) if *selection_vec == expected),
@@ -1001,27 +991,74 @@ mod test {
         );
     }
 
-    /// Scenario: `scoped_value_to_boolean_array` receives a boolean, typed null, or untyped null
-    /// scalar, as it does for scalar predicate results on the attribute and data point paths.
-    /// Guarantees: `true` produces an all-true selection vector and `false` or null produces an
-    /// all-false one, each with one entry per row and no null buffer.
+    /// Scenario: Selections of all, none, and some of three rows are combined with `not`,
+    /// `and_not`, and `or`.
+    /// Guarantees: Each result selects exactly the expected rows, and a result that selects
+    /// every row or no row is `All` or `None` rather than a selection vector.
     #[test]
-    fn test_scoped_value_to_boolean_array_from_scalar() {
-        let cases = [
-            (ScalarValue::Boolean(Some(true)), true),
-            (ScalarValue::Boolean(Some(false)), false),
-            (ScalarValue::Boolean(None), false),
-            (ScalarValue::Null, false),
-        ];
-        for (scalar, passes) in cases {
-            let selection_vec =
-                scoped_value_to_boolean_array(ColumnarValue::Scalar(scalar.clone()), 3).unwrap();
+    fn test_row_selection_combinators() {
+        let first_vec = BooleanArray::from(vec![true, false, false]);
+        let rest_vec = BooleanArray::from(vec![false, true, true]);
+        let first = || RowSelection::Rows(first_vec.clone());
+        let rest = || RowSelection::Rows(rest_vec.clone());
+        let selects_rows = |selection: &RowSelection, expected: &BooleanArray| match selection {
+            RowSelection::Rows(selection_vec) => selection_vec == expected,
+            RowSelection::All | RowSelection::None => false,
+        };
+
+        let selection = first().not().unwrap();
+        assert!(selects_rows(&selection, &rest_vec), "{selection:?}");
+        let selection = RowSelection::All.not().unwrap();
+        assert!(matches!(selection, RowSelection::None), "{selection:?}");
+        let selection = RowSelection::None.not().unwrap();
+        assert!(matches!(selection, RowSelection::All), "{selection:?}");
+
+        let selection = RowSelection::All.and_not(&first()).unwrap();
+        assert!(selects_rows(&selection, &rest_vec), "{selection:?}");
+        let selection = first().and_not(&RowSelection::None).unwrap();
+        assert!(selects_rows(&selection, &first_vec), "{selection:?}");
+        let selection = RowSelection::All.and_not(&RowSelection::None).unwrap();
+        assert!(matches!(selection, RowSelection::All), "{selection:?}");
+        let selection = first().and_not(&RowSelection::All).unwrap();
+        assert!(matches!(selection, RowSelection::None), "{selection:?}");
+        let selection = first().and_not(&first()).unwrap();
+        assert!(matches!(selection, RowSelection::None), "{selection:?}");
+
+        let selection = RowSelection::None.or(&first()).unwrap();
+        assert!(selects_rows(&selection, &first_vec), "{selection:?}");
+        let selection = RowSelection::None.or(&RowSelection::None).unwrap();
+        assert!(matches!(selection, RowSelection::None), "{selection:?}");
+        let selection = first().or(&RowSelection::All).unwrap();
+        assert!(matches!(selection, RowSelection::All), "{selection:?}");
+        let selection = first().or(&rest()).unwrap();
+        assert!(matches!(selection, RowSelection::All), "{selection:?}");
+    }
+
+    /// Scenario: A record batch is filtered with selections of all, none, and some of its rows.
+    /// Guarantees: Each result equals filtering the batch with the equivalent selection vector,
+    /// including keeping the schema when no rows are selected.
+    #[test]
+    fn test_row_selection_filter_record_batch() {
+        let record_batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(UInt32Array::from(vec![1, 2, 3])) as ArrayRef,
+        )])
+        .unwrap();
+        for (selection, selection_vec) in [
+            (RowSelection::All, vec![true, true, true]),
+            (RowSelection::None, vec![false, false, false]),
+            (
+                RowSelection::Rows(BooleanArray::from(vec![true, false, true])),
+                vec![true, false, true],
+            ),
+        ] {
+            let expected =
+                filter_record_batch(&record_batch, &BooleanArray::from(selection_vec)).unwrap();
             assert_eq!(
-                selection_vec,
-                BooleanArray::from(vec![passes; 3]),
-                "{scalar:?}"
+                selection.filter_record_batch(&record_batch).unwrap(),
+                expected,
+                "{selection:?}"
             );
-            assert!(selection_vec.nulls().is_none(), "{scalar:?}");
         }
     }
 

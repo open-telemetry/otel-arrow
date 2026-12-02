@@ -8,7 +8,7 @@ change_type: enhancement
 component: query-engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "`where` filters and `if`/`else` conditions with the same result for every record in a batch (for example `true`, `false`, or `is Log`) now skip per-record selection work."
+note: "`where` filters and `if`/`else` conditions with the same result for every record in a batch (for example `true`, `false`, or `is Log`) now skip materializing uniformly `true`/`false` intermediate selection vectors."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [4054]
