@@ -561,6 +561,9 @@ checks, the dashboard, and Prometheus metrics at `/api/v1/metrics`. Internal tel
 and the observability pipeline continue to run. The `--http-admin-bind` CLI flag
 only overrides `bind_address`; it does not re-enable a disabled server.
 
+The `controller.start` event includes `http_admin_enabled`, so the logs show
+whether the server was started.
+
 An observability pipeline reads internal telemetry and exports it like any other
 pipeline. The engine installs one by default: metrics use the noop exporter,
 and logs explicitly configured to use `its` use the console exporter. Global

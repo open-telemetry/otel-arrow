@@ -1523,7 +1523,8 @@ impl<
         otel_info!(
             "controller.start",
             num_pipeline_groups = num_pipeline_groups,
-            num_pipelines = num_pipelines
+            num_pipelines = num_pipelines,
+            http_admin_enabled = admin_settings.enabled
         );
 
         // Create the shared telemetry registry first - it will be used by both
