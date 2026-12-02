@@ -11,7 +11,7 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, collections::HashMap, hint::black_box};
 
-use arrow::array::{Int64Array, StringArray, UInt64Array};
+use arrow::array::{BooleanArray, Int64Array, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{
     AsValue, EqualToLogicalExpression, ExpressionError, LogicalExpression, NullScalarExpression,
@@ -381,13 +381,109 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_compare_boolean_keys(c: &mut Criterion) {
+    let pipeline = PipelineExpression::default();
+    let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+        QueryLocation::new_fake(),
+        common::source("left"),
+        common::source("right"),
+        false,
+    ));
+    let mut group = c.benchmark_group("compare/boolean_keys");
+    for rows in [0, 1, 65, common::ROWS] {
+        for nullable in [false, true] {
+            for integers in [false, true] {
+                let key_index = |row: usize, right: bool| {
+                    let index = if right { (row / 3) % 3 } else { row % 3 };
+                    if nullable && index == 2 {
+                        None
+                    } else {
+                        Some(index % 2)
+                    }
+                };
+                let dictionary = |right: bool| {
+                    let keys = BooleanArray::from(
+                        (0..=rows)
+                            .map(|row| key_index(row, right).map(|index| index != 0))
+                            .collect::<Vec<_>>(),
+                    )
+                    .slice(1, rows);
+                    let values = if integers {
+                        DictionaryValueArray::from(&Int64Array::from(if right {
+                            vec![3, 1]
+                        } else {
+                            vec![1, 3]
+                        }))
+                    } else {
+                        DictionaryValueArray::Boolean
+                    };
+                    Dictionary::new(
+                        DictionaryKeyArray::BooleanArray {
+                            data_type: DictionaryKeyType::Int8,
+                            values: keys,
+                        },
+                        values,
+                    )
+                    .expect("valid Boolean-key dictionary")
+                };
+                let records = test_helpers::TestRecords::new().with_values(HashMap::from([
+                    ("left".into(), dictionary(false)),
+                    ("right".into(), dictionary(true)),
+                ]));
+                let diagnostics = RefCell::new(Vec::new());
+                let context = execution_context::ExecutionContext::new(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    Some(records),
+                );
+                let expected = (1..=rows)
+                    .map(|row| {
+                        Some(match (key_index(row, false), key_index(row, true)) {
+                            (None, None) => true,
+                            (Some(left), Some(right)) => (left == right) != integers,
+                            _ => false,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                common::assert_logical_output(
+                    logical_expressions::execute_logical_expression(&context, &expression),
+                    &expected,
+                );
+                common::assert_diagnostics(&diagnostics, &[]);
+                group.throughput(Throughput::Elements(rows as u64));
+                group.bench_function(
+                    BenchmarkId::new(
+                        format!(
+                            "{}{}",
+                            if integers { "integers" } else { "booleans" },
+                            if nullable { "_nullable" } else { "" }
+                        ),
+                        rows,
+                    ),
+                    |b| {
+                        b.iter(|| {
+                            black_box(logical_expressions::execute_logical_expression(
+                                black_box(&context),
+                                black_box(&expression),
+                            ));
+                            diagnostics.borrow_mut().clear();
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_compare, bench_compare_dictionaries
+        targets = bench_compare, bench_compare_dictionaries, bench_compare_boolean_keys
     );
 }
 

@@ -574,6 +574,10 @@ where
         }
     }
 
+    if transformed_values.is_empty() && keys.null_count() == 0 {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
     let mut key_writer = key_builder.get_writer();
     let mut null_index = None;
@@ -708,6 +712,10 @@ where
         }
     }
 
+    if transformed_values.is_empty() && keys.null_count() == 0 {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
     let mut key_writer = key_builder.get_writer();
     let mut null_index = None;
@@ -829,6 +837,10 @@ where
 
     let key_data_type = keys.data_type();
     let key_length = keys.len();
+    if transformed_values.is_empty() {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     match key_data_type {
         DictionaryKeyType::Int8 => transform_unique_values_into_any_typed::<Int8Type>(
             key_data_type,
@@ -1017,11 +1029,17 @@ fn transform_keys_into_boolean(
     mut transform_null: impl FnMut() -> Option<bool>,
 ) -> BooleanArrayOrValue {
     if !has_null_keys && !values.is_empty() {
-        let true_count = values.true_count();
-        if true_count == values.len() {
-            return BooleanArrayOrValue::Value(true);
-        } else if true_count == 0 && values.null_count() == 0 {
-            return BooleanArrayOrValue::Value(false);
+        let null_count = values.null_count();
+        if null_count == values.len() {
+            return BooleanArrayOrValue::Array(BooleanArray::new_null(keys.len()));
+        }
+        if null_count == 0 {
+            let true_count = values.true_count();
+            if true_count == values.len() {
+                return BooleanArrayOrValue::Value(true);
+            } else if true_count == 0 {
+                return BooleanArrayOrValue::Value(false);
+            }
         }
     }
 
@@ -1172,6 +1190,111 @@ mod tests {
             }
             BooleanArrayOrValue::Array(values) => {
                 assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    /// Scenario: Empty, sliced, and word-boundary dictionaries transform every stored value to null, with optional replacement of original null keys.
+    /// Guarantees: General transforms still visit retained values, replace original null keys once without revisiting produced nulls, and preserve row counts and key types.
+    #[test]
+    fn general_null_outputs_preserve_stored_and_null_key_callbacks() {
+        for length in [0, 1, 63, 64, 65] {
+            for nullable in [false, true] {
+                let indexes = (0..=length)
+                    .map(|row| {
+                        if nullable && row % 4 == 0 {
+                            None
+                        } else {
+                            Some((row % 2) as u8)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let dictionaries = [
+                    Dictionary::new(
+                        UInt8Array::from(indexes.clone()).slice(1, length).into(),
+                        DictionaryValueArray::Boolean,
+                    )
+                    .expect("valid primitive keys"),
+                    Dictionary::new(
+                        UInt64Array::from(
+                            indexes
+                                .iter()
+                                .map(|index| index.map(u64::from))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length)
+                        .into(),
+                        DictionaryValueArray::Boolean,
+                    )
+                    .expect("valid wide primitive keys"),
+                    Dictionary::new_boolean(
+                        DictionaryKeyType::Int8,
+                        BooleanArray::from(
+                            indexes
+                                .iter()
+                                .map(|index| index.map(|index| index != 0))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length),
+                    ),
+                    Dictionary::new(
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int16, length),
+                        DictionaryValueArray::from(&Int64Array::from((0..128).collect::<Vec<_>>())),
+                    )
+                    .expect("valid retained implicit values"),
+                ];
+                for dictionary in dictionaries {
+                    for replace_null in [false, true] {
+                        run_bound_diagnostic_test(
+                            |receiver| {
+                                let stored = dictionary.values().len();
+                                let has_null_keys = (0..length)
+                                    .any(|row| dictionary.get_value_index(row).is_none());
+                                let mut calls = 0;
+                                let any = dictionary.clone().transform_into_any(receiver, |_| {
+                                    calls += 1;
+                                    if replace_null && calls > stored {
+                                        ValueOrRef::Integer(7)
+                                    } else {
+                                        ValueOrRef::Null
+                                    }
+                                });
+                                let expected = (0..length)
+                                    .map(|row| {
+                                        if replace_null && dictionary.get_value_index(row).is_none()
+                                        {
+                                            ValueOrRef::Integer(7)
+                                        } else {
+                                            ValueOrRef::Null
+                                        }
+                                    })
+                                    .collect::<Vec<_>>();
+                                assert_rows(&any, &expected);
+                                assert_eq!(any.keys().data_type(), dictionary.keys().data_type());
+                                assert_eq!(calls, stored + usize::from(has_null_keys));
+                                calls = 0;
+                                let boolean =
+                                    dictionary.clone().transform_into_boolean(receiver, |_| {
+                                        calls += 1;
+                                        (replace_null && calls > stored).then_some(true)
+                                    });
+                                assert!(matches!(boolean, BooleanArrayOrValue::Array(_)));
+                                assert_boolean_rows(
+                                    boolean,
+                                    &expected
+                                        .iter()
+                                        .map(|value| match value {
+                                            ValueOrRef::Null => None,
+                                            _ => Some(true),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                );
+                                assert_eq!(calls, stored + usize::from(has_null_keys));
+                            },
+                            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+                        );
+                    }
+                }
             }
         }
     }

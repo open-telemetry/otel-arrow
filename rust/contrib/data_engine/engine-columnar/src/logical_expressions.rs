@@ -466,6 +466,20 @@ where
         {
             // An implicit row index makes every pair unique, so caching cannot produce a hit.
             BooleanBuffer::collect_bool(key_len, |key_index| compare_pair(value_indices(key_index)))
+        } else if matches!(
+            (left_keys, right_keys),
+            (
+                DictionaryKeyArray::BooleanArray { .. },
+                DictionaryKeyArray::BooleanArray { .. }
+            )
+        ) {
+            // Each operand has two value indexes plus a null-key slot.
+            let mut value_lookup = [[None; 3]; 3];
+            BooleanBuffer::collect_bool(key_len, |key_index| {
+                let indices = value_indices(key_index);
+                *value_lookup[indices.0.unwrap_or(2)][indices.1.unwrap_or(2)]
+                    .get_or_insert_with(|| compare_pair(indices))
+            })
         } else {
             let mut value_lookup = AHashMap::with_capacity(
                 key_len.min(std::cmp::max(left_values.len(), right_values.len())),
@@ -517,7 +531,7 @@ fn convert_to_resolved(
 mod tests {
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
+        collections::{HashMap, HashSet},
     };
 
     use crate::test_helpers::{
@@ -690,6 +704,148 @@ mod tests {
                     );
                 },
             );
+        }
+    }
+
+    /// Scenario: Boolean-key dictionaries select canonical, reversed, null, overflowing, or invalid-string values with all nine repeated index pairs.
+    /// Guarantees: Comparison respects stored values rather than key truth, evaluates each referenced pair once, and preserves conversion and comparison warnings.
+    #[test]
+    fn dictionary_comparison_preserves_boolean_index_pairs() {
+        for length in [0, 1, 63, 64, 65] {
+            for (left_values, right_values) in [
+                (DictionaryValueArray::Boolean, DictionaryValueArray::Boolean),
+                (
+                    DictionaryValueArray::from(&Int64Array::from(vec![1, 3])),
+                    DictionaryValueArray::from(&Int64Array::from(vec![3, 1])),
+                ),
+                (
+                    DictionaryValueArray::from(&Int64Array::from(vec![None, Some(1)])),
+                    DictionaryValueArray::from(&Int64Array::from(vec![Some(1), None])),
+                ),
+                (
+                    DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX, 1])),
+                    DictionaryValueArray::from(&Int64Array::from(vec![3, 1])),
+                ),
+                (
+                    DictionaryValueArray::Boolean,
+                    DictionaryValueArray::from(&StringArray::from(vec!["invalid", "true"])),
+                ),
+            ] {
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    let dictionary = |values, right: bool| {
+                        let keys = BooleanArray::from(
+                            (0..=length)
+                                .map(|row| {
+                                    let index = if right { (row / 3) % 3 } else { row % 3 };
+                                    (index != 2).then_some(index != 0)
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length);
+                        Dictionary::new(
+                            DictionaryKeyArray::BooleanArray {
+                                data_type: if right {
+                                    DictionaryKeyType::UInt16
+                                } else {
+                                    DictionaryKeyType::Int8
+                                },
+                                values: keys,
+                            },
+                            values,
+                        )
+                        .expect("valid Boolean-key dictionary")
+                    };
+                    let left = dictionary(left_values.clone(), false);
+                    let right = dictionary(right_values.clone(), true);
+                    let location = QueryLocation::new_fake();
+                    let mut pairs = HashSet::new();
+                    let mut conversion_failed = false;
+                    let mut warnings = Vec::new();
+                    let expected = (0..length)
+                        .map(|row| {
+                            let first = pairs
+                                .insert((left.get_value_index(row), right.get_value_index(row)));
+                            let mut convert = |result| match result {
+                                Ok(value) => value,
+                                Err(DictionaryValueError::IntegerConversionFailure { .. }) => {
+                                    conversion_failed = true;
+                                    ValueOrRef::Null
+                                }
+                                Err(error) => panic!("unexpected fixture conversion: {error}"),
+                            };
+                            let left = convert(left.get_value(row));
+                            let right = convert(right.get_value(row));
+                            Some(
+                                match Value::are_values_equal(
+                                    &location,
+                                    &left.to_value(),
+                                    &right.to_value(),
+                                    false,
+                                ) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        if first {
+                                            warnings.push(error.into_parts().1);
+                                        }
+                                        false
+                                    }
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if conversion_failed {
+                        warnings.push(
+                            "Encountered value conversion failures while comparing dictionaries"
+                                .into(),
+                        );
+                    }
+                    if level == ColumnarEngineDiagnosticLevel::Error {
+                        warnings.clear();
+                    }
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let calls = Cell::new(0);
+                            let result = compare_dictionary_to_dictionary(
+                                receiver,
+                                left,
+                                right,
+                                |left, right| {
+                                    calls.set(calls.get() + 1);
+                                    resolve_comparison_result(
+                                        receiver,
+                                        Value::are_values_equal(&location, left, right, false),
+                                    )
+                                },
+                            );
+                            let BooleanArrayOrValue::Array(values) = result else {
+                                panic!("Boolean keys retain row-dependent output");
+                            };
+                            assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+                            assert_eq!(values.null_count(), 0);
+                            assert_eq!(calls.get(), pairs.len());
+                        },
+                        |diagnostics| {
+                            assert!(
+                                diagnostics
+                                    .iter()
+                                    .all(|diagnostic| diagnostic.get_diagnostic_level()
+                                        == ColumnarEngineDiagnosticLevel::Warn)
+                            );
+                            assert_eq!(
+                                diagnostics
+                                    .iter()
+                                    .map(|diagnostic| diagnostic.get_message())
+                                    .collect::<Vec<_>>(),
+                                warnings.iter().map(String::as_str).collect::<Vec<_>>()
+                            );
+                        },
+                    );
+                }
+            }
         }
     }
 

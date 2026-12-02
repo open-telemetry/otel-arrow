@@ -11,7 +11,8 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, hint::black_box};
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use arrow::array::{Array, BooleanArray};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{NullScalarExpression, QueryLocation};
 
 mod common;
@@ -200,13 +201,104 @@ fn bench_transform(c: &mut Criterion) {
     }
 }
 
+fn bench_null_output_transform(c: &mut Criterion) {
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("transform/null_output");
+    for (name, dictionary) in [
+        (
+            "indexed",
+            common::indexed(common::ROWS, common::integers(16), 16, 0),
+        ),
+        (
+            "nullable_keys",
+            common::indexed(common::ROWS, common::integers(16), 16, 4),
+        ),
+        (
+            "boolean_keys",
+            Dictionary::new_boolean(
+                DictionaryKeyType::Int8,
+                BooleanArray::from(
+                    (0..common::ROWS)
+                        .map(|row| row % 2 != 0)
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+        ),
+        (
+            "implicit_prefix",
+            common::implicit(common::SLICE_ROWS, common::integers(common::ROWS)),
+        ),
+        (
+            "implicit_full",
+            common::implicit(common::ROWS, common::integers(common::ROWS)),
+        ),
+    ] {
+        let has_null_keys = dictionary
+            .keys()
+            .nulls()
+            .is_some_and(|nulls| nulls.null_count() > 0);
+        group.throughput(Throughput::Elements(dictionary.len() as u64));
+        for boolean in [false, true] {
+            let mut calls = 0;
+            if boolean {
+                let result = dictionary.clone().transform_into_boolean(&receiver, |_| {
+                    calls += 1;
+                    None
+                });
+                let dictionary_transform::BooleanArrayOrValue::Array(values) = result else {
+                    panic!("null results must retain an array");
+                };
+                assert_eq!(values.len(), dictionary.len());
+                assert_eq!(values.null_count(), dictionary.len());
+            } else {
+                let result = dictionary.clone().transform_into_any(&receiver, |_| {
+                    calls += 1;
+                    ValueOrRef::Null
+                });
+                assert_eq!(
+                    result,
+                    Dictionary::new_null(dictionary.keys().data_type(), dictionary.len())
+                );
+            }
+            assert_eq!(
+                calls,
+                dictionary.values().len() + usize::from(has_null_keys)
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(
+                BenchmarkId::new(if boolean { "boolean" } else { "any" }, name),
+                |b| {
+                    b.iter(|| {
+                        let dictionary = black_box(dictionary.clone());
+                        if boolean {
+                            black_box(dictionary.transform_into_boolean(&receiver, |_| None));
+                        } else {
+                            black_box(
+                                dictionary.transform_into_any(&receiver, |_| ValueOrRef::Null),
+                            );
+                        }
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_transform
+        targets = bench_transform, bench_null_output_transform
     );
 }
 
