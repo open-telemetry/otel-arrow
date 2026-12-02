@@ -448,6 +448,62 @@ async fn idle_probe_disconnects_are_availability() {
     .expect("bounded idle probe scenarios");
 }
 
+/// Scenario: A real TCP connection stalls before its greeting until the configured connection ceiling expires.
+/// Guarantees: Only connection establishment reports retryable availability, cancellation stays explicit, and the retired owner joins before replacement.
+#[tokio::test]
+async fn connection_deadlines_are_availability() {
+    use super::super::worker::tests::listen;
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let directory = tempfile::tempdir().unwrap();
+    let ca = generate_ca("connection deadline");
+    let ca_path = directory.path().join("ca.pem");
+    std::fs::write(&ca_path, ca.cert_pem).unwrap();
+    for cancel in [false, true] {
+        let (listener, port) = listen().await;
+        let config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1", "port": port, "database": "fixture",
+            "connect_timeout": "1s", "tls": {"ca_file": ca_path}
+        }))
+        .unwrap();
+        let mut session = Owned::new(LIMIT);
+        let scope = operation();
+        let provider = Credentials::new(credential());
+        let mut connect = Box::pin(session.connect(&scope, &config, &provider));
+        let socket = tokio::select! {
+            socket = listener.accept() => socket.unwrap().0,
+            result = connect.as_mut() => panic!("connect finished before greeting: {result:?}"),
+        };
+        if cancel {
+            scope.cancel();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        let result = poll!(connect.as_mut());
+        if !cancel {
+            tokio::time::resume();
+        }
+        let result = match result {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => connect.as_mut().await,
+        };
+        assert_eq!(
+            result,
+            Err(if cancel {
+                MySqlSessionError::Worker(MySqlWorkerError::Cancelled)
+            } else {
+                MySqlSessionError::Unavailable
+            })
+        );
+        drop(connect);
+        drop(socket);
+        session
+            .shutdown()
+            .await
+            .expect("timed-out connect owner joined");
+    }
+}
+
 /// Scenario: No crypto provider has been installed in an isolated process.
 /// Guarantees: Worker-local preparation fails explicitly rather than choosing a driver-default TLS backend.
 #[tokio::test]
