@@ -307,6 +307,44 @@ fn broad_incremental_queries() {
     }
 }
 
+/// Scenario: INTERSECT/EXCEPT compare window values computed after cursor filtering.
+/// Guarantees: Cursor-sensitive membership is rejected in scalar/composite and nested operands; fixed derived sets and snapshots remain usable.
+#[test]
+fn set_membership_rejects_cursor_sensitive_windows() {
+    for mode in ["scalar", "composite"] {
+        let (columns, guard, order) = if mode == "scalar" {
+            ("id", "id>:last_id", "id")
+        } else {
+            ("ts,id", "(ts,id)>(:last_ts,:last_id)", "ts,id")
+        };
+        for operator in ["INTERSECT", "EXCEPT"] {
+            let bounded =
+                format!("SELECT {columns}, COUNT(*) OVER () AS n FROM events WHERE {guard}");
+            let fixed = format!("SELECT {columns}, 3 FROM events");
+            for operand in [
+                bounded.clone(),
+                format!("({bounded})"),
+                format!("{bounded} UNION ALL {bounded}"),
+            ] {
+                let sql = format!("({operand}) {operator} {fixed} ORDER BY {order}");
+                assert!(prepare(config_with_mode(&sql, mode)).is_err(), "{sql}");
+            }
+            let fixed_set =
+                format!("SELECT {columns}, COUNT(*) OVER () AS n FROM events {operator} {fixed}");
+            let safe = format!(
+                "SELECT {columns},n FROM ({fixed_set}) fixed WHERE {guard} ORDER BY {order}"
+            );
+            assert!(prepare(config_with_mode(&safe, mode)).is_ok(), "{safe}");
+            assert!(prepare(config(&fixed_set)).is_ok(), "{fixed_set}");
+        }
+        let safe = format!(
+            "SELECT {columns},3 AS n FROM events WHERE {guard} INTERSECT \
+             SELECT {columns},COUNT(*) OVER () FROM events ORDER BY {order}"
+        );
+        assert!(prepare(config_with_mode(&safe, mode)).is_ok(), "{safe}");
+    }
+}
+
 /// Scenario: Composite bounds are expanded, reordered, reversed or expressed as tuple comparisons.
 /// Guarantees: Equivalent complete strict bounds pass and repeated timestamp slots retain lexical order.
 #[test]

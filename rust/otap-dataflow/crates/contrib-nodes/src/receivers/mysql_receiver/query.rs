@@ -950,6 +950,17 @@ fn validate_result_keysets(
         SetExpr::SetOperation {
             left, right, op, ..
         } => {
+            if matches!(op, SetOperator::Intersect | SetOperator::Except) {
+                for operand in [left, right] {
+                    let mut membership = MembershipInputs::default();
+                    let _ = operand.visit(&mut membership);
+                    if membership.parameter && membership.window {
+                        return Err(error(
+                            "incremental INTERSECT/EXCEPT operands must not combine cursor binds and window functions; filter the cursor outside a fixed derived set",
+                        ));
+                    }
+                }
+            }
             let left = validate_result_keysets(left, keys, positions, used_binds, depth + 1)?;
             // EXCEPT's right side is a fixed source filter. Any cursor binds
             // there remain unaccounted for and are rejected by the caller.
@@ -1028,6 +1039,23 @@ fn validate_result_keysets(
             Ok(bounded)
         }
         _ => Err(keyset_error()),
+    }
+}
+
+#[derive(Default)]
+struct MembershipInputs {
+    parameter: bool,
+    window: bool,
+}
+
+impl Visitor for MembershipInputs {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        self.parameter |=
+            matches!(expr, Expr::Value(value) if matches!(value.value, Value::Placeholder(_)));
+        self.window |= matches!(expr, Expr::Function(function) if function.over.is_some());
+        ControlFlow::Continue(())
     }
 }
 
