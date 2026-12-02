@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796172354870,
+  "lastUpdate": 1796243347946,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -101729,6 +101729,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/8f32b348c1235a684e8f00e31f5f1ce47937e44e"
         },
         "date": 1796172329206,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.68,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.58,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.32,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.21,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mblanchard@macrosssoftware.com",
+            "name": "Mikel Blanchard",
+            "username": "CodeBlanch"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee1e8f51f54e20634280aa46a1928f44842eee89",
+          "message": "[query-engine] Columnar Engine logical expressions (#4954)\n\nRelates to #3554\n\n# Changes\n\n* Teach columnar engine how to evaluate logical expressions\n\n### Benchmarks\n\n#### Numeric comparisons\n\nThese measure the scalar-to-dictionary comparison kernel. Unless noted\notherwise, values are signed 64-bit integers, explicit keys are 32-bit\nintegers, and comparison is against a fixed threshold.\n\n| Scenario (`compare/numeric/`) | Rows | Stored values | Input /\nbehavior | Mean / batch |\n|---|---:|---:|---|---:|\n| `dense_repeated` | 65,536 | 16 | Repeated references to all 16 values\n| 106.12 us |\n| `uniform_subset` | 65,536 | 16 | Only index 0 referenced; all stored\ncomparison results are false | 220.46 ns |\n| `high_cardinality` | 65,536 | 65,536 | Each stored value referenced\nonce | 284.87 us |\n| `sparse_retained` | 64 | 65,536 | Only 16 retained values referenced |\n643.30 ns |\n| `nullable_keys` | 65,536 | 16 | Repeated references; 25% null keys |\n112.05 us |\n| `all_null_keys` | 65,536 | 65,536 | All keys null; no stored values\nreferenced | 60.60 ns |\n| `empty_retained` | 0 | 65,536 | Empty explicit keys retaining a large\nvalue table | 132.33 ns |\n| `implicit_full` | 65,536 | 65,536 | Implicit row indexes address the\nfull value table | 162.68 us |\n| `implicit_prefix` | 64 | 65,536 | Implicit row indexes address only\nthe first 64 values | 294.07 ns |\n| `implicit_empty` | 0 | 65,536 | Empty implicit keys retaining a large\nvalue table | 119.98 ns |\n| `single_key` | 65,536 | 65,536 | One selected stored value shared by\nall rows | 46.80 ns |\n| `boolean_identity` | 65,536 | 2 | Canonical Boolean values; non-null\nidentity fast path | 138.06 ns |\n| `boolean_nullable` | 65,536 | 2 | Canonical Boolean values; 25% null\nkeys | 125.24 us |\n| `word_boundary` | 65 | 16 | Repeated references crossing a 64-bit\nbitmap boundary | 403.01 ns |\n| `word_boundary_nullable_keys` | 65 | 16 | Bitmap-boundary case with\nevery fourth key null | 439.74 ns |\n| `conversion_none` | 65,536 | 65,536 | UInt64 values; no conversion\nfailures | 306.97 us |\n| `conversion_rare` | 65,536 | 65,536 | UInt64 overflow every 4,096\nstored entries | 377.64 us |\n| `conversion_half` | 65,536 | 65,536 | UInt64 overflow in half the\nstored entries | 1.394 ms |\n| `conversion_all` | 65,536 | 65,536 | UInt64 overflow in every stored\nentry | 2.560 ms |\n| `unused_failure` | 65,536 | 2 | UInt64 overflow exists only at an\nunreferenced index; no warning | 118.52 us |\n| `referenced_failure` | 65,536 | 2 | Valid and overflowing UInt64\nentries both referenced | 118.41 us |\n| `conversion_and_comparison_failure` | 65,536 | 2 | Referenced UInt64\noverflow; comparison also rejects recovered nulls | 116.23 us |\n| `null_key_and_conversion_failure` | 65,536 | 2 | Null keys plus\nreferenced UInt64 overflow; comparison rejects nulls | 201.99 us |\n| `sparse_conversion_failure` | 64 | 65,536 | Sparse slice references 16\nvalues, including one UInt64 overflow | 754.92 ns |\n| `timestamp_conversion_failure` | 65,536 | 16 | Repeated references\ninclude one out-of-range timestamp | 174.66 us |\n| `sparse_nullable_values` | 64 | 65,536 | Only 16 values referenced;\nevery fourth stored value null | 625.70 ns |\n| `sparse_nullable_high_cardinality` | 8,192 | 65,536 | 8,192 distinct\nreferences; every fourth stored value null | 129.29 us |\n\n#### Regex comparisons\n\nThese compare the scalar string `\"value7\"` against dictionary-supplied\npatterns. Cached cases are warmed before measurement; they do not\nrepresent cold-cache compilation latency.\n\n| Scenario (`compare/regex/`) | Rows | Stored patterns | Input /\nbehavior | Mean / batch |\n|---|---:|---:|---|---:|\n| `cached_dense` | 65,536 | 16 | Repeated references to 16 cached string\npatterns | 104.73 us |\n| `cached_sparse` | 64 | 65,536 | Only 16 cached patterns referenced in\na large retained table | 1.53 us |\n| `precompiled_dense` | 65,536 | 16 | Already-compiled regex values |\n103.83 us |\n| `cache_churn_128_patterns` | 65,536 | 128 | 128 referenced patterns\nexceed the 64-entry cache | 1.236 ms |\n| `invalid_referenced` | 65,536 | 16 | Invalid pattern is referenced;\nwarning emitted | 174.50 us |\n| `invalid_unreferenced` | 65,536 | 16 | Only index 0 referenced;\ninvalid retained pattern emits no warning | 217.39 us |\n\n#### Dictionary-to-dictionary equality\n\nThese measure the full logical evaluator, including resolving both\ndictionary operands. Every scenario has 65,536 rows. Stored-value counts\nare shown as left / right.\n\n| Scenario (`compare/dictionary/`) | Stored values (L / R) | Input /\nbehavior | Mean / batch |\n|---|---:|---|---:|\n| `implicit_non_null` | 65,536 / 65,536 | Implicit indexes; all pairs\nunique; non-null values | 1.982 ms |\n| `implicit_nullable` | 65,536 / 65,536 | Implicit indexes; stored nulls\nat different offsets on each side | 1.880 ms |\n| `indexed_non_null` | 65,536 / 65,536 | Explicit indexes; all pairs\nunique; non-null values | 5.831 ms |\n| `indexed_nullable` | 65,536 / 65,536 | Explicit indexes; all pairs\nunique; stored nulls | 5.584 ms |\n| `repeated_pairs` | 16 / 16 | Aligned repeated indexes; 16 distinct\nsource pairs | 823.61 us |\n| `independent_pairs` | 16 / 16 | Independently cycling indexes; 256\ndistinct source pairs | 871.77 us |\n| `retained_repeated_pairs` | 65,536 / 65,536 | Large retained tables;\nonly 16 aligned source pairs referenced | 918.91 us |\n| `constant_left` | 1 / 16 | Constant left operand against 16 repeated\nright values | 628.40 us |\n| `constant_pairs` | 1 / 1 | Both operands constant; one comparison and\nscalar output | 201.52 ns |\n| `constant_null_pairs` | 1 / 0 | Constant integer versus null encoded\nby keys; scalar output | 194.31 ns |\n\n#### Boolean-key dictionary equality\n\nThese measure the full logical evaluator with sliced, bit-packed Boolean\nkeys and two stored values per operand. Boolean values are canonical\n`false` / `true`; integer values are `[1, 3]` on the left and `[3, 1]`\non the right. Nullable scenarios include null keys on both operands.\n\n| Rows | Boolean values | Integer values | Boolean values, nullable keys\n| Integer values, nullable keys |\n|---:|---:|---:|---:|---:|\n| 0 | 257.17 ns | 283.22 ns | 256.23 ns | 281.72 ns |\n| 1 | 319.73 ns | 346.87 ns | 318.58 ns | 346.41 ns |\n| 65 | 710.50 ns | 740.23 ns | 865.31 ns | 941.10 ns |\n| 65,536 | 310.24 us | 309.69 us | 383.41 us | 381.87 us |\n\nFast-path results such as uniform output, all-null keys, Boolean\nidentity, and constant operands avoid ordinary per-row comparison work.\nThey should not be extrapolated as general per-row throughput.",
+          "timestamp": "2026-12-02T19:33:43Z",
+          "tree_id": "44558a4c465851ff8add6c00279dafdb2bff1700",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/ee1e8f51f54e20634280aa46a1928f44842eee89"
+        },
+        "date": 1796243330972,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
