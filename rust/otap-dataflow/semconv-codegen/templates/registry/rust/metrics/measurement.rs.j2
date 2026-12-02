@@ -1,0 +1,66 @@
+{# Only opt-in sets have a checked measurement binding. Shared enums come from
+   the runtime; contextual enum values come from the resolved signal ref. #}
+use otel_arrow_dfe_telemetry::attributes::{AttributeEnum, MeasurementAttributeSet};
+
+{% set binding = ctx.spec.rust.measurement %}
+{% set attrs = ctx.metrics[0].attributes %}
+{% for attr in attrs %}
+{% if attr.key not in binding.shared_enums %}
+/// Wire values for the `{{ attr.key }}` measurement attribute of this set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum {{ attr.key | pascal_case }} {
+{% for member in attr.annotations.otap_dataflow.value_type.members %}
+    {{ member.brief | default(member.value) | comment }}
+    {{ member.id | pascal_case }},
+{% endfor %}
+}
+
+impl AttributeEnum for {{ attr.key | pascal_case }} {
+    const VARIANTS: &'static [&'static str] = &[
+{% for member in attr.annotations.otap_dataflow.value_type.members %}
+        {{ sdk.rust_string(member.value) }},
+{% endfor %}
+    ];
+    const CARDINALITY: usize = Self::VARIANTS.len();
+    fn variant_index(self) -> usize { self as usize }
+}
+{% endif %}
+{% endfor %}
+
+/// Typed per-recording dimensions; the first key is the low-order bucket digit.
+#[derive(Debug, Clone, Copy)]
+pub struct {{ binding.type }} {
+{% for attr in attrs %}
+    /// The `{{ attr.key }}` datapoint attribute.
+    pub {{ attr.key | snake_case }}: {{ binding.shared_enums[attr.key] | default(attr.key | pascal_case) }},
+{% endfor %}
+}
+
+impl MeasurementAttributeSet for {{ binding.type }} {
+    const CARDINALITY: usize = {% for attr in attrs %}{{ binding.shared_enums[attr.key] | default(attr.key | pascal_case) }}::CARDINALITY{% if not loop.last %} * {% endif %}{% endfor %};
+    const DESCRIPTORS: &'static [otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor] = &[
+{% for attr in attrs %}
+        otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor {
+            key: {{ sdk.rust_string(attr.key) }},
+            variants: {{ binding.shared_enums[attr.key] | default(attr.key | pascal_case) }}::VARIANTS,
+        },
+{% endfor %}
+    ];
+    fn bucket_index(&self) -> usize {
+{% for attr in attrs | reverse %}
+        {% if not loop.last %}let index = {% endif %}self.{{ attr.key | snake_case }}.variant_index(){% if not loop.first %} + {{ binding.shared_enums[attr.key] | default(attr.key | pascal_case) }}::CARDINALITY * index{% endif %}{% if not loop.last %};{% endif %}
+{% endfor %}
+    }
+}
+impl otel_arrow_dfe_telemetry::metrics::MeasurementMetricSetHandler for {{ ctx.spec.rust.type }} {
+    type MeasurementAttributes = {{ binding.type }};
+}
+impl {{ ctx.spec.rust.type }} {
+    /// Registers a measurement set; recording requires a typed attribute combination.
+    #[must_use]
+    pub fn register<E: AssociatedEntity>(registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle, entity: E)
+        -> otel_arrow_dfe_telemetry::metrics::MeasurementMetricSet<Self> {
+        registry.register_metric_set_with_measurement_attributes(entity)
+    }
+}

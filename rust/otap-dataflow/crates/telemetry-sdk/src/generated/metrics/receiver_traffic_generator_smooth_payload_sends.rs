@@ -28,6 +28,69 @@ impl AssociatedEntity for entities::NodeAttributeSet {}
 
 impl AssociatedEntity for entities::NodeWithCustomAttributeSet {}
 
+use otel_arrow_dfe_telemetry::attributes::{AttributeEnum, MeasurementAttributeSet};
+
+/// Wire values for the `attempt` measurement attribute of this set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Attempt {
+    /// The initial send attempt.
+    Initial,
+    /// A retry attempt after a previous rejection.
+    Retry,
+}
+
+impl AttributeEnum for Attempt {
+    const VARIANTS: &'static [&'static str] = &["initial", "retry"];
+    const CARDINALITY: usize = Self::VARIANTS.len();
+    fn variant_index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Typed per-recording dimensions; the first key is the low-order bucket digit.
+#[derive(Debug, Clone, Copy)]
+pub struct SmoothSendAttributes {
+    /// The `attempt` datapoint attribute.
+    pub attempt: Attempt,
+    /// The `outcome` datapoint attribute.
+    pub outcome: otel_arrow_dfe_telemetry::common_attributes::Outcome,
+}
+
+impl MeasurementAttributeSet for SmoothSendAttributes {
+    const CARDINALITY: usize =
+        Attempt::CARDINALITY * otel_arrow_dfe_telemetry::common_attributes::Outcome::CARDINALITY;
+    const DESCRIPTORS:
+        &'static [otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor] = &[
+        otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor {
+            key: "attempt",
+            variants: Attempt::VARIANTS,
+        },
+        otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor {
+            key: "outcome",
+            variants: otel_arrow_dfe_telemetry::common_attributes::Outcome::VARIANTS,
+        },
+    ];
+    fn bucket_index(&self) -> usize {
+        let index = self.outcome.variant_index();
+        self.attempt.variant_index() + Attempt::CARDINALITY * index
+    }
+}
+impl otel_arrow_dfe_telemetry::metrics::MeasurementMetricSetHandler
+    for TrafficGeneratorSmoothSendMetrics
+{
+    type MeasurementAttributes = SmoothSendAttributes;
+}
+impl TrafficGeneratorSmoothSendMetrics {
+    /// Registers a measurement set; recording requires a typed attribute combination.
+    #[must_use]
+    pub fn register<E: AssociatedEntity>(
+        registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+        entity: E,
+    ) -> otel_arrow_dfe_telemetry::metrics::MeasurementMetricSet<Self> {
+        registry.register_metric_set_with_measurement_attributes(entity)
+    }
+}
 /// Strongly typed values for the `receiver.traffic_generator.smooth.payload.sends` metric set.
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]

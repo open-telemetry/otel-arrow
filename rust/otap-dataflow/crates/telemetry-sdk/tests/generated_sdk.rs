@@ -26,7 +26,6 @@ fn node_identity(node_id: &str) -> NodeAttributeSet {
         numa_node_id: 0,
         pipeline_group_id: "default".to_owned(),
         pipeline_id: "ingest".to_owned(),
-        service_instance_id: "engine-01".to_owned(),
     })
 }
 
@@ -44,8 +43,8 @@ fn generated_entities_own_their_attribute_values() {
     assert_eq!(second_values.len(), second.descriptor().fields.len());
 }
 
-/// Scenario: Node type and URN move to description without changing the generated constructor.
-/// Guarantees: Scope values, descriptors, and key schema retain their pre-split order and values.
+/// Scenario: Node type and URN move to description without losing the non-resource scope fields.
+/// Guarantees: Scope values, descriptors, and key schema retain the ordered scope fields without resource attributes.
 #[test]
 fn node_scope_preserves_order_and_exposes_identity_separately() {
     let node = node_identity("out");
@@ -64,10 +63,6 @@ fn node_scope_preserves_order_and_exposes_identity_separately() {
             AttributeValue::String("default".into()),
         ),
         ("pipeline.id", AttributeValue::String("ingest".into())),
-        (
-            "service.instance.id",
-            AttributeValue::String("engine-01".into()),
-        ),
     ];
     assert!(
         node.iter_attributes()
@@ -90,7 +85,6 @@ fn node_scope_preserves_order_and_exposes_identity_separately() {
             "numa.node.id",
             "pipeline.group.id",
             "pipeline.id",
-            "service.instance.id"
         ]
     );
 }
@@ -134,4 +128,45 @@ fn generated_metric_set_registers_and_snapshots() {
         metrics.descriptor().metrics.len()
     );
     assert!(metrics.needs_flush());
+}
+
+/// Scenario: an engine-wide scope is used to emit telemetry from an identified resource.
+/// Guarantees: resource identity metadata is retained without duplicating the key on the scope.
+#[test]
+fn engine_resource_identity_does_not_leak_into_scope() {
+    use otel_arrow_dfe_telemetry_sdk::entities::{
+        EngineEntityAttributeSet as Engine, EngineEntityAttributeSetIdentity,
+    };
+    let scope = Engine::new(EngineEntityAttributeSetIdentity {});
+    assert_eq!(Engine::IDENTITY_KEYS, &["service.instance.id"]);
+    assert!(scope.attribute_values().is_empty());
+    assert!(scope.descriptor().fields.is_empty());
+    assert!(Engine::KEY_SCHEMA.is_empty());
+}
+
+/// Scenario: a traffic generator records an initial send and a retry using the same outcome.
+/// Guarantees: the enum writes the original string key and each attempt reaches a distinct bucket.
+#[test]
+fn attempt_kind_selects_typed_measurement_bucket() {
+    use otel_arrow_dfe_telemetry::attributes::{AttributeEnum, MeasurementAttributeSet};
+    use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+    use otel_arrow_dfe_telemetry_sdk::metrics::receiver_traffic_generator_smooth_payload_sends::{
+        Attempt, SmoothSendAttributes, TrafficGeneratorSmoothSendMetrics,
+    };
+    let registry = TelemetryRegistryHandle::new();
+    let mut metrics = TrafficGeneratorSmoothSendMetrics::register(&registry, node_identity("gen"));
+    assert_eq!(SmoothSendAttributes::DESCRIPTORS[0].key, "attempt");
+    assert_eq!(Attempt::VARIANTS, &["initial", "retry"]);
+    let initial = SmoothSendAttributes {
+        attempt: Attempt::Initial,
+        outcome: Outcome::Success,
+    };
+    let retry = SmoothSendAttributes {
+        attempt: Attempt::Retry,
+        ..initial
+    };
+    metrics.with(initial).attempts.add(2);
+    metrics.with(retry).attempts.add(1);
+    assert_eq!(metrics.get(initial).attempts.get(), 2);
+    assert_eq!(metrics.get(retry).attempts.get(), 1);
 }

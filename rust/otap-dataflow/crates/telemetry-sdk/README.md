@@ -27,7 +27,14 @@ hash-map or string lookup.
 
 Sets that require registration-time or per-measurement attributes expose their
 instruments and descriptors, but not a plain registration method: registering
-them without those attributes would emit incomplete telemetry.
+them without those attributes would emit incomplete telemetry. The smooth-send
+metric set has a typed measurement binding: use
+`metrics.with(SmoothSendAttributes { attempt: Attempt::Retry, outcome }).attempts`
+to address a bucket. The wire value remains `"retry"`, not an integer. The
+catalog binds the existing shared Rust `Outcome` enum; the registry supplies
+the signal-specific `Attempt` enum. Engine resource identity is supplied by
+the exporter, not by a node or engine scope constructor. See the
+[registry annotation reference](../../semconv/annotations.md).
 
 ## Generate
 

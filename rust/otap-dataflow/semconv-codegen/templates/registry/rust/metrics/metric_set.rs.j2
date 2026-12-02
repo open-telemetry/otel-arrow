@@ -148,6 +148,9 @@ impl {{ type_name }} {
 {% endif %}
 {% endmacro %}
 
+{% if ctx.spec.rust.measurement %}
+{% include "metrics/measurement.rs.j2" %}
+{% endif %}
 {% if ctx.spec.rust.type %}
 {{ emit_metric_set(ctx.spec.rust.type) }}
 {% else %}

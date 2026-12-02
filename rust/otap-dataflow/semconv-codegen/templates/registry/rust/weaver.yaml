@@ -16,7 +16,10 @@ templates:
   application_mode: single
   file_name: mod.rs
 - template: entities.rs.j2
-  filter: ".registry.entities"
+  filter: >-
+    .registry as $r
+    | {entities: $r.entities, resources: ([$r.metrics[], $r.events[]]
+      | map(.entity_associations[]?.type) | unique)}
   application_mode: single
   file_name: entities.rs
 - template: metrics/mod.rs.j2

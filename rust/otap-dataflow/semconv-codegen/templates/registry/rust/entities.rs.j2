@@ -20,7 +20,7 @@ pub trait SemanticEntity:
     /// Canonical semantic-convention entity type.
     const ENTITY_TYPE: &'static str;
 
-    /// Keys that identify this entity, excluding descriptive scope attributes.
+    /// Semantic identity. For a resource these keys are not emitted on the scope.
     const IDENTITY_KEYS: &'static [&'static str];
 
     /// Base scope for a variant, if any. This is not an ownership relationship.
@@ -39,8 +39,8 @@ pub trait ParentOf<Child: SemanticEntity>: SemanticEntity {}
 /// A specialized scope shape, not a contained runtime entity.
 pub trait ScopeVariantOf<Base: SemanticEntity>: SemanticEntity {}
 
-{% for entity in ctx %}
-{% set scope = (entity.identity + (entity.description | default([]))) | sort(attribute="key") %}
+{% for entity in ctx.entities %}
+{% set scope = [] if entity.type in ctx.resources else (entity.identity + (entity.description | default([]))) | sort(attribute="key") %}
 {{ entity.brief | comment }}
 #[derive(Debug, Clone)]
 pub struct {{ entity.annotations.otap_dataflow.rust.type }}Identity {
@@ -87,7 +87,7 @@ impl {{ entity.annotations.otap_dataflow.rust.type }} {
 
     /// Builds the complete owned scope, including descriptive attributes.
     #[must_use]
-    pub fn new(identity: {{ entity.annotations.otap_dataflow.rust.type }}Identity) -> Self {
+    pub fn new({% if not scope %}_{% endif %}identity: {{ entity.annotations.otap_dataflow.rust.type }}Identity) -> Self {
         Self {
             values: [
 {% for attribute in scope %}
@@ -141,8 +141,8 @@ impl SemanticEntity for {{ entity.annotations.otap_dataflow.rust.type }} {
 }
 
 {% endfor %}
-{% for child in ctx %}
-{% for parent in ctx %}
+{% for child in ctx.entities %}
+{% for parent in ctx.entities %}
 {% if parent.type == child.annotations.otap_dataflow.scope_variant_of %}
 impl ScopeVariantOf<{{ parent.annotations.otap_dataflow.rust.type }}> for {{ child.annotations.otap_dataflow.rust.type }} {}
 {% elif parent.type in (child.annotations.otap_dataflow.parent_entities | default([])) %}

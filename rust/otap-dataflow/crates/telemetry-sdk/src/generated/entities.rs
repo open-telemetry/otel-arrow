@@ -19,7 +19,7 @@ pub trait SemanticEntity:
     /// Canonical semantic-convention entity type.
     const ENTITY_TYPE: &'static str;
 
-    /// Keys that identify this entity, excluding descriptive scope attributes.
+    /// Semantic identity. For a resource these keys are not emitted on the scope.
     const IDENTITY_KEYS: &'static [&'static str];
 
     /// Base scope for a variant, if any. This is not an ownership relationship.
@@ -45,8 +45,6 @@ pub struct EngineAttributeSetIdentity {
     pub core_id: i64,
     /// NUMA node identifier.
     pub numa_node_id: i64,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow controller telemetry entity.
@@ -57,7 +55,7 @@ pub struct EngineAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct EngineAttributeSet {
-    values: [AttributeValue; 3],
+    values: [AttributeValue; 2],
 }
 
 impl EngineAttributeSet {
@@ -65,8 +63,7 @@ impl EngineAttributeSet {
     pub const ENTITY_TYPE: &'static str = "otap.controller";
 
     /// Keys used to identify this entity within its execution context.
-    pub const IDENTITY_KEYS: &'static [&'static str] =
-        &["core.id", "numa.node.id", "service.instance.id"];
+    pub const IDENTITY_KEYS: &'static [&'static str] = &["core.id", "numa.node.id"];
 
     /// The base of this scope variant, separate from any enclosing scope.
     pub const SCOPE_VARIANT_OF: Option<&'static str> = None;
@@ -84,7 +81,6 @@ impl EngineAttributeSet {
             values: [
                 AttributeValue::Int(identity.core_id),
                 AttributeValue::Int(identity.numa_node_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -102,11 +98,6 @@ static ENGINE_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDescrip
             key: "numa.node.id",
             brief: "NUMA node identifier.",
             r#type: AttributeValueType::Int,
-        },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
         },
     ],
 };
@@ -127,7 +118,6 @@ impl AttributeSetKeySchema for EngineAttributeSet {
     const KEY_SCHEMA: &'static [AttributeKeySchema] = &[
         AttributeKeySchema::Key("core.id"),
         AttributeKeySchema::Key("numa.node.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -144,8 +134,6 @@ impl SemanticEntity for EngineAttributeSet {
 pub struct ControllerMonitorAttributesIdentity {
     /// Extension unique identifier within its host scope.
     pub extension_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow controller monitor telemetry entity.
@@ -156,7 +144,7 @@ pub struct ControllerMonitorAttributesIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct ControllerMonitorAttributes {
-    values: [AttributeValue; 2],
+    values: [AttributeValue; 1],
 }
 
 impl ControllerMonitorAttributes {
@@ -164,7 +152,7 @@ impl ControllerMonitorAttributes {
     pub const ENTITY_TYPE: &'static str = "otap.controller.monitor";
 
     /// Keys used to identify this entity within its execution context.
-    pub const IDENTITY_KEYS: &'static [&'static str] = &["extension.id", "service.instance.id"];
+    pub const IDENTITY_KEYS: &'static [&'static str] = &["extension.id"];
 
     /// The base of this scope variant, separate from any enclosing scope.
     pub const SCOPE_VARIANT_OF: Option<&'static str> = None;
@@ -179,28 +167,18 @@ impl ControllerMonitorAttributes {
     #[must_use]
     pub fn new(identity: ControllerMonitorAttributesIdentity) -> Self {
         Self {
-            values: [
-                AttributeValue::String(identity.extension_id),
-                AttributeValue::String(identity.service_instance_id),
-            ],
+            values: [AttributeValue::String(identity.extension_id)],
         }
     }
 }
 
 static CONTROLLER_MONITOR_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
     name: "controller.monitor.attrs",
-    fields: &[
-        AttributeField {
-            key: "extension.id",
-            brief: "Extension unique identifier within its host scope.",
-            r#type: AttributeValueType::String,
-        },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
-    ],
+    fields: &[AttributeField {
+        key: "extension.id",
+        brief: "Extension unique identifier within its host scope.",
+        r#type: AttributeValueType::String,
+    }],
 };
 
 impl AttributeSetHandler for ControllerMonitorAttributes {
@@ -216,10 +194,7 @@ impl AttributeSetHandler for ControllerMonitorAttributes {
 }
 
 impl AttributeSetKeySchema for ControllerMonitorAttributes {
-    const KEY_SCHEMA: &'static [AttributeKeySchema] = &[
-        AttributeKeySchema::Key("extension.id"),
-        AttributeKeySchema::Key("service.instance.id"),
-    ];
+    const KEY_SCHEMA: &'static [AttributeKeySchema] = &[AttributeKeySchema::Key("extension.id")];
 }
 
 impl SemanticEntity for ControllerMonitorAttributes {
@@ -232,10 +207,7 @@ impl SemanticEntity for ControllerMonitorAttributes {
 
 /// An OTAP Dataflow engine telemetry entity.
 #[derive(Debug, Clone)]
-pub struct EngineEntityAttributeSetIdentity {
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
-}
+pub struct EngineEntityAttributeSetIdentity {}
 
 /// An OTAP Dataflow engine telemetry entity.
 ///
@@ -245,7 +217,7 @@ pub struct EngineEntityAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct EngineEntityAttributeSet {
-    values: [AttributeValue; 1],
+    values: [AttributeValue; 0],
 }
 
 impl EngineEntityAttributeSet {
@@ -266,20 +238,14 @@ impl EngineEntityAttributeSet {
 
     /// Builds the complete owned scope, including descriptive attributes.
     #[must_use]
-    pub fn new(identity: EngineEntityAttributeSetIdentity) -> Self {
-        Self {
-            values: [AttributeValue::String(identity.service_instance_id)],
-        }
+    pub fn new(_identity: EngineEntityAttributeSetIdentity) -> Self {
+        Self { values: [] }
     }
 }
 
 static ENGINE_ENTITY_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
     name: "engine",
-    fields: &[AttributeField {
-        key: "service.instance.id",
-        brief: "The string ID of the service instance.\n",
-        r#type: AttributeValueType::String,
-    }],
+    fields: &[],
 };
 
 impl AttributeSetHandler for EngineEntityAttributeSet {
@@ -295,8 +261,7 @@ impl AttributeSetHandler for EngineEntityAttributeSet {
 }
 
 impl AttributeSetKeySchema for EngineEntityAttributeSet {
-    const KEY_SCHEMA: &'static [AttributeKeySchema] =
-        &[AttributeKeySchema::Key("service.instance.id")];
+    const KEY_SCHEMA: &'static [AttributeKeySchema] = &[];
 }
 
 impl SemanticEntity for EngineEntityAttributeSet {
@@ -326,8 +291,6 @@ pub struct ExtensionAttributeSetIdentity {
     pub pipeline_id: String,
     /// Scope kind discriminator. Always paired with the populated payload field that matches it.
     pub scope_kind: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow extension telemetry entity.
@@ -338,7 +301,7 @@ pub struct ExtensionAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct ExtensionAttributeSet {
-    values: [AttributeValue; 9],
+    values: [AttributeValue; 8],
 }
 
 impl ExtensionAttributeSet {
@@ -355,7 +318,6 @@ impl ExtensionAttributeSet {
         "pipeline.group.id",
         "pipeline.id",
         "scope.kind",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -380,7 +342,6 @@ impl ExtensionAttributeSet {
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
                 AttributeValue::String(identity.scope_kind),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -429,11 +390,6 @@ static EXTENSION_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDesc
             brief: "Scope kind discriminator. Always paired with the populated payload field that matches it.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -459,7 +415,6 @@ impl AttributeSetKeySchema for ExtensionAttributeSet {
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
         AttributeKeySchema::Key("scope.kind"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -496,8 +451,6 @@ pub struct ExtensionChannelAttributeSetIdentity {
     pub pipeline_id: String,
     /// Scope kind discriminator. Always paired with the populated payload field that matches it.
     pub scope_kind: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow extension channel telemetry entity.
@@ -508,7 +461,7 @@ pub struct ExtensionChannelAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct ExtensionChannelAttributeSet {
-    values: [AttributeValue; 12],
+    values: [AttributeValue; 11],
 }
 
 impl ExtensionChannelAttributeSet {
@@ -528,7 +481,6 @@ impl ExtensionChannelAttributeSet {
         "pipeline.group.id",
         "pipeline.id",
         "scope.kind",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -556,7 +508,6 @@ impl ExtensionChannelAttributeSet {
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
                 AttributeValue::String(identity.scope_kind),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -620,11 +571,6 @@ static EXTENSION_CHANNEL_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = Attrib
             brief: "Scope kind discriminator. Always paired with the populated payload field that matches it.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -653,7 +599,6 @@ impl AttributeSetKeySchema for ExtensionChannelAttributeSet {
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
         AttributeKeySchema::Key("scope.kind"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -680,8 +625,6 @@ pub struct ExtensionScopeAttributeSetIdentity {
     pub pipeline_id: String,
     /// Scope kind discriminator. Always paired with the populated payload field that matches it.
     pub scope_kind: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow extension scope telemetry entity.
@@ -692,7 +635,7 @@ pub struct ExtensionScopeAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct ExtensionScopeAttributeSet {
-    values: [AttributeValue; 7],
+    values: [AttributeValue; 6],
 }
 
 impl ExtensionScopeAttributeSet {
@@ -707,7 +650,6 @@ impl ExtensionScopeAttributeSet {
         "pipeline.group.id",
         "pipeline.id",
         "scope.kind",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -730,7 +672,6 @@ impl ExtensionScopeAttributeSet {
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
                 AttributeValue::String(identity.scope_kind),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -769,11 +710,6 @@ static EXTENSION_SCOPE_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = Attribut
             brief: "Scope kind discriminator. Always paired with the populated payload field that matches it.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -797,7 +733,6 @@ impl AttributeSetKeySchema for ExtensionScopeAttributeSet {
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
         AttributeKeySchema::Key("scope.kind"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -832,8 +767,6 @@ pub struct FlowAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow flow telemetry entity.
@@ -844,7 +777,7 @@ pub struct FlowAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct FlowAttributeSet {
-    values: [AttributeValue; 11],
+    values: [AttributeValue; 10],
 }
 
 impl FlowAttributeSet {
@@ -863,7 +796,6 @@ impl FlowAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -890,7 +822,6 @@ impl FlowAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -949,11 +880,6 @@ static FLOW_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDescripto
             brief: "Pipeline identifier as defined in the configuration.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -981,7 +907,6 @@ impl AttributeSetKeySchema for FlowAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1012,8 +937,6 @@ pub struct NodeAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow node telemetry entity.
@@ -1024,7 +947,7 @@ pub struct NodeAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeAttributeSet {
-    values: [AttributeValue; 9],
+    values: [AttributeValue; 8],
 }
 
 impl NodeAttributeSet {
@@ -1039,7 +962,6 @@ impl NodeAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -1064,7 +986,6 @@ impl NodeAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -1113,11 +1034,6 @@ static NODE_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDescripto
             brief: "Pipeline identifier as defined in the configuration.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -1143,7 +1059,6 @@ impl AttributeSetKeySchema for NodeAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1186,8 +1101,6 @@ pub struct NodeChannelAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow node channel telemetry entity.
@@ -1198,7 +1111,7 @@ pub struct NodeChannelAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeChannelAttributeSet {
-    values: [AttributeValue; 15],
+    values: [AttributeValue; 14],
 }
 
 impl NodeChannelAttributeSet {
@@ -1219,7 +1132,6 @@ impl NodeChannelAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -1250,7 +1162,6 @@ impl NodeChannelAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -1329,11 +1240,6 @@ static NODE_CHANNEL_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesD
             brief: "Pipeline identifier as defined in the configuration.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -1365,7 +1271,6 @@ impl AttributeSetKeySchema for NodeChannelAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1410,8 +1315,6 @@ pub struct NodeWithCustomChannelAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// A node channel endpoint with user-defined telemetry attributes.
@@ -1422,7 +1325,7 @@ pub struct NodeWithCustomChannelAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithCustomChannelAttributeSet {
-    values: [AttributeValue; 16],
+    values: [AttributeValue; 15],
 }
 
 impl NodeWithCustomChannelAttributeSet {
@@ -1444,7 +1347,6 @@ impl NodeWithCustomChannelAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -1476,7 +1378,6 @@ impl NodeWithCustomChannelAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -1561,11 +1462,6 @@ static NODE_WITH_CUSTOM_CHANNEL_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor =
                 brief: "Pipeline identifier as defined in the configuration.",
                 r#type: AttributeValueType::String,
             },
-            AttributeField {
-                key: "service.instance.id",
-                brief: "The string ID of the service instance.\n",
-                r#type: AttributeValueType::String,
-            },
         ],
     };
 
@@ -1598,7 +1494,6 @@ impl AttributeSetKeySchema for NodeWithCustomChannelAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1631,8 +1526,6 @@ pub struct NodeWithCustomAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow node custom telemetry entity.
@@ -1643,7 +1536,7 @@ pub struct NodeWithCustomAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithCustomAttributeSet {
-    values: [AttributeValue; 10],
+    values: [AttributeValue; 9],
 }
 
 impl NodeWithCustomAttributeSet {
@@ -1659,7 +1552,6 @@ impl NodeWithCustomAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -1685,7 +1577,6 @@ impl NodeWithCustomAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -1739,11 +1630,6 @@ static NODE_WITH_CUSTOM_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = Attribu
             brief: "Pipeline identifier as defined in the configuration.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -1770,7 +1656,6 @@ impl AttributeSetKeySchema for NodeWithCustomAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1805,8 +1690,6 @@ pub struct NodeWithCustomProtocolAttributeSetIdentity {
     pub pipeline_id: String,
     /// The protocol value recorded by OTAP Dataflow internal telemetry.
     pub protocol: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// A receiver node scoped to a transport protocol with user-defined telemetry attributes.
@@ -1817,7 +1700,7 @@ pub struct NodeWithCustomProtocolAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithCustomProtocolAttributeSet {
-    values: [AttributeValue; 11],
+    values: [AttributeValue; 10],
 }
 
 impl NodeWithCustomProtocolAttributeSet {
@@ -1834,7 +1717,6 @@ impl NodeWithCustomProtocolAttributeSet {
         "pipeline.group.id",
         "pipeline.id",
         "protocol",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -1861,7 +1743,6 @@ impl NodeWithCustomProtocolAttributeSet {
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
                 AttributeValue::String(identity.protocol),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -1921,11 +1802,6 @@ static NODE_WITH_CUSTOM_PROTOCOL_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor 
                 brief: "The protocol value recorded by OTAP Dataflow internal telemetry.",
                 r#type: AttributeValueType::String,
             },
-            AttributeField {
-                key: "service.instance.id",
-                brief: "The string ID of the service instance.\n",
-                r#type: AttributeValueType::String,
-            },
         ],
     };
 
@@ -1953,7 +1829,6 @@ impl AttributeSetKeySchema for NodeWithCustomProtocolAttributeSet {
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
         AttributeKeySchema::Key("protocol"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -1986,8 +1861,6 @@ pub struct NodeWithCustomTopicAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
     /// Topic name associated with the node metrics.
     pub topic: String,
 }
@@ -2000,7 +1873,7 @@ pub struct NodeWithCustomTopicAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithCustomTopicAttributeSet {
-    values: [AttributeValue; 11],
+    values: [AttributeValue; 10],
 }
 
 impl NodeWithCustomTopicAttributeSet {
@@ -2016,7 +1889,6 @@ impl NodeWithCustomTopicAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
         "topic",
     ];
 
@@ -2043,7 +1915,6 @@ impl NodeWithCustomTopicAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
                 AttributeValue::String(identity.topic),
             ],
         }
@@ -2100,11 +1971,6 @@ static NODE_WITH_CUSTOM_TOPIC_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor =
                 r#type: AttributeValueType::String,
             },
             AttributeField {
-                key: "service.instance.id",
-                brief: "The string ID of the service instance.\n",
-                r#type: AttributeValueType::String,
-            },
-            AttributeField {
                 key: "topic",
                 brief: "Topic name associated with the node metrics.",
                 r#type: AttributeValueType::String,
@@ -2135,7 +2001,6 @@ impl AttributeSetKeySchema for NodeWithCustomTopicAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
         AttributeKeySchema::Key("topic"),
     ];
 }
@@ -2169,8 +2034,6 @@ pub struct NodeWithProtocolAttributeSetIdentity {
     pub pipeline_id: String,
     /// The protocol value recorded by OTAP Dataflow internal telemetry.
     pub protocol: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// A receiver node scoped to a transport protocol.
@@ -2181,7 +2044,7 @@ pub struct NodeWithProtocolAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithProtocolAttributeSet {
-    values: [AttributeValue; 10],
+    values: [AttributeValue; 9],
 }
 
 impl NodeWithProtocolAttributeSet {
@@ -2197,7 +2060,6 @@ impl NodeWithProtocolAttributeSet {
         "pipeline.group.id",
         "pipeline.id",
         "protocol",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -2223,7 +2085,6 @@ impl NodeWithProtocolAttributeSet {
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
                 AttributeValue::String(identity.protocol),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -2277,11 +2138,6 @@ static NODE_WITH_PROTOCOL_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = Attri
             brief: "The protocol value recorded by OTAP Dataflow internal telemetry.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -2308,7 +2164,6 @@ impl AttributeSetKeySchema for NodeWithProtocolAttributeSet {
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
         AttributeKeySchema::Key("protocol"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
@@ -2339,8 +2194,6 @@ pub struct NodeWithTopicAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
     /// Topic name associated with the node metrics.
     pub topic: String,
 }
@@ -2353,7 +2206,7 @@ pub struct NodeWithTopicAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct NodeWithTopicAttributeSet {
-    values: [AttributeValue; 10],
+    values: [AttributeValue; 9],
 }
 
 impl NodeWithTopicAttributeSet {
@@ -2368,7 +2221,6 @@ impl NodeWithTopicAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
         "topic",
     ];
 
@@ -2394,7 +2246,6 @@ impl NodeWithTopicAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
                 AttributeValue::String(identity.topic),
             ],
         }
@@ -2445,11 +2296,6 @@ static NODE_WITH_TOPIC_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = Attribut
             r#type: AttributeValueType::String,
         },
         AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
-        AttributeField {
             key: "topic",
             brief: "Topic name associated with the node metrics.",
             r#type: AttributeValueType::String,
@@ -2479,7 +2325,6 @@ impl AttributeSetKeySchema for NodeWithTopicAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
         AttributeKeySchema::Key("topic"),
     ];
 }
@@ -2505,8 +2350,6 @@ pub struct PipelineAttributeSetIdentity {
     pub pipeline_group_id: String,
     /// Pipeline identifier as defined in the configuration.
     pub pipeline_id: String,
-    /// The string ID of the service instance.
-    pub service_instance_id: String,
 }
 
 /// An OTAP Dataflow pipeline telemetry entity.
@@ -2517,7 +2360,7 @@ pub struct PipelineAttributeSetIdentity {
 #[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct PipelineAttributeSet {
-    values: [AttributeValue; 6],
+    values: [AttributeValue; 5],
 }
 
 impl PipelineAttributeSet {
@@ -2531,7 +2374,6 @@ impl PipelineAttributeSet {
         "numa.node.id",
         "pipeline.group.id",
         "pipeline.id",
-        "service.instance.id",
     ];
 
     /// The base of this scope variant, separate from any enclosing scope.
@@ -2553,7 +2395,6 @@ impl PipelineAttributeSet {
                 AttributeValue::Int(identity.numa_node_id),
                 AttributeValue::String(identity.pipeline_group_id),
                 AttributeValue::String(identity.pipeline_id),
-                AttributeValue::String(identity.service_instance_id),
             ],
         }
     }
@@ -2587,11 +2428,6 @@ static PIPELINE_ATTRIBUTE_SET_DESCRIPTOR: AttributesDescriptor = AttributesDescr
             brief: "Pipeline identifier as defined in the configuration.",
             r#type: AttributeValueType::String,
         },
-        AttributeField {
-            key: "service.instance.id",
-            brief: "The string ID of the service instance.\n",
-            r#type: AttributeValueType::String,
-        },
     ],
 };
 
@@ -2614,7 +2450,6 @@ impl AttributeSetKeySchema for PipelineAttributeSet {
         AttributeKeySchema::Key("numa.node.id"),
         AttributeKeySchema::Key("pipeline.group.id"),
         AttributeKeySchema::Key("pipeline.id"),
-        AttributeKeySchema::Key("service.instance.id"),
     ];
 }
 
