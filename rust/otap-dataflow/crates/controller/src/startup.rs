@@ -67,7 +67,10 @@ pub fn core_allocation_override(
 /// Converts an optional bind-address string into [`HttpAdminSettings`].
 #[must_use]
 pub fn http_admin_bind_override(http_admin_bind: Option<String>) -> Option<HttpAdminSettings> {
-    http_admin_bind.map(|bind_address| HttpAdminSettings { bind_address })
+    http_admin_bind.map(|bind_address| HttpAdminSettings {
+        bind_address,
+        ..Default::default()
+    })
 }
 
 /// Applies core-allocation and HTTP-admin bind overrides to an
@@ -90,8 +93,12 @@ pub fn apply_cli_overrides(
         resources.core_allocation = Some(core_allocation);
         engine_cfg.policies.set_resources(resources);
     }
-    if let Some(http_admin) = http_admin_bind_override(http_admin_bind) {
-        engine_cfg.engine.http_admin = Some(http_admin);
+    if let Some(bind_address) = http_admin_bind {
+        engine_cfg
+            .engine
+            .http_admin
+            .get_or_insert_with(HttpAdminSettings::default)
+            .bind_address = bind_address;
     }
 }
 
@@ -707,18 +714,44 @@ groups:
         assert_eq!(core_allocation_override(None, None), None);
     }
 
+    /// Scenario: a CLI bind address is converted to standalone HTTP admin settings.
+    /// Guarantees: the custom address is retained and the admin server defaults to enabled.
     #[test]
     fn http_admin_bind_override_sets_custom_bind() {
         let settings = http_admin_bind_override(Some("127.0.0.1:18080".to_string()));
-        assert_eq!(
-            settings.map(|s| s.bind_address),
-            Some("127.0.0.1:18080".to_string())
-        );
+        let settings = settings.expect("bind override creates settings");
+        assert_eq!(settings.bind_address, "127.0.0.1:18080");
+        assert!(settings.enabled);
     }
 
     #[test]
     fn http_admin_bind_override_none_keeps_config_value() {
         assert!(http_admin_bind_override(None).is_none());
+    }
+
+    /// Scenario: CLI bind overrides are present or absent with omitted, enabled, or disabled admin settings.
+    /// Guarantees: only the bind address changes; an explicit opt-out is never overridden.
+    #[test]
+    fn apply_cli_overrides_preserves_http_admin_enabled() {
+        for enabled in [None, Some(true), Some(false)] {
+            for bind_override in [None, Some("127.0.0.1:28080")] {
+                let mut cfg = OtelDataflowSpec::from_yaml(minimal_engine_yaml())
+                    .expect("base config should parse");
+                cfg.engine.http_admin = enabled.map(|enabled| HttpAdminSettings {
+                    enabled,
+                    bind_address: "127.0.0.1:18080".to_string(),
+                });
+                let original = cfg.engine.http_admin.clone();
+                apply_cli_overrides(&mut cfg, None, None, bind_override.map(str::to_string));
+                if let Some(bind_address) = bind_override {
+                    let settings = cfg.engine.http_admin.expect("override creates settings");
+                    assert_eq!(settings.bind_address, bind_address);
+                    assert_eq!(settings.enabled, enabled.unwrap_or(true));
+                } else {
+                    assert_eq!(cfg.engine.http_admin, original);
+                }
+            }
+        }
     }
 
     #[test]

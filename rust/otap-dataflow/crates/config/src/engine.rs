@@ -617,6 +617,10 @@ impl EngineObservabilityPolicies {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HttpAdminSettings {
+    /// Whether to start the HTTP admin server. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
     /// The address to bind the HTTP server to (e.g., "127.0.0.1:8080").
     #[serde(default = "default_bind_address")]
     pub bind_address: String,
@@ -625,9 +629,14 @@ pub struct HttpAdminSettings {
 impl Default for HttpAdminSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             bind_address: default_bind_address(),
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 fn default_bind_address() -> String {
@@ -645,6 +654,37 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Scenario: HTTP admin settings are omitted, empty, bind-only, or explicitly enabled/disabled.
+    /// Guarantees: YAML and JSON keep admin enabled by default and preserve an explicit opt-out.
+    #[test]
+    fn http_admin_enabled_defaults_and_roundtrips() {
+        assert!(HttpAdminSettings::default().enabled);
+        for (yaml, expected_enabled, expected_bind) in [
+            ("{}", true, "127.0.0.1:8080"),
+            ("http_admin: {}", true, "127.0.0.1:8080"),
+            (
+                "http_admin:\n  bind_address: '127.0.0.1:18080'",
+                true,
+                "127.0.0.1:18080",
+            ),
+            ("http_admin:\n  enabled: true", true, "127.0.0.1:8080"),
+            ("http_admin:\n  enabled: false", false, "127.0.0.1:8080"),
+        ] {
+            let value: Value = serde_yaml::from_str(yaml).expect("valid settings");
+            let from_yaml: EngineConfig = serde_yaml::from_str(yaml).expect("valid YAML config");
+            let from_json: EngineConfig = serde_json::from_value(value).expect("valid JSON config");
+            assert_eq!(from_yaml, from_json);
+            let settings = from_yaml.http_admin.clone().unwrap_or_default();
+            assert_eq!(settings.enabled, expected_enabled);
+            assert_eq!(settings.bind_address, expected_bind);
+
+            let serialized = serde_json::to_string(&from_yaml).expect("config serializes");
+            let roundtrip: EngineConfig =
+                serde_json::from_str(&serialized).expect("serialized config parses");
+            assert_eq!(roundtrip, from_yaml);
+        }
+    }
 
     fn valid_engine_yaml(version: &str) -> String {
         format!(
