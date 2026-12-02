@@ -79,6 +79,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: batch_id
     requirement_level: required
   - ref: error

@@ -69,18 +69,9 @@ attributes:
   stability: development
   brief: The aggregate_bytes value recorded by OTAP Dataflow internal telemetry.
 - key: attempt
-  type:
-    members:
-    - id: initial
-      value: initial
-      brief: The initial send attempt.
-      stability: development
-    - id: retry
-      value: retry
-      brief: A retry attempt after a previous rejection.
-      stability: development
+  type: any
   stability: development
-  brief: The attempt value recorded by OTAP Dataflow internal telemetry.
+  brief: The send attempt kind or numeric retry count, depending on the signal.
 - key: attempts
   type: int
   stability: development

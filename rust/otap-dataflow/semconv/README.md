@@ -33,11 +33,12 @@ under `registry/`.
 Each Rust scope-level `#[attribute_set]` is represented by an entity. Item-level
 attribute sets used while recording metrics are referenced by the metric's
 standard `attributes` field instead. A scope's complete static key set is the
-union of its entity's `identity` and `description` attributes, including the
-engine context (`service.instance.id`). For example, `node.id` identifies a
-node within its execution context; `node.type` and `node.urn` describe what
-kind of node it is. Both descriptive attributes are required and remain on
-the wire. Reading only `identity` does not reconstruct the complete scope.
+union of its entity's `identity` and `description` attributes for non-resource
+entities. The engine resource alone carries `service.instance.id`: it provides
+context for a node but is not a node scope attribute. For example,
+`node.id` identifies a node within its execution context; `node.type` and
+`node.urn` describe what kind of node it is. Both are required on the wire.
+Reading only `identity` does not reconstruct the complete scope.
 
 Two project annotations describe relationships between **types** of scope:
 `otap_dataflow.parent_entities` gives the enclosing scope context, while
@@ -79,8 +80,8 @@ channel, and pipeline identity on the OTLP instrumentation scope. The
 `otap_dataflow.scope_entities` annotation lists the possible scope entity
 types for each signal. When omitted, the scope entity defaults to the engine.
 
-The `otap_dataflow` annotations are project metadata. Weaver validates the
-standard v2 fields and references.
+See the [annotation reference](annotations.md) for project extensions, their
+consumers, defaults, and validation limits.
 
 ## Validation
 

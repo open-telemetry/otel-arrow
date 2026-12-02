@@ -186,6 +186,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: recommended
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: attempts
     requirement_level: recommended
   - ref: error

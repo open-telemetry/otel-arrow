@@ -20,7 +20,6 @@ entities:
   identity:
   - ref: core.id
   - ref: numa.node.id
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: controller.attrs
@@ -40,7 +39,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: pipeline.attrs
@@ -61,7 +59,6 @@ entities:
   - ref: pipeline.group.id
   - ref: pipeline.id
   - ref: scope.kind
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: extension.scope.attrs
@@ -84,7 +81,6 @@ entities:
   - ref: pipeline.group.id
   - ref: pipeline.id
   - ref: scope.kind
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: extension.attrs
@@ -105,7 +101,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required
@@ -132,7 +127,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required
@@ -158,7 +152,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   - ref: topic
   description:
   - ref: node.type
@@ -185,7 +178,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   - ref: topic
   description:
   - ref: node.type
@@ -218,7 +210,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required
@@ -249,7 +240,6 @@ entities:
   - ref: pipeline.group.id
   - ref: pipeline.id
   - ref: scope.kind
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: extension.channel.attrs
@@ -274,7 +264,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: flow.attrs
@@ -290,7 +279,6 @@ entities:
   requirement_level: recommended
   identity:
   - ref: extension.id
-  - ref: service.instance.id
   annotations:
     otap_dataflow:
       scope_descriptor: controller.monitor.attrs
@@ -318,7 +306,6 @@ entities:
   - ref: numa.node.id
   - ref: pipeline.group.id
   - ref: pipeline.id
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required
@@ -346,7 +333,6 @@ entities:
   - ref: pipeline.group.id
   - ref: pipeline.id
   - ref: protocol
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required
@@ -373,7 +359,6 @@ entities:
   - ref: pipeline.group.id
   - ref: pipeline.id
   - ref: protocol
-  - ref: service.instance.id
   description:
   - ref: node.type
     requirement_level: required

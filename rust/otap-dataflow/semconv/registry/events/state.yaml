@@ -27,21 +27,21 @@ events:
   - ref: core_id
     requirement_level: required
   - ref: error
-    requirement_level: required
+    requirement_level: recommended
   - ref: error_kind
-    requirement_level: required
+    requirement_level: recommended
   - ref: event_type
     requirement_level: required
   - ref: node
-    requirement_level: required
+    requirement_level: recommended
   - ref: node_kind
-    requirement_level: required
+    requirement_level: recommended
   - ref: pipeline_group_id
     requirement_level: required
   - ref: pipeline_id
     requirement_level: required
   - ref: source
-    requirement_level: required
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:

@@ -9,6 +9,18 @@ metrics:
   attributes:
   - ref: attempt
     requirement_level: recommended
+    annotations:
+      otap_dataflow:
+        value_type:
+          members:
+          - id: initial
+            value: initial
+            brief: The initial send attempt.
+            stability: development
+          - id: retry
+            value: retry
+            brief: A retry attempt after a previous rejection.
+            stability: development
   - ref: outcome
     requirement_level: recommended
   entity_associations:

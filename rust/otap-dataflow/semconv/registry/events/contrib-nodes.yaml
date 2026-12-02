@@ -7,6 +7,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: delay_ms
     requirement_level: required
   entity_associations:
@@ -55,6 +58,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: endpoint
     requirement_level: required
   - ref: json_mapping
@@ -92,6 +98,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: error
     requirement_level: required
   entity_associations:
@@ -117,6 +126,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   entity_associations:
   - otap.engine
   annotations:
@@ -169,6 +181,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: status
     requirement_level: required
   entity_associations:
@@ -310,6 +325,9 @@ events:
   attributes:
   - ref: attempt
     requirement_level: required
+    annotations:
+      otap_dataflow:
+        value_type: int
   - ref: delay_ms
     requirement_level: required
   - ref: error
