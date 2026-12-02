@@ -669,13 +669,19 @@ fn case_insensitive_equals(
 
     let (l, l_s) = left.get();
     let (r, r_s) = right.get();
+    let l_nulls = l.logical_nulls();
+    let r_nulls = r.logical_nulls();
 
     // create a boolean buffer containing the result of `null == null` for the two inputs
     let both_sides_null = match (l_s, r_s) {
-        (true, true) => (l.is_null(0) && r.is_null(0)).then(|| BooleanBuffer::new_set(1)),
+        (true, true) => {
+            let l_null = l_nulls.as_ref().is_some_and(|n| n.is_null(0));
+            let r_null = r_nulls.as_ref().is_some_and(|n| n.is_null(0));
+            (l_null && r_null).then(|| BooleanBuffer::new_set(1))
+        }
         (false, true) => {
-            if r.is_null(0)
-                && let Some(l_nulls) = l.nulls()
+            if r_nulls.as_ref().is_some_and(|n| n.is_null(0))
+                && let Some(l_nulls) = l_nulls.as_ref()
             {
                 Some(!l_nulls.inner())
             } else {
@@ -685,8 +691,8 @@ fn case_insensitive_equals(
             }
         }
         (true, false) => {
-            if l.is_null(0)
-                && let Some(r_nulls) = r.nulls()
+            if l_nulls.as_ref().is_some_and(|n| n.is_null(0))
+                && let Some(r_nulls) = r_nulls.as_ref()
             {
                 Some(!r_nulls.inner())
             } else {
@@ -695,7 +701,7 @@ fn case_insensitive_equals(
                 None
             }
         }
-        (false, false) => match (l.nulls(), r.nulls()) {
+        (false, false) => match (l_nulls.as_ref(), r_nulls.as_ref()) {
             (Some(l_nulls), Some(r_nulls)) => {
                 // l_null == r_null -> !l_valid & !r_valid -> !(l_valid | r_valid)
                 Some(!&(l_nulls.inner() | r_nulls.inner()))
@@ -1762,6 +1768,25 @@ mod test {
         let r = ScalarValue::Utf8(Some("A".into())).to_scalar().unwrap();
         let result = case_insensitive_equals(&l, &r).unwrap();
         let expected = BooleanArray::new(BooleanBuffer::from(vec![true]), None);
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` compares two dictionary-encoded string arrays that have
+    /// some nulls in the values array
+    /// Guarantees: value-level dictionary nulls are treated as nulls for comparison
+    #[test]
+    fn test_case_insensitive_equals_dictionary_value_nulls() {
+        let l = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1, 2, 1]),
+            Arc::new(StringArray::from_iter([Some("a"), None, Some("B")])),
+        );
+        let r = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1, 1, 0]),
+            Arc::new(StringArray::from_iter([Some("A"), None, Some("c")])),
+        );
+
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true, false, false]), None);
         assert_eq!(result, expected);
     }
 
