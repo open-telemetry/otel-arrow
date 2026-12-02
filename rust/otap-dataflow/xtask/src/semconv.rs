@@ -1831,6 +1831,21 @@ fn field_value_type(tokens: &[TokenTree]) -> String {
     let Some(first) = tokens.first() else {
         return "any".to_owned();
     };
+    if let [
+        TokenTree::Ident(ty),
+        TokenTree::Punct(a),
+        TokenTree::Punct(b),
+        TokenTree::Ident(from),
+        TokenTree::Group(args),
+    ] = tokens
+        && a.as_char() == ':'
+        && b.as_char() == ':'
+        && from == "from"
+        && args.delimiter() == proc_macro2::Delimiter::Parenthesis
+        && matches!(ty.to_string().as_str(), "u64" | "i64" | "u32" | "i32")
+    {
+        return "int".to_owned();
+    }
     match first {
         TokenTree::Punct(punct) if matches!(punct.as_char(), '?' | '%') => "string".to_owned(),
         TokenTree::Literal(literal) => {
@@ -1878,11 +1893,20 @@ struct MetricSetSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MetricSetRustSpec {
+    measurement: Option<MeasurementBinding>,
     package: String,
     #[serde(default)]
     r#type: Option<String>,
     #[serde(default)]
     types: Vec<MetricSetRustTypeSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeasurementBinding {
+    r#type: String,
+    // Shared runtime enums, where the global registry enum is broader.
+    shared_enums: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1985,6 +2009,7 @@ impl MetricSetCatalog {
 
 #[derive(Debug, Default)]
 struct Registry {
+    contextual_keys: BTreeSet<String>,
     attributes: BTreeMap<String, RegistryAttribute>,
     entities: BTreeMap<String, RegistryEntity>,
     metrics: BTreeMap<String, RegistryMetric>,
@@ -2079,6 +2104,8 @@ impl RegistryEvent {
 struct RegistryAttributeRef {
     r#ref: String,
     #[serde(default)]
+    annotations: RegistryAnnotations,
+    #[serde(default)]
     requirement_level: Option<String>,
 }
 
@@ -2097,6 +2124,7 @@ struct CodeGenerationAnnotation {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct OtapDataflowAnnotation {
+    value_type: Option<AttributeType>,
     #[serde(default = "engine_scope")]
     scope_entities: BTreeSet<String>,
     #[serde(default)]
@@ -2316,6 +2344,17 @@ impl Registry {
                 insert_unique(&mut registry.events, event.name.clone(), event, &file)?;
             }
         }
+        // If a wire key is refined, every signal using that key must say
+        // which contract applies (including call sites with opaque expressions).
+        registry.contextual_keys = registry
+            .events
+            .values()
+            .map(|event| &event.attributes)
+            .chain(registry.metrics.values().map(|metric| &metric.attributes))
+            .flatten()
+            .filter(|a| a.annotations.otap_dataflow.value_type.is_some())
+            .map(|a| a.r#ref.clone())
+            .collect();
         Ok(registry)
     }
 
@@ -2441,7 +2480,11 @@ impl Registry {
                 ));
             }
             let mut scope = flatten_attribute_set(inventory, &set.rust_type, errors);
-            scope.insert("service.instance.id".to_owned());
+            // EngineEntityAttributeSet itself is empty; the registry entity
+            // describes the engine resource, not an emitted engine scope.
+            if spec.r#type == "otap.engine" {
+                scope.insert("service.instance.id".to_owned());
+            }
             self.check_scope_attributes(entity, &scope, errors);
         }
     }
@@ -2486,6 +2529,40 @@ impl Registry {
         );
     }
 
+    // Native Weaver validates the shared wire key. Project refinements are
+    // only for conflicting types, and must agree with known Rust evidence.
+    fn check_reference_type(
+        &self,
+        signal: &str,
+        reference: &RegistryAttributeRef,
+        evidence: Option<&AttributeType>,
+        errors: &mut Vec<String>,
+    ) {
+        let key = &reference.r#ref;
+        let refinement = reference.annotations.otap_dataflow.value_type.as_ref();
+        let Some(ty) = refinement else {
+            if self.contextual_keys.contains(key) {
+                errors.push(format!("{signal}: missing contextual value_type for {key}"));
+            }
+            return;
+        };
+        if !self.attributes.get(key).is_some_and(|a| a.r#type.is_any()) {
+            errors.push(format!(
+                "{signal}: {key} value_type needs a native any definition"
+            ));
+        }
+        if !matches!(ty, AttributeType::Primitive(p) if p == "int")
+            && !matches!(ty, AttributeType::Enum {members} if !members.is_empty())
+        {
+            errors.push(format!(
+                "{signal}: unsupported contextual value_type for {key}"
+            ));
+        }
+        if let Some(expected) = evidence {
+            check_attribute_type(&format!("{signal}: {key} value_type"), ty, expected, errors);
+        }
+    }
+
     fn check_metrics(
         &self,
         inventory: &Inventory,
@@ -2528,6 +2605,39 @@ impl Registry {
                 &expected.brief,
                 errors,
             );
+            if let Some(binding) = metric_sets
+                .metric_sets
+                .get(&expected.metric_set)
+                .and_then(|set| set.rust.measurement.as_ref())
+            {
+                check_equal(
+                    &format!("metric {name} measurement binding"),
+                    &expected.measurement_attribute_sets,
+                    &BTreeSet::from([binding.r#type.clone()]),
+                    errors,
+                );
+                if !expected.registration_attribute_sets.is_empty() {
+                    errors.push(format!("metric {name}: measurement-only binding cannot include registration attributes"));
+                }
+                for key in binding.shared_enums.keys() {
+                    if !metric.attributes.iter().any(|r| &r.r#ref == key) {
+                        errors.push(format!("metric {name}: unknown shared enum {key}"));
+                    }
+                }
+                for r in &metric.attributes {
+                    let shared = binding.shared_enums.contains_key(&r.r#ref);
+                    let generated = matches!(
+                        r.annotations.otap_dataflow.value_type,
+                        Some(AttributeType::Enum { .. })
+                    );
+                    if shared == generated {
+                        errors.push(format!(
+                            "metric {name}: {} must use either a shared enum or a contextual enum",
+                            r.r#ref
+                        ));
+                    }
+                }
+            }
             let annotation = &metric.annotations.otap_dataflow;
             check_equal(
                 &format!("metric {name} metric_set annotation"),
@@ -2551,6 +2661,16 @@ impl Registry {
                 expected_codegen,
                 errors,
             );
+            let item_types = expected_metric_attributes(inventory, expected, errors);
+            for reference in &metric.attributes {
+                let key = self.wire_attribute_key(&reference.r#ref);
+                self.check_reference_type(
+                    name,
+                    reference,
+                    key.and_then(|k| item_types.get(&k)),
+                    errors,
+                );
+            }
             let actual_attributes = metric
                 .attributes
                 .iter()
@@ -2559,7 +2679,7 @@ impl Registry {
             check_equal(
                 &format!("metric {name} attributes"),
                 &actual_attributes,
-                &expected_metric_attributes(inventory, expected, errors),
+                &item_types.into_keys().collect(),
                 errors,
             );
             check_generated_metric_contract(
@@ -2653,6 +2773,12 @@ impl Registry {
                     ));
                     continue;
                 };
+                let observed = expected
+                    .attributes
+                    .get(&key)
+                    .cloned()
+                    .map(AttributeType::Primitive);
+                self.check_reference_type(wire_name, reference, observed.as_ref(), errors);
                 let value_type = self
                     .attributes
                     .get(&reference.r#ref)
@@ -2665,6 +2791,7 @@ impl Registry {
                     .copied()
                     .unwrap_or_default()
                     == expected.callsite_count
+                    && !optional_event_value(wire_name, &key)
                 {
                     "required"
                 } else {
@@ -2892,8 +3019,8 @@ fn expected_metric_attributes(
     inventory: &Inventory,
     metric: &MetricDefinition,
     errors: &mut Vec<String>,
-) -> BTreeSet<String> {
-    let mut result = BTreeSet::new();
+) -> BTreeMap<String, AttributeType> {
+    let mut result = BTreeMap::new();
     let mut pending = metric
         .registration_attribute_sets
         .iter()
@@ -2916,7 +3043,9 @@ fn expected_metric_attributes(
             .filter(|set| set.rust_type == rust_type && (!local || set.source == metric.source))
         {
             found = true;
-            result.extend(set.fields.iter().map(|field| field.key.clone()));
+            for field in &set.fields {
+                merge_attribute_type(&mut result, &field.key, &field.r#type);
+            }
             pending.extend(set.composes.iter().cloned());
         }
         if !found {
@@ -2927,6 +3056,17 @@ fn expected_metric_attributes(
         }
     }
     result
+}
+
+// The syntax scanner sees these fields at every call site, but tracing
+// records Option::None as no attribute. These are audited Option values in
+// StateStore::report_engine, not a relaxation for other events using the key.
+fn optional_event_value(event: &str, key: &str) -> bool {
+    event == "state.observed_error"
+        && matches!(
+            key,
+            "node" | "node_kind" | "error" | "error_kind" | "source"
+        )
 }
 
 fn engine_scope() -> BTreeSet<String> {
@@ -3356,7 +3496,6 @@ mod tests {
             "numa.node.id",
             "pipeline.group.id",
             "pipeline.id",
-            "service.instance.id",
         ]
         .map(str::to_owned)
         .into_iter()
@@ -3367,6 +3506,18 @@ mod tests {
             errors
         };
         assert!(check(node).is_empty());
+        let resource_key = registry.entities["otap.engine"]
+            .identity
+            .iter()
+            .find(|a| a.r#ref == "service.instance.id")
+            .unwrap();
+        let mut leaked = node.clone();
+        leaked.identity.push(resource_key.clone());
+        assert!(
+            check(&leaked)
+                .iter()
+                .any(|e| e.contains("service.instance.id"))
+        );
         for key in ["node.type", "node.urn"] {
             let mut changed = node.clone();
             let index = changed
@@ -3400,6 +3551,71 @@ mod tests {
                     .any(|e| e.contains("must be a required descriptive") && e.contains(key))
             );
         }
+    }
+
+    /// Scenario: One state-error callsite passes optional values even when every key is spelled out.
+    /// Guarantees: The five audited fields are optional only on this event; its other fields stay required.
+    #[test]
+    fn observed_error_requirements_follow_emitted_values() {
+        let registry = registry_fixture();
+        let event = &registry.events["state.observed_error"];
+        for attr in &event.attributes {
+            let optional = optional_event_value(&event.name, &attr.r#ref);
+            assert_eq!(
+                attr.requirement_level.as_deref(),
+                Some(if optional { "recommended" } else { "required" })
+            );
+            assert!(!optional_event_value("state.report_failed", &attr.r#ref));
+        }
+        assert_eq!(
+            event
+                .attributes
+                .iter()
+                .filter(|a| a.requirement_level.as_deref() == Some("recommended"))
+                .count(),
+            5
+        );
+    }
+
+    /// Scenario: Metric and event producers share a wire key with incompatible types.
+    /// Guarantees: Missing, swapped, or globally narrowed refinements cannot pass the audit.
+    #[test]
+    fn contextual_attempt_contracts_are_not_interchangeable() {
+        let mut registry = registry_fixture();
+        let metric = &registry.metrics["receiver.traffic_generator.smooth.payload.sends.attempts"];
+        let attr = metric
+            .attributes
+            .iter()
+            .find(|a| a.r#ref == "attempt")
+            .unwrap()
+            .clone();
+        let enum_type = attr.annotations.otap_dataflow.value_type.clone().unwrap();
+        assert!(
+            matches!(&enum_type, AttributeType::Enum { members } if members.iter().map(|m| m.value.as_str()).eq(["initial", "retry"]))
+        );
+        let int = AttributeType::Primitive("int".into());
+        let mut errors = Vec::new();
+        for event in registry.events.values() {
+            if let Some(a) = event.attributes.iter().find(|a| a.r#ref == "attempt") {
+                assert_eq!(
+                    a.annotations.otap_dataflow.value_type.as_ref(),
+                    Some(&int),
+                    "{}",
+                    event.name
+                );
+                registry.check_reference_type(&event.name, a, Some(&int), &mut errors);
+            }
+        }
+        assert!(errors.is_empty());
+        let mut missing = attr.clone();
+        missing.annotations.otap_dataflow.value_type = None;
+        registry.check_reference_type("metric", &missing, Some(&enum_type), &mut errors);
+        assert!(errors.pop().unwrap().contains("missing contextual"));
+        registry.check_reference_type("event", &attr, Some(&int), &mut errors);
+        assert!(errors.pop().unwrap().contains("value_type"));
+        registry.attributes.get_mut("attempt").unwrap().r#type = int;
+        registry.check_reference_type("metric", &attr, Some(&enum_type), &mut errors);
+        assert!(errors.pop().unwrap().contains("native any"));
     }
 
     /// Scenario: A scope variant references a missing base or closes a cycle through another variant.

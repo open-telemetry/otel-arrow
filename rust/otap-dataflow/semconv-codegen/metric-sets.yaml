@@ -691,6 +691,10 @@ params:
     rust:
       package: otel-arrow-dfe-dev-nodes
       type: TrafficGeneratorSmoothSendMetrics
+      measurement:
+        type: SmoothSendAttributes
+        shared_enums:
+          outcome: otel_arrow_dfe_telemetry::common_attributes::Outcome
   - id: receiver.traffic_generator.smooth.runs
     rust:
       package: otel-arrow-dfe-dev-nodes
