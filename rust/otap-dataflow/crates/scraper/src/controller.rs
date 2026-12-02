@@ -649,7 +649,10 @@ where
 
         'receiver: loop {
             if let Some(stop) = stopping.request.get()
-                && !matches!((&stop, &deferred_feedback), (StopRequest::Drain(_), Some(NodeControlMsg::Ack(_))))
+                && !matches!(
+                    (&stop, &deferred_feedback),
+                    (StopRequest::Drain(_), Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)))
+                )
             {
                 return Ok(stopped_state(stop, &mut metrics));
             }
@@ -758,6 +761,11 @@ where
                                 } else {
                                     Outcome::Failure
                                 });
+                            }
+                            // Count saved pre-drain feedback without scheduling
+                            // replay or entering permanent-rejection recovery.
+                            if let Some(stop) = stopping.request.get() {
+                                return Ok(stopped_state(stop, &mut metrics));
                             }
                             if nack.permanent || state.rejection.is_some() {
                                 let delay = state.reject(query.on_permanent_nack(), Instant::now());
@@ -1714,12 +1722,12 @@ async fn send_or_stop(
                     NodeControlMsg::DrainIngress { deadline, .. } => {
                         state.begin_drain();
                         _ = stopping.record(StopRequest::Drain(deadline), Instant::now());
-                        // Shared output can deliver and ACK before its sender
+                        // Shared output can deliver and return feedback before its sender
                         // completes accounting. Poll once without waiting so a
                         // ready send finishes bookkeeping (or propagates failure).
-                        // Synthetic ACKs cannot bypass an unresolved send or
+                        // Synthetic feedback cannot bypass an unresolved send or
                         // extend the existing drain wait cutoff.
-                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_)))
+                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)))
                             && let std::task::Poll::Ready(result) =
                                 std::future::poll_fn(|cx| {
                                     std::task::Poll::Ready(send.as_mut().poll(cx))

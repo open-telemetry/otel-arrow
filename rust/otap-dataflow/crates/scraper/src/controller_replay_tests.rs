@@ -137,118 +137,256 @@ async fn shared_blocked_send_checkpoints_only_pre_drain_ack() {
     }
 }
 
-/// Scenario: Instrumented shared MPMC output is consumed before ACK and drain are polled,
-/// while the blocked sender has not yet resumed its post-send bookkeeping.
-/// Guarantees: Pre-drain ACK completion balances send successes and queue depth, including
-/// a subsequent queued item that exposes any negative depth hidden by gauge clamping.
+/// Scenario: Shared output is consumed before its sender resumes, with retryable or permanent
+/// NACKs and duplicate feedback queued on either side of drain or immediate shutdown.
+/// Guarantees: Only the first validated pre-drain NACK records its failure/refused outcome,
+/// exactly once, without checkpoint writes, replay scheduling, further delivery, or lost cleanup.
 #[tokio::test]
-async fn pre_drain_ack_completes_shared_send_accounting() {
-    let (output_sender, mut output, snapshots) =
-        otel_arrow_dfe_engine::testing::instrumented_shared_mpmc(1);
-    let probe = output_sender.clone();
-    let page =
-        || OtapPdata::new_todo_context(OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into());
-    probe.try_send(page()).expect("fill output");
-    let (runtime, _requests) = otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel(4);
-    let (_reports, reporter) = MetricsReporter::create_new_and_receiver(16);
-    let effects = local::EffectHandler::new(
-        test_node("shared_accounting"),
-        [("".into(), Sender::Shared(output_sender))]
-            .into_iter()
-            .collect(),
-        None,
-        runtime,
-        reporter,
-        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
-    );
-    let (sender, controls) = Channel::new(4);
-    let mut controls = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
-    let mut state = ReceiverState::new(checkpoint(0, 0), Instant::now(), CatchUpConfig::default());
-    let calldata = [
-        Context8u8::from(state.next_batch_id),
-        Context8u8::from(7_u64),
-    ]
-    .into_iter()
-    .collect();
-    let mut metrics = None;
-    let mut deferred = None;
-    let stopping = StopState::default();
-    let admission = poll_admission();
-    let send = send_or_stop(
-        page(),
-        &mut controls,
-        &effects,
-        &mut state,
-        &mut metrics,
-        &stopping,
-        &mut deferred,
-        7,
-        &admission,
-    );
-    tokio::pin!(send);
-    std::future::poll_fn(|cx| {
-        assert!(send.as_mut().poll(cx).is_pending(), "output is full");
-        Poll::Ready(())
-    })
-    .await;
-    drop(output.try_recv().expect("remove filler"));
-    let delivered = output
-        .try_recv()
-        .expect("receive blocked send without polling sender");
-    let mut ack = AckMsg::new(delivered);
-    ack.unwind.route.calldata = calldata;
-    sender
-        .send(NodeControlMsg::Ack(ack))
-        .expect("pre-drain ACK");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    sender
-        .send(NodeControlMsg::DrainIngress {
-            deadline,
-            reason: "shared accounting".into(),
-        })
-        .expect("drain after ACK");
-    assert!(matches!(
-        send.await.expect("send completes"),
-        SendOutcome::Sent
-    ));
-    assert!(
-        matches!(stopping.request.get(), Some(StopRequest::Drain(recorded)) if recorded == deadline)
-    );
-    probe.try_send(page()).expect("queue subsequent item");
-    let snapshots = snapshots();
-    let depth = snapshots
-        .iter()
-        .find(|snapshot| {
-            snapshot
-                .descriptor()
-                .metrics
-                .iter()
-                .any(|metric| metric.name == "queue.depth")
-        })
-        .expect("receiver depth");
-    assert_eq!(
-        (
-            snapshot_counter(depth, "queue.depth"),
-            attributed_counter(
-                &snapshots,
-                "channel.sender",
-                "messages",
-                "outcome",
-                "success"
-            )
-        ),
-        (1, 3),
-        "subsequent queue depth and successful sends must include ACKed delivery",
-    );
+async fn shared_blocked_send_accounts_only_pre_drain_nack() {
+    for permanent in [false, true] {
+        for nack_first in [true, false] {
+            for shutdown in [false, true] {
+                let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
+                let (mut config, store) = replay_source(directory.path(), "shared_nack_drain");
+                config.on_permanent_nack = OnPermanentNack::Retry;
+                let joined = Rc::new(Cell::new(false));
+                let fetched = Rc::new(RefCell::new(Vec::new()));
+                let pipeline = create_test_pipeline_context();
+                let receiver = DatabaseReceiver::new(
+                    BacklogAdapter {
+                        inner: FakeAdapter {
+                            shutdown_joined: Rc::clone(&joined),
+                            lease_key: store.lease_key().to_path_buf(),
+                        },
+                        fetched: Rc::clone(&fetched),
+                        delay: Duration::ZERO,
+                        max_id: 3,
+                        release_query: None,
+                    },
+                    fake_query(&config),
+                    SourceBinding::acquire(store.clone()).expect("source binding"),
+                    config.nack_backoff,
+                    config.max_consecutive_failures,
+                    normal_admission(),
+                    Some(DatabaseReceiverMetrics::register(&pipeline)),
+                );
+                let (sender, controls) = Channel::new(8);
+                let controls =
+                    local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+                let (effects, output, _requests) = shared_output_effects();
+                let run = local::Receiver::start(Box::new(receiver), controls, effects);
+                tokio::pin!(run);
+                let terminal = tokio::time::timeout(Duration::from_secs(30), async {
+                    let page = receive_before_send_completion(run.as_mut(), &output).await;
+                    let nack = |permanent| {
+                        let nack = if permanent {
+                            NackMsg::new_permanent("refused", page.clone())
+                        } else {
+                            NackMsg::new("retryable", page.clone())
+                        };
+                        NodeControlMsg::Nack(next_nack(nack).expect("NACK route").1)
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let stop = if shutdown {
+                        NodeControlMsg::Shutdown {
+                            deadline,
+                            reason: "shared NACK ordering".into(),
+                        }
+                    } else {
+                        NodeControlMsg::DrainIngress {
+                            deadline,
+                            reason: "shared NACK ordering".into(),
+                        }
+                    };
+                    let first = nack(permanent);
+                    let duplicate = nack(!permanent);
+                    for control in if nack_first {
+                        [first, duplicate, stop]
+                    } else {
+                        [stop, first, duplicate]
+                    } {
+                        sender.send(control).expect("ordered feedback and stop");
+                    }
+                    let terminal = run.await.expect("stop completes");
+                    assert_eq!(terminal.deadline(), deadline);
+                    terminal
+                })
+                .await
+                .expect("shared NACK stop and cleanup complete");
+                let count = u64::from(nack_first && !shutdown);
+                for (outcome, expected) in [
+                    ("success", 0),
+                    ("failure", if permanent { 0 } else { count }),
+                    ("refused", if permanent { count } else { 0 }),
+                ] {
+                    assert_eq!(
+                        attributed_counter(
+                            terminal.metrics(),
+                            "receiver.database.feedback",
+                            "responses",
+                            "outcome",
+                            outcome,
+                        ),
+                        expected,
+                        "permanent={permanent}, nack_first={nack_first}, shutdown={shutdown}, outcome={outcome}",
+                    );
+                }
+                for outcome in ["success", "failure"] {
+                    assert_eq!(
+                        attributed_counter(
+                            terminal.metrics(),
+                            "receiver.database.checkpoints",
+                            "writes",
+                            "outcome",
+                            outcome,
+                        ),
+                        0,
+                    );
+                }
+                let operational = terminal
+                    .metrics()
+                    .iter()
+                    .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                    .expect("operational snapshot");
+                assert_eq!(snapshot_counter(operational, "replays"), 0);
+                assert_eq!(snapshot_counter(operational, "retained.bytes"), 0);
+                assert_eq!(&*fetched.borrow(), &[0], "no query after NACK");
+                assert!(output.try_recv().is_err(), "no replay after stop");
+                assert!(store.read().expect("checkpoint").is_none());
+                assert!(joined.get());
+                drop(SourceLease::acquire(store.lease_key()).expect("lease released"));
+            }
+        }
+    }
 }
 
-/// Scenario: A synthetic matching ACK precedes drain while a shared rendezvous send
+/// Scenario: Instrumented shared output is consumed before ACK/NACK and drain are polled,
+/// while its sender has not resumed bookkeeping, including an already-expired drain deadline.
+/// Guarantees: Pre-drain feedback completes ready send accounting even at the cutoff;
+/// a subsequent queued item exposes any negative depth hidden by gauge clamping.
+#[tokio::test]
+async fn pre_drain_feedback_completes_shared_send_accounting() {
+    for (ack, expired) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (output_sender, mut output, snapshots) =
+            otel_arrow_dfe_engine::testing::instrumented_shared_mpmc(1);
+        let probe = output_sender.clone();
+        let page = || {
+            OtapPdata::new_todo_context(OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into())
+        };
+        probe.try_send(page()).expect("fill output");
+        let (runtime, _requests) = otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel(4);
+        let (_reports, reporter) = MetricsReporter::create_new_and_receiver(16);
+        let effects = local::EffectHandler::new(
+            test_node("shared_accounting"),
+            [("".into(), Sender::Shared(output_sender))]
+                .into_iter()
+                .collect(),
+            None,
+            runtime,
+            reporter,
+            otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+        );
+        let (sender, controls) = Channel::new(4);
+        let mut controls =
+            local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(controls)));
+        let mut state =
+            ReceiverState::new(checkpoint(0, 0), Instant::now(), CatchUpConfig::default());
+        let calldata = [
+            Context8u8::from(state.next_batch_id),
+            Context8u8::from(7_u64),
+        ]
+        .into_iter()
+        .collect();
+        let mut metrics = None;
+        let mut deferred = None;
+        let stopping = StopState::default();
+        let admission = poll_admission();
+        let send = send_or_stop(
+            page(),
+            &mut controls,
+            &effects,
+            &mut state,
+            &mut metrics,
+            &stopping,
+            &mut deferred,
+            7,
+            &admission,
+        );
+        tokio::pin!(send);
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending(), "output is full");
+            Poll::Ready(())
+        })
+        .await;
+        drop(output.try_recv().expect("remove filler"));
+        let delivered = output
+            .try_recv()
+            .expect("receive blocked send without polling sender");
+        let feedback = if ack {
+            let mut ack = AckMsg::new(delivered);
+            ack.unwind.route.calldata = calldata;
+            NodeControlMsg::Ack(ack)
+        } else {
+            let mut nack = NackMsg::new("temporary", delivered);
+            nack.unwind.route.calldata = calldata;
+            NodeControlMsg::Nack(nack)
+        };
+        sender.send(feedback).expect("pre-drain feedback");
+        let now = Instant::now();
+        let deadline = if expired {
+            now - Duration::from_secs(1)
+        } else {
+            now + Duration::from_secs(5)
+        };
+        sender
+            .send(NodeControlMsg::DrainIngress {
+                deadline,
+                reason: "shared accounting".into(),
+            })
+            .expect("drain after feedback");
+        assert!(matches!(
+            send.await.expect("send completes"),
+            SendOutcome::Sent
+        ));
+        assert!(
+            matches!(stopping.request.get(), Some(StopRequest::Drain(recorded)) if recorded == deadline)
+        );
+        probe.try_send(page()).expect("queue subsequent item");
+        let snapshots = snapshots();
+        let depth = snapshots
+            .iter()
+            .find(|snapshot| {
+                snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .any(|metric| metric.name == "queue.depth")
+            })
+            .expect("receiver depth");
+        assert_eq!(
+            (
+                snapshot_counter(depth, "queue.depth"),
+                attributed_counter(
+                    &snapshots,
+                    "channel.sender",
+                    "messages",
+                    "outcome",
+                    "success"
+                )
+            ),
+            (1, 3),
+            "subsequent queue depth and successful sends must include completed delivery",
+        );
+    }
+}
+
+/// Scenario: Synthetic matching ACK/NACK feedback precedes drain while a shared rendezvous send
 /// is unresolved, either still connected or disconnected before the drain is polled.
-/// Guarantees: ACK alone never reports send success; closure propagates an error and
+/// Guarantees: Feedback alone never reports send success; closure propagates an error and
 /// pending output stops at the inherited cutoff without extending the drain budget.
 #[tokio::test(start_paused = true)]
-async fn pre_drain_ack_does_not_hide_unresolved_or_failed_send() {
-    for disconnect in [false, true] {
+async fn pre_drain_feedback_does_not_hide_unresolved_or_failed_send() {
+    for (ack, disconnect) in [(true, false), (true, true), (false, false), (false, true)] {
         let (effects, output, _requests) = shared_output_effects();
         let (sender, controls) = Channel::new(4);
         let mut controls =
@@ -295,12 +433,13 @@ async fn pre_drain_ack_does_not_hide_unresolved_or_failed_send() {
             Some(output)
         };
         sender
-            .send(feedback_message(true, calldata))
-            .expect("synthetic ACK");
-        let deadline = Instant::now() + Duration::from_secs(30);
+            .send(feedback_message(ack, calldata))
+            .expect("synthetic feedback");
+        let now = tokio::time::Instant::now().into_std();
+        let deadline = now + Duration::from_secs(30);
         // Model a cutoff inherited from an earlier stop phase, stricter than
         // the new drain request. Tokio's paused clock controls only the wait.
-        let cutoff = Instant::now() + Duration::from_secs(1);
+        let cutoff = now + Duration::from_secs(1);
         stopping.wait_deadline.set(Some(cutoff));
         sender
             .send(NodeControlMsg::DrainIngress {
@@ -314,7 +453,7 @@ async fn pre_drain_ack_does_not_hide_unresolved_or_failed_send() {
             std::future::poll_fn(|cx| {
                 assert!(
                     send.as_mut().poll(cx).is_pending(),
-                    "ACK cannot prove synthetic delivery"
+                    "feedback cannot prove synthetic delivery"
                 );
                 Poll::Ready(())
             })

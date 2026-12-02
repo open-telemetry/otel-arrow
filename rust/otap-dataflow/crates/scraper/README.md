@@ -968,10 +968,14 @@ cleanup immediately, without waiting for downstream feedback. Feedback handled
 before the drain can commit acknowledged progress; feedback queued after the
 drain is not processed. This includes an ACK already observed while a shared
 output send was blocked: it can checkpoint within the existing stop cutoff even
-if the sender had not yet observed delivery success. The sender is polled once
-without waiting to finish send accounting or propagate a ready error. An
-unresolved send still honors the existing cutoff; an ACK alone cannot bypass it.
-An already-started
+if the sender had not yet observed delivery success. A saved matching ACK or
+NACK triggers one nonblocking send poll, even at an expired drain cutoff, to
+finish send accounting or propagate a ready error. An unresolved send still
+honors the existing cutoff; feedback alone cannot bypass it.
+Once send success is confirmed, a matching NACK already observed before drain
+records its failure or refused outcome exactly once, without checkpointing or
+scheduling replay. This does not admit feedback received after drain or change
+immediate shutdown handling. An already-started
 checkpoint write keeps the bounded stop behavior above. This avoids waiting for a
 downstream flush that engine shutdown cannot trigger until receivers report
 drained. Late completions are
