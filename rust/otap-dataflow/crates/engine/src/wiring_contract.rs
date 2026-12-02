@@ -17,6 +17,8 @@ pub enum OutputFanoutRule {
     Unrestricted,
     /// The number of destinations per output must be <= this limit.
     AtMostPerOutput(usize),
+    /// Exactly one connected output port with exactly one destination.
+    ExactlyOneDestination,
 }
 
 bitflags::bitflags! {
@@ -95,15 +97,20 @@ impl WiringContract {
         output: &PortName,
         destinations: &[NodeName],
     ) -> Result<(), Error> {
-        match self.output_fanout {
-            OutputFanoutRule::Unrestricted => Ok(()),
-            OutputFanoutRule::AtMostPerOutput(max) if destinations.len() <= max => Ok(()),
-            OutputFanoutRule::AtMostPerOutput(max) => Err(Error::InvalidNodeWiring {
+        let max = match self.output_fanout {
+            OutputFanoutRule::Unrestricted => return Ok(()),
+            OutputFanoutRule::AtMostPerOutput(max) => max,
+            OutputFanoutRule::ExactlyOneDestination => 1,
+        };
+        if destinations.len() > max {
+            Err(Error::InvalidNodeWiring {
                 node: node.clone(),
                 output: output.clone(),
                 max_destinations: max,
                 actual_destinations: destinations.to_vec(),
-            }),
+            })
+        } else {
+            Ok(())
         }
     }
 }

@@ -16,10 +16,11 @@ use otel_arrow_dfe_engine::{
     control::NodeControlMsg,
     error::{Error, ReceiverErrorKind},
     local::receiver as local,
+    memory_limiter::LocalReceiverAdmissionState,
     receiver::ReceiverWrapper,
     state_dir::StateDirectory,
     terminal_state::TerminalState,
-    wiring_contract::{TopicRequirements, WiringContract},
+    wiring_contract::{OutputFanoutRule, TopicRequirements, WiringContract},
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
@@ -35,6 +36,7 @@ struct Receiver {
     config: CompiledConfig,
     root: StateDirectory,
     file: PathBuf,
+    pressure: LocalReceiverAdmissionState,
 }
 
 fn invalid(message: impl ToString) -> ConfigError {
@@ -93,16 +95,26 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             pipeline.pipeline_id().as_ref(),
             receiver.name.as_ref(),
         )?;
-        Ok(
-            ReceiverWrapper::local(Receiver { config, root, file }, node, user, receiver)
-                .with_startup_readiness(),
+        let pressure =
+            LocalReceiverAdmissionState::from_process_state(&pipeline.memory_pressure_state());
+        Ok(ReceiverWrapper::local(
+            Receiver {
+                config,
+                root,
+                file,
+                pressure,
+            },
+            node,
+            user,
+            receiver,
         )
+        .with_startup_readiness())
     },
     context_declarations: None,
     wiring_contract: WiringContract {
         topic_requirements: TopicRequirements::SUBSCRIBER_ACK
             .union(TopicRequirements::SINGLE_SUBSCRIBER),
-        ..WiringContract::at_most_per_output(1)
+        output_fanout: OutputFanoutRule::ExactlyOneDestination,
     },
     validate_config: |value| compile(value, "group", "pipeline", "filelog").map(drop),
 };
@@ -120,7 +132,12 @@ impl local::Receiver<OtapPdata> for Receiver {
             error,
             source_detail: String::new(),
         };
-        let Receiver { root, config, file } = *self;
+        let Receiver {
+            root,
+            config,
+            file,
+            pressure,
+        } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
         let mut workers = Workers::new(config.inputs().settings().worker_shutdown_timeout)
             .map_err(|e| error(e.to_string()))?;
@@ -134,15 +151,19 @@ impl local::Receiver<OtapPdata> for Receiver {
         let (scanner_tx, scanner_rx) = oneshot::channel::<runtime_worker::ScannerSetup>();
         let (ready_tx, mut ready) = oneshot::channel();
         let (done_tx, mut done) = oneshot::channel();
-        let budget = Arc::default();
-        let scan_budget = Arc::clone(&budget);
+        let (pause_tx, paused) = tokio::sync::watch::channel(pressure.should_shed_ingress());
+        let intake = runtime_worker::Intake {
+            budget: Arc::default(),
+            paused,
+        };
+        let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
                 if let Ok((scanner, interval, jitter)) = scanner_rx.blocking_recv() {
                     runtime_worker::discover(
                         scanner,
                         observations,
-                        scan_budget,
+                        discovery_intake,
                         cancel,
                         interval,
                         jitter,
@@ -151,11 +172,12 @@ impl local::Receiver<OtapPdata> for Receiver {
                 }
             })
             .map_err(|e| error(e.to_string()))?;
+        let commands = output.command_sender();
         #[cfg(test)]
         let probe = super::runtime_tests::probe();
         #[cfg(test)]
         if let Some(p) = &probe {
-            p.register(output.test_commands());
+            p.register(commands.clone());
         }
         workers
             .start_read_checkpoint(move |cancel| {
@@ -167,7 +189,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                         input,
                         scanner_tx,
                         ready_tx,
-                        budget,
+                        intake,
                         cancel,
                         #[cfg(test)]
                         probe,
@@ -180,7 +202,12 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut draining = false;
         let mut send = std::pin::pin!(None);
         let mut sending: Option<Correlation> = None;
-        let mut early_reply = None;
+        // One outstanding batch permits at most one matching Ack/Nack. Keep it
+        // and its send outcome here until a worker command slot becomes available.
+        let mut awaiting_reply: Option<Correlation> = None;
+        let mut pending_sent = None;
+        let mut pending_reply = None;
+        let mut pending_drain = false;
         let (deadline_tx, deadline_rx) = oneshot::channel();
         let mut deadline_tx = Some(deadline_tx);
         let reactor = async {
@@ -199,26 +226,47 @@ impl local::Receiver<OtapPdata> for Receiver {
                                     draining = true;
                                     let local = std::time::Instant::now().checked_add(drain_timeout).unwrap_or(deadline);
                                     let _ = tx.send(deadline.min(local));
-                                    output.command(Command::Drain).await.map_err(|e| error(e.to_string()))?;
+                                    pending_drain = true;
                                     #[cfg(test)]
                                     if let Some(p) = super::runtime_tests::probe() {
-                                        p.drain_event(super::runtime_tests::DrainEvent::Queued);
+                                        p.drain_event(super::runtime_tests::DrainEvent::Armed);
                                     }
                                 }
                                 continue;
                             }
                             NodeControlMsg::Ack(ack) => (ack.unwind.route.calldata, true),
                             NodeControlMsg::Nack(nack) => (nack.unwind.route.calldata, false),
+                            NodeControlMsg::MemoryPressureChanged { update } => {
+                                pressure.apply(update);
+                                let _ = pause_tx.send_if_modified(|paused| {
+                                    let next = pressure.should_shed_ingress();
+                                    let changed = next != *paused;
+                                    *paused = next;
+                                    changed
+                                });
+                                continue;
+                            }
                             _ => continue,
                         };
-                        if let Some(id) = sending {
-                            // The worker must see send acceptance before the matching completion.
-                            if data == id.calldata() && early_reply.is_none() {
-                                early_reply = Some(Command::Completion(data, ack));
+                        if awaiting_reply.is_some_and(|id| data == id.calldata()) {
+                            awaiting_reply = None;
+                            pending_reply = Some(Command::Completion(data, ack));
+                        }
+                    }
+                    permit = commands.reserve(), if pending_drain || pending_sent.is_some()
+                        || (sending.is_none() && pending_reply.is_some()) => {
+                        let permit = permit.map_err(|_| error(workers::ChannelError::CommandsClosed.to_string()))?;
+                        if pending_drain {
+                            permit.send(Command::Drain);
+                            pending_drain = false;
+                            #[cfg(test)]
+                            if let Some(p) = super::runtime_tests::probe() {
+                                p.drain_event(super::runtime_tests::DrainEvent::Queued);
                             }
+                        } else if let Some(sent) = pending_sent.take() {
+                            permit.send(sent);
                         } else {
-                            output.command(Command::Completion(data, ack)).await
-                                .map_err(|e| error(e.to_string()))?;
+                            permit.send(pending_reply.take().expect("pending completion"));
                         }
                     }
                     ready_result = &mut ready, if starting => {
@@ -231,19 +279,21 @@ impl local::Receiver<OtapPdata> for Receiver {
                     }, if sending.is_some() => {
                         let id = sending.take().expect("pending publication");
                         send.set(None);
-                        output.command(Command::Sent(id, outcome?)).await
-                            .map_err(|e| error(e.to_string()))?;
-                        if let Some(reply) = early_reply.take() {
-                            output.command(reply).await.map_err(|e| error(e.to_string()))?;
+                        pending_sent = Some(Command::Sent(id, outcome?));
+                        #[cfg(test)]
+                        if commands.capacity() == 0 && let Some(p) = super::runtime_tests::probe() {
+                            p.drain_event(super::runtime_tests::DrainEvent::PublicationBlocked);
                         }
                     }
-                    batch = output.batch(), if !starting && sending.is_none() => {
+                    batch = output.batch(), if !starting && sending.is_none()
+                        && pending_sent.is_none() && pending_reply.is_none() && !pending_drain => {
                         let attempt = match batch {
                             Ok(attempt) => attempt,
                             Err(_) if draining => break,
                             Err(e) => return Err(error(e.to_string())),
                         };
                         sending = Some(attempt.correlation);
+                        awaiting_reply = sending;
                         send.set(Some(send_attempt(&effects, attempt, cancel.cancelled())));
                     }
                 }

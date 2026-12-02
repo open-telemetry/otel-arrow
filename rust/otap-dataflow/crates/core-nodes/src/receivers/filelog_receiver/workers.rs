@@ -272,6 +272,15 @@ impl<O, B, C> ReadCheckpoint<O, B, C> {
         intake_enabled: bool,
         deadline: Option<Instant>,
     ) -> Result<Input<O, C>, ChannelError> {
+        block_on(self.wait_until(intake_enabled, deadline))
+    }
+
+    /// Async wait so a host can also select a change in source permissions.
+    pub(crate) async fn wait_until(
+        &mut self,
+        intake_enabled: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Input<O, C>, ChannelError> {
         #[cfg(test)]
         if let Some(mut clock) = self.test_clock.clone() {
             let timer = async move {
@@ -285,7 +294,7 @@ impl<O, B, C> ReadCheckpoint<O, B, C> {
                     None => std::future::pending().await,
                 }
             };
-            return block_on(self.next_async(intake_enabled, timer));
+            return self.next_async(intake_enabled, timer).await;
         }
         if let Some(end) = deadline
             && end > self.cancellation.now()
@@ -297,7 +306,8 @@ impl<O, B, C> ReadCheckpoint<O, B, C> {
             return input;
         }
         let remaining = deadline.map(|end| end.saturating_duration_since(self.cancellation.now()));
-        block_on(self.next_async(intake_enabled, deadline_timer(remaining)))
+        self.next_async(intake_enabled, deadline_timer(remaining))
+            .await
     }
 
     async fn next_async(
@@ -411,8 +421,8 @@ pub(crate) struct Async<B, C> {
 }
 
 impl<B, C> Async<B, C> {
-    #[cfg(all(test, target_os = "linux", feature = "experimental-filelog"))]
-    pub(super) fn test_commands(&self) -> mpsc::Sender<C> {
+    #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+    pub(super) fn command_sender(&self) -> mpsc::Sender<C> {
         self.commands.clone()
     }
 

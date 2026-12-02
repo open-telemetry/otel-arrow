@@ -127,10 +127,38 @@ pub(super) struct Offer {
     reply: oneshot::Sender<AdmissionReply>,
 }
 
+/// Latest source-read permission shared by discovery and admission/scheduling.
+#[derive(Clone)]
+pub(super) struct Intake {
+    pub(super) budget: Arc<ProbeBudget>,
+    pub(super) paused: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Intake {
+    /// A pressure transition wakes an idle worker even if it has no read deadline.
+    fn wait(
+        &mut self,
+        endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+        observations: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Input<Offer, Command>>, super::workers::ChannelError> {
+        futures::executor::block_on(async {
+            tokio::select! {
+                biased;
+                changed = self.paused.changed() => {
+                    changed.map_err(|_| super::workers::ChannelError::Cancelled)?;
+                    Ok(None)
+                }
+                input = endpoint.wait_until(observations, deadline) => input.map(Some),
+            }
+        })
+    }
+}
+
 pub(super) fn discover(
     scanner: Scanner<PathPolicy>,
     channels: Discovery<Offer>,
-    budget: Arc<ProbeBudget>,
+    mut intake: Intake,
     cancel: Cancellation,
     interval: Duration,
     jitter: u8,
@@ -140,8 +168,19 @@ pub(super) fn discover(
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
     while !cancel.is_cancelled() {
+        if *intake.paused.borrow() {
+            let resumed = futures::executor::block_on(async {
+                tokio::select! {
+                    _ = cancel.cancelled() => false,
+                    result = intake.paused.wait_for(|paused| !*paused) => result.is_ok(),
+                }
+            });
+            if !resumed {
+                return;
+            }
+        }
         generation += 1;
-        let observed = lookup_literal(&mut scanner, &budget, &cancel, file);
+        let observed = lookup_literal(&mut scanner, &intake.budget, &cancel, file);
         if cancel.is_cancelled() {
             return;
         }
@@ -259,7 +298,7 @@ pub(super) fn run(
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
     scanner_tx: oneshot::Sender<ScannerSetup>,
     ready: oneshot::Sender<()>,
-    budget: Arc<ProbeBudget>,
+    mut intake: Intake,
     cancel: Cancellation,
     #[cfg(test)] probe: Option<super::runtime_tests::Probe>,
 ) -> Result<WorkerExit, Failure> {
@@ -307,7 +346,7 @@ pub(super) fn run(
         io,
         &settings,
         SCHEDULER_STEPS_PER_TURN,
-        Arc::clone(&budget),
+        Arc::clone(&intake.budget),
         worker_now(),
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
@@ -323,7 +362,7 @@ pub(super) fn run(
     let Some((offer, seed)) = await_admission(
         &mut endpoint,
         &mut owner,
-        &budget,
+        &mut intake,
         &cancel,
         reconcile_interval,
         settings.settings().retry.max_backoff,
@@ -358,12 +397,16 @@ pub(super) fn run(
             record.framing_resume,
             &record.advisory_path,
         )?;
-    let permission = Permission {
-        read: true,
-        process: true,
-        memory: true,
-    };
     while !cancel.is_cancelled() {
+        let permission = Permission {
+            read: true,
+            process: true,
+            memory: !*intake.paused.borrow_and_update(),
+        };
+        #[cfg(test)]
+        if let Some(p) = &probe {
+            p.observe_pause(!permission.memory);
+        }
         let now = worker_now();
         let sync = delivery.sync(&mut owner, now)?;
         #[cfg(test)]
@@ -453,7 +496,12 @@ pub(super) fn run(
             });
         }
         let next = deadline.into_iter().chain(delivery.next_deadline()).min();
-        match endpoint.next_until(false, next) {
+        let next_input = match intake.wait(&mut endpoint, false, next) {
+            Ok(Some(input)) => Ok(input),
+            Ok(None) => continue,
+            Err(error) => Err(error),
+        };
+        match next_input {
             Ok(Input::Command(Command::Sent(id, result))) => {
                 delivery.sent(id, result, worker_now())?
             }
@@ -468,7 +516,8 @@ pub(super) fn run(
             }
             #[cfg(test)]
             Ok(Input::Command(Command::CheckReopen(reply))) => {
-                let _reservation = budget
+                let _reservation = intake
+                    .budget
                     .try_reserve()
                     .ok_or("unexpected reopen probe contention")?;
                 let _ = reply.try_send(open().map(drop));
@@ -500,7 +549,7 @@ pub(super) fn run(
 fn await_admission(
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     owner: &mut IdentityOwner,
-    budget: &ProbeBudget,
+    intake: &mut Intake,
     cancel: &Cancellation,
     reconcile_interval: Duration,
     store_backoff: Duration,
@@ -508,7 +557,15 @@ fn await_admission(
 ) -> Result<Option<(Offer, ReaderSeed)>, Failure> {
     let mut pending: Option<(Instant, Offer, Admission)> = None;
     loop {
-        let input = endpoint.next_until(pending.is_none(), pending.as_ref().map(|(at, ..)| *at))?;
+        let allowed = !*intake.paused.borrow_and_update();
+        #[cfg(test)]
+        if let Some(p) = probe {
+            p.observe_pause(!allowed);
+        }
+        let deadline = pending.as_ref().filter(|_| allowed).map(|(at, ..)| *at);
+        let Some(input) = intake.wait(endpoint, allowed && pending.is_none(), deadline)? else {
+            continue;
+        };
         match input {
             Input::Command(Command::Drain) => return Ok(None),
             Input::Command(_) => return Err("unexpected delivery command before admission".into()),
@@ -527,7 +584,7 @@ fn await_admission(
                 };
                 let admission = classify_admission_open(owner.prepare(
                     candidate,
-                    budget,
+                    &intake.budget,
                     SystemTime::now(),
                     || source.open(&mut offer.scanner, cancel),
                     || cancel.is_cancelled(),
@@ -551,7 +608,7 @@ fn await_admission(
                     Admission::Scanning(scan) => {
                         let next = classify_admission_open(owner.finish_prepare(
                             scan,
-                            budget,
+                            &intake.budget,
                             SystemTime::now(),
                             || offer.source.open(&mut offer.scanner, cancel),
                             || cancel.is_cancelled(),
@@ -686,11 +743,13 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
         cancel.clone(),
         cancel.clone(),
     );
+    let (_pause, paused) = tokio::sync::watch::channel(false);
+    let intake = Intake { budget, paused };
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let path = &file;
         let _worker = scope
-            .spawn(move || discover(scanner, out, budget, stop, Duration::from_secs(1), 0, path));
+            .spawn(move || discover(scanner, out, intake, stop, Duration::from_secs(1), 0, path));
         let received = input.next_until(true, Some(Instant::now() + Duration::from_secs(60)));
         let _ = cancel.cancel();
         let Input::Observation(offer) = received.unwrap() else {

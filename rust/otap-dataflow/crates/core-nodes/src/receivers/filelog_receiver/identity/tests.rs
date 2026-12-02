@@ -2487,3 +2487,37 @@ mod delivery_tests;
 
 #[path = "../scheduler/tests/closed_handle.rs"]
 mod closed_handle_tests;
+
+/// Scenario: a pinned nonblocking read-open encounters a write lease during admission.
+/// Guarantees: EAGAIN defers without checkpoint mutation; a later successful open admits the same source.
+#[test]
+fn leased_pinned_reopen_defers_until_readable() {
+    let fixture = Fixture::new();
+    let path = fixture.write("app", b"abc");
+    let mut owner = fixture.owner(&fixture.inputs(|_| {}));
+    let candidate = Candidate {
+        path: &path,
+        locator: FileLocator::from_metadata(&fs::metadata(&path).unwrap()),
+        size: 3,
+        fingerprint: b"abc",
+        context: Context::Unrelated,
+    };
+    let admission = owner
+        .prepare(
+            candidate,
+            &ProbeBudget::default(),
+            now(),
+            || {
+                Err(FileAccessError::PinnedReopen(
+                    std::io::Error::from_raw_os_error(libc::EAGAIN),
+                ))
+            },
+            || false,
+        )
+        .unwrap();
+    assert!(matches!(admission, Admission::Deferred));
+    assert_eq!(owner.state().unwrap().records().len(), 0);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    assert_eq!(seed.offset, 0);
+    assert_eq!(owner.state().unwrap().records().len(), 1);
+}

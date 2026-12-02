@@ -486,6 +486,12 @@ impl IdentityOwner {
             Err(FileAccessError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Admission::Deferred);
             }
+            // A write lease can temporarily deny a nonblocking read-open on the pinned file.
+            Err(FileAccessError::PinnedReopen(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Ok(Admission::Deferred);
+            }
             Err(error) => return Err(error.into()),
         };
         if source.locator() != candidate.locator {

@@ -20,7 +20,7 @@ use otel_arrow_dfe_engine::{
     error::Error,
     exporter::ExporterWrapper,
     local::exporter::{EffectHandler, Exporter},
-    memory_limiter::MemoryPressureChanged,
+    memory_limiter::{MemoryPressureChanged, MemoryPressureLevel},
     message::{ExporterInbox, Message},
     state_dir::StateDirectory,
     terminal_state::TerminalState,
@@ -61,6 +61,8 @@ struct Received {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DrainEvent {
     Running,
+    PublicationBlocked,
+    Armed,
     Queued,
     IntakeStopped,
     RetryInterrupted {
@@ -91,6 +93,7 @@ pub(super) struct Probe {
     applied: flume::Sender<u64>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
+    paused: tokio::sync::watch::Sender<bool>,
     rescan: flume::Sender<()>,
     drain: tokio::sync::watch::Sender<DrainEvent>,
 }
@@ -131,6 +134,9 @@ impl Probe {
                 false
             }
         });
+    }
+    pub(super) fn observe_pause(&self, paused: bool) {
+        let _ = self.paused.send_replace(paused);
     }
     pub(super) fn eof(&self) {
         if !self.saw_eof.swap(true, Ordering::Relaxed) {
@@ -236,6 +242,7 @@ impl Exporter<OtapPdata> for Controlled {
 }
 
 struct Fixture {
+    initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
     sync_clock: Option<SyncClock>,
     temp: tempfile::TempDir,
@@ -263,6 +270,7 @@ impl Fixture {
             "checkpoint": {"id": "test-file"},
         });
         Self {
+            initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
             sync_clock: None,
             temp,
@@ -320,6 +328,8 @@ impl Fixture {
 }
 
 struct Pipeline {
+    pressure: tokio::sync::watch::Sender<MemoryPressureChanged>,
+    paused: tokio::sync::watch::Receiver<bool>,
     stop: otel_arrow_dfe_engine::control::RuntimeCtrlMsgSender<OtapPdata>,
     thread: std::thread::JoinHandle<()>,
     finished: flume::Receiver<Result<(), String>>,
@@ -342,6 +352,9 @@ impl Pipeline {
         topics: Option<otel_arrow_dfe_engine::topic::TopicSet<OtapPdata>>,
     ) -> Self {
         let config = fixture.config.clone();
+        let initial_pressure = fixture.initial_pressure;
+        let (pressure, pressure_rx) = tokio::sync::watch::channel(MemoryPressureChanged::initial());
+        let (pause_tx, paused) = tokio::sync::watch::channel(false);
         let (drain, drain_rx) = tokio::sync::watch::channel(DrainEvent::Running);
         let (eof, eof_rx) = flume::bounded(1);
         let (rescan, rescan_rx) = flume::bounded(1);
@@ -359,6 +372,7 @@ impl Pipeline {
             rescan,
             drain,
             downstream,
+            paused: pause_tx,
         };
         let policy = ChannelCapacityPolicy::default();
         let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(policy.control.pipeline);
@@ -372,6 +386,8 @@ impl Pipeline {
             let registry = telemetry.registry();
             let controller = ControllerContext::new(registry.clone()).with_state_directory(state);
             let mut ctx = controller.pipeline_context_with("group".into(), "main".into(), 0, 1, 0);
+            ctx.memory_pressure_state()
+                .set_sample_for_tests(initial_pressure, 0, 0, 0);
             let (sink, sink_config, exporters) = if let Some(topics) = topics {
                 ctx.set_topic_set(topics);
                 (
@@ -417,8 +433,6 @@ impl Pipeline {
             let _guard = set_pipeline_entity_key(ctx.metrics_registry(), entity);
             let store =
                 ObservedStateStore::new(&ObservedStateSettings::default(), registry.clone());
-            let (_pressure, pressure_rx) =
-                tokio::sync::watch::channel(MemoryPressureChanged::initial());
             let (tx, rx) = pipeline_completion_msg_channel(policy.control.completion);
             let key = DeployedPipelineKey {
                 pipeline_group_id: "group".into(),
@@ -446,6 +460,8 @@ impl Pipeline {
         let runtime = started.recv_timeout(LIMIT).expect("receiver Ready");
         let commands = endpoints.recv_timeout(LIMIT).expect("read worker");
         Self {
+            pressure,
+            paused,
             stop,
             thread,
             finished,
@@ -467,6 +483,22 @@ impl Pipeline {
             }
         })
     }
+    fn wait_for_pause(&mut self, paused: bool) {
+        futures::executor::block_on(async {
+            tokio::select! {
+                state = self.paused.wait_for(|value| *value == paused) => assert_eq!(*state.expect("worker pressure observation"), paused),
+                _ = futures_timer::Delay::new(LIMIT) => panic!("worker pressure transition deadline"),
+            }
+        });
+    }
+
+    fn set_pressure(&self, level: MemoryPressureLevel) {
+        self.pressure.send_modify(|update| {
+            update.generation += 1;
+            update.level = level;
+        });
+    }
+
     fn retry_observation(&self, after: Option<Instant>) -> (Instant, Instant) {
         let event = self.wait_for_drain_event(|event| match event {
             DrainEvent::RetryInterrupted { checked_at, .. } => {
@@ -1228,4 +1260,59 @@ fn registration_sync_failure_remains_terminal() {
         .expect_err("registration sync is terminal");
     assert!(error.contains("append file sync"), "{error}");
     assert!(received.is_empty());
+}
+
+/// Scenario: the worker command queue has no free slot when publication completes and drain arrives.
+/// Guarantees: the reactor arms and expires the drain deadline while Sent remains blocked, leaving the batch replayable.
+#[test]
+fn full_worker_queue_cannot_hide_drain_deadline() {
+    let mut fixture = Fixture::new(b"seed\n");
+    fixture.config["drain_timeout"] = "100ms".into();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("seed").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    let slot = pipeline
+        .commands
+        .clone()
+        .try_reserve_owned()
+        .expect("reserve sole worker slot");
+    fixture.append(b"held\n");
+    let held = pipeline.next("held");
+    pipeline.expect_drain_event(DrainEvent::PublicationBlocked);
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Armed);
+    let err = pipeline
+        .join_result()
+        .expect_err("blocked publication must time out");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(held.reply.is_closed());
+    drop(slot);
+    assert_eq!(fixture.saved_offset(), 5);
+}
+
+/// Scenario: Filelog starts under hard pressure, resumes, then receives hard pressure while an Ack is outstanding.
+/// Guarantees: intake pauses, the Ack checkpoints while paused, soft pressure resumes intake, and drain remains live.
+#[test]
+fn hard_pressure_pauses_reads_and_preserves_delivery() {
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.initial_pressure = MemoryPressureLevel::Hard;
+    let mut pipeline = Pipeline::start(&fixture, None);
+    pipeline.wait_for_pause(true);
+    assert!(pipeline.received.is_empty());
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    let first = pipeline.next("first");
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"second\n");
+    first.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    assert_eq!(pipeline.snapshot(), (6, 1));
+    pipeline.set_pressure(MemoryPressureLevel::Soft);
+    pipeline.next("second").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 13);
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 13);
 }

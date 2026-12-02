@@ -6,7 +6,13 @@
 use super::{ControllerRunOptions, OtelDataflowSpec, validate_engine_config_for_startup};
 
 fn validate(mode: &str, selection: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let config = format!(
+    let config = topic_config(mode, selection);
+    let spec = OtelDataflowSpec::from_yaml(&config).expect("valid Filelog-to-topic fixture");
+    validate_engine_config_for_startup(&spec, &ControllerRunOptions::default())
+}
+
+fn topic_config(mode: &str, selection: &str) -> String {
+    format!(
         r#"
 version: otel_dataflow/v1
 engine:
@@ -38,9 +44,7 @@ groups:
           sink: {{ type: exporter:noop }}
         connections: [{{ from: reader, to: sink }}]
 "#
-    );
-    let spec = OtelDataflowSpec::from_yaml(&config).expect("valid Filelog-to-topic fixture");
-    validate_engine_config_for_startup(&spec, &ControllerRunOptions::default())
+    )
 }
 
 /// Scenario: Filelog publishes to a balanced-only topic with subscriber Ack propagation disabled.
@@ -71,4 +75,23 @@ fn validate_rejects_force_mixed_topic() {
 #[test]
 fn validate_accepts_balanced_group_local_topic_with_auto_ack() {
     validate("auto", "auto").expect("group-local balanced topic with subscriber Ack");
+}
+
+/// Scenario: Filelog declares no outputs and connects two different named ports.
+/// Guarantees: CLI preflight rejects the ambiguous route before constructing workers.
+#[test]
+fn validate_rejects_two_implicit_filelog_ports() {
+    let config = topic_config("auto", "auto").replace(
+        "connections: [{ from: source, to: publisher }]",
+        r#"connections: [{ from: 'source["a"]', to: publisher }, { from: 'source["b"]', to: publisher }]"#,
+    );
+    let spec = OtelDataflowSpec::from_yaml(&config).expect("valid pipeline syntax");
+    let error = validate_engine_config_for_startup(&spec, &ControllerRunOptions::default())
+        .expect_err("two source ports");
+    assert!(
+        error
+            .to_string()
+            .contains("requires exactly one connected output port"),
+        "{error}"
+    );
 }
