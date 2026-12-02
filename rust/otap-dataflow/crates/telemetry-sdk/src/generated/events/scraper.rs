@@ -265,8 +265,8 @@ impl DatabaseReceiverCheckpointCommitted {
 /// Emitted by OTAP Dataflow as `database_receiver.checkpoint_failed`.
 #[derive(Debug, Clone)]
 pub struct DatabaseReceiverCheckpointFailed {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The batch_id value recorded by OTAP Dataflow internal telemetry.
     pub batch_id: i64,
     /// The error value recorded by OTAP Dataflow internal telemetry.
@@ -298,8 +298,8 @@ static DATABASE_RECEIVER_CHECKPOINT_FAILED_DESCRIPTOR: EventDescriptor = EventDe
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         },
         EventAttributeDescriptor {
@@ -334,7 +334,7 @@ impl EventAttributes for DatabaseReceiverCheckpointFailed {
     ) {
         visitor(
             &DATABASE_RECEIVER_CHECKPOINT_FAILED_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &DATABASE_RECEIVER_CHECKPOINT_FAILED_DESCRIPTOR.attributes[1],

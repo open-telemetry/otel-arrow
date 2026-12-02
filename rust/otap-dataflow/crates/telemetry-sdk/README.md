@@ -43,7 +43,9 @@ the exporter, not by a node or engine scope constructor. See the
 Each event has a typed payload and a static descriptor distinguishing its
 OTLP resource from its producing scope. Required attributes are fields and
 recommended attributes are optional. Known enum values use their string wire
-type; `any` stays dynamic. Emit methods take a compatible scope and pass the
+type. An unrefined `any` stays dynamic; a contextual integer (for example
+`DatabaseReceiverCheckpointFailed::attempt`) is emitted as an integer under
+the original wire key. Emit methods take a compatible scope and pass the
 payload to a backend-independent sink. Run the example with:
 
 ```bash

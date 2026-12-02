@@ -773,8 +773,8 @@ impl QuiverSegmentCleanup {
 /// The quiver.segment.drop internal telemetry event occurred.
 #[derive(Debug, Clone)]
 pub struct QuiverSegmentDrop {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: Option<String>,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: Option<i64>,
     /// The attempts value recorded by OTAP Dataflow internal telemetry.
     pub attempts: Option<i64>,
     /// The error value recorded by OTAP Dataflow internal telemetry.
@@ -822,8 +822,8 @@ static QUIVER_SEGMENT_DROP_DESCRIPTOR: EventDescriptor = EventDescriptor {
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Recommended,
         },
         EventAttributeDescriptor {
@@ -887,7 +887,7 @@ impl EventAttributes for QuiverSegmentDrop {
         if let Some(value) = &self.attempt {
             visitor(
                 &QUIVER_SEGMENT_DROP_DESCRIPTOR.attributes[0],
-                EventAttributeValueRef::String(value.as_str()),
+                EventAttributeValueRef::Int(*value),
             );
         }
         if let Some(value) = &self.attempts {

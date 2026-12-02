@@ -4545,8 +4545,8 @@ impl OtelcolPipelineRecoveryAbort {
 /// Emitted by OTAP Dataflow as `otelcol.pipeline.recovery.complete`.
 #[derive(Debug, Clone)]
 pub struct OtelcolPipelineRecoveryComplete {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The core_id value recorded by OTAP Dataflow internal telemetry.
     pub core_id: i64,
     /// The from_generation value recorded by OTAP Dataflow internal telemetry.
@@ -4591,8 +4591,8 @@ static OTELCOL_PIPELINE_RECOVERY_COMPLETE_DESCRIPTOR: EventDescriptor = EventDes
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         },
         EventAttributeDescriptor {
@@ -4641,7 +4641,7 @@ impl EventAttributes for OtelcolPipelineRecoveryComplete {
     ) {
         visitor(
             &OTELCOL_PIPELINE_RECOVERY_COMPLETE_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &OTELCOL_PIPELINE_RECOVERY_COMPLETE_DESCRIPTOR.attributes[1],
@@ -4687,8 +4687,8 @@ impl OtelcolPipelineRecoveryComplete {
 /// Emitted by OTAP Dataflow as `otelcol.pipeline.recovery.retry`.
 #[derive(Debug, Clone)]
 pub struct OtelcolPipelineRecoveryRetry {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The backoff_ms value recorded by OTAP Dataflow internal telemetry.
     pub backoff_ms: i64,
     /// The core_id value recorded by OTAP Dataflow internal telemetry.
@@ -4739,8 +4739,8 @@ static OTELCOL_PIPELINE_RECOVERY_RETRY_DESCRIPTOR: EventDescriptor = EventDescri
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         },
         EventAttributeDescriptor {
@@ -4810,7 +4810,7 @@ impl EventAttributes for OtelcolPipelineRecoveryRetry {
     ) {
         visitor(
             &OTELCOL_PIPELINE_RECOVERY_RETRY_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &OTELCOL_PIPELINE_RECOVERY_RETRY_DESCRIPTOR.attributes[1],

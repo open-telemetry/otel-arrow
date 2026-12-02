@@ -39,6 +39,7 @@ templates:
   filter: >-
     . as $schema
     | $schema.registry.events
+    | map(.attributes |= (. // [] | map(.type = (.annotations.otap_dataflow.value_type // .type))))
     | group_by(.provenance.path)
     | map(. as $events | {
         "module": ($events[0].provenance.path | split("/") | .[-1] | split(".")[0] | gsub("-"; "_")),

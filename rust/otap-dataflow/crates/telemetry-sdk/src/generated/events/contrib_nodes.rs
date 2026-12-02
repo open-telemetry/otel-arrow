@@ -14,8 +14,8 @@ use crate::event::{
 /// Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.backoff`.
 #[derive(Debug, Clone)]
 pub struct AzureDataExplorerExporterClientBackoff {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The delay_ms value recorded by OTAP Dataflow internal telemetry.
     pub delay_ms: i64,
 }
@@ -46,8 +46,8 @@ static AZURE_DATA_EXPLORER_EXPORTER_CLIENT_BACKOFF_DESCRIPTOR: EventDescriptor =
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         },
         EventAttributeDescriptor {
@@ -68,7 +68,7 @@ impl EventAttributes for AzureDataExplorerExporterClientBackoff {
     ) {
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_BACKOFF_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_BACKOFF_DESCRIPTOR.attributes[1],
@@ -174,8 +174,8 @@ impl AzureDataExplorerExporterClientConflict {
 /// Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.http_failure`.
 #[derive(Debug, Clone)]
 pub struct AzureDataExplorerExporterClientHttpFailure {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The endpoint value recorded by OTAP Dataflow internal telemetry.
     pub endpoint: String,
     /// The json_mapping value recorded by OTAP Dataflow internal telemetry.
@@ -222,8 +222,8 @@ static AZURE_DATA_EXPLORER_EXPORTER_CLIENT_HTTP_FAILURE_DESCRIPTOR: EventDescrip
             EventAttributeDescriptor {
                 key: "attempt",
                 wire_key: "attempt",
-                brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+                brief: "The send attempt kind or numeric retry count, depending on the signal.",
+                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
                 requirement_level: EventRequirementLevel::Required,
             },
             EventAttributeDescriptor {
@@ -286,7 +286,7 @@ impl EventAttributes for AzureDataExplorerExporterClientHttpFailure {
     ) {
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_HTTP_FAILURE_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_HTTP_FAILURE_DESCRIPTOR.attributes[1],
@@ -342,8 +342,8 @@ impl AzureDataExplorerExporterClientHttpFailure {
 /// Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.network_error`.
 #[derive(Debug, Clone)]
 pub struct AzureDataExplorerExporterClientNetworkError {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The error value recorded by OTAP Dataflow internal telemetry.
     pub error: String,
 }
@@ -378,8 +378,8 @@ static AZURE_DATA_EXPLORER_EXPORTER_CLIENT_NETWORK_ERROR_DESCRIPTOR: EventDescri
             EventAttributeDescriptor {
                 key: "attempt",
                 wire_key: "attempt",
-                brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+                brief: "The send attempt kind or numeric retry count, depending on the signal.",
+                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
                 requirement_level: EventRequirementLevel::Required,
             },
             EventAttributeDescriptor {
@@ -400,7 +400,7 @@ impl EventAttributes for AzureDataExplorerExporterClientNetworkError {
     ) {
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_NETWORK_ERROR_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_NETWORK_ERROR_DESCRIPTOR.attributes[1],
@@ -432,8 +432,8 @@ impl AzureDataExplorerExporterClientNetworkError {
 /// Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.rate_limited`.
 #[derive(Debug, Clone)]
 pub struct AzureDataExplorerExporterClientRateLimited {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
 }
 
 /// Marker implemented only by entity types allowed by `azure_data_explorer_exporter.client.rate_limited`.
@@ -465,8 +465,8 @@ static AZURE_DATA_EXPLORER_EXPORTER_CLIENT_RATE_LIMITED_DESCRIPTOR: EventDescrip
         attributes: &[EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         }],
     };
@@ -479,7 +479,7 @@ impl EventAttributes for AzureDataExplorerExporterClientRateLimited {
     ) {
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_RATE_LIMITED_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
     }
 }
@@ -623,8 +623,8 @@ impl AzureDataExplorerExporterClientResponseDetail {
 /// Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.server_error`.
 #[derive(Debug, Clone)]
 pub struct AzureDataExplorerExporterClientServerError {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The status value recorded by OTAP Dataflow internal telemetry.
     pub status: otel_arrow_dfe_telemetry::attributes::AttributeValue,
 }
@@ -659,8 +659,8 @@ static AZURE_DATA_EXPLORER_EXPORTER_CLIENT_SERVER_ERROR_DESCRIPTOR: EventDescrip
             EventAttributeDescriptor {
                 key: "attempt",
                 wire_key: "attempt",
-                brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+                brief: "The send attempt kind or numeric retry count, depending on the signal.",
+                value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
                 requirement_level: EventRequirementLevel::Required,
             },
             EventAttributeDescriptor {
@@ -681,7 +681,7 @@ impl EventAttributes for AzureDataExplorerExporterClientServerError {
     ) {
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_SERVER_ERROR_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &AZURE_DATA_EXPLORER_EXPORTER_CLIENT_SERVER_ERROR_DESCRIPTOR.attributes[1],
@@ -1073,8 +1073,8 @@ impl AzureMonitorExporterExportPeriodicFlush {
 /// The azure_monitor_exporter.export.retrying internal telemetry event occurred.
 #[derive(Debug, Clone)]
 pub struct AzureMonitorExporterExportRetrying {
-    /// The attempt value recorded by OTAP Dataflow internal telemetry.
-    pub attempt: String,
+    /// The send attempt kind or numeric retry count, depending on the signal.
+    pub attempt: i64,
     /// The delay_ms value recorded by OTAP Dataflow internal telemetry.
     pub delay_ms: i64,
     /// The error value recorded by OTAP Dataflow internal telemetry.
@@ -1104,8 +1104,8 @@ static AZURE_MONITOR_EXPORTER_EXPORT_RETRYING_DESCRIPTOR: EventDescriptor = Even
         EventAttributeDescriptor {
             key: "attempt",
             wire_key: "attempt",
-            brief: "The attempt value recorded by OTAP Dataflow internal telemetry.",
-            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            brief: "The send attempt kind or numeric retry count, depending on the signal.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
             requirement_level: EventRequirementLevel::Required,
         },
         EventAttributeDescriptor {
@@ -1133,7 +1133,7 @@ impl EventAttributes for AzureMonitorExporterExportRetrying {
     ) {
         visitor(
             &AZURE_MONITOR_EXPORTER_EXPORT_RETRYING_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::String(self.attempt.as_str()),
+            EventAttributeValueRef::Int(self.attempt),
         );
         visitor(
             &AZURE_MONITOR_EXPORTER_EXPORT_RETRYING_DESCRIPTOR.attributes[1],

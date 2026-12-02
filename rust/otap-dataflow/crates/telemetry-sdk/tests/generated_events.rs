@@ -64,7 +64,6 @@ fn node_entity() -> NodeAttributeSet {
         numa_node_id: 0,
         pipeline_group_id: "default".to_owned(),
         pipeline_id: "ingest".to_owned(),
-        service_instance_id: "engine-01".to_owned(),
     })
 }
 
@@ -183,4 +182,67 @@ fn generated_dynamic_event_accepts_a_concrete_level() {
     );
     assert_eq!(recorded.level, EventLevel::Info);
     assert_eq!(recorded.attributes.len(), 2);
+}
+
+/// Scenario: a pipeline reports a drain deadline without a node or structured error summary.
+/// Guarantees: only the four always-emitted keys reach the sink; optional values are not fabricated.
+#[test]
+fn drain_deadline_error_omits_conditional_fields() {
+    use otel_arrow_dfe_telemetry_sdk::entities::{
+        EngineEntityAttributeSet, EngineEntityAttributeSetIdentity,
+    };
+    use otel_arrow_dfe_telemetry_sdk::events::state::StateObservedError;
+    let engine = EngineEntityAttributeSet::new(EngineEntityAttributeSetIdentity {});
+    let mut client = EventClient::new(RecordingSink::default());
+    StateObservedError {
+        core_id: 3,
+        event_type: "drain_deadline_reached".into(),
+        pipeline_group_id: "default".into(),
+        pipeline_id: "ingest".into(),
+        node: None,
+        node_kind: None,
+        error: None,
+        error_kind: None,
+        source: None,
+    }
+    .emit_error(&mut client, &engine);
+    let record = &client.sink().events[0];
+    assert!(record.scope_attributes.is_empty());
+    assert_eq!(
+        record
+            .attributes
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
+        ["core_id", "event_type", "pipeline_group_id", "pipeline_id"]
+    );
+}
+
+/// Scenario: a checkpoint write fails on its third attempt.
+/// Guarantees: descriptor and payload agree on an integer under the unchanged wire key.
+#[test]
+fn checkpoint_attempt_is_emitted_as_an_integer() {
+    use otel_arrow_dfe_telemetry_sdk::events::scraper::DatabaseReceiverCheckpointFailed;
+    let mut client = EventClient::new(RecordingSink::default());
+    DatabaseReceiverCheckpointFailed {
+        attempt: 3,
+        batch_id: 1,
+        source_id: "db".into(),
+        error: "io".into(),
+    }
+    .emit_warn(&mut client, &node_entity());
+    let record = &client.sink().events[0];
+    let attr = record
+        .descriptor
+        .attributes
+        .iter()
+        .find(|a| a.key == "attempt")
+        .unwrap();
+    assert_eq!(attr.value_type, AttributeValueType::Int);
+    assert!(
+        record
+            .attributes
+            .contains(&("attempt", AttributeValue::Int(3)))
+    );
+    assert!(!record.scope_attributes.contains_key("service.instance.id"));
 }

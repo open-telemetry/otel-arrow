@@ -61,7 +61,6 @@ fn main() {
         numa_node_id: 0,
         pipeline_group_id: "default".to_owned(),
         pipeline_id: "ingest".to_owned(),
-        service_instance_id: "engine-01".to_owned(),
     });
     let event = OtapSocketKeepaliveRetriesIgnored {
         platform: "linux".to_owned(),

@@ -81,21 +81,21 @@ pub struct StateObservedError {
     /// The core_id value recorded by OTAP Dataflow internal telemetry.
     pub core_id: i64,
     /// The error value recorded by OTAP Dataflow internal telemetry.
-    pub error: String,
+    pub error: Option<String>,
     /// The error_kind value recorded by OTAP Dataflow internal telemetry.
-    pub error_kind: String,
+    pub error_kind: Option<String>,
     /// The event_type value recorded by OTAP Dataflow internal telemetry.
     pub event_type: String,
     /// The node value recorded by OTAP Dataflow internal telemetry.
-    pub node: String,
+    pub node: Option<String>,
     /// The node_kind value recorded by OTAP Dataflow internal telemetry.
-    pub node_kind: String,
+    pub node_kind: Option<String>,
     /// The pipeline_group_id value recorded by OTAP Dataflow internal telemetry.
     pub pipeline_group_id: String,
     /// The pipeline_id value recorded by OTAP Dataflow internal telemetry.
     pub pipeline_id: String,
     /// The source value recorded by OTAP Dataflow internal telemetry.
-    pub source: String,
+    pub source: Option<String>,
 }
 
 /// Marker implemented only by entity types allowed by `state.observed_error`.
@@ -128,14 +128,14 @@ static STATE_OBSERVED_ERROR_DESCRIPTOR: EventDescriptor = EventDescriptor {
             wire_key: "error",
             brief: "The error value recorded by OTAP Dataflow internal telemetry.",
             value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-            requirement_level: EventRequirementLevel::Required,
+            requirement_level: EventRequirementLevel::Recommended,
         },
         EventAttributeDescriptor {
             key: "error_kind",
             wire_key: "error_kind",
             brief: "The error_kind value recorded by OTAP Dataflow internal telemetry.",
             value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-            requirement_level: EventRequirementLevel::Required,
+            requirement_level: EventRequirementLevel::Recommended,
         },
         EventAttributeDescriptor {
             key: "event_type",
@@ -149,14 +149,14 @@ static STATE_OBSERVED_ERROR_DESCRIPTOR: EventDescriptor = EventDescriptor {
             wire_key: "node",
             brief: "The node value recorded by OTAP Dataflow internal telemetry.",
             value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-            requirement_level: EventRequirementLevel::Required,
+            requirement_level: EventRequirementLevel::Recommended,
         },
         EventAttributeDescriptor {
             key: "node_kind",
             wire_key: "node_kind",
             brief: "The node_kind value recorded by OTAP Dataflow internal telemetry.",
             value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-            requirement_level: EventRequirementLevel::Required,
+            requirement_level: EventRequirementLevel::Recommended,
         },
         EventAttributeDescriptor {
             key: "pipeline_group_id",
@@ -177,7 +177,7 @@ static STATE_OBSERVED_ERROR_DESCRIPTOR: EventDescriptor = EventDescriptor {
             wire_key: "source",
             brief: "The source value recorded by OTAP Dataflow internal telemetry.",
             value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-            requirement_level: EventRequirementLevel::Required,
+            requirement_level: EventRequirementLevel::Recommended,
         },
     ],
 };
@@ -192,26 +192,34 @@ impl EventAttributes for StateObservedError {
             &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[0],
             EventAttributeValueRef::Int(self.core_id),
         );
-        visitor(
-            &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[1],
-            EventAttributeValueRef::String(self.error.as_str()),
-        );
-        visitor(
-            &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[2],
-            EventAttributeValueRef::String(self.error_kind.as_str()),
-        );
+        if let Some(value) = &self.error {
+            visitor(
+                &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[1],
+                EventAttributeValueRef::String(value.as_str()),
+            );
+        }
+        if let Some(value) = &self.error_kind {
+            visitor(
+                &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[2],
+                EventAttributeValueRef::String(value.as_str()),
+            );
+        }
         visitor(
             &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[3],
             EventAttributeValueRef::String(self.event_type.as_str()),
         );
-        visitor(
-            &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[4],
-            EventAttributeValueRef::String(self.node.as_str()),
-        );
-        visitor(
-            &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[5],
-            EventAttributeValueRef::String(self.node_kind.as_str()),
-        );
+        if let Some(value) = &self.node {
+            visitor(
+                &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[4],
+                EventAttributeValueRef::String(value.as_str()),
+            );
+        }
+        if let Some(value) = &self.node_kind {
+            visitor(
+                &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[5],
+                EventAttributeValueRef::String(value.as_str()),
+            );
+        }
         visitor(
             &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[6],
             EventAttributeValueRef::String(self.pipeline_group_id.as_str()),
@@ -220,10 +228,12 @@ impl EventAttributes for StateObservedError {
             &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[7],
             EventAttributeValueRef::String(self.pipeline_id.as_str()),
         );
-        visitor(
-            &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[8],
-            EventAttributeValueRef::String(self.source.as_str()),
-        );
+        if let Some(value) = &self.source {
+            visitor(
+                &STATE_OBSERVED_ERROR_DESCRIPTOR.attributes[8],
+                EventAttributeValueRef::String(value.as_str()),
+            );
+        }
     }
 }
 
