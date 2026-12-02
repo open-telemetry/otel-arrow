@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796179113705,
+  "lastUpdate": 1796233008361,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -4028,6 +4028,82 @@ window.BENCHMARK_DATA = {
             "value": 39.87,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=39.9 MiB, error=0.0%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb",
+            "email": "lalit_fin@yahoo.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8f32b348c1235a684e8f00e31f5f1ce47937e44e",
+          "message": "chore(engine): add opt-in delivery requirements for direct topic routes (#4949)\n\n## Summary\n\nA receiver that saves its position after an Ack can advance too early if\na topic exporter acknowledges a batch as soon as it enters the queue.\nThis PR lets a source declare two independent requirements for a\ndirectly connected topic exporter:\n\n- `SUBSCRIBER_ACK` requires `ack_propagation.mode: auto` so publications\nrequesting feedback wait for\n  the subscriber outcome.\n- `SINGLE_SUBSCRIBER` limits each publication to at most one subscriber.\nThe in-memory topic provides\n  this with balanced subscriptions in one shared consumer group.\n\nThe engine checks both requirements at pipeline build time.\n`WiringContract::topic_requirements` defaults to empty, and\n`PipelineContext::input_topic_requirements()` gives the destination the\ncombined requirements of its direct sources. A topic backend must\nexplicitly report support for single-subscriber delivery. The two\nfan-out factories use the existing `at_most_per_output(1)` constructor\nto preserve their current limit.\n\nExisting production nodes use the empty default. Filelog will opt into\nboth requirements in #4945.\n\n## Related issue\n\nPart of #4001, which tracks end-to-end Ack validation for checkpointed\nsources. This PR covers the direct `source -> topic exporter`\nconnection. On a longer route, a fan-out processor using `await_ack:\nnone` or a second topic hop with propagation disabled can still Ack\nbefore the final subscriber handles the batch.\n\n  ## Validation\n\n  Added three pipeline-build tests that verify:\n\n- A source requiring a subscriber Ack rejects a topic that acknowledges\non queue admission.\n- A source can require at most one subscriber independently of Ack\npropagation.\n- When two sources feed the same topic exporter, the exporter receives\nboth requirements.",
+          "timestamp": "2026-12-01T23:39:28Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/8f32b348c1235a684e8f00e31f5f1ce47937e44e"
+        },
+        "date": 1796233007384,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 14.04,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.81,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9919,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.04,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.9 MiB, error=5.8%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.18,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.7 MiB, error=3.2%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 18.91,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.3 MiB, error=8.6%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.64,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.51,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.0 MiB, error=2.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.11,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.0 MiB, error=0.2%"
           }
         ]
       }
