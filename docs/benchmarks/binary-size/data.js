@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796321050628,
+  "lastUpdate": 1796322743629,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -102999,6 +102999,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.21,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "e50a9ef66392fd6f7d0ac5ea93a406ddb8bdfb7c",
+          "message": "feat(filelog): wire the experimental single-file Linux receiver (#4945)\n\n## Change summary\n\nWire the experimental Linux Filelog receiver into `df_engine` for one\nstable file on one core with one direct downstream destination. The\nreceiver keeps partial lines across temporary EOF, retries a Nacked\nbatch, and advances its checkpoint when downstream acknowledges\ndelivery. If the checkpoint write-ahead log is full, Filelog compacts it\nand retries the checkpoint write.\n\nCLI validation rejects multiple direct destinations and incompatible\ndirect topic routes before startup. When the direct destination is a\ntopic exporter, the topic must use balanced-only delivery with automatic\nAck propagation. Multiple subscribers in the same balanced group can\nshare the workload, with at most one subscriber handling each batch per\ndelivery attempt.\n\n## Related issue\n\nPart of Task 24 in #2844.\n\n## Validation\n\nVerified on Linux that Filelog retries a Nacked batch and advances its\ncheckpoint after downstream acknowledges delivery.\n\n## User-facing changes\n\nEnable `experimental-filelog` to use `urn:otel:receiver:filelog` on\nLinux. Configure a durable state directory and one absolute literal\ninclude path. Direct topic routes require balanced-only delivery and\nautomatic Ack propagation.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 99358931-e8ae-4da4-8205-dc70e33708da",
+          "timestamp": "2026-12-03T17:44:57Z",
+          "tree_id": "bed5403156bf90e64dd0fbfdb12581c5998dc684",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/e50a9ef66392fd6f7d0ac5ea93a406ddb8bdfb7c"
+        },
+        "date": 1796322716378,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
             "unit": "MB"
           }
         ]
