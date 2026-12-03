@@ -231,15 +231,20 @@ where
     pub fn advance_to_find_oneof(&self, field_nums: &[u64]) -> Option<(&'a [u8], u64)> {
         // Drive parsing to the end of the buffer so every occurrence of the oneof has been
         // observed. This guarantees the cached range is the wire-order last occurrence rather
-        // than the first one encountered or the first candidate in `field_nums`.
+        // than the first one encountered or the first candidate in `field_nums`. Stop at the
+        // first malformed field so a valid prefix is still returned.
         while self.state.pos.get() < self.buf.len() {
             let pos = self.state.pos.get();
 
-            let (tag, next_pos) = read_varint(self.buf, pos)?;
+            let Some((tag, next_pos)) = read_varint(self.buf, pos) else {
+                break;
+            };
             let field = tag >> 3;
             let wire_type = tag & 7;
 
-            let (start, end) = field_value_range(self.buf, wire_type, next_pos)?;
+            let Some((start, end)) = field_value_range(self.buf, wire_type, next_pos) else {
+                break;
+            };
             self.state.pos.set(end);
 
             self.state
@@ -288,6 +293,7 @@ impl MergedCursor {
         buf: &[u8],
         outer_field: u64,
         field_ranges: &T,
+        record_ranges: bool,
     ) -> Option<(u64, u64, usize, usize)> {
         loop {
             if self.occurrence_end == 0 || self.pos >= self.occurrence_end {
@@ -316,7 +322,9 @@ impl MergedCursor {
             }
 
             self.pos = end;
-            field_ranges.set_field_range(field, wire_type, start, end);
+            if record_ranges {
+                field_ranges.set_field_range(field, wire_type, start, end);
+            }
 
             return Some((field, wire_type, start, end));
         }
@@ -395,6 +403,9 @@ pub struct MergedFieldParser<'a, T: FieldRanges> {
     /// Field number of the winning "data" oneof variant whose occurrences are merged.
     outer_field: u64,
 
+    /// Buffer offset of the first tag in the wire-order final run of `outer_field`.
+    merge_scan_start: usize,
+
     /// Shared scalar cursor, seal flag and field ranges.
     state: Rc<MergedParserState<T>>,
 }
@@ -404,13 +415,22 @@ where
     T: FieldRanges,
 {
     /// Create a new merged parser over the occurrences of `outer_field` within `buf`.
+    ///
+    /// `merge_scan_start` is the absolute buffer offset of the first occurrence in the final
+    /// contiguous run of `outer_field`; earlier occurrences discarded by a oneof variant switch
+    /// are skipped.
     #[must_use]
-    pub fn new(buf: &'a [u8], outer_field: u64) -> Self {
+    pub fn new(buf: &'a [u8], outer_field: u64, merge_scan_start: usize) -> Self {
+        let scalar_cursor = MergedCursor {
+            outer_scan_pos: merge_scan_start,
+            ..Default::default()
+        };
         Self {
             buf,
             outer_field,
+            merge_scan_start,
             state: Rc::new(MergedParserState {
-                scalar_cursor: Cell::new(MergedCursor::default()),
+                scalar_cursor: Cell::new(scalar_cursor),
                 sealed: Cell::new(false),
                 field_ranges: T::new(),
             }),
@@ -422,7 +442,7 @@ where
     fn advance_scalar_cursor(&self) -> bool {
         let mut cursor = self.state.scalar_cursor.get();
         let advanced = cursor
-            .advance_one(self.buf, self.outer_field, &self.state.field_ranges)
+            .advance_one(self.buf, self.outer_field, &self.state.field_ranges, true)
             .is_some();
         self.state.scalar_cursor.set(cursor);
         advanced
@@ -460,7 +480,10 @@ where
             outer_field: self.outer_field,
             state: self.state.clone(),
             field_num,
-            cursor: MergedCursor::default(),
+            cursor: MergedCursor {
+                outer_scan_pos: self.merge_scan_start,
+                ..Default::default()
+            },
         }
     }
 }
@@ -488,9 +511,14 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let parsed =
-                self.cursor
-                    .advance_one(self.buf, self.outer_field, &self.state.field_ranges);
+            let record_ranges = !self.state.sealed.get()
+                || self.cursor.is_ahead_of(&self.state.scalar_cursor.get());
+            let parsed = self.cursor.advance_one(
+                self.buf,
+                self.outer_field,
+                &self.state.field_ranges,
+                record_ranges,
+            );
 
             // Push the shared scalar cursor forward so a later scalar read can resume from here.
             if self.cursor.is_ahead_of(&self.state.scalar_cursor.get()) {
@@ -535,6 +563,49 @@ pub(crate) fn field_value_range(buf: &[u8], wire_type: u64, pos: usize) -> Optio
     };
 
     Some(range)
+}
+
+/// Returns the buffer offset of the first tag in the wire-order final run of `winning_field`.
+///
+/// When a metric's "data" oneof switches variant and later returns to the original member, only
+/// occurrences in the final contiguous run of the winning field are merged; earlier occurrences
+/// are discarded per protobuf oneof semantics.
+pub(crate) fn metric_data_oneof_merge_start(
+    buf: &[u8],
+    winning_field: u64,
+    data_fields: &[u64],
+) -> usize {
+    let mut occurrences: Vec<(u64, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag_start = pos;
+        let Some((tag, next_pos)) = read_varint(buf, pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wire_type = tag & 7;
+        let Some((_, end)) = field_value_range(buf, wire_type, next_pos) else {
+            break;
+        };
+        pos = end;
+        if wire_type == wire_types::LEN && data_fields.contains(&field) {
+            occurrences.push((field, tag_start));
+        }
+    }
+
+    let Some((_, mut final_run_start)) = occurrences.last().copied() else {
+        return 0;
+    };
+
+    for &(field, tag_start) in occurrences.iter().rev() {
+        if field == winning_field {
+            final_run_start = tag_start;
+        } else {
+            break;
+        }
+    }
+
+    final_run_start
 }
 
 /// `RepeatedFieldProtoBytesParser` is an iterator over byte slices for some field (represented by
