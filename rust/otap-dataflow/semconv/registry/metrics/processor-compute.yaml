@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: processor.compute.duration
+  brief: Wall-clock duration of processor-local synchronous compute.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.compute
+      rust:
+        instrument: HistogramNormal

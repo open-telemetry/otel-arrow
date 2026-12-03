@@ -1,12 +1,9 @@
-# OTAP Dataflow internal semantic conventions
+# OTAP Dataflow semantic conventions
 
-This directory holds the [Weaver][weaver]-format semantic-conventions
-registry describing the internal events, metrics, and attributes
-emitted by the OTAP Dataflow engine (`df_engine`) for its own
-instrumentation.
-
-CI uses this registry to validate that what the engine actually emits
-at runtime matches the conventions declared here.
+This directory contains the exhaustive semantic-convention contract for
+production attributes, entities, metrics, and events emitted by OTAP Dataflow.
+Definitions use Weaver's experimental
+[`definition/2` syntax][definition-v2].
 
 Tracking issue:
 <https://github.com/open-telemetry/otel-arrow/issues/1613>
@@ -15,43 +12,93 @@ Tracking issue:
 
 ```text
 semconv/
-  manifest.yaml      # registry root + upstream semconv dependency
-  groups/
-    event.<name>.yaml
-  triggers/
-    *.sh             # optional: scripts to run before validation
-                     # (only needed for events that can't be exercised
-                     # purely by the engine config)
+  live-check.weaver.toml
+  manifest.yaml
+  registry/
+    attributes.yaml
+    entities.yaml
+    metrics/*.yaml
+    events/*.yaml
+  triggers/*.sh
+semconv-live-check/
+  internal-events.yaml
 ```
 
-Each event is a Weaver `group` with `type: event`; the group's `name:`
-field is the OpenTelemetry `event.name` value passed as the first
-argument to `otel_info!` / `otel_warn!` / `otel_debug!` /
-`otel_error!` / `otel_event!` (see
-[`crates/telemetry/src/internal_events.rs`][events]).
+The manifest imports upstream OpenTelemetry semantic conventions when the
+project can reuse an existing attribute. All project-owned definitions live
+under `registry/`.
 
-## Adding a new event
+## Signal and entity model
 
-1. Pick a stable, dot-segmented name (`component.action[.detail]`).
-2. Add a new YAML file under `groups/` with a single `type: event`
-   group; reuse attributes from upstream OTel semconv (`error.type`,
-   `server.address`, ...) where they exist, and add project-specific
-   attributes under the `otap.*` namespace otherwise.
-3. Emit the event with the matching name from the appropriate
-   `otel_*!` macro.
-4. Exercise the event in CI. Many events fire from the engine
-   config alone (e.g. startup events fire when a receiver is
-   configured; failure events fire when traffic is routed at an
-   unreachable endpoint). Adjust `configs/internal-events-otlp.yaml`
-   as needed. For events that need active network traffic or other
-   runtime stimulus, drop a script in `triggers/`; everything in
-   that directory is run before validation. The live-check job
-   fails if any declared event receives zero samples.
-5. If neither the engine config nor a trigger can drive the event
-   (for example, it fires only when an internal channel is closed),
-   cover it with unit tests and add an `annotations.live_check.exempt`
-   entry to its group that says why. The live-check job then allows
-   zero samples for it, but still validates any samples it receives.
+Each Rust scope-level `#[attribute_set]` is represented by an entity. Item-level
+attribute sets used while recording metrics are referenced by the metric's
+standard `attributes` field instead. A scope's complete static key set is the
+union of its entity's `identity` and `description` attributes for non-resource
+entities. The engine resource alone carries `service.instance.id`: it provides
+context for a node but is not a node scope attribute. For example,
+`node.id` identifies a node within its execution context; `node.type` and
+`node.urn` describe what kind of node it is. Both are required on the wire.
+Reading only `identity` does not reconstruct the complete scope.
 
-[weaver]: https://github.com/open-telemetry/weaver
-[events]: ../crates/telemetry/src/internal_events.rs
+Two project annotations describe relationships between **types** of scope:
+`otap_dataflow.parent_entities` gives the enclosing scope context, while
+`otap_dataflow.scope_variant_of` names the scope extended by a custom, topic,
+or protocol variant. A variant is not a child runtime entity.
+
+The [entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/pull/4798)
+proposes reporting logical entities and their running instances. Today's
+`otap.pipeline` describes a pipeline execution (including generation and
+core), not a logical pipeline across deployments. Likewise, `otap.node.channel`
+describes one node's channel endpoint, not a standalone channel or a connection
+to another endpoint. These conventions describe emitted telemetry; they do
+not declare runtime UIDs, lifecycle events, or live topology edges.
+
+Metrics use `<metric_set>.<instrument_name>` as their canonical convention name.
+Each metric records only its numeric `code_generation.metric_value_type`, its
+`otap_dataflow.metric_set` membership, and exceptional generation overrides.
+The standard metric fields remain the source of truth for the instrument, unit,
+and description.
+
+Events retain an existing wire name as their convention name when it is valid
+v2 syntax. An invalid wire name receives a normalized `otap.*` convention name,
+while `otap_dataflow.wire.event_name` preserves the emitted value. Event
+definitions include every statically declared attribute, scope, severity, and
+source location.
+
+The `semconv-live-check/` manifests describe the signals that a particular CI
+runtime scenario must exercise. They are coverage expectations, not
+semantic-convention definitions. Weaver still validates every telemetry sample
+received during the scenario against the complete registry.
+Use a trigger script for events that need external traffic. For an event the
+scenario cannot drive, document the reason in its scenario entry's `exempt`
+field. The gate still checks any samples received for that event.
+
+Metrics and events use `entity_associations: [otap.engine]` for the engine
+resource, identified by `service.instance.id`. Weaver v0.28 checks these
+associations against OTLP resource attributes. The engine encodes node,
+channel, and pipeline identity on the OTLP instrumentation scope. The
+`otap_dataflow.scope_entities` annotation lists the possible scope entity
+types for each signal. When omitted, the scope entity defaults to the engine.
+
+See the [annotation reference](annotations.md) for project extensions, their
+consumers, defaults, and validation limits.
+
+## Validation
+
+Run the check from `rust/otap-dataflow`:
+
+```bash
+weaver registry check --v2 --registry semconv
+```
+
+The command validates the v2 registry and imported references. CI pins Weaver
+to v0.28.0, runs the static check with `--v2`, and live-checks telemetry emitted
+by an exercised engine scenario against the same registry.
+
+## Updating the contract
+
+When a production telemetry declaration changes, update the corresponding v2
+definition in the same change. Run the Weaver registry check before submitting
+the change.
+
+[definition-v2]: https://github.com/open-telemetry/weaver/blob/v0.28.0/schemas/semconv-syntax.v2.md

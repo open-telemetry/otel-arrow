@@ -1,0 +1,24 @@
+file_format: definition/2
+metrics:
+- name: receiver.kafka.acknowledgements.responses
+  brief: Number of downstream acknowledgement responses.
+  instrument: counter
+  unit: '{response}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.kafka.acknowledgements
+      availability: feature = "kafka"
