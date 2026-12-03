@@ -4,6 +4,8 @@
 //! Topic exporter.
 
 mod metrics;
+#[cfg(test)]
+mod wiring_tests;
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = TOPIC_EXPORTER_URN,
@@ -129,6 +131,12 @@ pub static TOPIC_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
                 .clone()
                 .unwrap_or_else(|| topic_binding.default_queue_on_full());
             let ack_propagation_mode = topic_binding.default_ack_propagation_mode();
+            pipeline.input_topic_requirements().validate_topic(
+                &node.name,
+                &config.topic,
+                ack_propagation_mode,
+                topic_binding.guarantees_single_subscriber(),
+            )?;
             let metrics =
                 TopicExporterMetrics::register(&pipeline, topic_binding.name().to_string());
             let topic = topic_binding.into_handle();

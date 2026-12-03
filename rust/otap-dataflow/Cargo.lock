@@ -7884,6 +7884,7 @@ dependencies = [
  "otel-arrow-dfe-query-engine",
  "otel-arrow-dfe-query-engine-languages",
  "otel-arrow-dfe-quiver",
+ "otel-arrow-dfe-state",
  "otel-arrow-dfe-telemetry",
  "otel-arrow-dfe-telemetry-macros",
  "otel-arrow-dfe-test-net",
@@ -7908,6 +7909,7 @@ dependencies = [
  "sha2 0.11.1",
  "slotmap",
  "smallvec",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8185,6 +8187,7 @@ dependencies = [
  "otel-arrow-dfe-pdata-views",
  "prost 0.14.6",
  "serde",
+ "serde_json",
  "serde_yaml",
  "thiserror 2.0.21",
  "tokio",
@@ -8210,6 +8213,16 @@ dependencies = [
 [[package]]
 name = "otel-arrow-dfe-pdata-views"
 version = "0.54.1"
+
+[[package]]
+name = "otel-arrow-dfe-policy-engine"
+version = "0.68.0"
+dependencies = [
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "otel-arrow-dfe-query-engine"

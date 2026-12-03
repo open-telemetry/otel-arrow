@@ -17,6 +17,7 @@ categories = ["data-structures", "compilers"]
 [dependencies]
 caseless = { workspace = true }
 chrono = { workspace = true }
+lru = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
