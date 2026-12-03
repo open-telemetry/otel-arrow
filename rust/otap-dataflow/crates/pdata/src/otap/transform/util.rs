@@ -10,7 +10,7 @@ use arrow::array::{
 use arrow::buffer::NullBuffer;
 use arrow::compute::partition_validity;
 use arrow::datatypes::{ArrowNativeType, UInt16Type, UInt32Type};
-use arrow_schema::{DataType, FieldRef, Schema};
+use arrow_schema::{ArrowError, DataType, FieldRef, Schema};
 
 use crate::error::{Error, Result};
 use crate::otap::raw_batch_store::{POSITION_LOOKUP, UNUSED_INDEX};
@@ -165,7 +165,7 @@ fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
         col,
         Native[T] => {
             let vals = col.as_primitive::<T>().values();
-            stable_sort_indices(nulls.as_ref(), vals.len(), |i| vals[i].as_usize())
+            stable_sort_indices(nulls.as_ref(), vals.len(), |i| vals[i].as_usize())?
         },
         Dictionary[KType, VType] => {
             // safety: id_column_dispatch! matched the dictionary key/value types
@@ -174,7 +174,7 @@ fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
             let vals = dict.values().as_primitive::<VType>().values();
             stable_sort_indices(nulls.as_ref(), keys.len(), |i| {
                 vals[keys[i].as_usize()].as_usize()
-            })
+            })?
         },
         _ => {
             return Err(Error::UnsupportedParentIdType {
@@ -194,11 +194,19 @@ fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
 ///
 /// Rows sharing an id keep their input order (e.g. each parent's attributes, see #3074): the row
 /// index is packed into the low 32 bits of a u64 key, so a plain unstable sort is stable.
+/// Batches with more rows than fit in 32 bits are rejected rather than silently corrupted.
 fn stable_sort_indices(
     nulls: Option<&NullBuffer>,
     len: usize,
     value: impl Fn(usize) -> usize,
-) -> UInt32Array {
+) -> Result<UInt32Array> {
+    if u32::try_from(len).is_err() {
+        return Err(Error::Batching {
+            source: ArrowError::InvalidArgumentError(format!(
+                "cannot sort {len} rows: row index must fit in 32 bits"
+            )),
+        });
+    }
     let mut indices: Vec<u32> = Vec::with_capacity(len);
     let mut packed: Vec<u64> = Vec::with_capacity(len);
     for i in 0..len {
@@ -210,7 +218,7 @@ fn stable_sort_indices(
     }
     packed.sort_unstable();
     indices.extend(packed.iter().map(|&k| k as u32));
-    UInt32Array::from(indices)
+    Ok(UInt32Array::from(indices))
 }
 
 /// Two-column sort. Packs parent_id and id into u64 sort keys for a single-pass sort.
@@ -863,6 +871,13 @@ mod tests {
         let id: ArrayRef = Arc::new(UInt16Array::from(vec![None, Some(3), Some(2), Some(1)]));
         let rb = batch_from_arrays(vec![("parent_id", pid), ("id", id)]);
         assert_matches_oracle(rb);
+    }
+
+    #[test]
+    fn test_stable_sort_indices_rejects_rows_beyond_u32() {
+        // Packing the row index into 32 bits would wrap; the length check fires before any work.
+        let result = stable_sort_indices(None, u32::MAX as usize + 1, |_| unreachable!());
+        assert!(matches!(result, Err(Error::Batching { .. })));
     }
 
     #[test]
