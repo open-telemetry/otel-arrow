@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796318002468,
+  "lastUpdate": 1796319974203,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -102711,6 +102711,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.28,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jmacd@users.noreply.github.com",
+            "name": "Joshua MacDonald",
+            "username": "jmacd"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "6ff00a70177c67c8cdca46f9b90fd9a264b8ffd0",
+          "message": "fix(otap): report context failures to the client before closing the stream (#4941)\n\n# Change summary\n\nSend an `INTERNAL` `BatchStatus` identifying the rejected OTAP batch\nwhen its arrival context cannot be formed. Release the decoded batch and\nits ACK slot before waiting for response capacity, then drain earlier\npending responses as before.\n\nMake synthetic arrival bindings opt-in for hand-built OTLP and OTAP\nreceiver fixtures. The generic receiver harness preserves the wrapper's\nbindings, so a producer fixture cannot accidentally use an arrival\nbinding that it lacks in production.\n\n## Related issue\n\n* Follow-up to open-telemetry/otel-arrow#4815; part of\nopen-telemetry/otel-arrow#4541.\n\n## Validation\n\nAdded regression cases for a full response channel during rejection\n(slot released, matching batch ID and status, no downstream delivery)\nand for the same unbound receiver with and without the fixture opt-in.\nTest targets were compiled; test execution is left to CI.\n\nFrom `rust/otap-dataflow`:\n* `cargo clippy --locked -p otel-arrow-dfe-engine -p otel-arrow-dfe-otap\n-p otel-arrow-dfe-core-nodes --tests -- -D warnings` — passed.\n* `cargo fmt --all -- --check` — passed.\n\nFrom the repository root:\n* `python3 tools/sanitycheck.py` — passed.\n* `make chlog-validate` — passed.\n* `git diff --check` — passed.\n\n## User-facing changes\n\nOTAP clients receive an explicit rejection for the affected batch before\nthe stream ends. No configuration change is required.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 34d70dfa-54d8-4dd8-9b95-c18011fe4579\nCopilot-Session: b920b687-e86c-4789-8f67-7349a1f8f025",
+          "timestamp": "2026-12-03T17:00:28Z",
+          "tree_id": "a5dd906c102a9f50f337d47e4fc8ea041be9053d",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/6ff00a70177c67c8cdca46f9b90fd9a264b8ffd0"
+        },
+        "date": 1796319953172,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.69,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.69,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.21,
             "unit": "MB"
           }
         ]
