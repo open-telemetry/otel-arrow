@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796257703362,
+  "lastUpdate": 1796280785493,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -102159,6 +102159,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/62d3e797087c83145ecb393720544c120c6a97bc"
         },
         "date": 1796257679700,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.68,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.29,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.28,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "l.querel@f5.com",
+            "name": "Laurent Quérel",
+            "username": "lquerel"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8070e7dd6d57d3cfd2902652abc6f326a52f2390",
+          "message": "feat(semconv): model Dataflow Engine telemetry in a Weaver v2 registry (#4967)\n\n## Change summary\n\nThis is the registry layer (1 of 5) of the work started in #3830. It\ndescribes the Dataflow Engine’s internal telemetry in Weaver v2: **422\nmetrics across 131 metric sets, 621 events, 431 project-defined\nattributes, and 16 entities**.\n\nThe registry distinguishes the engine that exports a signal (the OTLP\nresource) from the node, channel, or pipeline that produces it (the\ninstrumentation scope). Metric-set membership is preserved for code\ngeneration.\n\nIn all eight node-bearing scope types, `node.id` remains identifying\nwithin its execution context; `node.type` and `node.urn` are required\ndescriptive attributes. All emitted keys stay the same. Six scope\nvariants now name their base via `scope_variant_of` rather than implying\nownership.\n\nThis is a step toward the entity-reporting proposal in #4798, not its\nruntime implementation: the registry describes today's pipeline\n**execution** scope and node-channel **endpoint** scope. It does not\nintroduce runtime UIDs, entity lifecycle events, or live topology.\n\n## Follow-up branches\n\nEach link shows only that layer’s changes relative to its parent:\n\n- [2. Rust drift checker (draft PR\n#4977)](https://github.com/open-telemetry/otel-arrow/pull/4977) — checks\nRust scope keys against identity and description together, while\nenforcing their distinct roles.\n- [3. Entity graph (draft PR\n#4978)](https://github.com/open-telemetry/otel-arrow/pull/4978) — uses\nWeaver to generate an interactive entity type map and signal catalog\ndirectly from the registry, independently of either SDK.\n- [4. Metrics\nSDK](https://github.com/open-telemetry/otel-arrow/compare/lquerel/semconv/03-entity-graph...lquerel/semconv/04-generated-metrics-sdk)\n— generates complete typed scopes and metric sets, exposing identity\nkeys and variant relationships separately.\n- [5. Events\nSDK](https://github.com/open-telemetry/otel-arrow/compare/lquerel/semconv/04-generated-metrics-sdk...lquerel/semconv/05-generated-events-sdk)\n— generates typed payloads and a sink API; the example keeps node\ndescriptions on the scope, separate from event attributes.\n\n## Validation\n\nWeaver’s static check passed for the full registry. The engine\nlive-check produced all five required gRPC, HTTP, and TLS events with no\nevent-level violations. Two additional HTTP diagnostics are checked if\nobserved. This scenario does not validate emitted metrics.\n\n## User-facing changes\n\nThe registry documents existing telemetry. This PR does not change\ninstrumentation or wire output, and it does not add an SDK.\n\nTracking issue: #1613.\n\n---------\n\nSigned-off-by: Laurent Querel <l.querel@f5.com>",
+          "timestamp": "2026-12-03T06:04:39Z",
+          "tree_id": "aeb9fde0234ab29eb9877f9aa1842a8597c79c7b",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/8070e7dd6d57d3cfd2902652abc6f326a52f2390"
+        },
+        "date": 1796280768881,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
