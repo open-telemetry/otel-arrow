@@ -105,6 +105,33 @@ class EntityMapTest(unittest.TestCase):
         self.assertEqual(schema["metrics"]["node.requests"][0],
                          ["attempt", "required", {"type": "enum", "values": ["initial", "retry"]}])
 
+    # Scenario: an event references a string defined only by a local dependency registry.
+    # Guarantees: the inspector shows its upstream metadata without listing unused imported keys.
+    def test_imported_event_attribute(self):
+        dep = self.root / "dep"
+        dep.mkdir()
+        dep_url = "https://example.org/base/1.0.0"
+        (dep / "manifest.yaml").write_text(json.dumps({
+            "file_format": "definition_manifest/2.0", "name": "test.base",
+            "description": "Test dependency.", "schema_url": dep_url,
+        }), encoding="utf-8")
+        (dep / "model.yaml").write_text(json.dumps({
+            "file_format": "definition/2",
+            "attributes": [{"key": key, "type": "string", "brief": "Imported string.", "stability": "stable"}
+                           for key in ["exception.message", "unused.key"]],
+        }), encoding="utf-8")
+        path = self.registry / "manifest.yaml"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["dependencies"] = [{"schema_url": dep_url, "registry_path": str(dep)}]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.model["events"][0]["attributes"] = [{"ref": "exception.message", "requirement_level": "required"}]
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        schema = json.loads(ET.parse(self.root / "entity-signal-graph.svg").find(".//*[@id='signal-schema']").text)
+        self.assertEqual(schema["events"]["engine.started"], [["exception.message", "required"]])
+        self.assertEqual(schema["attributes"]["exception.message"], {"brief": "Imported string.", "type": "string"})
+        self.assertNotIn("unused.key", schema["attributes"])
+
     # Scenario: the registry adds a type without adding its presentation coordinates.
     # Guarantees: generation fails rather than silently dropping that type from the map.
     def test_missing_position_rejected(self):

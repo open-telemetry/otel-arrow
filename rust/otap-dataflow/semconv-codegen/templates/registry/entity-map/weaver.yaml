@@ -11,7 +11,7 @@ templates:
   - template: entity-map.svg.j2
     filter: >-
       if ($params.logo_base64 // "") == "" then error("pass the embedded UI logo as logo_base64")
-      else .registry | entity_map($params.nodes) end
+      else entity_map($params.nodes) end
     application_mode: single
     file_name: "{{ params.output_file }}"
     auto_escape: none

@@ -26,9 +26,9 @@ def common_resources($types):
   | if length == 1 and (.[0] | length) > 0 then .[0]
     else error("signals do not share a common resource context") end;
 
-def inspector_schema($signals; $resources):
+def inspector_schema($signals; $resources; $imports):
   ([$signals[].attributes[]?.key] | unique) as $used
-  | (.attributes | by_key(.key)) as $definitions
+  | (($imports + .attributes) | by_key(.key)) as $definitions
   | {
       attributes: ([$used[] as $key | $definitions[$key]
         | if . == null then error("missing attribute definition for \($key)") else . end
@@ -71,7 +71,9 @@ def edges($positions):
           ((.delta | fabs) <= ($edge.delta | fabs)))] | length));
 
 def entity_map($layout):
-  . as $r | (.entities | sort_by(.type)) as $entities
+  # Consult imported definitions for labels and types, not for signal ownership.
+  [.dependencies[]?.registry.attributes[]?] as $imports
+  | .registry as $r | $r | (.entities | sort_by(.type)) as $entities
   | ($entities | map(.type)) as $types
   | ($layout | map(.type) | sort) as $placed
   | if $placed != $types then error("layout must position every entity exactly once; missing: \($types - $placed), extra: \($placed - $types), duplicates: \($placed | group_by(.) | map(select(length > 1) | .[0]))") else . end
@@ -87,5 +89,5 @@ def entity_map($layout):
       edges: ($entities | edges($layout | by_key(.type))),
       totals: {entities: ($types|length), events: (.events|length), metrics: (.metrics|length),
                metric_sets: ([.metrics[] | scope.metric_set] | unique | length)},
-      schema_json: (inspector_schema($signals; $resources) | @json)
+      schema_json: (inspector_schema($signals; $resources; $imports) | @json)
     };
