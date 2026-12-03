@@ -20,6 +20,16 @@ const MAX_NAME_BYTES: usize = 256;
 pub(super) const MAX_INPUT_BYTES: usize = 8 << 20;
 pub(super) const MAX_INPUT_ROWS: usize = 8192;
 
+fn column_name(attribute: &str) -> String {
+    attribute.replace('.', "_")
+}
+
+fn folded_column_name(attribute: &str) -> String {
+    let mut name = column_name(attribute);
+    name.make_ascii_lowercase();
+    name
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     String,
@@ -37,6 +47,34 @@ enum Cell {
 }
 
 impl Cell {
+    fn text(bytes: &[u8], budget: usize) -> Result<Self, &'static str> {
+        if bytes.len() > budget {
+            return Err("projected input exceeds memory budget");
+        }
+        Ok(Self::String(
+            std::str::from_utf8(bytes)
+                .map_err(|_| "invalid UTF-8 string")?
+                .into(),
+        ))
+    }
+
+    fn from_value<'a>(
+        value: Option<&impl AnyValueView<'a>>,
+        budget: usize,
+    ) -> Result<Self, &'static str> {
+        let Some(v) = value else {
+            return Ok(Self::Null);
+        };
+        Ok(match v.value_type() {
+            ValueType::Empty => Self::Null,
+            ValueType::String => Self::text(v.as_string().ok_or("invalid string")?, budget)?,
+            ValueType::Bool => Self::Boolean(v.as_bool().ok_or("invalid boolean")?),
+            ValueType::Int64 => Self::Long(v.as_int64().ok_or("invalid integer")?),
+            ValueType::Double => Self::Real(v.as_double().ok_or("invalid double")?),
+            _ => return Err("unsupported column value: expected a scalar"),
+        })
+    }
+
     fn kind(&self) -> Option<Kind> {
         Some(match self {
             Self::Null => return None,
@@ -55,6 +93,48 @@ pub(super) struct Row {
 }
 
 impl Row {
+    fn insert(
+        &mut self,
+        name: &str,
+        layer: u8,
+        cell: Cell,
+        remaining: usize,
+    ) -> Result<(), &'static str> {
+        self.size += name.len() + 64;
+        if let Cell::String(s) = &cell {
+            self.size += s.len();
+        }
+        if self.size > remaining {
+            return Err("projected input exceeds memory budget");
+        }
+        _ = self.cells.insert(name.into(), (layer, cell));
+        Ok(())
+    }
+
+    fn add_record_fields(
+        &mut self,
+        record: &impl LogRecordView,
+        remaining: usize,
+    ) -> Result<(), &'static str> {
+        if let Some(value) = record.body() {
+            let cell = Cell::from_value(Some(&value), remaining.saturating_sub(self.size))?;
+            self.insert("Body", 0, cell, remaining)?;
+        }
+        if let Some(text) = record.severity_text().filter(|s| !s.is_empty()) {
+            let cell = Cell::text(text, remaining.saturating_sub(self.size))?;
+            self.insert("SeverityText", 0, cell, remaining)?;
+        }
+        if let Some(number) = record.severity_number().filter(|&n| n != 0) {
+            self.insert(
+                "SeverityNumber",
+                0,
+                Cell::Long(i64::from(number)),
+                remaining,
+            )?;
+        }
+        Ok(())
+    }
+
     fn add_layer<A: AttributeView>(
         &mut self,
         attrs: impl Iterator<Item = A>,
@@ -67,8 +147,14 @@ impl Row {
                 return Err("invalid column name length");
             }
             let name = std::str::from_utf8(raw).map_err(|_| "invalid column name")?;
-            if name == TIME {
-                continue; // Only the event timestamp supplies this column.
+            if matches!(name, TIME | "Body" | "SeverityText" | "SeverityNumber") {
+                continue; // Only intrinsic record fields supply these columns.
+            }
+            if ["Body", "SeverityText", "SeverityNumber"]
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(name))
+            {
+                return Err("attribute collides with an intrinsic log field");
             }
             if let Some((source, _)) = self.cells.get(name) {
                 if *source == layer {
@@ -76,11 +162,40 @@ impl Row {
                 }
                 continue;
             }
-            if self.cells.len() >= MAX_COLUMNS - 1
-                || name.starts_with('_')
-                || !raw.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            if self.cells.len() >= MAX_COLUMNS - 1 {
+                return Err("too many columns");
+            }
+            let value = attr.value();
+            let cell = Cell::from_value(value.as_ref(), remaining.saturating_sub(self.size))?;
+            self.insert(name, layer, cell, remaining)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Columns(BTreeMap<String, (String, Kind)>);
+
+impl Columns {
+    pub(super) fn would_extend(&self, row: &Row) -> bool {
+        row.cells.iter().any(|(name, (_, cell))| {
+            cell.kind().is_some() && !self.0.contains_key(&folded_column_name(name))
+        })
+    }
+
+    fn compatible(&self, row: &Row) -> Result<bool, &'static str> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut added = 0;
+        let mut compatible = true;
+        for (name, (_, cell)) in &row.cells {
+            let folded = folded_column_name(name);
+            // TODO: Complete Log Analytics column-name validation against the ingestion contract.
+            if folded.starts_with('_')
+                || !folded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 || matches!(
-                    name.to_ascii_lowercase().as_str(),
+                    folded.as_str(),
                     "timegenerated"
                         | "id"
                         | "billedsize"
@@ -95,69 +210,11 @@ impl Row {
                         | "partition"
                 )
             {
-                return Err("invalid or reserved column name, or too many columns");
+                return Err("invalid or reserved column name");
             }
-            self.size += raw.len() + 64;
-            let value = attr.value();
-            let cell = match value.as_ref().map(AnyValueView::value_type) {
-                None | Some(ValueType::Empty) => Cell::Null,
-                Some(ValueType::String) => {
-                    let bytes = value
-                        .as_ref()
-                        .and_then(AnyValueView::as_string)
-                        .ok_or("invalid string")?;
-                    self.size = self.size.saturating_add(bytes.len());
-                    if self.size > remaining {
-                        return Err("projected input exceeds memory budget");
-                    }
-                    Cell::String(
-                        std::str::from_utf8(bytes)
-                            .map_err(|_| "invalid UTF-8 string")?
-                            .into(),
-                    )
-                }
-                Some(ValueType::Bool) => Cell::Boolean(
-                    value
-                        .as_ref()
-                        .and_then(AnyValueView::as_bool)
-                        .ok_or("invalid boolean")?,
-                ),
-                Some(ValueType::Int64) => Cell::Long(
-                    value
-                        .as_ref()
-                        .and_then(AnyValueView::as_int64)
-                        .ok_or("invalid integer")?,
-                ),
-                Some(ValueType::Double) => Cell::Real(
-                    value
-                        .as_ref()
-                        .and_then(AnyValueView::as_double)
-                        .ok_or("invalid double")?,
-                ),
-                _ => return Err("unsupported column value: expected a scalar"),
-            };
-            if self.size > remaining {
-                return Err("projected input exceeds memory budget");
-            }
-            _ = self.cells.insert(name.into(), (layer, cell));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct Columns(BTreeMap<String, (String, Kind)>);
-
-impl Columns {
-    fn compatible(&self, row: &Row) -> Result<bool, &'static str> {
-        let mut names = std::collections::BTreeSet::new();
-        let mut added = 0;
-        let mut compatible = true;
-        for (name, (_, cell)) in &row.cells {
-            let folded = name.to_ascii_lowercase();
             let known = self.0.get(&folded);
             if !names.insert(folded) || known.is_some_and(|(old, _)| old != name) {
-                return Err("case-insensitive column name collision");
+                return Err("column name collision after normalization");
             }
             if let Some(kind) = cell.kind() {
                 if let Some((_, old)) = known {
@@ -178,7 +235,7 @@ impl Columns {
             if let Some(kind) = cell.kind() {
                 _ = self
                     .0
-                    .entry(name.to_ascii_lowercase())
+                    .entry(folded_column_name(name))
                     .or_insert_with(|| (name.clone(), kind));
             }
         }
@@ -213,7 +270,11 @@ impl Columns {
                     _ => None,
                 }))),
             };
-            fields.push(Field::new(name, array.data_type().clone(), true));
+            fields.push(Field::new(
+                column_name(name),
+                array.data_type().clone(),
+                true,
+            ));
             arrays.push(array);
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
@@ -251,6 +312,7 @@ pub(super) async fn project(
                     size: 64,
                     cells: BTreeMap::new(),
                 };
+                row.add_record_fields(&record, remaining)?;
                 row.add_layer(record.attributes(), 0, remaining)?;
                 if let Some(scope) = &scope {
                     row.add_layer(scope.attributes(), 1, remaining)?;

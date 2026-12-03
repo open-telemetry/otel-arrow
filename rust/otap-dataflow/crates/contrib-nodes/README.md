@@ -72,7 +72,7 @@ Processors transform or validate data already moving through a pipeline.
 | Type | Feature | Stability | Description |
 | --- | --- | --- | --- |
 | [`processor:condense_attributes`](src/processors/condense_attributes_processor/README.md) | `condense-attributes` | WIP | Condenses multiple log attributes into one string attribute. |
-| `processor:log_analytics_columnar` | `log-analytics-columnar` | Experimental PoC; logs only | Combines compatible rows across messages into flat, Zstd-compressed Parquet PData. |
+| [`processor:log_analytics_columnar`](src/processors/log_analytics_columnar_processor/README.md) | `log-analytics-columnar` | Experimental PoC; logs only | Combines compatible rows across messages into flat, Zstd-compressed Parquet PData. |
 | [`urn:microsoft:processor:recordset_kql`](src/processors/recordset_kql_processor/README.md) | `recordset-kql` | Experimental | Runs KQL expressions over OTAP data in an opinionated shape. |
 | [`processor:resource_validator`](src/processors/resource_validator_processor/README.md) | `resource-validator` | Experimental | NACKs data missing required resource attribute values. |
 
@@ -113,8 +113,6 @@ for its operating contract and qualification limits.
 
 When implemented node features are enabled in the top-level binary, their
 factories are registered into the OTAP pipeline factory maps.
-
-The Log Analytics PoC takes no node configuration. Use synthetic logs with event timestamps and valid column names. It discovers nullable string, boolean, signed 64-bit integer, and double columns. A type conflict skips the whole row and increments `schema.conflicts`; other invalid input is Nacked. Inputs with captured headers, identity, or materialized context are not supported. Each finished `log-analytics-flat-parquet` payload is at most 1 MiB and carries a fresh `payload-trace-id` in output context. Downstream must consume the encoded bytes directly. The processor does not write files, send HTTP, or implement native decoding.
 
 Features describe what the build includes rather than implementation
 directions. Each uses an unsuffixed name so future source or destination nodes

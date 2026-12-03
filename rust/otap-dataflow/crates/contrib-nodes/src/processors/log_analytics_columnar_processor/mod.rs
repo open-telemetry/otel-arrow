@@ -3,6 +3,11 @@
 
 //! Experimental logs-only processor: one evolving flat schema, one open Parquet file.
 
+otel_arrow_dfe_telemetry::otel_component_scope!(
+    urn = URN,
+    target = "otel.processor.log_analytics_columnar",
+);
+
 mod codec;
 mod projection;
 #[cfg(test)]
@@ -12,7 +17,7 @@ use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{
     SignalType, context::transport_headers::ValueKind, error::Error as ConfigError,
-    validation::no_config,
+    validation::deserialize_typed_config,
 };
 use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, Interests, MessageSourceLocalEffectHandlerExtension,
@@ -36,13 +41,17 @@ use otel_arrow_dfe_otap::{
     pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension},
 };
 use otel_arrow_dfe_pdata::{proto::opentelemetry::logs::v1::LogsData, views::otap::OtapLogsView};
-use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView, ResolvedCodec};
+use otel_arrow_dfe_pdata_codec::{
+    AcceptedEncodings, OtapPayload, PdataEncoding, PdataView, ResolvedCodec,
+};
 use otel_arrow_dfe_telemetry::{instrument::Counter, metrics::MetricSet};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use projection::{Columns, Row};
 use prost::Message as _;
 use std::{
+    io::{self, Write},
     mem,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -51,10 +60,61 @@ const TRACE_ENTRY: &str = "payload-trace-id";
 const SLOT: WakeupSlot = WakeupSlot(0);
 const MAX_AGE: Duration = Duration::from_millis(200);
 const MAX_ROWS: usize = 2048;
-// In addition to a preceding partial batch, one bounded input can trigger at most
-// one output per full byte or row budget. Reserve a slot for its remaining tail.
+// Reserve headroom for ordinary row groups and a partial file. Hard-limit
+// splits can require additional slots; emit checks capacity before handoff.
 const OUTPUT_HEADROOM: usize =
     2 + projection::MAX_INPUT_BYTES / codec::BYTE_LIMIT + projection::MAX_INPUT_ROWS / MAX_ROWS;
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    capture_dir: Option<PathBuf>,
+    target_file_bytes: Option<usize>,
+    #[serde(default, with = "humantime_serde::option")]
+    max_batch_age: Option<Duration>,
+}
+
+fn parse_config(value: &serde_json::Value) -> Result<Config, ConfigError> {
+    let config = deserialize_typed_config::<Option<Config>>(value)?.unwrap_or_default();
+    if config
+        .target_file_bytes
+        .is_some_and(|n| !(1..codec::BYTE_LIMIT).contains(&n))
+    {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "target_file_bytes must be positive and below the finished-file limit of 1 MiB"
+                .into(),
+        });
+    }
+    if config
+        .max_batch_age
+        .is_some_and(|age| age.is_zero() || Instant::now().checked_add(age).is_none())
+    {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "max_batch_age must be a positive, representable duration".into(),
+        });
+    }
+    if config
+        .capture_dir
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "capture_dir must not be empty".into(),
+        });
+    }
+    Ok(config)
+}
+
+fn save_capture(dir: &Path, id: uuid::Uuid, bytes: &[u8]) -> io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    std::fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(bytes)?;
+    // Publish only the finished file; preserve any previous capture.
+    let path = dir.join(format!("{}.parquet", id.simple()));
+    let _ = file.persist_noclobber(&path)?;
+    Ok(path)
+}
 
 #[metric_set(name = "processor.log_analytics_columnar")]
 #[derive(Debug, Default, Clone)]
@@ -75,13 +135,20 @@ struct Input {
 
 #[derive(Default)]
 struct Pending {
+    writer: Option<Box<codec::FileWriter>>,
     rows: Vec<Row>,
+    row_keys: Vec<Key>,
     owners: Vec<Key>,
     bytes: usize,
+    start: Option<Instant>,
+    group_start: Option<Instant>,
     deadline: Option<Instant>,
 }
 
 struct Columnar {
+    capture_dir: Option<PathBuf>,
+    target_file_bytes: Option<usize>,
+    max_batch_age: Duration,
     codec: ResolvedCodec,
     accepted: AcceptedEncodings,
     columns: Columns,
@@ -141,24 +208,105 @@ impl Columnar {
         Ok(())
     }
 
-    async fn flush(&mut self, effect: &Effect) -> Result<(), Error> {
-        let pending = mem::take(&mut self.pending);
-        if pending.rows.is_empty() {
+    async fn flush(&mut self, effect: &Effect, reason: &'static str) -> Result<(), Error> {
+        self.write_group(effect, Some(reason)).await
+    }
+
+    fn arm_deadline(&mut self, effect: &Effect) -> Result<bool, Error> {
+        if let Some(start) = self.pending.start
+            && self.pending.deadline.is_none()
+        {
+            let deadline = start + self.max_batch_age;
+            match effect.set_wakeup(SLOT, deadline) {
+                Ok(_) => self.pending.deadline = Some(deadline),
+                Err(WakeupError::ShuttingDown) => return Ok(false),
+                Err(error) => {
+                    return Err(Error::InternalError {
+                        message: format!("cannot schedule Parquet flush: {error:?}"),
+                    });
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn write_group(
+        &mut self,
+        effect: &Effect,
+        force: Option<&'static str>,
+    ) -> Result<(), Error> {
+        let Pending {
+            writer,
+            rows,
+            mut row_keys,
+            mut owners,
+            start,
+            group_start,
+            deadline,
+            ..
+        } = mem::take(&mut self.pending);
+        if rows.is_empty() && writer.is_none() {
             return Ok(());
         }
-        _ = effect.cancel_wakeup(SLOT);
+        let row_count = rows.len();
         let columns = self.columns.clone();
         let codec = self.codec;
-        // The synchronous Parquet writer cannot yield while compressing. Await the
-        // one bounded job before admitting another; no background writer queue.
-        let result = tokio::task::spawn_blocking(move || {
-            let batch = columns.batch(&pending.rows).map_err(|e| e.to_string())?;
-            codec::encode(codec, &batch).map_err(|e| e.to_string())
+        let size_target = self.target_file_bytes;
+        let parts = tokio::task::spawn_blocking(move || {
+            let batch = (!rows.is_empty()).then(|| columns.batch(&rows)).transpose();
+            match batch {
+                Ok(batch) => codec::stage(writer, batch, size_target, force, codec),
+                Err(e) => vec![(row_count, Err(e.to_string()))],
+            }
         })
         .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r)
-        .and_then(|payload| {
+        .unwrap_or_else(|e| vec![(row_count, Err(e.to_string()))]);
+        let mut keys = row_keys.as_slice();
+        for (index, (count, part)) in parts.into_iter().enumerate() {
+            let (contributors, remaining) = keys.split_at(count);
+            keys = remaining;
+            for &key in contributors {
+                if owners.last() != Some(&key) {
+                    if let Some(input) = self.inputs.get_mut(key) {
+                        input.references += 1;
+                    }
+                    owners.push(key);
+                }
+            }
+            match part {
+                Ok(codec::SizedFile::Open(writer)) => {
+                    self.pending.writer = Some(writer);
+                    self.pending.owners = mem::take(&mut owners);
+                    self.pending.start = if index == 0 { start } else { group_start };
+                    self.pending.deadline = if index == 0 { deadline } else { None };
+                }
+                Ok(codec::SizedFile::Closed(payload, why)) => {
+                    self.emit(effect, mem::take(&mut owners), Ok((payload, why)))
+                        .await?
+                }
+                Err(e) => self.emit(effect, mem::take(&mut owners), Err(e)).await?,
+            }
+        }
+        debug_assert!(keys.is_empty());
+        if self.pending.deadline.is_none() {
+            _ = effect.cancel_wakeup(SLOT);
+        }
+        // Staging held one reference per input until every split had its own owner.
+        row_keys.dedup();
+        for key in row_keys {
+            self.release(key, None, effect).await?;
+        }
+        Ok(())
+    }
+
+    async fn emit(
+        &mut self,
+        effect: &Effect,
+        owners: Vec<Key>,
+        result: Result<(OtapPayload, &'static str), String>,
+    ) -> Result<(), Error> {
+        let trace_id = uuid::Uuid::new_v4();
+        let result = result.and_then(|(payload, reason)| {
             let metadata = self
                 .edit
                 .form(
@@ -166,7 +314,7 @@ impl Columnar {
                     [EditValue {
                         entry: &self.trace_entry,
                         kind: ValueKind::Text,
-                        bytes: uuid::Uuid::new_v4()
+                        bytes: trace_id
                             .simple()
                             .to_string()
                             .into_bytes()
@@ -174,22 +322,69 @@ impl Columnar {
                     }],
                 )
                 .map_err(|e| e.to_string())?;
-            Ok(OtapPdata::new(metadata.into(), payload))
+            Ok((OtapPdata::new(metadata.into(), payload), reason))
         });
-        let mut output = match result {
+        let (mut output, reason) = match result {
             Ok(output) => output,
             Err(reason) => {
                 self.metrics.preparation_failures.inc();
-                for key in pending.owners {
+                for key in owners {
                     self.release(key, Some((&reason, true, NackCause::Refused)), effect)
                         .await?;
                 }
                 return Ok(());
             }
         };
+        if !self.outputs.has_capacity() {
+            for key in owners {
+                self.release(
+                    key,
+                    Some(("Parquet output slots exhausted", false, NackCause::Refused)),
+                    effect,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        if let Some(dir) = self.capture_dir.clone() {
+            let bytes = output
+                .payload_ref()
+                .encoded_bytes()
+                .cloned()
+                .ok_or_else(|| Error::InternalError {
+                    message: "missing encoded Parquet bytes".into(),
+                })?;
+            let file_bytes = bytes.len();
+            let captured =
+                tokio::task::spawn_blocking(move || save_capture(&dir, trace_id, &bytes))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+            match captured {
+                Ok(path) => otel_info!(
+                    "log_analytics_columnar.capture.saved",
+                    message = "Open the saved Parquet file in a viewer",
+                    "file.path" = %path.display(),
+                    "payload-trace-id" = %trace_id.simple(),
+                    rows = output.payload_ref().known_item_count(),
+                    file_bytes,
+                    input_batches = owners.len(),
+                    flush_reason = reason,
+                ),
+                Err(err) => {
+                    self.metrics.preparation_failures.inc();
+                    let reason = format!("Parquet capture failed: {err}");
+                    for key in owners {
+                        self.release(key, Some((&reason, false, NackCause::Unspecified)), effect)
+                            .await?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let key = self
             .outputs
-            .allocate_with_data(pending.owners)
+            .allocate_with_data(owners)
             .map_err(|_| Error::InternalError {
                 message: "no reserved Parquet output slot".into(),
             })?;
@@ -283,34 +478,45 @@ impl Columnar {
         self.retained += retained;
         let mut shutting_down = false;
         for row in rows {
-            if self.pending.owners.last() != Some(&key) {
+            if self.pending.writer.is_some() && self.columns.would_extend(&row) {
+                // Parquet fixes the schema when the first row group is encoded.
+                self.flush(effect, "schema_change").await?;
+            }
+            if self.pending.row_keys.last() != Some(&key) {
                 let Some(owner) = self.inputs.get_mut(key) else {
                     break;
                 }; // Earlier preparation failed.
                 owner.references += 1;
-                self.pending.owners.push(key);
             }
+            let start = *self.pending.group_start.get_or_insert_with(clock::now);
+            _ = self.pending.start.get_or_insert(start);
+            self.pending.row_keys.push(key);
             self.columns.learn(&row);
             self.pending.bytes += row.size;
             self.pending.rows.push(row);
-            if self.pending.bytes >= codec::BYTE_LIMIT || self.pending.rows.len() >= MAX_ROWS {
-                self.flush(effect).await?;
-            } else if self.pending.deadline.is_none() {
-                let deadline = clock::now() + MAX_AGE;
-                self.pending.deadline = Some(deadline);
-                match effect.set_wakeup(SLOT, deadline) {
-                    Ok(_) => {}
-                    Err(WakeupError::ShuttingDown) => shutting_down = true,
-                    Err(error) => {
-                        return Err(Error::InternalError {
-                            message: format!("cannot schedule Parquet flush: {error:?}"),
-                        });
-                    }
-                }
+            let group_limit = if self.pending.bytes >= codec::BYTE_LIMIT {
+                Some("projected_bytes")
+            } else if self.pending.rows.len() >= MAX_ROWS {
+                Some("row_limit")
+            } else {
+                None
+            };
+            if let Some(reason) = group_limit {
+                self.write_group(effect, self.target_file_bytes.is_none().then_some(reason))
+                    .await?;
             }
+            shutting_down = shutting_down || !self.arm_deadline(effect)?;
         }
         if shutting_down || !self.accept_pdata() {
-            self.flush(effect).await?;
+            self.flush(
+                effect,
+                if shutting_down {
+                    "shutdown"
+                } else {
+                    "capacity"
+                },
+            )
+            .await?;
         }
         self.release(key, None, effect).await
     }
@@ -338,11 +544,17 @@ impl Processor<OtapPdata> for Columnar {
                 .deadline
                 .is_some_and(|deadline| when >= deadline) =>
             {
-                self.flush(effect).await
+                self.flush(effect, "deadline").await?;
+                if !self.arm_deadline(effect)? {
+                    self.flush(effect, "shutdown").await?;
+                }
+                Ok(())
             }
-            Message::Control(NodeControlMsg::DrainIngress { .. }) => self.flush(effect).await,
+            Message::Control(NodeControlMsg::DrainIngress { .. }) => {
+                self.flush(effect, "drain").await
+            }
             Message::Control(NodeControlMsg::Shutdown { .. }) => {
-                self.flush(effect).await?;
+                self.flush(effect, "shutdown").await?;
                 // The inbox cannot deliver further replies after terminal Shutdown.
                 // Never convert an unconfirmed handoff into a successful input Ack.
                 let keys: Vec<_> = self.inputs.iter().map(|(key, _)| key).collect();
@@ -363,7 +575,7 @@ impl Processor<OtapPdata> for Columnar {
             Message::Control(NodeControlMsg::MemoryPressureChanged { update })
                 if update.level != MemoryPressureLevel::Normal =>
             {
-                self.flush(effect).await
+                self.flush(effect, "memory_pressure").await
             }
             Message::Control(NodeControlMsg::Ack(ack)) => {
                 self.complete(ack.unwind.route.calldata, None, effect).await
@@ -395,7 +607,7 @@ impl Processor<OtapPdata> for Columnar {
 pub static LOG_ANALYTICS_COLUMNAR_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFactory {
     name: URN,
     create: |ctx, node, config, proc_config, _| {
-        no_config(&config.config)?;
+        let settings = parse_config(&config.config)?;
         let invalid = |error: String| ConfigError::InvalidUserConfig { error };
         let registry = ctx.codec_registry().map_err(|e| invalid(e.to_string()))?;
         let edit = ctx
@@ -404,6 +616,9 @@ pub static LOG_ANALYTICS_COLUMNAR_FACTORY: ProcessorFactory<OtapPdata> = Process
             .ok_or_else(|| invalid("missing Parquet context edit binding".into()))?;
         let trace_entry = edit.entry(&TRACE_ENTRY.try_into()?)?;
         let processor = Columnar {
+            capture_dir: settings.capture_dir,
+            target_file_bytes: settings.target_file_bytes,
+            max_batch_age: settings.max_batch_age.unwrap_or(MAX_AGE),
             codec: registry
                 .resolve(&codec::ENCODING)
                 .map_err(|e| invalid(e.to_string()))?,
@@ -438,5 +653,5 @@ pub static LOG_ANALYTICS_COLUMNAR_FACTORY: ProcessorFactory<OtapPdata> = Process
         },
     }),
     wiring_contract: WiringContract::UNRESTRICTED,
-    validate_config: no_config,
+    validate_config: |value| parse_config(value).map(|_| ()),
 };

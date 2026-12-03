@@ -28,13 +28,20 @@ use otel_arrow_dfe_pdata::{
 };
 use otel_arrow_dfe_pdata_codec::{CodecError, CodecService};
 use parquet::{
-    arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
+    arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
     basic::{Compression, Encoding, LogicalType, TimeUnit, Type},
     column::page::Page,
-    file::reader::{FileReader, SerializedFileReader},
+    file::{
+        metadata::PageIndexPolicy,
+        reader::{FileReader, SerializedFileReader},
+    },
 };
 
 fn phase() -> TestPhase<OtapPdata> {
+    phase_with_config(serde_json::Value::Null)
+}
+
+fn phase_with_config(settings: serde_json::Value) -> TestPhase<OtapPdata> {
     let rt = TestRuntime::new();
     let ctx = ControllerContext::new(rt.metrics_registry()).pipeline_context_with(
         "g".into(),
@@ -43,7 +50,8 @@ fn phase() -> TestPhase<OtapPdata> {
         1,
         0,
     );
-    let config = NodeUserConfig::new_processor_config(URN);
+    let mut config = NodeUserConfig::new_processor_config(URN);
+    config.config = settings;
     let ctx = single_node_test_context(ctx, &OTAP_PIPELINE_FACTORY, "columnar", &config).unwrap();
     let node = (LOG_ANALYTICS_COLUMNAR_FACTORY.create)(
         ctx,
@@ -76,7 +84,13 @@ fn logs(records: Vec<LogRecord>) -> LogsData {
     LogsData {
         resource_logs: vec![ResourceLogs {
             resource: Some(Resource {
-                attributes: vec![attr("region", Some(Value::StringValue("resource".into())))],
+                attributes: vec![
+                    attr("region", Some(Value::StringValue("resource".into()))),
+                    attr(
+                        "service.name",
+                        Some(Value::StringValue("load-generator".into())),
+                    ),
+                ],
                 ..Default::default()
             }),
             scope_logs: vec![ScopeLogs {
@@ -140,18 +154,23 @@ fn assert_ack(completion: PipelineCompletionMsg<OtapPdata>, id: u64) {
 /// Guarantees: Only the conflicting input completes early; the timer, schema, values and on-disk page profile are preserved.
 #[test]
 fn merges_across_inputs_and_emits_admitted_parquet() {
-    phase()
-        .run_test(|mut ctx| async move {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("capture");
+    phase_with_config(serde_json::json!({"capture_dir": dir, "max_batch_age": "30s"}))
+        .run_test(move |mut ctx| async move {
             let (tx, mut rx) = pipeline_completion_msg_channel(8);
             ctx.set_pipeline_completion_sender(tx);
-            ctx.process(input(
-                vec![record(vec![attr("status", Some(Value::IntValue(200)))])],
-                true,
-                1,
-            ))
-            .await
-            .unwrap();
+            let mut first = record(vec![attr("status", Some(Value::IntValue(200)))]);
+            first.body = Some(AnyValue {
+                value: Some(Value::StringValue("request complete".into())),
+            });
+            first.severity_text = "INFO".into();
+            first.severity_number = 9;
+            let before = clock::now();
+            ctx.process(input(vec![first], true, 1)).await.unwrap();
             let deadline = ctx.next_local_control_deadline().unwrap();
+            let age = Duration::from_secs(30);
+            assert!((before + age..=clock::now() + age).contains(&deadline));
             let conflict = || {
                 record(vec![
                     attr("ghost", Some(Value::BoolValue(true))),
@@ -167,6 +186,7 @@ fn merges_across_inputs_and_emits_admitted_parquet() {
                     attr("region", None),
                     attr("status", Some(Value::IntValue(201))),
                     attr("detail", Some(Value::BoolValue(true))),
+                    attr("Body", Some(Value::StringValue("not the log body".into()))),
                 ])],
                 false,
                 3,
@@ -178,12 +198,16 @@ fn merges_across_inputs_and_emits_admitted_parquet() {
             assert!(rx.try_recv().is_err());
             assert!(ctx.fire_wakeup().await.unwrap());
             let [output] = ctx.drain_pdata().await.try_into().unwrap();
-            let _ = trace_id(&output);
+            let id = std::str::from_utf8(trace_id(&output)).unwrap();
             let payload = output.payload_ref();
             assert_eq!(payload.known_item_count(), Some(2));
             assert_eq!(payload.signal_type(), SignalType::Logs);
             assert_eq!(payload.encoding(), Some(&codec::ENCODING));
             let bytes = payload.encoded_bytes().unwrap().clone();
+            assert_eq!(
+                std::fs::read(dir.join(format!("{id}.parquet"))).unwrap(),
+                bytes
+            );
             assert!(bytes.len() <= codec::BYTE_LIMIT);
             let service = CodecService::new().unwrap();
             let error = service
@@ -208,10 +232,11 @@ fn merges_across_inputs_and_emits_admitted_parquet() {
                 Some(&LogicalType::timestamp(true, TimeUnit::MICROS))
             );
             for i in 0..columns.num_columns() {
-                assert!(matches!(
-                    rg.metadata().column(i).compression(),
-                    Compression::ZSTD(_)
-                ));
+                let chunk = rg.metadata().column(i);
+                assert!(matches!(chunk.compression(), Compression::ZSTD(_)));
+                let is_string = columns.column(i).logical_type_ref() == Some(&LogicalType::String);
+                assert_eq!(chunk.statistics().is_none(), is_string);
+                assert_eq!(chunk.column_index_offset().is_none(), is_string);
                 let mut pages = rg.get_column_page_reader(i).unwrap();
                 assert!(matches!(
                     pages.get_next_page().unwrap(),
@@ -230,6 +255,40 @@ fn merges_across_inputs_and_emits_admitted_parquet() {
                 .unwrap()
                 .unwrap();
             assert!(batch.column_by_name("ghost").is_none());
+            assert!(batch.column_by_name("service.name").is_none());
+            for (name, value) in [("Body", "request complete"), ("SeverityText", "INFO")] {
+                assert_eq!(
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_string::<i32>()
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    [Some(value), None]
+                );
+            }
+            assert_eq!(
+                batch
+                    .column_by_name("SeverityNumber")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [Some(9), None]
+            );
+            assert_eq!(
+                batch
+                    .column_by_name("service_name")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![Some("load-generator"); 2]
+            );
             assert_eq!(
                 batch
                     .column(0)
@@ -302,6 +361,303 @@ fn merges_across_inputs_and_emits_admitted_parquet() {
             assert_eq!(snapshot.get_metrics()[index].to_u64_lossy(), 2);
         })
         .validate(|_| async {});
+}
+
+/// Scenario: Different source keys map to the same output name within a row or across inputs.
+/// Guarantees: Neither cross-layer precedence nor an established schema silently merges the keys.
+#[tokio::test]
+async fn rejects_collisions_after_dot_normalization() {
+    let mut schema = Columns::default();
+    let row = |key| logs(vec![record(vec![attr(key, Some(Value::IntValue(1)))])]);
+    // The fixture already contains the resource key "service.name".
+    assert!(matches!(
+        projection::project(&row("service_name"), &schema).await,
+        Err("column name collision after normalization")
+    ));
+    let (rows, _) = projection::project(&row("thread.id"), &schema)
+        .await
+        .unwrap();
+    schema.learn(&rows[0]);
+    assert!(matches!(
+        projection::project(&row("thread_id"), &schema).await,
+        Err("column name collision after normalization")
+    ));
+}
+
+/// Scenario: Compressible groups stay below the encoded target until a late column appears.
+/// Guarantees: Groups keep their original deadline and owners, and schema rollover preserves all rows.
+#[test]
+fn keeps_compressed_groups_until_schema_change_or_deadline() {
+    phase_with_config(serde_json::json!({"target_file_bytes": 262144}))
+        .run_test(|mut ctx| async move {
+            let (tx, mut rx) = pipeline_completion_msg_channel(8);
+            ctx.set_pipeline_completion_sender(tx);
+            let group = || vec![record(vec![]); MAX_ROWS];
+            ctx.process(input(group(), false, 1)).await.unwrap();
+            let deadline = ctx.next_local_control_deadline().unwrap();
+            ctx.process(input(group(), false, 2)).await.unwrap();
+            assert_eq!(ctx.next_local_control_deadline(), Some(deadline));
+            assert!(ctx.drain_pdata().await.is_empty());
+            assert!(rx.try_recv().is_err());
+
+            ctx.process(input(
+                vec![record(vec![attr("late", Some(Value::BoolValue(true)))])],
+                false,
+                3,
+            ))
+            .await
+            .unwrap();
+            let [first] = ctx.drain_pdata().await.try_into().unwrap();
+            let payload = first.payload_ref();
+            assert_eq!(payload.known_item_count(), Some(2 * MAX_ROWS));
+            let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                payload.encoded_bytes().unwrap().clone(),
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+            )
+            .unwrap();
+            assert_eq!(reader.metadata().num_row_groups(), 2);
+            assert!(reader.schema().field_with_name("late").is_err());
+            assert_eq!(
+                reader
+                    .build()
+                    .unwrap()
+                    .map(|b| b.unwrap().num_rows())
+                    .sum::<usize>(),
+                2 * MAX_ROWS
+            );
+            let (_, ack) = next_ack(AckMsg::new(first)).unwrap();
+            ctx.process(Message::Control(NodeControlMsg::Ack(ack)))
+                .await
+                .unwrap();
+            assert_ack(rx.try_recv().unwrap(), 1);
+            assert_ack(rx.try_recv().unwrap(), 2);
+            assert!(rx.try_recv().is_err());
+            assert!(ctx.fire_wakeup().await.unwrap());
+            let [tail] = ctx.drain_pdata().await.try_into().unwrap();
+            let batch = ParquetRecordBatchReaderBuilder::try_new(
+                tail.payload_ref().encoded_bytes().unwrap().clone(),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert!(batch.column_by_name("late").unwrap().as_boolean().value(0));
+        })
+        .validate(|_| async {});
+}
+
+/// Scenario: A compressible group reaches the target only when indexes and footer are included.
+/// Guarantees: The complete file is emitted immediately, even though its data pages alone are below target.
+#[test]
+fn emits_on_encoded_target() {
+    const TARGET: usize = 512;
+    phase_with_config(serde_json::json!({"target_file_bytes": TARGET}))
+        .run_test(|mut ctx| async move {
+            let records = vec![record(vec![]); MAX_ROWS];
+            ctx.process(input(records, false, 1)).await.unwrap();
+            let [output] = ctx.drain_pdata().await.try_into().unwrap();
+            let bytes = output.payload_ref().encoded_bytes().unwrap().clone();
+            assert!((TARGET..=codec::BYTE_LIMIT).contains(&bytes.len()));
+            let file = SerializedFileReader::new(bytes).unwrap();
+            let group = file.metadata().row_group(0);
+            assert_eq!(group.num_rows(), MAX_ROWS as i64);
+            assert!(group.columns().iter().all(|c| {
+                let (offset, length) = c.byte_range();
+                offset + length < TARGET as u64
+            }));
+            assert!(ctx.next_local_control_deadline().is_none());
+        })
+        .validate(|_| async {});
+}
+
+/// Scenario: A second group crosses the target; an input has rows on both sides of the rollover.
+/// Guarantees: Both files fit, retain every value in order, and only acknowledge their actual contributors.
+#[test]
+fn rolls_the_uncommitted_group_into_the_next_file() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    const TARGET: usize = 25 * 1024;
+    phase_with_config(serde_json::json!({"target_file_bytes": TARGET, "max_batch_age": "30s"}))
+        .run_test(|mut ctx| async move {
+            let (tx, mut rx) = pipeline_completion_msg_channel(8);
+            ctx.set_pipeline_completion_sender(tx);
+            let mut rng = StdRng::seed_from_u64(7);
+            let values: Vec<i64> = (0..2 * MAX_ROWS).map(|_| rng.random()).collect();
+            let input_rows = |slice: &[i64]| {
+                slice
+                    .iter()
+                    .map(|&v| record(vec![attr("value", Some(Value::IntValue(v)))]))
+                    .collect()
+            };
+            ctx.process(input(input_rows(&values[..MAX_ROWS - 1]), false, 1))
+                .await
+                .unwrap();
+            ctx.process(input(
+                input_rows(&values[MAX_ROWS - 1..2 * MAX_ROWS - 1]),
+                false,
+                2,
+            ))
+            .await
+            .unwrap();
+            assert!(ctx.drain_pdata().await.is_empty());
+            ctx.process(input(input_rows(&values[2 * MAX_ROWS - 1..]), false, 3))
+                .await
+                .unwrap();
+            let [first] = ctx.drain_pdata().await.try_into().unwrap();
+            assert!(ctx.fire_wakeup().await.unwrap());
+            let [second] = ctx.drain_pdata().await.try_into().unwrap();
+            for (index, file) in [first, second].into_iter().enumerate() {
+                let bytes = file.payload_ref().encoded_bytes().unwrap().clone();
+                assert!(bytes.len() <= TARGET);
+                let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                    bytes,
+                    ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+                )
+                .unwrap();
+                let actual: Vec<i64> = reader
+                    .build()
+                    .unwrap()
+                    .flat_map(|batch| {
+                        batch
+                            .unwrap()
+                            .column_by_name("value")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                assert_eq!(actual, &values[index * MAX_ROWS..(index + 1) * MAX_ROWS]);
+                let (_, ack) = next_ack(AckMsg::new(file)).unwrap();
+                ctx.process(Message::Control(NodeControlMsg::Ack(ack)))
+                    .await
+                    .unwrap();
+                if index == 0 {
+                    assert_ack(rx.try_recv().unwrap(), 1);
+                    assert!(rx.try_recv().is_err());
+                }
+            }
+            assert_ack(rx.try_recv().unwrap(), 2);
+            assert_ack(rx.try_recv().unwrap(), 3);
+        })
+        .validate(|_| async {});
+}
+
+/// Scenario: The old file's deadline is the first opportunity to size a partial second group.
+/// Guarantees: Only the prefix flushes on rollover; the carried partial group has its own wakeup.
+#[test]
+fn rollover_during_deadline_rearms_the_carried_group() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    phase_with_config(serde_json::json!({"target_file_bytes": 25 * 1024, "max_batch_age": "30s"}))
+        .run_test(|mut ctx| async move {
+            let mut rng = StdRng::seed_from_u64(7);
+            let mut records = |n| {
+                (0..n)
+                    .map(|_| record(vec![attr("value", Some(Value::IntValue(rng.random())))]))
+                    .collect()
+            };
+            ctx.process(input(records(MAX_ROWS), false, 1))
+                .await
+                .unwrap();
+            ctx.process(input(records(MAX_ROWS - 1), false, 2))
+                .await
+                .unwrap();
+            assert!(ctx.drain_pdata().await.is_empty());
+            for n in [MAX_ROWS, MAX_ROWS - 1] {
+                assert!(ctx.fire_wakeup().await.unwrap());
+                let [file] = ctx.drain_pdata().await.try_into().unwrap();
+                assert_eq!(file.payload_ref().known_item_count(), Some(n));
+            }
+            assert!(ctx.next_local_control_deadline().is_none());
+        })
+        .validate(|_| async {});
+}
+
+/// Scenario: A standalone group exceeds the hard limit, but each of its two rows fits.
+/// Guarantees: Splitting preserves the values and the input completes only after both downstream Acks.
+#[test]
+fn splits_an_oversized_group_at_row_boundaries() {
+    use rand::{
+        SeedableRng,
+        distr::{Alphanumeric, SampleString},
+        rngs::StdRng,
+    };
+    phase()
+        .run_test(|mut ctx| async move {
+            let (tx, mut rx) = pipeline_completion_msg_channel(4);
+            ctx.set_pipeline_completion_sender(tx);
+            let mut rng = StdRng::seed_from_u64(17);
+            let values = [
+                Alphanumeric.sample_string(&mut rng, 800_000),
+                Alphanumeric.sample_string(&mut rng, 800_000),
+            ];
+            ctx.process(input(
+                values
+                    .iter()
+                    .map(|v| record(vec![attr("large", Some(Value::StringValue(v.clone())))]))
+                    .collect(),
+                false,
+                1,
+            ))
+            .await
+            .unwrap();
+            let files = ctx.drain_pdata().await;
+            assert_eq!(files.len(), 2);
+            for (file, expected) in files.into_iter().zip(values) {
+                assert!(rx.try_recv().is_err());
+                let bytes = file.payload_ref().encoded_bytes().unwrap().clone();
+                assert!(bytes.len() <= codec::BYTE_LIMIT);
+                let batch = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(batch.num_rows(), 1);
+                assert_eq!(
+                    batch
+                        .column_by_name("large")
+                        .unwrap()
+                        .as_string::<i32>()
+                        .value(0),
+                    expected
+                );
+                let (_, ack) = next_ack(AckMsg::new(file)).unwrap();
+                ctx.process(Message::Control(NodeControlMsg::Ack(ack)))
+                    .await
+                    .unwrap();
+            }
+            assert_ack(rx.try_recv().unwrap(), 1);
+        })
+        .validate(|_| async {});
+}
+
+/// Scenario: The capture path is an existing regular file, not a directory.
+/// Guarantees: Capture failure leaves it untouched, sends no output, and Nacks the input.
+#[test]
+fn capture_failure_nacks_before_forwarding() {
+    let existing = tempfile::NamedTempFile::new().unwrap();
+    phase_with_config(serde_json::json!({"capture_dir": existing.path()}))
+        .run_test(|mut ctx| async move {
+            let (tx, mut rx) = pipeline_completion_msg_channel(1);
+            ctx.set_pipeline_completion_sender(tx);
+            ctx.process(input(vec![record(vec![])], false, 1))
+                .await
+                .unwrap();
+            assert!(ctx.fire_wakeup().await.unwrap());
+            assert!(ctx.drain_pdata().await.is_empty());
+            let PipelineCompletionMsg::DeliverNack { nack } = rx.try_recv().unwrap() else {
+                panic!("expected capture failure Nack")
+            };
+            assert!(!nack.permanent && nack.reason.contains("capture failed"));
+        })
+        .validate(|_| async {});
+    assert_eq!(existing.as_file().metadata().unwrap().len(), 0);
 }
 
 /// Scenario: Downstream withholds completions until the processor closes admission; shutdown then ends the reply path.
@@ -404,7 +760,7 @@ fn tracks_inputs_across_outputs() {
 }
 
 /// Scenario: An invalid input arrives while a valid row is buffered; later a large incompressible value exceeds the finished-file limit.
-/// Guarantees: Invalid input doesn't pollute or flush the batch; oversize files are never sent and every contributor is Nacked.
+/// Guarantees: Malformed and irreducibly oversized inputs are Nacked without losing the unrelated valid row.
 #[test]
 fn invalid_input_and_oversize_are_not_schema_skips() {
     use rand::{
@@ -443,18 +799,22 @@ fn invalid_input_and_oversize_are_not_schema_skips() {
             ))
             .await
             .unwrap();
-            for id in [1, 3] {
-                let PipelineCompletionMsg::DeliverNack { nack } = rx.try_recv().unwrap() else {
-                    panic!("expected oversize Nack")
-                };
-                let (_, nack) = next_nack(nack).unwrap();
-                assert_eq!(
-                    nack.unwind.route.calldata,
-                    CallData::from(TestCallData::new_with(id, 0))
-                );
-                assert!(nack.permanent && nack.reason.contains("exceeds limit"));
-            }
-            assert!(ctx.drain_pdata().await.is_empty());
+            let PipelineCompletionMsg::DeliverNack { nack } = rx.try_recv().unwrap() else {
+                panic!("expected oversize Nack")
+            };
+            let (_, nack) = next_nack(nack).unwrap();
+            assert_eq!(
+                nack.unwind.route.calldata,
+                CallData::from(TestCallData::new_with(3, 0))
+            );
+            assert!(nack.permanent && nack.reason.contains("exceeds limit"));
+            let [valid] = ctx.drain_pdata().await.try_into().unwrap();
+            assert_eq!(valid.payload_ref().known_item_count(), Some(1));
+            let (_, ack) = next_ack(AckMsg::new(valid)).unwrap();
+            ctx.process(Message::Control(NodeControlMsg::Ack(ack)))
+                .await
+                .unwrap();
+            assert_ack(rx.try_recv().unwrap(), 1);
             assert!(ctx.next_local_control_deadline().is_none());
         })
         .validate(|_| async {});
