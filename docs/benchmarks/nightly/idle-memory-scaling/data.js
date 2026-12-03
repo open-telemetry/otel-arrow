@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796233008361,
+  "lastUpdate": 1796262909529,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -4104,6 +4104,82 @@ window.BENCHMARK_DATA = {
             "value": 40.11,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.0 MiB, error=0.2%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Drew Relmas",
+            "username": "drewrelmas",
+            "email": "drewrelmas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "62d3e797087c83145ecb393720544c120c6a97bc",
+          "message": "chore(repo): Add 5 new triagers to CONTRIBUTING.md (#4988)\n\n# Chore Summary\n\n- Closes #4987",
+          "timestamp": "2026-12-02T21:54:36Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/62d3e797087c83145ecb393720544c120c6a97bc"
+        },
+        "date": 1796262908395,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.43,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.89,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9954,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.68,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.3 MiB, error=2.5%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 13.96,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.2 MiB, error=8.9%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.04,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.0 MiB, error=0.4%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.13,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=2.9%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 28.16,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.6 MiB, error=2.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.37,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.8 MiB, error=0.9%"
           }
         ]
       }
