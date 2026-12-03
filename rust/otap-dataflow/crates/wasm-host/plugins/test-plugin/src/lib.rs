@@ -5,8 +5,8 @@
 //!
 //! This component deliberately contains behavior that normal plugins should
 //! not copy: structured initialization failures, panics, infinite loops,
-//! oversized allocations and strings, copy floods, and lifecycle clock waits.
-//! Host tests select those paths through boolean configuration flags.
+//! oversized allocations and strings, copy floods, clone/filter floods, and
+//! lifecycle clock waits. Host tests select those paths through configuration.
 
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -27,6 +27,15 @@ struct PluginState {
     outputs: Option<Vec<Option<String>>>,
     oversized_output_port: bool,
     discover_outputs: Option<ExpectedOutputInfo>,
+    filter_clones: Option<FilterClones>,
+}
+
+/// Clone and filter the input `count` times in one `process` call, keeping
+/// every filtered clone alive until return when `retain` is set.
+#[derive(Clone, Copy, Deserialize)]
+struct FilterClones {
+    count: u32,
+    retain: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -47,6 +56,7 @@ static PLUGIN_STATE: Mutex<PluginState> = Mutex::new(PluginState {
     outputs: None,
     oversized_output_port: false,
     discover_outputs: None,
+    filter_clones: None,
 });
 
 #[derive(Deserialize)]
@@ -66,6 +76,7 @@ struct PluginConfig {
     outputs: Option<Vec<Option<String>>>,
     oversized_output_port: bool,
     discover_outputs: Option<ExpectedOutputInfo>,
+    filter_clones: Option<FilterClones>,
 }
 
 impl Default for PluginConfig {
@@ -85,6 +96,7 @@ impl Default for PluginConfig {
             outputs: None,
             oversized_output_port: false,
             discover_outputs: None,
+            filter_clones: None,
         }
     }
 }
@@ -98,6 +110,7 @@ impl Plugin for TestPlugin {
             outputs,
             oversized_output_port,
             discovery,
+            filter_clones,
         ) = {
             let state = PLUGIN_STATE.lock().expect("plugin state mutex poisoned");
             (
@@ -107,6 +120,7 @@ impl Plugin for TestPlugin {
                 state.outputs.clone(),
                 state.oversized_output_port,
                 state.discover_outputs.clone(),
+                state.filter_clones,
             )
         };
         if spin_in_process {
@@ -125,6 +139,23 @@ impl Plugin for TestPlugin {
                 .expect("plugin state mutex poisoned")
                 .retained_pdata = Some(data);
             return Vec::new();
+        }
+        if let Some(FilterClones { count, retain }) = filter_clones {
+            let mut retained = Vec::new();
+            for _ in 0..count {
+                let filtered = filter_by_attribute_eq(
+                    clone_pdata(&data).await,
+                    AttrScope::Record,
+                    String::from("severity_text"),
+                    String::from("ERROR"),
+                )
+                .await;
+                if retain {
+                    retained.push(filtered);
+                }
+            }
+            drop(retained);
+            return vec![Output { port: None, data }];
         }
         if oversized_output_port {
             return vec![Output {
@@ -214,6 +245,7 @@ impl Lifecycle for TestPlugin {
             state.outputs = config.outputs;
             state.oversized_output_port = config.oversized_output_port;
             state.discover_outputs = config.discover_outputs;
+            state.filter_clones = config.filter_clones;
         }
         if config.balloon {
             let mut balloon: Vec<u8> = Vec::new();

@@ -413,8 +413,10 @@ impl WasmProcessor {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
         }
         self.store.set_fuel(GUEST_FUEL_PER_CALL)?;
-        self.store.data_mut().begin_guest_call();
-        let input = self.store.data_mut().table.push(HostPdata { otap_batch })?;
+        let input = self
+            .store
+            .data_mut()
+            .begin_process_call(otap_batch, self.max_outputs_per_call)?;
         let input_rep = input.rep();
 
         let call_result = with_guest_call_timeout(
@@ -446,7 +448,7 @@ impl WasmProcessor {
                 // Best-effort cleanup: the guest may already have consumed or
                 // dropped this handle before trapping.
                 let _ =
-                    self.store.data_mut().table.delete(
+                    self.store.data_mut().delete_pdata(
                         wasmtime::component::Resource::<HostPdata>::new_own(input_rep),
                     );
                 return Err(err);
@@ -466,8 +468,7 @@ impl WasmProcessor {
             let data = self
                 .store
                 .data_mut()
-                .table
-                .delete(output.data)
+                .delete_pdata(output.data)
                 .map_err(|error| {
                     self.poisoned = true;
                     wasmtime::Error::from(error).context("failed to reclaim guest output pdata")
@@ -1514,8 +1515,7 @@ mod tests {
                     h.processor
                         .store
                         .data_mut()
-                        .table
-                        .push(HostPdata {
+                        .push_pdata(HostPdata {
                             otap_batch: build_logs_batch(&["A"]),
                         })
                         .unwrap()
@@ -1595,23 +1595,29 @@ mod tests {
         assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
     }
 
-    /// Scenario: A real guest returns a list or port string exceeding the canonical lifting budget.
-    /// Guarantees: The runtime rejects oversized results before the host's post-lift output-count check.
+    /// Scenario: A real guest tries to return 2000 cloned outputs, or one
+    /// output whose port string exceeds the canonical lifting budget.
+    /// Guarantees: The live pdata cap stops the 2000-output list while the
+    /// guest builds it, the lifting budget rejects the oversized port, and
+    /// neither result reaches the host's post-lift output-count check.
     #[test]
-    fn output_lifting_budget_precedes_count_validation() {
-        for config in [
-            serde_json::json!({"outputs": vec![None::<String>; 2000]}),
-            serde_json::json!({"oversized_output_port": true}),
+    fn oversized_guest_results_fail_before_count_validation() {
+        for (config, expected) in [
+            (
+                serde_json::json!({"outputs": vec![None::<String>; 2000]}),
+                "live pdata limit exceeded",
+            ),
+            (
+                serde_json::json!({"oversized_output_port": true}),
+                "fuel allocated for hostcalls has been exhausted",
+            ),
         ] {
             let mut processor = guest_processor(&config);
             let error = futures::executor::block_on(processor.run_guest(build_logs_batch(&["A"])))
                 .unwrap_err();
             let text = format!("{error:#}");
             assert!(!text.contains("max_outputs_per_call"), "{text}");
-            assert!(
-                text.contains("fuel allocated for hostcalls has been exhausted"),
-                "{text}"
-            );
+            assert!(text.contains(expected), "{text}");
             assert!(processor.poisoned);
         }
     }
@@ -1794,6 +1800,42 @@ mod tests {
             vec![
                 Arc::new(UInt16Array::from(ids)),
                 Arc::new(StringArray::from(severities.to_vec())),
+            ],
+        )
+        .expect("valid record batch");
+
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records
+            .set(ArrowPayloadType::Logs, record_batch)
+            .expect("valid logs batch");
+        records
+    }
+
+    /// Logs whose rows alternate `ERROR`/`INFO` and each carry a 1 KiB plain
+    /// `Utf8` event name, so filtering on `ERROR` allocates about half the
+    /// input's Arrow bytes.
+    fn padded_logs_batch(rows: usize) -> OtapArrowRecords {
+        use arrow::array::{RecordBatch, StringArray, UInt16Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use otel_arrow_dfe_pdata::otap::Logs;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+
+        let pad = "p".repeat(1024);
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::UInt16, true),
+            Field::new("severity_text", DataType::Utf8, true),
+            Field::new("event_name", DataType::Utf8, true),
+        ]);
+        let record_batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(UInt16Array::from((0..rows as u16).collect::<Vec<_>>())),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| if row % 2 == 0 { "ERROR" } else { "INFO" }),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("{pad}{row}")),
+                )),
             ],
         )
         .expect("valid record batch");
@@ -2410,6 +2452,72 @@ mod tests {
             futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
                 .expect_err("a poisoned instance must reject later process calls");
         assert_eq!(retry_error.to_string(), WASM_INSTANCE_POISONED);
+    }
+
+    /// Scenario: A real guest keeps filtered clones of its input alive within
+    /// one `process` call with `max_outputs_per_call = 2`, first holding
+    /// exactly the allowed number of live pdata handles and then one more.
+    /// Guarantees: The host allows `max_outputs_per_call + 2` live pdata
+    /// handles (including the input) and traps on the next clone, poisoning
+    /// the instance long before the shared resource table fills.
+    #[test]
+    fn guest_live_pdata_handles_are_capped_per_process_call() {
+        // Peak live handles = input + (count - 1) retained + 1 fresh clone.
+        for (count, allowed) in [(3, true), (4, false)] {
+            let mut processor = guest_processor(&serde_json::json!({
+                "filter_clones": { "count": count, "retain": true }
+            }));
+            processor.max_outputs_per_call = 2;
+
+            let result = futures::executor::block_on(
+                processor.run_guest(build_logs_batch(&["ERROR", "INFO"])),
+            );
+
+            if allowed {
+                let outputs = result.expect("the cap must admit max_outputs_per_call + 2 handles");
+                assert_eq!(outputs.len(), 1);
+                assert!(processor.store.data().table.is_empty());
+                assert!(!processor.poisoned);
+            } else {
+                let error = result.expect_err("one handle over the cap must trap");
+                assert!(
+                    format!("{error:#}").contains("live pdata limit exceeded"),
+                    "trap should identify the live pdata cap, got: {error:#}"
+                );
+                assert!(processor.poisoned);
+            }
+        }
+    }
+
+    /// Scenario: A real guest repeatedly clones a ~270 KB input and filters
+    /// each clone (keeping about half the bytes), dropping every result so
+    /// live handles stay low while native Arrow allocations accumulate.
+    /// Guarantees: Twelve filters (about 6x the input) succeed on two
+    /// consecutive calls because the budget is 8x the input and resets per
+    /// call; sixty-four filters (about 32x) trap on the native byte budget
+    /// and poison the instance.
+    #[test]
+    fn guest_native_allocations_are_budgeted_per_process_call() {
+        let mut processor = guest_processor(&serde_json::json!({
+            "filter_clones": { "count": 12, "retain": false }
+        }));
+        for _ in 0..2 {
+            let outputs = futures::executor::block_on(processor.run_guest(padded_logs_batch(256)))
+                .expect("allocations within 8x the input must succeed on every call");
+            assert_eq!(outputs.len(), 1);
+            assert!(!processor.poisoned);
+        }
+
+        let mut processor = guest_processor(&serde_json::json!({
+            "filter_clones": { "count": 64, "retain": false }
+        }));
+        let error = futures::executor::block_on(processor.run_guest(padded_logs_batch(256)))
+            .expect_err("allocations far beyond 8x the input must trap");
+        assert!(
+            format!("{error:#}").contains("native memory budget exceeded"),
+            "trap should identify the native byte budget, got: {error:#}"
+        );
+        assert!(processor.poisoned);
     }
 
     /// Scenario: Host-side fault injection supplies a missing output resource

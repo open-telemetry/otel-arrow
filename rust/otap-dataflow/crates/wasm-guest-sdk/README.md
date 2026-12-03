@@ -97,6 +97,14 @@ invalid handles, retained resources, and invalid destinations are terminal
 contract violations. Sends follow list order and apply downstream backpressure,
 but delivery is not atomic across outputs or ports.
 
+Kernel results live in collector memory, so each `process` call is bounded
+twice. At most `max_outputs_per_call + 2` pdata handles may be live at once.
+Kernels may allocate new Arrow buffers totaling the larger of 1 MiB or 8x the
+input's retained Arrow bytes. Clones are free against that byte budget. Filtered
+copies are charged for the buffers they allocate, even if later dropped.
+Exceeding either limit traps. The byte check runs after each kernel returns and
+does not count temporary workspace, so it is not a hard peak-memory bound.
+
 The host owns delivery accounting: all outputs must succeed to Ack the input.
 If any fail, the input is Nacked after all outputs settle. Only an input whose
 outputs all failed transiently gets a retryable Nack; mixed success/failure

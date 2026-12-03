@@ -39,12 +39,14 @@ interface otel-kernels {
     pdata-num-rows: async func(data: borrow<pdata>) -> u32;
 
     /// Return an independently owned handle sharing the input's immutable
-    /// buffers. Consumes kernel-call budget and resource-table capacity.
+    /// buffers. Consumes kernel-call budget and a live pdata handle slot,
+    /// but no native allocation budget.
     clone-pdata: async func(data: borrow<pdata>) -> pdata;
 
     /// Return a new pdata resource keeping only rows whose attribute `key` in
     /// `scope` equals `value`. Consumes the input resource and returns a new
-    /// resource.
+    /// resource. New Arrow buffers in the result are charged to the
+    /// per-`process` native allocation budget; exceeding it traps.
     ///
     /// Current experimental behavior:
     /// - only `record` scope over the root record batch is implemented
@@ -314,6 +316,10 @@ interface lifecycle {
 /// - a cap on host-managed resources during each call, plus a post-`process`
 ///   requirement that no host resource remains after all returned pdata are
 ///   reclaimed, so complete host-side batches cannot accumulate across calls;
+/// - at most `max-outputs-per-call` + 2 live pdata handles during `process`;
+/// - a per-`process` budget for new Arrow buffers allocated by kernels: the
+///   larger of 1 MiB or 8x the input's retained Arrow bytes, charged
+///   cumulatively and measured after each kernel returns;
 /// - a provisional per-entry cap on native `otel-kernels` invocations,
 ///   including `pdata-num-rows`, limiting the number of requested operations;
 /// - the shared `host-services` token bucket described above.
@@ -321,13 +327,14 @@ interface lifecycle {
 /// These bounds do not guarantee processing latency: a single synchronous
 /// native kernel can process a large host-side batch. Guest memory limits do
 /// not bound that batch, and fuel/epochs cannot preempt native host execution.
-/// Data-size/work budgets and cooperative kernels remain follow-on work.
+/// Work budgets and cooperative kernels remain follow-on work.
 ///
-/// Trap semantics: a trap -- from exhausting the fuel or kernel-call budget,
-/// from a guest panic, or from violating a kernel contract -- is terminal for
-/// the instance. Wasmtime marks the whole instance unusable, and the host does
-/// not re-instantiate: the failing `process` call returns an error, which the
-/// engine treats as a node processing error and uses to terminate the node.
+/// Trap semantics: a trap -- from exhausting the fuel, kernel-call, live
+/// pdata, or native allocation budget, from a guest panic, or from violating
+/// a kernel contract -- is terminal for the instance. Wasmtime marks the whole
+/// instance unusable, and the host does not re-instantiate: the failing
+/// `process` call returns an error, which the engine treats as a node
+/// processing error and uses to terminate the node.
 /// Plugins should therefore treat traps as fatal, not as a per-batch error
 /// channel; return an empty list from `process` to drop data, and an `init-error`
 /// from `initialize` to reject configuration.

@@ -150,6 +150,22 @@ see "Deferred to later phases" for what a real limits design still owes.
   pdata are reclaimed. A guest that retains any host resource across
   `process` calls fails the node, so complete host-side batches cannot
   accumulate across messages.
+- **Live pdata handles.** At most `max_outputs_per_call + 2` pdata handles may
+  be live at once during a `process` call, counting the input, clones, and
+  filter results. Creating another one traps; dropping a handle frees its
+  slot. Filters consume their input, so they do not add a handle.
+- **Native Arrow allocations.** Kernel outputs live in collector memory,
+  outside the guest's linear-memory cap. New Arrow-buffer capacity in kernel
+  outputs is charged against a per-`process` budget: the larger of 1 MiB or
+  8x the input batch's retained Arrow bytes. Clones and buffers shared with a
+  kernel's input are free. Charges accumulate for the call and are not refunded
+  when handles drop. Each output is measured after the kernel returns;
+  exceeding the budget traps, but the failing output has already been allocated.
+  Temporary kernel workspace is not charged. **This is not a hard peak-memory
+  bound or a guarantee against collector OOM:** a single large kernel output
+  or temporary allocation can exhaust collector memory before the budget check
+  runs. The budget limits repeated allocation amplification, including overlapping
+  filtered copies whose intermediate outputs are dropped.
 - **Kernel invocations.** Each `initialize`/`process` call has a
   separate cap on native `otel-kernels` invocations. This is required because
   fuel accounts for guest Wasm instructions, not time spent inside native
@@ -162,7 +178,7 @@ see "Deferred to later phases" for what a real limits design still owes.
   and pauses pdata admission at capacity while continuing to process completion
   controls. The 16 KiB
   canonical lifting budget also applies before allocating returned lists and
-  port strings. Counts do not bound total native Arrow bytes or kernel latency.
+  port strings. Output counts do not bound kernel latency.
 
 Where the host silently drops a guest request, it always counts it, so
 "the plugin is quiet" is distinguishable from "the plugin is being
@@ -178,6 +194,8 @@ throttled":
   `guest_log_message_truncated`.
 - Kernel call cap reached: guest call traps; increments
   `guest_process_errors`.
+- Live pdata cap or native allocation budget exceeded: guest call traps;
+  increments `guest_process_errors`.
 
 Copy-limit traps fail construction during `initialize`, or fail the node
 during `process` and increment `guest_process_errors`. Host-services ABI
@@ -371,7 +389,10 @@ Also deferred, and more pressing:
   do not bound native-kernel latency. Follow-on work must account for batch
   sizes and cumulative native work, and provide cooperative kernel execution
   where needed. Epoch interruption only interrupts guest Wasm execution;
-  it is not a backstop for synchronous host work.
+  it is not a backstop for synchronous host work. The native allocation
+  budget is a stopgap. It charges cumulatively with no refunds, checks only
+  after a kernel returns, ignores a kernel's working memory, traps rather than
+  Nacking, and has no dedicated metrics.
 - **A trap recovery policy.** Today any trap is terminal for the node. Whether
   a plugin should instead be re-instantiated, restarted with backoff, or
   bypassed is an open question.

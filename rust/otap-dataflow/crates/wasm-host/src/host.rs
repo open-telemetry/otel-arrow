@@ -12,7 +12,7 @@ use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Int8Type, Int16Type, Int32Type, Int64Type,
     UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use wasmtime::component::{Accessor, HasSelf, Linker, Resource, ResourceTable};
+use wasmtime::component::{Accessor, HasSelf, Linker, Resource, ResourceTable, ResourceTableError};
 use wasmtime_wasi::cli::{WasiCliCtx, WasiCliCtxView, WasiCliView};
 use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types as clock_types};
 
@@ -21,6 +21,7 @@ use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{self, AttrScope}
 use crate::processor::WASM_PROCESSOR_URN;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
+use otel_arrow_dfe_pdata::otap::memory::{CountedAllocations, record_batch_pinned_bytes};
 use otel_arrow_dfe_telemetry::Level;
 use otel_arrow_dfe_wasm_guest_sdk::HOST_SERVICES_ABI_VERSION;
 
@@ -107,6 +108,28 @@ const MAX_GUEST_CORE_TABLE_ELEMENTS: usize = MAX_GUEST_TABLE_ELEMENTS / MAX_GUES
 /// accounting, and cooperative execution as needed. This cap does not
 /// guarantee pipeline responsiveness.
 const MAX_KERNEL_CALLS_PER_GUEST_CALL: u64 = 100_000;
+/// Live pdata handles a `process` call may hold beyond `max_outputs_per_call`.
+///
+/// The headroom covers the input handle plus one temporary clone, so a guest
+/// can build `max_outputs_per_call` filtered outputs while still holding its
+/// input. Held handles pin native Arrow buffers that the guest linear-memory
+/// cap does not see.
+const PDATA_HANDLE_HEADROOM: usize = 2;
+/// Native Arrow bytes host kernels may allocate during one `process` call, as
+/// a multiple of the input's retained Arrow bytes.
+///
+/// Charges are cumulative per call and are not refunded when handles drop,
+/// so the budget also bounds repeated allocate-and-drop loops.
+///
+/// TODO: Like `GUEST_FUEL_PER_CALL` in `processor.rs`, this is a placeholder
+/// rather than a profiled budget, and is not yet configurable per
+/// plugin/pipeline. Revisit as part of the resource-limits work under #2973.
+const NATIVE_BYTES_PER_INPUT_BYTE: usize = 8;
+/// Minimum native Arrow allocation budget for any guest call, in bytes.
+///
+/// Arrow rounds every buffer allocation up, so tiny inputs need a floor to
+/// produce several small outputs.
+const MIN_NATIVE_BYTES_PER_GUEST_CALL: usize = 1024 * 1024;
 /// Sustained call rate (calls per second) allowed through the shared
 /// `log`/`counter-add`/`get-config`/`get-output-info` token bucket, once the burst allowance is
 /// exhausted. See [`HostServiceRateLimiter`].
@@ -274,6 +297,16 @@ pub struct HostState {
     /// Accumulator for total host kernel invocations during a single guest call.
     /// Drained and added to telemetry counters after each `run_guest` return.
     pub kernel_calls: u64,
+    /// Pdata handles currently in [`Self::table`], maintained by
+    /// [`Self::push_pdata`] and [`Self::delete_pdata`].
+    live_pdata: usize,
+    /// Maximum value of [`Self::live_pdata`], set by
+    /// [`Self::begin_process_call`].
+    max_live_pdata: usize,
+    /// New native Arrow bytes charged to host kernels during this guest call.
+    native_bytes_charged: usize,
+    /// Maximum value of [`Self::native_bytes_charged`] for this guest call.
+    native_byte_limit: usize,
     /// Raw configuration blob served verbatim by `host-services.get-config`.
     /// Fixed at construction time; never mutated afterwards.
     config: String,
@@ -353,6 +386,10 @@ impl HostState {
             wasi_monotonic_origin: std::time::Instant::now(),
             id_bitmap_pool: IdBitmapPool::new(),
             kernel_calls: 0,
+            live_pdata: 0,
+            max_live_pdata: MAX_GUEST_TABLE_ELEMENTS,
+            native_bytes_charged: 0,
+            native_byte_limit: MIN_NATIVE_BYTES_PER_GUEST_CALL,
             config,
             output_info: None,
             node_name,
@@ -417,6 +454,81 @@ impl HostState {
     pub fn begin_guest_call(&mut self) {
         self.kernel_calls = 0;
         self.guest_copy_budget.remaining = GUEST_COPY_BYTE_BURST;
+        self.native_bytes_charged = 0;
+        self.native_byte_limit = MIN_NATIVE_BYTES_PER_GUEST_CALL;
+    }
+
+    /// Reset per-entry budgets for a `process` call and insert its input.
+    ///
+    /// The native byte budget is `NATIVE_BYTES_PER_INPUT_BYTE` times the
+    /// input's retained Arrow bytes (at least
+    /// `MIN_NATIVE_BYTES_PER_GUEST_CALL`), and at most
+    /// `max_outputs_per_call + PDATA_HANDLE_HEADROOM` pdata handles may be
+    /// live at once, including the input.
+    pub fn begin_process_call(
+        &mut self,
+        input: OtapArrowRecords,
+        max_outputs_per_call: usize,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        self.begin_guest_call();
+        self.native_byte_limit = input
+            .retained_memory_bytes()
+            .saturating_mul(NATIVE_BYTES_PER_INPUT_BYTE)
+            .max(MIN_NATIVE_BYTES_PER_GUEST_CALL);
+        self.max_live_pdata = max_outputs_per_call.saturating_add(PDATA_HANDLE_HEADROOM);
+        self.push_pdata(HostPdata { otap_batch: input })
+    }
+
+    /// Insert pdata into the resource table, enforcing the live-handle cap.
+    pub fn push_pdata(&mut self, pdata: HostPdata) -> wasmtime::Result<Resource<HostPdata>> {
+        if self.live_pdata >= self.max_live_pdata {
+            return Err(wasmtime::Error::msg(format!(
+                "guest live pdata limit exceeded: maximum {} live pdata handles per process call",
+                self.max_live_pdata
+            )));
+        }
+        let handle = self
+            .table
+            .push(pdata)
+            .map_err(|e| wasmtime::Error::msg(format!("pdata resource table push failed: {e}")))?;
+        self.live_pdata += 1;
+        Ok(handle)
+    }
+
+    /// Remove pdata from the resource table, releasing its live-handle slot.
+    pub fn delete_pdata(
+        &mut self,
+        handle: Resource<HostPdata>,
+    ) -> Result<HostPdata, ResourceTableError> {
+        let pdata = self.table.delete(handle)?;
+        debug_assert!(self.live_pdata > 0, "pdata inserted without push_pdata");
+        self.live_pdata = self.live_pdata.saturating_sub(1);
+        Ok(pdata)
+    }
+
+    /// Charge the Arrow buffers `output` does not share with `input` against
+    /// the native byte budget, then insert `output`.
+    ///
+    /// Every kernel that allocates a new batch must return it through this
+    /// method. The output is measured after allocation, so the failing call
+    /// can exceed the budget by at most one kernel output before trapping.
+    fn push_kernel_output(
+        &mut self,
+        input: &OtapArrowRecords,
+        output: OtapArrowRecords,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        let mut seen = CountedAllocations::default();
+        let _ = pinned_bytes(input, &mut seen);
+        let new_bytes = pinned_bytes(&output, &mut seen);
+        let charged = self.native_bytes_charged.saturating_add(new_bytes);
+        if charged > self.native_byte_limit {
+            return Err(wasmtime::Error::msg(format!(
+                "guest native memory budget exceeded: kernel output allocated {new_bytes} new Arrow bytes after {} of {} bytes allowed for this guest call",
+                self.native_bytes_charged, self.native_byte_limit
+            )));
+        }
+        self.native_bytes_charged = charged;
+        self.push_pdata(HostPdata { otap_batch: output })
     }
 
     fn consume_kernel_call_budget(&mut self) -> wasmtime::Result<()> {
@@ -627,7 +739,7 @@ impl wasmtime::ResourceLimiter for HostState {
 
 impl otel_kernels::HostPdata for HostState {
     fn drop(&mut self, data: Resource<HostPdata>) -> wasmtime::Result<()> {
-        let _ = self.table.delete(data)?;
+        let _ = self.delete_pdata(data)?;
         Ok(())
     }
 }
@@ -638,8 +750,10 @@ impl host_services::Host for HostState {}
 impl HostState {
     fn clone_pdata(&mut self, data: Resource<HostPdata>) -> wasmtime::Result<Resource<HostPdata>> {
         self.consume_kernel_call_budget()?;
+        // A clone shares every Arrow buffer, so it costs a live-handle slot
+        // but no native bytes.
         let otap_batch = self.table.get(&data)?.otap_batch.clone();
-        Ok(self.table.push(HostPdata { otap_batch })?)
+        self.push_pdata(HostPdata { otap_batch })
     }
 
     fn pdata_num_rows(&mut self, data: Resource<HostPdata>) -> wasmtime::Result<u32> {
@@ -669,8 +783,7 @@ impl HostState {
         // handles are a contract violation and trap the guest instead of
         // silently dropping data (or panicking the host).
         let input = self
-            .table
-            .delete(data)
+            .delete_pdata(data)
             .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?
             .otap_batch;
 
@@ -699,9 +812,7 @@ impl HostState {
             })?,
         };
 
-        self.table
-            .push(HostPdata { otap_batch: result })
-            .map_err(|e| wasmtime::Error::msg(format!("pdata resource table push failed: {e}")))
+        self.push_kernel_output(&input, result)
     }
 
     fn host_abi_version(&mut self) -> wasmtime::Result<u32> {
@@ -898,6 +1009,16 @@ impl host_services::HostWithStore<HostState> for HasSelf<HostState> {
     ) -> wasmtime::Result<()> {
         accessor.with(|mut access| access.get().counter_add(name, value))
     }
+}
+
+/// Arrow buffer capacity retained by `records` that is not already in `seen`.
+fn pinned_bytes(records: &OtapArrowRecords, seen: &mut CountedAllocations) -> usize {
+    records
+        .allowed_payload_types()
+        .iter()
+        .filter_map(|payload_type| records.get(*payload_type))
+        .map(|batch| record_batch_pinned_bytes(batch, seen))
+        .sum()
 }
 
 /// Native OTel-semantic filter kernel: keep rows whose `key` column equals
@@ -1112,8 +1233,7 @@ mod tests {
         ]);
         let mut host = HostState::default();
         let original = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: input.clone(),
             })
             .unwrap();
@@ -1158,8 +1278,8 @@ mod tests {
             vec![KeyValue::new("k", AnyValue::new_string("error"))]
         );
         assert_eq!(host.drain_kernel_counters(), 2);
-        let _ = host.table.delete(original).unwrap();
-        let _ = host.table.delete(filtered).unwrap();
+        let _ = host.delete_pdata(original).unwrap();
+        let _ = host.delete_pdata(filtered).unwrap();
         assert!(host.table.is_empty());
     }
 
@@ -1170,8 +1290,7 @@ mod tests {
         let mut host = HostState::default();
         host.table.set_max_capacity(1);
         let original = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch_with_severity(&["A"]),
             })
             .unwrap();
@@ -1189,7 +1308,96 @@ mod tests {
             host.clone_pdata(Resource::new_borrow(original.rep()))
                 .is_err()
         );
-        let _ = host.table.delete(original).unwrap();
+        let _ = host.delete_pdata(original).unwrap();
+        assert!(host.table.is_empty());
+    }
+
+    /// Scenario: A `process` call clones its dictionary-encoded input and
+    /// filters the clone.
+    /// Guarantees: The clone charges no native bytes, and the filter charges
+    /// only the Arrow buffers it newly allocated, not the dictionary values
+    /// it still shares with the input.
+    #[test]
+    fn native_byte_budget_charges_only_new_arrow_buffers() {
+        let input = to_otap_logs(
+            ["ERROR", "INFO", "ERROR", "INFO"]
+                .into_iter()
+                .map(|severity| LogRecord::build().severity_text(severity).finish())
+                .collect(),
+        );
+        let mut host = HostState::new();
+        let original = host.begin_process_call(input, 4).unwrap();
+        let cloned = host
+            .clone_pdata(Resource::new_borrow(original.rep()))
+            .unwrap();
+        assert_eq!(host.native_bytes_charged, 0);
+
+        let filtered = host
+            .filter_by_attribute_eq(
+                cloned,
+                AttrScope::Record,
+                "severity_text".into(),
+                "ERROR".into(),
+            )
+            .unwrap();
+        let filtered_bytes = host
+            .table
+            .get(&filtered)
+            .unwrap()
+            .otap_batch
+            .retained_memory_bytes();
+        assert!(host.native_bytes_charged > 0);
+        assert!(
+            host.native_bytes_charged < filtered_bytes,
+            "shared buffers must not be charged: charged {} of {filtered_bytes}",
+            host.native_bytes_charged
+        );
+        let _ = host.delete_pdata(original).unwrap();
+        let _ = host.delete_pdata(filtered).unwrap();
+        assert!(host.table.is_empty());
+    }
+
+    /// Scenario: A `process` call with `max_outputs_per_call = 1` clones its
+    /// input up to the live-handle cap, clones once more, filters a clone,
+    /// and then drops a handle.
+    /// Guarantees: The over-cap clone traps without adding a handle, a filter
+    /// at the cap succeeds because it consumes its input first, and dropping
+    /// a handle frees a slot for another clone.
+    #[test]
+    fn live_pdata_cap_counts_inputs_clones_and_drops() {
+        let mut host = HostState::new();
+        let input = host
+            .begin_process_call(batch_with_severity(&["ERROR", "INFO"]), 1)
+            .unwrap();
+        let first = host.clone_pdata(Resource::new_borrow(input.rep())).unwrap();
+        let second = host.clone_pdata(Resource::new_borrow(input.rep())).unwrap();
+
+        let error = host
+            .clone_pdata(Resource::new_borrow(input.rep()))
+            .expect_err("a clone beyond the live-handle cap must trap");
+        assert!(
+            error.to_string().contains("live pdata limit exceeded"),
+            "trap should identify the live pdata cap, got: {error}"
+        );
+        assert_eq!(host.live_pdata, 1 + PDATA_HANDLE_HEADROOM);
+
+        let filtered = host
+            .filter_by_attribute_eq(
+                first,
+                AttrScope::Record,
+                "severity_text".into(),
+                "ERROR".into(),
+            )
+            .expect("filtering at the cap replaces its input handle");
+        otel_kernels::HostPdata::drop(&mut host, second).unwrap();
+        let third = host
+            .clone_pdata(Resource::new_borrow(input.rep()))
+            .expect("dropping a handle frees a live slot");
+
+        for handle in [input, filtered, third] {
+            let _ = host.delete_pdata(handle).unwrap();
+        }
+        assert_eq!(host.live_pdata, 0);
         assert!(host.table.is_empty());
     }
 
@@ -1340,8 +1548,7 @@ mod tests {
 
         // pdata_num_rows counts as one kernel call.
         let h0 = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch.clone(),
             })
             .expect("push batch");
@@ -1350,8 +1557,7 @@ mod tests {
 
         // filter_by_attribute_eq (record scope) also counts as one kernel call.
         let h1 = host
-            .table
-            .push(HostPdata { otap_batch: batch })
+            .push_pdata(HostPdata { otap_batch: batch })
             .expect("push batch");
         let out_handle = host
             .filter_by_attribute_eq(
@@ -1361,7 +1567,7 @@ mod tests {
                 "ERROR".to_string(),
             )
             .expect("record-scope filter succeeds");
-        let _ = host.table.delete(out_handle).expect("delete output handle");
+        let _ = host.delete_pdata(out_handle).expect("delete output handle");
         assert_eq!(host.kernel_calls, 2);
     }
 
@@ -1387,8 +1593,7 @@ mod tests {
         let mut host = HostState::new();
         host.kernel_calls = MAX_KERNEL_CALLS_PER_GUEST_CALL;
         let handle = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch_with_severity(&["ERROR"]),
             })
             .expect("push batch");
@@ -1448,8 +1653,7 @@ mod tests {
     fn resource_and_scope_filter_traps() {
         let mut host = HostState::new();
         let handle = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch_with_severity(&["ERROR", "INFO", "WARN"]),
             })
             .expect("push input batch");
@@ -1476,8 +1680,7 @@ mod tests {
     fn filter_on_absent_key_traps_without_panicking() {
         let mut host = HostState::new();
         let handle = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch_with_severity(&["ERROR"]),
             })
             .expect("push input batch");
@@ -1918,8 +2121,7 @@ mod tests {
         host.consume_guest_copy_budget(GUEST_COPY_BYTE_BURST - 1)
             .unwrap();
         let handle = host
-            .table
-            .push(HostPdata {
+            .push_pdata(HostPdata {
                 otap_batch: batch_with_severity(&["ERROR"]),
             })
             .unwrap();
