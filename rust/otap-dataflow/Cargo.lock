@@ -8217,6 +8217,10 @@ version = "0.54.1"
 name = "otel-arrow-dfe-policy-engine"
 version = "0.68.0"
 dependencies = [
+ "ahash",
+ "aho-corasick",
+ "arrow-array",
+ "arrow-buffer",
  "memchr",
  "regex-automata",
  "regex-syntax",
