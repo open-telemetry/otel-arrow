@@ -873,6 +873,41 @@ mod tests {
         assert_matches_oracle(rb);
     }
 
+    /// Null-`id` rows sharing a parent must keep their input order (#3074). Uses more than 20
+    /// rows because an unstable sort is effectively stable on very small inputs.
+    #[test]
+    fn test_null_id_rows_keep_input_order_within_parent() {
+        const ROWS: u32 = 100;
+        let pid: ArrayRef = Arc::new(UInt16Array::from_iter_values(
+            (0..ROWS).map(|i| (3 - i % 4) as u16),
+        ));
+        // Every fifth row has a real id so the null/valid merge is exercised too.
+        let id: ArrayRef = Arc::new(UInt16Array::from_iter(
+            (0..ROWS).map(|i| (i % 5 == 0).then_some(i as u16)),
+        ));
+        let marker: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..ROWS));
+        let rb = batch_from_arrays(vec![("parent_id", pid), ("id", id), ("marker", marker)]);
+
+        let sorted = sort_by_parent_then_id(rb).expect("sort failed");
+        let pids = sorted.column(0).as_primitive::<UInt16Type>();
+        let ids = sorted.column(1).as_primitive::<UInt16Type>();
+        let markers = sorted.column(2).as_primitive::<UInt32Type>();
+        let mut last: Option<(u16, u32)> = None;
+        for i in 0..sorted.num_rows() {
+            if ids.is_valid(i) {
+                continue;
+            }
+            let cur = (pids.value(i), markers.value(i));
+            if let Some(prev) = last {
+                assert!(
+                    prev < cur,
+                    "null-id rows out of order: {prev:?} then {cur:?}"
+                );
+            }
+            last = Some(cur);
+        }
+    }
+
     #[test]
     fn test_stable_sort_indices_rejects_rows_beyond_u32() {
         // Packing the row index into 32 bits would wrap; the length check fires before any work.
