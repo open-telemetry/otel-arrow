@@ -7,57 +7,104 @@ See the [Phase 1 spec][settings] for all settings, defaults, and accepted values
 
 ## Experimental Linux receiver
 
-Build with `--features experimental-filelog` to register
-`urn:otel:receiver:filelog`. Configure an engine state directory, one core,
-one absolute literal include path, and one directly connected destination
-that returns Ack and Nack. For example, these receiver settings read an
-existing file from its beginning in a fresh checkpoint namespace:
+The experimental receiver reads **one stable file on Linux**. It does not yet
+support log rotation, multiple files, multiple destinations, or multi-core
+collection.
+
+### Set up the receiver
+
+- Build with `--features experimental-filelog` to enable
+  `urn:otel:receiver:filelog`.
+- Set `engine.state_dir` to a persistent directory for checkpoints. Follow the
+  [state directory requirements](../../../../../../docs/state-directory.md)
+  for its path and permissions.
+- Run the receiver's pipeline on one core.
+- Connect it directly to one destination that reports acceptance (Ack) or
+  refusal (Nack). See [Using a topic exporter](#using-a-topic-exporter) below
+  if that destination is a topic.
+
+Put these settings in the Filelog receiver's `config` block:
 
 ```yaml
 include: [/var/log/app.log]
 start_at: beginning
 ```
 
-Startup recovers the checkpoint namespace and checks the soft descriptor limit
-before signaling Ready. The receiver needs `limits.max_open_files + 11`
-descriptors and warns above 80 percent of the limit. Ready can precede file
-discovery. The experimental receiver accepts `framing.force_flush_period: 0s`;
-an unterminated record waits for more input. An outstanding batch holds
-further reads until the destination replies. A Nack retries the retained batch
-and an Ack authorizes its checkpoint. The literal parent directory may be a
-symlink. Discovery and reopening use the verified directory, and file metadata
-preserves the configured path. The leaf must be a regular file. At admission
-and on each reopen, Filelog refreshes the exclusion-root mappings and checks
-the pinned file before it opens that file for reading. Ordinary reads reuse
-the validated handle. On a later reopen, positive exclusion or replacement of
-the parent directory stops this single-file receiver and preserves its last
-durable offset. If the exclusion mapping cannot be verified, the scheduler
-retries with environmental backoff.
+Use one absolute filename in `include`, not a wildcard pattern. In a fresh
+checkpoint namespace, this example reads the existing file from its beginning.
+On restart with the same stable file and checkpoint namespace, Filelog resumes
+at the saved offset instead.
 
-Discovery verifies the configured path directly. Unrelated directory entries
-do not consume its lookup budget. If the file changes between discovery and
-admission, discovery checks it again after the configured reconciliation
-interval with jitter. Persistent scan failures produce a warning at most once
-per minute.
+Keep these settings at their defaults; other values are not supported by this
+experimental receiver:
 
-During graceful drain, the receiver stops new reads and finishes delivery of
-records already read. It waits for replies until the earlier of the engine
-deadline and `drain_timeout`. A timed-out drain leaves unacknowledged bytes
-available for replay. Restart on the same stable file resumes at its saved
-offset. A Nack during drain suppresses resends while previously acknowledged
-progress still follows its configured sync deadline.
+| Setting | Required value | What it means |
+| --- | --- | --- |
+| `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
+| `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
+| `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
 
-For a direct connection to `exporter:topic`, set the destination topic's
-`policies.ack_propagation.mode` to `auto`. Pipeline construction rejects the
-default `disabled` mode because its Ack only confirms admission to the topic.
-Use automatic topic implementation selection and one balanced subscription
-group so the controller selects a balanced-only topic. Pipeline construction
-rejects broadcast and mixed topics for this slice. If there is no
-subscriber, a tracked publish can time out and the bytes remain uncommitted.
-These checks cover the direct edge.
+### Startup and readiness
 
-This slice supports a stable file. It rejects `rotation.on_truncate: read_new`.
-Rotation, fan-out and multi-core collection remain outside its scope.
+Before reporting Ready, Filelog recovers its saved checkpoint state and checks
+the process's soft file-descriptor limit. It needs room for
+`limits.max_open_files + 11` descriptors (523 with the defaults) and warns when
+that requirement exceeds 80 percent of the limit.
+
+**Ready does not mean that the file has been found yet.** File discovery can
+finish after readiness is reported.
+
+### Reading, delivery, and restart
+
+Filelog waits for the destination's reply before reading the next batch:
+
+- **Ack:** the delivered bytes can be checkpointed.
+- **Nack:** the retained batch is retried during normal operation.
+- **No reply yet:** further reads remain paused.
+
+During graceful shutdown, Filelog stops new reads and finishes delivery of
+records it has already read. It waits until the earlier of the engine's
+shutdown deadline and `drain_timeout`. If that time expires, unacknowledged
+bytes remain available for replay after restart. A Nack during shutdown does
+not trigger a resend. Previously acknowledged progress still follows its
+configured checkpoint sync deadline.
+
+### File and directory checks
+
+The configured file must be a regular file. Filelog checks that path directly;
+unrelated files in the directory do not consume its lookup budget. If the file
+changes between discovery and admission for reading, Filelog checks it again
+after `discovery.reconcile_interval`, with the configured jitter. Persistent
+scan failures produce a warning at most once per minute.
+
+A parent directory may be a symlink. Filelog uses the verified directory for
+discovery and reopening, but keeps the configured path in exported file
+metadata. Before first reading the file and on each reopen, it refreshes the
+exclusion-root mappings and checks the opened file's identity before allowing
+reads. Ordinary reads reuse that validated handle.
+
+On a later reopen:
+
+- If the file is now excluded or its parent directory has been replaced,
+  Filelog stops and preserves the last durable offset.
+- If an exclusion mapping cannot be verified, Filelog retries with backoff
+  rather than reading a file it cannot safely check.
+
+### Using a topic exporter
+
+For a direct connection to `exporter:topic`:
+
+1. Set the destination topic's `policies.ack_propagation.mode` to `auto`.
+   The default, `disabled`, is rejected because its Ack only confirms that the
+   topic accepted the data, not that a subscriber handled it.
+2. Use automatic topic implementation selection and one balanced subscription
+   group. This lets the controller select a balanced-only topic. Broadcast
+   and mixed topics are rejected.
+3. Ensure a subscriber is running. Without one, a publish awaiting
+   acknowledgement can time out, and Filelog does not checkpoint those bytes.
+
+These configuration checks apply to the direct connection from Filelog; they
+do not validate an entire downstream pipeline.
 
 ## What configuration prepares
 
