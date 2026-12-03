@@ -1470,7 +1470,7 @@ mod tests {
         run_scalar_expression_test(
             records,
             ScalarExpression::Logical(expression.into()),
-            |result| {
+            |result, _| {
                 let ResolvedScalarValue::Dictionary(dictionary) = &result else {
                     panic!("expected Boolean dictionary");
                 };
@@ -1844,7 +1844,7 @@ mod tests {
             run_scalar_expression_test(
                 records,
                 ScalarExpression::Logical(expression.into()),
-                |result| assert_logical_rows(result, &expected),
+                |result, _| assert_logical_rows(result, &expected),
             );
         }
     }
@@ -2074,7 +2074,7 @@ mod tests {
                     run_scalar_expression_test(
                         records,
                         ScalarExpression::Logical(expression.into()),
-                        |result| assert_logical_rows(result, &expected),
+                        |result, _| assert_logical_rows(result, &expected),
                     );
                 }
             }
@@ -2138,7 +2138,7 @@ mod tests {
         run_scalar_expression_test(
             records,
             ScalarExpression::Logical(logical_source_expression("flag").into()),
-            |result| {
+            |result, _| {
                 let ResolvedScalarValue::Dictionary(dictionary) = result else {
                     panic!("expected Boolean dictionary");
                 };
@@ -2208,7 +2208,7 @@ mod tests {
             run_scalar_expression_test(
                 records,
                 ScalarExpression::Logical(logical_source_expression("flag").into()),
-                |result| {
+                |result, _| {
                     let ResolvedScalarValue::Dictionary(dictionary) = result else {
                         panic!("expected Boolean dictionary");
                     };

@@ -83,7 +83,7 @@ mod tests {
                     build_dictionary(vec![Some(0), Some(0)], vec![ValueOrRef::Integer(0)]),
                 )]))),
             expression,
-            |result| match result {
+            |result, _| match result {
                 ResolvedScalarValue::Dictionary(actual) => assert_eq!(
                     build_dictionary(vec![Some(0), Some(0)], vec![ValueOrRef::Integer(99)]),
                     actual,
@@ -164,7 +164,7 @@ mod tests {
                     ),
                 )]))),
             expression,
-            |result| match result {
+            |result, _| match result {
                 ResolvedScalarValue::Dictionary(actual) => assert_eq!(
                     build_dictionary(
                         vec![Some(0), Some(1), Some(0), None, None, None, None, None],
@@ -279,7 +279,7 @@ mod tests {
                         TestRecords::new().with_values(HashMap::from([("index".into(), indexes)])),
                     ),
                 expression,
-                |result| match result {
+                |result, _| match result {
                     ResolvedScalarValue::Dictionary(actual) => {
                         assert_eq!(DictionaryKeyType::UInt16, actual.keys().data_type());
                         let rows: Vec<_> = (0..actual.len())
@@ -333,7 +333,7 @@ mod tests {
         run_scalar_expression_test_with_state(
             ExecutionContextState::new().with_pipeline(&pipeline),
             ScalarExpression::Constant(select_valid_constant),
-            |r| match r {
+            |r, _| match r {
                 ResolvedScalarValue::Single(actual) => {
                     assert_eq!(ValueOrRef::Integer(18), actual)
                 }
@@ -356,7 +356,7 @@ mod tests {
         run_scalar_expression_test_with_state(
             ExecutionContextState::new().with_pipeline(&pipeline),
             ScalarExpression::Constant(select_constant_with_int_path),
-            |r| match r {
+            |r, _| match r {
                 ResolvedScalarValue::Single(actual) => {
                     assert_eq!(ValueOrRef::Integer(99), actual)
                 }
@@ -379,7 +379,7 @@ mod tests {
         run_scalar_expression_test_with_state(
             ExecutionContextState::new().with_pipeline(&pipeline),
             ScalarExpression::Constant(select_constant_with_string_path),
-            |r| match r {
+            |r, _| match r {
                 ResolvedScalarValue::Single(actual) => {
                     assert_eq!(ValueOrRef::Integer(100), actual)
                 }
