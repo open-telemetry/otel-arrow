@@ -222,7 +222,11 @@ where
         match selector
             .get_value(key_index)
             .unwrap_or_else(|_| {
-                conversion_failures += 1;
+                if execution_context
+                    .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+                {
+                    conversion_failures += 1;
+                }
                 ValueOrRef::Null
             })
             .to_value()
@@ -232,7 +236,11 @@ where
                     ResolvedScalarValue::Table(t) => match t.get_values(key.get_value()) {
                         Some(RecordTableValue::Dictionary(d)) => {
                             d.get_value(key_index).unwrap_or_else(|_| {
-                                conversion_failures += 1;
+                                if execution_context.is_diagnostic_level_enabled(
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                ) {
+                                    conversion_failures += 1;
+                                }
                                 ValueOrRef::Null
                             })
                         }
@@ -254,7 +262,11 @@ where
                     },
                     ResolvedScalarValue::Dictionary(ref d) => {
                         match d.get_value(key_index).unwrap_or_else(|_| {
-                            conversion_failures += 1;
+                            if execution_context
+                                .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+                            {
+                                conversion_failures += 1;
+                            }
                             ValueOrRef::Null
                         }) {
                             ValueOrRef::Map(m) => match m {
@@ -289,7 +301,11 @@ where
                             .set_value_index_unchecked(key_index, index)
                             .is_ok()
                     } {
-                        key_overflows += 1;
+                        if execution_context
+                            .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+                        {
+                            key_overflows += 1;
+                        }
                         unsafe { key_writer.set_null_unchecked(key_index) }
                     }
                 }
@@ -306,7 +322,11 @@ where
                     }
                     ResolvedScalarValue::Dictionary(ref d) => {
                         match d.get_value(key_index).unwrap_or_else(|_| {
-                            conversion_failures += 1;
+                            if execution_context
+                                .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+                            {
+                                conversion_failures += 1;
+                            }
                             ValueOrRef::Null
                         }) {
                             ValueOrRef::Array(a) => {
@@ -349,7 +369,11 @@ where
                             .set_value_index_unchecked(key_index, index)
                             .is_ok()
                     } {
-                        key_overflows += 1;
+                        if execution_context
+                            .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+                        {
+                            key_overflows += 1;
+                        }
                         unsafe { key_writer.set_null_unchecked(key_index) }
                     }
                 }

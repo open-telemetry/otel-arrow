@@ -42,6 +42,7 @@ impl<'a> Dictionary<'a> {
 
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
     /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
+    /// Disabled warnings also bypass failure recording without changing conversion or callback results.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
     /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
     pub(crate) fn evaluate_into_any<
@@ -178,7 +179,7 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Uses typed eager comparison for compact tables and lazy memoization for sparse slices.
-    /// Only referenced failures emit diagnostics; disabled warnings skip diagnostic key scans.
+    /// Only referenced failures emit diagnostics; disabled warnings skip recording and diagnostic key scans.
     /// Eager comparison may still visit unused values.
     /// Stored values are compared once; failures retain their original value indexes.
     /// Empty inputs and implicit prefixes never visit retained suffix values.
@@ -215,16 +216,18 @@ impl<'a> Dictionary<'a> {
         if self.is_empty() {
             return BooleanArrayOrValue::Array(BooleanArray::new_null(0));
         }
+        let track_failures =
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
         let (keys, values) = self.into_parts();
         if keys.is_null() || matches!(keys, DictionaryKeyArray::SingleValue { .. }) {
-            let mut failures = Vec::new();
+            let mut failures = track_failures.then(Vec::new);
             let result = compare_dictionary_value(
                 &values,
                 keys.get_value_index_for_key_index(0),
                 &mut compare,
                 &mut failures,
             );
-            report_comparison_failures(diagnostic_receiver, failures);
+            report_comparison_failures(diagnostic_receiver, failures.into_iter().flatten());
             return match result.into_nullable() {
                 Some(value) => BooleanArrayOrValue::Value(value),
                 None => BooleanArrayOrValue::Array(BooleanArray::new_null(keys.len())),
@@ -235,7 +238,7 @@ impl<'a> Dictionary<'a> {
                 values.evaluate_prefix_into_boolean(diagnostic_receiver, keys.len(), compare),
             ),
             DictionaryKeyArray::BooleanArray { values: keys, .. } => {
-                let outcome = values.evaluate_into_boolean(&mut compare);
+                let outcome = values.evaluate_into_boolean(track_failures, &mut compare);
                 report_referenced_comparison_failures(
                     diagnostic_receiver,
                     keys.iter().map(|key| key.map(usize::from)),
@@ -243,7 +246,7 @@ impl<'a> Dictionary<'a> {
                     outcome.failures,
                 );
                 let results = outcome.output;
-                let mut failures = Vec::new();
+                let mut failures = track_failures.then(Vec::new);
                 let mut null_value = None;
                 if results.null_count() == 0 && !results.value(0) && results.value(1) {
                     if keys.null_count() > 0 {
@@ -253,7 +256,10 @@ impl<'a> Dictionary<'a> {
                         );
                     }
                     if null_value.is_none_or(|value| value.is_none()) {
-                        report_comparison_failures(diagnostic_receiver, failures);
+                        report_comparison_failures(
+                            diagnostic_receiver,
+                            failures.into_iter().flatten(),
+                        );
                         return BooleanArrayOrValue::Array(keys);
                     }
                 }
@@ -268,13 +274,19 @@ impl<'a> Dictionary<'a> {
                         })
                     },
                 );
-                report_comparison_failures(diagnostic_receiver, failures);
+                report_comparison_failures(diagnostic_receiver, failures.into_iter().flatten());
                 result
             }
             DictionaryKeyArray::KeyArray(keys) => {
                 macro_rules! compare_keys {
                     ($keys:expr) => {
-                        compare_primitive_keys(diagnostic_receiver, $keys, values, compare)
+                        compare_primitive_keys(
+                            diagnostic_receiver,
+                            track_failures,
+                            $keys,
+                            values,
+                            compare,
+                        )
                     };
                 }
                 match keys {
@@ -387,6 +399,7 @@ fn compare_primitive_keys<
     TResult: BooleanEvaluationResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    track_failures: bool,
     keys: PrimitiveArray<K>,
     values: DictionaryValueArray<'a>,
     mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
@@ -394,22 +407,28 @@ fn compare_primitive_keys<
     let indexes = || keys.iter().map(|key| key.map(|key| key.as_usize()));
     // Near-dense tables benefit from typed streaming rather than per-row hashing.
     if values.len() > keys.len().saturating_mul(SPARSE_COMPARISON_VALUE_RATIO) {
-        return compare_keys_lazily(diagnostic_receiver, indexes(), &values, compare);
+        return compare_keys_lazily(
+            diagnostic_receiver,
+            track_failures,
+            indexes(),
+            &values,
+            compare,
+        );
     }
 
-    let outcome = values.evaluate_into_boolean(&mut compare);
+    let outcome = values.evaluate_into_boolean(track_failures, &mut compare);
     report_referenced_comparison_failures(
         diagnostic_receiver,
         indexes(),
         values.len(),
         outcome.failures,
     );
-    let mut failures = Vec::new();
+    let mut failures = track_failures.then(Vec::new);
     let result =
         transform_keys_into_boolean(indexes(), keys.null_count() > 0, outcome.output, || {
             record_comparison_result(compare(&ValueOrRef::Null), &mut failures).into_nullable()
         });
-    report_comparison_failures(diagnostic_receiver, failures);
+    report_comparison_failures(diagnostic_receiver, failures.into_iter().flatten());
     result
 }
 
@@ -419,13 +438,14 @@ fn compare_keys_lazily<
     TResult: BooleanEvaluationResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    track_failures: bool,
     keys: impl ExactSizeIterator<Item = Option<usize>>,
     values: &DictionaryValueArray<'a>,
     mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
 ) -> BooleanArrayOrValue {
     let mut lookup = AHashMap::with_capacity(keys.len().min(values.len()));
     let mut null_value = None;
-    let mut failures = Vec::new();
+    let mut failures = track_failures.then(Vec::new);
     let results = TResult::collect_boolean_iter(keys.map(|index| match index {
         Some(index) => *lookup.entry(index).or_insert_with(|| {
             compare_dictionary_value(values, Some(index), &mut compare, &mut failures)
@@ -434,7 +454,7 @@ fn compare_keys_lazily<
             record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
         }),
     }));
-    report_comparison_failures(diagnostic_receiver, failures);
+    report_comparison_failures(diagnostic_receiver, failures.into_iter().flatten());
     let true_count = results.true_count();
     if true_count == results.len() {
         BooleanArrayOrValue::Value(true)
@@ -449,11 +469,13 @@ fn compare_dictionary_value<'a, TResult: Default>(
     values: &DictionaryValueArray<'a>,
     index: Option<usize>,
     compare: &mut impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
-    failures: &mut Vec<DictionaryComparisonFailure>,
+    failures: &mut Option<Vec<DictionaryComparisonFailure>>,
 ) -> TResult {
     let value = index.map_or(ValueOrRef::Null, |index| {
         recover_value_conversion(values.get_value_at(index), |error| {
-            failures.push(DictionaryComparisonFailure::Conversion(error));
+            if let Some(failures) = failures {
+                failures.push(DictionaryComparisonFailure::Conversion(error));
+            }
         })
     });
     record_comparison_result(compare(&value), failures)
@@ -461,10 +483,12 @@ fn compare_dictionary_value<'a, TResult: Default>(
 
 fn record_comparison_result<TResult: Default>(
     result: Result<TResult, ExpressionError>,
-    failures: &mut Vec<DictionaryComparisonFailure>,
+    failures: &mut Option<Vec<DictionaryComparisonFailure>>,
 ) -> TResult {
     result.unwrap_or_else(|error| {
-        failures.push(DictionaryComparisonFailure::Comparison(error));
+        if let Some(failures) = failures {
+            failures.push(DictionaryComparisonFailure::Comparison(error));
+        }
         TResult::default()
     })
 }
@@ -597,7 +621,9 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let track_failures =
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+    let outcome = values.evaluate_into_set(track_failures, &mut transform);
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(|key| key.as_usize())),
@@ -644,7 +670,10 @@ where
                     } {
                         continue;
                     }
-                    key_overflows += 1;
+                    key_overflows += usize::from(
+                        diagnostic_receiver
+                            .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+                    );
                 } else {
                     unsafe { key_writer.set_null_unchecked(key_index) };
                     continue;
@@ -657,7 +686,10 @@ where
                 } {
                     continue;
                 }
-                key_overflows += 1;
+                key_overflows += usize::from(
+                    diagnostic_receiver
+                        .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+                );
             }
         }
 
@@ -678,7 +710,10 @@ where
                         {
                             (true, typed_value_index)
                         } else {
-                            key_overflows += 1;
+                            key_overflows +=
+                                usize::from(diagnostic_receiver.is_diagnostic_level_enabled(
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                ));
                             (
                                 false,
                                 <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
@@ -741,7 +776,9 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let track_failures =
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+    let outcome = values.evaluate_into_set(track_failures, &mut transform);
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(usize::from)),
@@ -794,7 +831,10 @@ where
                     } {
                         continue;
                     }
-                    key_overflows += 1;
+                    key_overflows += usize::from(
+                        diagnostic_receiver
+                            .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+                    );
                 } else {
                     unsafe { key_writer.set_null_unchecked(key_index) };
                     continue;
@@ -807,7 +847,10 @@ where
                 } {
                     continue;
                 }
-                key_overflows += 1;
+                key_overflows += usize::from(
+                    diagnostic_receiver
+                        .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+                );
             }
         }
 
@@ -828,7 +871,10 @@ where
                         {
                             (true, typed_value_index)
                         } else {
-                            key_overflows += 1;
+                            key_overflows +=
+                                usize::from(diagnostic_receiver.is_diagnostic_level_enabled(
+                                    ColumnarEngineDiagnosticLevel::Warn,
+                                ));
                             (
                                 false,
                                 <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),

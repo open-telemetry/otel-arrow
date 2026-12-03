@@ -117,7 +117,10 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
     {
-        let outcome = self.evaluate_into_set(transform);
+        let outcome = self.evaluate_into_set(
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+            transform,
+        );
         report_comparison_failures(
             diagnostic_receiver,
             outcome.failures.into_iter().map(|failure| failure.error),
@@ -127,13 +130,14 @@ impl<'a> DictionaryValueArray<'a> {
 
     pub(crate) fn evaluate_into_set<FTransform, TResult>(
         self,
+        track_failures: bool,
         transform: FTransform,
     ) -> ValueEvaluationOutcome<'a, TResult::Error>
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
         TResult: ValueEvaluationResult<'a>,
     {
-        self.collect_values(SetValueCollector(transform))
+        self.collect_values(SetValueCollector(transform, track_failures))
     }
 
     pub(crate) fn evaluate_prefix_into_set<
@@ -151,10 +155,14 @@ impl<'a> DictionaryValueArray<'a> {
         TResult: ValueEvaluationResult<'a>,
     {
         debug_assert!(length <= self.len());
+        let collector = SetValueCollector(
+            transform,
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        );
         let outcome = if length == self.len() {
-            self.collect_values(SetValueCollector(transform))
+            self.collect_values(collector)
         } else {
-            self.collect_values(PrefixValueCollector(SetValueCollector(transform), length))
+            self.collect_values(PrefixValueCollector(collector, length))
         };
         report_comparison_failures(
             diagnostic_receiver,
@@ -173,22 +181,26 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
     {
-        let outcome = self.collect_values(BooleanValueCollector(transform));
+        let outcome = self.collect_values(BooleanValueCollector(
+            transform,
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        ));
         outcome.failures.report(diagnostic_receiver);
         outcome.output
     }
 
     /// Evaluates Boolean outcomes once, returning failures indexed before any remapping.
-    /// Failure storage remains allocation-free until the first error.
+    /// Disabled failures are discarded immediately; enabled storage allocates only on error.
     pub(crate) fn evaluate_into_boolean<FCompare, TResult>(
         &self,
+        track_failures: bool,
         compare: FCompare,
     ) -> TransformOutcome<BooleanArray>
     where
         FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
         TResult: BooleanEvaluationResult,
     {
-        let mut collector = ComparisonValueCollector(compare);
+        let mut collector = ComparisonValueCollector(compare, track_failures);
         match self {
             Self::Array(array) => collect_array_values(collector, array),
             Self::Vec(values) => collector.collect_infallible(values.iter()),
@@ -212,13 +224,14 @@ impl<'a> DictionaryValueArray<'a> {
         FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
     {
         debug_assert!(length <= self.len());
+        let collector = ComparisonValueCollector(
+            compare,
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        );
         let outcome = if length == self.len() {
-            self.collect_values(ComparisonValueCollector(compare))
+            self.collect_values(collector)
         } else {
-            self.collect_values(PrefixValueCollector(
-                ComparisonValueCollector(compare),
-                length,
-            ))
+            self.collect_values(PrefixValueCollector(collector, length))
         };
         report_comparison_failures(
             diagnostic_receiver,
@@ -590,7 +603,7 @@ trait DictionaryValueCollector<'a> {
         TValue: Borrow<ValueOrRef<'a>>;
 }
 
-struct SetValueCollector<FTransform>(FTransform);
+struct SetValueCollector<FTransform>(FTransform, bool);
 
 pub(crate) trait ValueEvaluationResult<'a> {
     type Error: Display;
@@ -600,6 +613,7 @@ pub(crate) trait ValueEvaluationResult<'a> {
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
+        track_failures: bool,
     ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         Self: Sized,
@@ -607,6 +621,14 @@ pub(crate) trait ValueEvaluationResult<'a> {
         TValue: Borrow<ValueOrRef<'a>>,
         FTransform: FnMut(&ValueOrRef<'a>) -> Self,
     {
+        if !track_failures {
+            return TransformOutcome {
+                output: iter_into_set(
+                    values.map(|value| transform(value.borrow()).into_value(drop)),
+                ),
+                failures: Vec::new(),
+            };
+        }
         let mut failures = Vec::new();
         let output = iter_into_set(values.enumerate().map(|(index, value)| {
             record_value_result(transform(value.borrow()), index, &mut failures)
@@ -627,6 +649,7 @@ impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
+        _track_failures: bool,
     ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         I: ExactSizeIterator<Item = TValue>,
@@ -663,6 +686,15 @@ where
     where
         I: Iterator<Item = Result<ValueOrRef<'a>, DictionaryValueError>> + ExactSizeIterator,
     {
+        if !self.1 {
+            return TransformOutcome {
+                output: iter_into_set(values.map(|value| {
+                    let value = recover_value_conversion(value, drop);
+                    (self.0)(&value).into_value(drop)
+                })),
+                failures: Vec::new(),
+            };
+        }
         let mut failures = Vec::new();
         let output = iter_into_set(values.enumerate().map(|(index, value)| {
             let value = recover_value_conversion(value, |error| {
@@ -684,11 +716,11 @@ where
         I: Iterator<Item = TValue> + ExactSizeIterator,
         TValue: Borrow<ValueOrRef<'a>>,
     {
-        TResult::collect_set(values, &mut self.0)
+        TResult::collect_set(values, &mut self.0, self.1)
     }
 }
 
-struct BooleanValueCollector<FTransform>(FTransform);
+struct BooleanValueCollector<FTransform>(FTransform, bool);
 
 impl<'a, FTransform> DictionaryValueCollector<'a> for BooleanValueCollector<FTransform>
 where
@@ -702,7 +734,11 @@ where
     {
         let mut failures = ConversionFailures::default();
         let output = iter_into_boolean_array(values.map(|value| {
-            let value = recover_value_conversion(value, |error| failures.record(error));
+            let value = recover_value_conversion(value, |error| {
+                if self.1 {
+                    failures.record(error);
+                }
+            });
             (self.0)(&value)
         }));
         TransformOutcome { output, failures }
@@ -758,7 +794,7 @@ impl BooleanEvaluationResult for Option<bool> {
     }
 }
 
-struct ComparisonValueCollector<FCompare>(FCompare);
+struct ComparisonValueCollector<FCompare>(FCompare, bool);
 
 impl<'a, FCompare, TResult> DictionaryValueCollector<'a> for ComparisonValueCollector<FCompare>
 where
@@ -771,6 +807,16 @@ where
     where
         I: Iterator<Item = Result<ValueOrRef<'a>, DictionaryValueError>> + ExactSizeIterator,
     {
+        if !self.1 {
+            return TransformOutcome {
+                output: TResult::collect_boolean(values.len(), |_| {
+                    let value = values.next().expect("exact-size dictionary value iterator");
+                    let value = recover_value_conversion(value, drop);
+                    (self.0)(&value).unwrap_or_default()
+                }),
+                failures: Vec::new(),
+            };
+        }
         let mut failures = Vec::new();
         let output = TResult::collect_boolean(values.len(), |index| {
             let value = values.next().expect("exact-size dictionary value iterator");
@@ -793,6 +839,15 @@ where
         I: Iterator<Item = TValue> + ExactSizeIterator,
         TValue: Borrow<ValueOrRef<'a>>,
     {
+        if !self.1 {
+            return TransformOutcome {
+                output: TResult::collect_boolean(values.len(), |_| {
+                    let value = values.next().expect("exact-size dictionary value iterator");
+                    (self.0)(value.borrow()).unwrap_or_default()
+                }),
+                failures: Vec::new(),
+            };
+        }
         let mut failures = Vec::new();
         let output = TResult::collect_boolean(values.len(), |index| {
             let value = values.next().expect("exact-size dictionary value iterator");
@@ -1247,9 +1302,10 @@ mod tests {
     };
     use chrono::DateTime;
     use half::f16;
+    use otel_arrow_contrib_data_engine_expressions::QueryLocation;
 
     use super::*;
-    use crate::test_helpers::run_bound_diagnostic_test;
+    use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
 
     fn assert_exact_remaining<'a>(
         mut iter: impl ExactSizeIterator<Item = ValueOrRef<'a>>,
@@ -1454,6 +1510,177 @@ mod tests {
         );
     }
 
+    /// Scenario: General and prefix collectors encounter callback failures with warning tracking disabled across Arrow and owned storage.
+    /// Guarantees: Errors are dropped before the next callback without allocating failure storage, while conversions, null results, and prefix lengths are preserved.
+    #[test]
+    fn disabled_set_failures_are_discarded_immediately() {
+        struct Failure<'a>(&'a std::cell::Cell<usize>);
+
+        impl Display for Failure<'_> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("invalid test input")
+            }
+        }
+
+        impl Drop for Failure<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+
+        let owned = vec![
+            ValueOrRef::Integer(0),
+            ValueOrRef::Null,
+            ValueOrRef::Integer(1),
+        ];
+        for values in [
+            DictionaryValueArray::from(&UInt64Array::from(vec![0, u64::MAX, 1])),
+            DictionaryValueArray::from(&Int64Array::from(vec![Some(0), None, Some(1)])),
+            owned.clone().into(),
+            owned.into_iter().collect::<ValueOrRefSet<'_>>().into(),
+            DictionaryValueArray::Boolean,
+        ] {
+            let expected = (0..values.len())
+                .map(|index| values.get_value_at(index).unwrap_or(ValueOrRef::Null))
+                .collect::<Vec<_>>();
+            let live = std::cell::Cell::new(0);
+            let calls = std::cell::Cell::new(0);
+            let failure = || {
+                assert_eq!(live.get(), 0, "previous failure must already be dropped");
+                live.set(live.get() + 1);
+                Failure(&live)
+            };
+            let outcome = values.clone().evaluate_into_set(false, |value| {
+                assert_eq!(value, &expected[calls.get()]);
+                calls.set(calls.get() + 1);
+                Err::<ValueOrRef<'_>, _>(failure())
+            });
+            assert_eq!(calls.get(), values.len());
+            assert_eq!(live.get(), 0);
+            assert!(outcome.failures.is_empty());
+            assert_eq!(outcome.failures.capacity(), 0);
+            assert!(outcome.output.0.is_empty());
+            assert_eq!(outcome.output.1, Some(vec![None; values.len()]));
+
+            calls.set(0);
+            let length = values.len().min(2);
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Error,
+                |receiver| {
+                    let (output, lookup) =
+                        values.evaluate_prefix_into_set(receiver, length, |value| {
+                            assert_eq!(value, &expected[calls.get()]);
+                            calls.set(calls.get() + 1);
+                            Err::<ValueOrRef<'_>, _>(failure())
+                        });
+                    assert!(output.is_empty());
+                    assert_eq!(lookup, Some(vec![None; length]));
+                },
+                |diagnostics| assert!(diagnostics.is_empty()),
+            );
+            assert_eq!(calls.get(), length);
+            assert_eq!(live.get(), 0);
+        }
+    }
+
+    /// Scenario: Logical and comparison collectors encounter conversion and callback failures with tracking enabled or disabled.
+    /// Guarantees: Disabled errors allocate no failure storage, enabled errors retain their source counts, and false/null fallbacks and prefix lengths remain correct.
+    #[test]
+    fn boolean_collectors_skip_disabled_failure_storage() {
+        let error =
+            || ExpressionError::ValidationFailure(QueryLocation::new_fake(), "invalid".into());
+        for (values, conversion_failures) in [
+            (
+                DictionaryValueArray::from(&UInt64Array::from(vec![0, u64::MAX, 1])),
+                1,
+            ),
+            (
+                vec![
+                    ValueOrRef::Integer(0),
+                    ValueOrRef::Null,
+                    ValueOrRef::Integer(1),
+                ]
+                .into(),
+                0,
+            ),
+        ] {
+            for track_failures in [false, true] {
+                let expected_failures = if track_failures {
+                    values.len() + conversion_failures
+                } else {
+                    0
+                };
+                let compared =
+                    values.evaluate_into_boolean(track_failures, |_| Err::<bool, _>(error()));
+                assert_eq!(
+                    compared.output.iter().collect::<Vec<_>>(),
+                    vec![Some(false); 3]
+                );
+                assert_eq!(compared.failures.len(), expected_failures);
+                let logical = values
+                    .evaluate_into_boolean(track_failures, |_| Err::<Option<bool>, _>(error()));
+                assert_eq!(logical.output.iter().collect::<Vec<_>>(), vec![None; 3]);
+                assert_eq!(logical.failures.len(), expected_failures);
+                if !track_failures {
+                    assert_eq!(compared.failures.capacity(), 0);
+                    assert_eq!(logical.failures.capacity(), 0);
+                }
+            }
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Error,
+                |receiver| {
+                    let output = values.evaluate_prefix_into_boolean(receiver, 2, |_| {
+                        Err::<Option<bool>, _>(error())
+                    });
+                    assert_eq!(output.iter().collect::<Vec<_>>(), vec![None; 2]);
+                },
+                |diagnostics| assert!(diagnostics.is_empty()),
+            );
+        }
+    }
+
+    /// Scenario: Legacy Boolean collection encounters integer, timestamp, and other conversion failures with tracking disabled.
+    /// Guarantees: Diagnostic counters and buffers stay empty without suppressing null-input callbacks or their non-null Boolean results.
+    #[test]
+    fn boolean_collector_skips_disabled_conversion_counts() {
+        for track_failures in [false, true] {
+            let values = [
+                Err(DictionaryValueError::IntegerConversionFailure {
+                    original_value: u64::MAX,
+                }),
+                Err(DictionaryValueError::TimestampConversionFailure {
+                    original_value: i64::MAX,
+                    time_unit: TimeUnit::Second,
+                }),
+                Err(DictionaryValueError::KeyOverflow {
+                    value_index: 256,
+                    key_data_type: DataType::UInt8,
+                }),
+            ];
+            let mut calls = 0;
+            let outcome = BooleanValueCollector(
+                |value: &ValueOrRef<'_>| {
+                    assert!(matches!(value, ValueOrRef::Null));
+                    calls += 1;
+                    Some(true)
+                },
+                track_failures,
+            )
+            .collect(values.into_iter());
+            assert_eq!(calls, 3);
+            assert_eq!(
+                outcome.output.iter().collect::<Vec<_>>(),
+                vec![Some(true); 3]
+            );
+            assert_eq!(outcome.failures.integer, usize::from(track_failures));
+            assert_eq!(outcome.failures.datetime, usize::from(track_failures));
+            assert_eq!(outcome.failures.other.len(), usize::from(track_failures));
+            if !track_failures {
+                assert_eq!(outcome.failures.other.capacity(), 0);
+            }
+        }
+    }
+
     /// Scenario: Repeated failed UInt64 conversions and valid entries all transform to the same deduplicated value.
     /// Guarantees: Failure counts reflect source entries rather than deduplicated outputs, and every failed conversion supplies one null callback input.
     #[test]
@@ -1465,10 +1692,13 @@ mod tests {
         };
         let mut calls = Vec::new();
         let outcome = collect_array_values(
-            SetValueCollector(|value: &ValueOrRef<'_>| {
-                calls.push(matches!(value, ValueOrRef::Null));
-                ValueOrRef::Integer(7)
-            }),
+            SetValueCollector(
+                |value: &ValueOrRef<'_>| {
+                    calls.push(matches!(value, ValueOrRef::Null));
+                    ValueOrRef::Integer(7)
+                },
+                true,
+            ),
             &values,
         );
         assert_eq!(calls, vec![false, true, false, true]);
@@ -1520,10 +1750,13 @@ mod tests {
                     Ok(ValueOrRef::Null),
                 ];
                 let mut calls = Vec::new();
-                let outcome = SetValueCollector(|value: &ValueOrRef<'_>| {
-                    calls.push(matches!(value, ValueOrRef::Null));
-                    ValueOrRef::Integer(7)
-                })
+                let outcome = SetValueCollector(
+                    |value: &ValueOrRef<'_>| {
+                        calls.push(matches!(value, ValueOrRef::Null));
+                        ValueOrRef::Integer(7)
+                    },
+                    true,
+                )
                 .collect(values.into_iter());
                 assert_eq!(calls, vec![false, true, true, true, true, true]);
                 assert_eq!(

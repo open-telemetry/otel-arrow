@@ -558,6 +558,107 @@ fn bench_warning_filtering(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_disabled_warning_tracking(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Error,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("transform/warning_tracking");
+    for case in ["healthy", "conversion_failures", "callback_failures"] {
+        let values = if case == "conversion_failures" {
+            DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX; common::ROWS]))
+        } else {
+            common::integers(common::ROWS)
+        };
+        let dictionary = common::indexed(common::ROWS, values, common::ROWS, 0);
+        let general = |input: Dictionary<'static>| {
+            if case == "callback_failures" {
+                input.evaluate_into_any(&receiver, evaluate_length)
+            } else {
+                input.transform_into_any(&receiver, Clone::clone)
+            }
+        };
+        let logical = |value: &ValueOrRef<'_>| {
+            if case == "callback_failures" {
+                Err(ExpressionError::ValidationFailure(
+                    QueryLocation::new_fake(),
+                    "invalid benchmark input".into(),
+                ))
+            } else {
+                Ok(match value {
+                    ValueOrRef::Null => None,
+                    value => common::boolean_transform(value),
+                })
+            }
+        };
+        let compare = |value: &ValueOrRef<'_>| {
+            if case == "callback_failures" {
+                Err(ExpressionError::ValidationFailure(
+                    QueryLocation::new_fake(),
+                    "invalid benchmark input".into(),
+                ))
+            } else {
+                Ok(common::compare_number(value, 8))
+            }
+        };
+        for operation in ["general", "logical", "comparison"] {
+            match operation {
+                "general" => {
+                    let actual = general(dictionary.clone());
+                    assert_eq!(actual.len(), common::ROWS);
+                    assert_eq!(actual.keys().data_type(), dictionary.keys().data_type());
+                    for row in 0..common::ROWS {
+                        assert_eq!(
+                            actual.get_value(row),
+                            Ok(if case == "healthy" {
+                                ValueOrRef::Integer(row as i64)
+                            } else {
+                                ValueOrRef::Null
+                            }),
+                        );
+                    }
+                }
+                "logical" => common::assert_boolean_output(
+                    dictionary.clone().evaluate_into_boolean(&receiver, logical),
+                    &(0..common::ROWS)
+                        .map(|row| (case == "healthy").then_some(row % 2 == 0))
+                        .collect::<Vec<_>>(),
+                ),
+                "comparison" => common::assert_boolean_output(
+                    dictionary.clone().compare_into_boolean(&receiver, compare),
+                    &(0..common::ROWS)
+                        .map(|row| Some(case == "healthy" && row >= 8))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => unreachable!("known benchmark operation"),
+            }
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(operation, case), |b| {
+                b.iter(|| {
+                    let input = black_box(dictionary.clone());
+                    match operation {
+                        "general" => {
+                            black_box(general(input));
+                        }
+                        "logical" => {
+                            black_box(input.evaluate_into_boolean(&receiver, logical));
+                        }
+                        "comparison" => {
+                            black_box(input.compare_into_boolean(&receiver, compare));
+                        }
+                        _ => unreachable!("known benchmark operation"),
+                    }
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
@@ -565,7 +666,7 @@ mod benches {
         name = benches;
         config = Criterion::default();
         targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
-            bench_length_transform, bench_warning_filtering
+            bench_length_transform, bench_warning_filtering, bench_disabled_warning_tracking
     );
 }
 
