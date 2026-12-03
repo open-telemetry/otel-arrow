@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796338119710,
+  "lastUpdate": 1796339277901,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -103311,6 +103311,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/53a585e3fdea2b743141a4b0d5a1b862e53fe423"
         },
         "date": 1796338094035,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "5668844+bendu@users.noreply.github.com",
+            "name": "Ben Du",
+            "username": "bendu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "cd40e2d030d45e9b9b654d1663471be19e8e714e",
+          "message": "feat(sql-receivers): define logical database-source identity (#4870)\n\n# Change summary\n\nAdd shared `LogicalSourceId` and optional `source_context` for Oracle,\nPostgreSQL, and SQL Server, including `SourceBinding` integration.\n\nOmitting context preserves existing checkpoint fingerprints, paths, and\npayloads, including each adapter's SQL-normalization rules. Initial\ncursors remain checkpoint-compatibility inputs rather than\nlogical-identity inputs.\n\nContext declares the effective principal, schema/search path, and policy\nrevision. It does not configure or verify database sessions. Credential\nrotation can preserve progress when effective visibility is unchanged.\n\nIdentity adds no ownership fencing: equivalent sources on different\ncheckpoint paths can still run concurrently. Engine-managed directories,\nsnapshot completion, replay, and row admission are separate changes.\n\n## Related issue\n\n[SQL receiver follow-up\ntracker](https://github.com/athomas9195/otel-arrow/issues/16).\n\n## Validation\n\nStandalone Windows checks passed without retries: 24\nidentity/context/fingerprint tests, five binding/lease tests, and one\ncompile-fail `SourceBinding` doctest. SQL test-target checks,\nformatting, sanity, Markdown, changelog, and diff checks also passed.\n\nLinux and combined-tree validation were handled separately by\nintegration. These local results do not establish live-database\ncoverage.\n\nLatest merge update: retained both logical identity tests and upstream\nPostgreSQL configuration diagnostics. Upstream through\n`adeea882c7524d97d7be12edd9caf8b56cbb2cbc` is included; its final\nincrement was documentation-only and left the validated source\nunchanged. Windows commands from `rust\\otap-dataflow`, without retries:\n\n- `cargo check --tests -j 1 -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server` - passed.\n- `cargo test -j 1 -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server --lib -- database::identity::tests\nlogical_identity source_context fingerprint source_binding\nsource_lease_is_keyed_by_checkpoint_identity\nsource_lease_rejects_duplicate_owner\ncheckpoint_roots_have_independent_progress configuration_diagnostics\n--test-threads=1` - passed: 31 tests.\n- `cargo clippy -j 1 -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server --all-targets -- -D warnings` - passed.\n- `cargo test -j 1 -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server --doc SourceBinding -- --test-threads=1` -\npassed: one compile-fail doctest.\n- `cargo fmt --all -- --check` - passed.\n\nFrom repository root:\n\n- `python tools\\sanitycheck.py` - passed.\n- `npx --no-install markdownlint-cli2\nrust\\otap-dataflow\\crates\\scraper\\README.md\nrust\\otap-dataflow\\crates\\contrib-nodes\\src\\receivers\\oracle_receiver\\README.md\nrust\\otap-dataflow\\crates\\contrib-nodes\\src\\receivers\\postgresql_receiver\\README.md\nrust\\otap-dataflow\\crates\\contrib-nodes\\src\\receivers\\sql_server_receiver\\README.md`\n- passed.\n- `make chlog-validate` - passed (Windows also emitted `FIND: Parameter\nformat not correct`).\n- `git diff --check origin/main HEAD` - passed.\n\nFull-workspace xtask, Linux, and live-database validation were not rerun\nlocally for this update. GitHub reports the pushed head as mergeable; CI\nis in progress.\n\n## User-facing changes\n\nAdding, removing, or changing explicit `source_context` changes\ncheckpoint compatibility. Existing state fails closed without rewriting\nits cursor.\n\nFor migration, stop the old receiver, preserve its checkpoint, choose a\nreplay position in a new namespace, and plan downstream duplicate\nhandling before starting the replacement. Keep single-active-reader,\nstop-before-start deployment.\n\nRelease note: `.chloggen/sql-logical-source-identity.yaml`.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-03T22:27:10Z",
+          "tree_id": "3906835130278b17d04caed76c59bcb064f035f7",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/cd40e2d030d45e9b9b654d1663471be19e8e714e"
+        },
+        "date": 1796339261050,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
