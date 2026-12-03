@@ -39,6 +39,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
+use tokio::net::UnixDatagram;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
@@ -67,11 +69,39 @@ impl SyslogCefExporterMetrics {
     }
 }
 
-struct SyslogCefExporter {
-    config: SyslogCefExporterConfig,
+#[derive(Default)]
+struct TransportState {
     tcp: Option<TcpStream>,
     udp: Option<UdpSocket>,
+    #[cfg(unix)]
+    unix_datagram: Option<UnixDatagram>,
+}
+
+impl TransportState {
+    fn reset(&mut self) {
+        self.tcp = None;
+        self.udp = None;
+        #[cfg(unix)]
+        {
+            self.unix_datagram = None;
+        }
+    }
+}
+
+struct SyslogCefExporter {
+    config: SyslogCefExporterConfig,
+    transports: TransportState,
     metrics: SyslogCefExporterMetrics,
+}
+
+impl SyslogCefExporter {
+    fn new(config: SyslogCefExporterConfig, pipeline: &PipelineContext) -> Self {
+        Self {
+            config,
+            transports: TransportState::default(),
+            metrics: SyslogCefExporterMetrics::register(pipeline),
+        }
+    }
 }
 
 /// Declares the syslog CEF exporter as a local exporter factory.
@@ -88,12 +118,7 @@ pub static SYSLOG_CEF_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
             let config = SyslogCefExporterConfig::parse(&node_config.config)?;
             Ok(ExporterWrapper::local(
-                SyslogCefExporter {
-                    config,
-                    tcp: None,
-                    udp: None,
-                    metrics: SyslogCefExporterMetrics::register(&pipeline),
-                },
+                SyslogCefExporter::new(config, &pipeline),
                 node,
                 node_config,
                 exporter_config,
@@ -266,8 +291,7 @@ impl SyslogCefExporter {
                 } else {
                     io::Error::new(io::ErrorKind::TimedOut, "syslog batch send timed out")
                 };
-                self.tcp = None;
-                self.udp = None;
+                self.transports.reset();
                 let failed = attempt.failed(&error);
                 _ = self
                     .metrics
@@ -292,8 +316,7 @@ impl SyslogCefExporter {
             let message_result = {
                 let mut send_fut = std::pin::pin!(Self::send_message_stream(
                     &self.config.protocol,
-                    &mut self.tcp,
-                    &mut self.udp,
+                    &mut self.transports,
                     message,
                     self.config.io_timeout,
                 ));
@@ -373,8 +396,7 @@ impl SyslogCefExporter {
                         .record(attempt.complete::<(), io::Error>(Ok(())));
                 }
                 Err(error) => {
-                    self.tcp = None;
-                    self.udp = None;
+                    self.transports.reset();
                     let failed = attempt.failed(&error);
                     _ = self
                         .metrics
@@ -484,8 +506,7 @@ impl SyslogCefExporter {
     async fn send_message(&mut self, message: &[u8]) -> io::Result<()> {
         Self::send_message_stream(
             &self.config.protocol,
-            &mut self.tcp,
-            &mut self.udp,
+            &mut self.transports,
             message,
             self.config.io_timeout,
         )
@@ -494,18 +515,17 @@ impl SyslogCefExporter {
 
     async fn send_message_stream(
         protocol: &Protocol,
-        tcp: &mut Option<TcpStream>,
-        udp: &mut Option<UdpSocket>,
+        transports: &mut TransportState,
         message: &[u8],
         io_duration: Duration,
     ) -> io::Result<()> {
         match protocol {
             Protocol::Tcp(config) => {
-                if tcp.is_none() {
-                    *tcp =
+                if transports.tcp.is_none() {
+                    transports.tcp =
                         Some(io_timeout(TcpStream::connect(&config.endpoint), io_duration).await?);
                 }
-                let stream = tcp.as_mut().expect("connected TCP stream");
+                let stream = transports.tcp.as_mut().expect("connected TCP stream");
                 match config.framing {
                     TcpFraming::Newline => {
                         io_timeout(stream.write_all(message), io_duration).await?;
@@ -519,7 +539,7 @@ impl SyslogCefExporter {
                 }
             }
             Protocol::Udp(config) => {
-                if udp.is_none() {
+                if transports.udp.is_none() {
                     let socket = io_timeout(
                         async {
                             let addrs = tokio::net::lookup_host(&config.endpoint).await?;
@@ -548,10 +568,14 @@ impl SyslogCefExporter {
                         io_duration,
                     )
                     .await?;
-                    *udp = Some(socket);
+                    transports.udp = Some(socket);
                 }
                 let sent = io_timeout(
-                    udp.as_ref().expect("connected UDP socket").send(message),
+                    transports
+                        .udp
+                        .as_ref()
+                        .expect("connected UDP socket")
+                        .send(message),
                     io_duration,
                 )
                 .await?;
@@ -561,6 +585,36 @@ impl SyslogCefExporter {
                         "partial UDP datagram",
                     ));
                 }
+            }
+            #[cfg(unix)]
+            Protocol::UnixDatagram(config) => {
+                if transports.unix_datagram.is_none() {
+                    let socket = UnixDatagram::unbound()?;
+                    socket.connect(&config.path)?;
+                    transports.unix_datagram = Some(socket);
+                }
+                let sent = io_timeout(
+                    transports
+                        .unix_datagram
+                        .as_ref()
+                        .expect("connected Unix datagram socket")
+                        .send(message),
+                    io_duration,
+                )
+                .await?;
+                if sent != message.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial Unix datagram",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            Protocol::UnixDatagram(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix_datagram transport is only supported on Unix platforms",
+                ));
             }
         }
         Ok(())
@@ -604,16 +658,14 @@ mod tests {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry);
         let pipeline = controller.pipeline_context_with("grp".into(), "syslog_cef".into(), 0, 1, 0);
-        SyslogCefExporter {
-            config: SyslogCefExporterConfig {
+        SyslogCefExporter::new(
+            SyslogCefExporterConfig {
                 protocol,
                 io_timeout: DEFAULT_IO_TIMEOUT,
                 batch_timeout: DEFAULT_BATCH_TIMEOUT,
             },
-            tcp: None,
-            udp: None,
-            metrics: SyslogCefExporterMetrics::register(&pipeline),
-        }
+            &pipeline,
+        )
     }
 
     fn syslog_pdata(messages: &[&[u8]]) -> OtapPdata {
@@ -759,6 +811,14 @@ mod tests {
             udp.validate_transport(&[&vec![b'x'; MAX_MESSAGE_SIZE]])
                 .is_err()
         );
+        #[cfg(unix)]
+        {
+            let unix = exporter(Protocol::UnixDatagram(UnixDatagramConfig {
+                path: std::path::PathBuf::from("/dev/log"),
+            }));
+            assert!(unix.validate_transport(&[b""]).is_err());
+            assert!(unix.validate_transport(&[b"<13>hello"]).is_ok());
+        }
     }
 
     /// Scenario: Config selects supported transports, accepts DNS hostnames and custom durations, and rejects invalid fields.
@@ -832,6 +892,54 @@ mod tests {
             Protocol::Tcp(tcp) => assert_eq!(tcp.endpoint, "127.0.0.1:514"),
             _ => unreachable!(),
         }
+        #[cfg(unix)]
+        {
+            let unix_cfg = SyslogCefExporterConfig::parse(&json!({
+                "protocol": {"unix_datagram": {"path": "  /dev/log  "}}
+            }))
+            .unwrap();
+            match unix_cfg.protocol {
+                Protocol::UnixDatagram(unix) => {
+                    assert_eq!(unix.path, std::path::Path::new("/dev/log"));
+                }
+                _ => unreachable!(),
+            }
+            // Empty unix_datagram path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_datagram": {"path": ""}}
+                }))
+                .is_err()
+            );
+            // Whitespace-only unix_datagram path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_datagram": {"path": "   "}}
+                }))
+                .is_err()
+            );
+            // NUL byte in unix_datagram path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_datagram": {"path": "/tmp/a\0b"}}
+                }))
+                .is_err()
+            );
+            // Unknown field in unix_datagram rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_datagram": {"path": "/dev/log", "framing": "newline"}}
+                }))
+                .is_err()
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(
+            SyslogCefExporterConfig::parse(&json!({
+                "protocol": {"unix_datagram": {"path": "/dev/log"}}
+            }))
+            .is_err()
+        );
     }
 
     /// Scenario: A batch has a valid first message and an invalid second message (contains LF in newline framing).
@@ -1292,5 +1400,219 @@ mod tests {
             });
 
         let _ = receiver.join();
+    }
+
+    /// Scenario: Unix domain datagram destination receives two syslog messages.
+    /// Guarantees: Each original message is delivered as exactly one datagram without TCP framing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_datagram_sends_one_message_per_datagram() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let receiver = UnixDatagram::bind(&socket_path).unwrap();
+        let mut exporter = exporter(Protocol::UnixDatagram(UnixDatagramConfig {
+            path: socket_path,
+        }));
+        let mut buffer = [0; 128];
+        for expected in [b"<13>first".as_slice(), b"CEF:0|second".as_slice()] {
+            exporter.send_message(expected).await.unwrap();
+            let size = timeout(Duration::from_secs(10), receiver.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..size], expected);
+        }
+    }
+
+    /// Scenario: Exporter sends a syslog batch over a Unix domain datagram socket.
+    /// Guarantees: Receiver collects each message as an individual datagram and the exporter ACKs the batch.
+    #[cfg(unix)]
+    #[test]
+    fn unix_datagram_export_acks_batch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let receiver_sock = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+        receiver_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_datagram": {"path": socket_path}}}),
+        )
+        .unwrap();
+
+        let receiver = std::thread::spawn(move || {
+            let mut datagrams = Vec::with_capacity(2);
+            let mut buf = [0u8; 256];
+            for _ in 0..2 {
+                let len = receiver_sock.recv(&mut buf).unwrap();
+                datagrams.push(buf[..len].to_vec());
+            }
+            datagrams
+        });
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                let pdata = syslog_pdata(&[b"<13>first", b"CEF:0|second"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::default().into(),
+                    1,
+                );
+                ctx.send_pdata(pdata).await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                assert_ack(&mut ctx).await;
+                let datagrams = receiver.join().unwrap();
+                assert_eq!(
+                    datagrams,
+                    vec![b"<13>first".to_vec(), b"CEF:0|second".to_vec()]
+                );
+            });
+    }
+
+    /// Scenario: Unix domain datagram path does not exist.
+    /// Guarantees: Exporter emits a retryable NACK with transport failure context.
+    #[cfg(unix)]
+    #[test]
+    fn unix_datagram_missing_socket_nacks_retryable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing_path = dir.path().join("missing.sock");
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_datagram": {"path": missing_path}}}),
+        )
+        .unwrap();
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                let pdata = syslog_pdata(&[b"<13>msg1"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::default().into(),
+                    1,
+                );
+                ctx.send_pdata(pdata).await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                assert_nack(
+                    &mut ctx,
+                    false,
+                    "syslog transport send failed",
+                    NackCause::Unspecified,
+                )
+                .await;
+            });
+    }
+
+    /// Scenario: Local syslog daemon restarts and replaces the Unix datagram socket file.
+    /// Guarantees: Failed send resets the cached Unix socket so the next batch reconnects cleanly and succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn unix_datagram_reconnects_after_socket_replacement() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let recv1 = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+        recv1
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_datagram": {"path": &socket_path}}}),
+        )
+        .unwrap();
+
+        let (replaced_tx, replaced_rx) = tokio::sync::oneshot::channel();
+        let (received_after_tx, received_after_rx) = tokio::sync::oneshot::channel();
+        let receiver_path = socket_path.clone();
+        let receiver = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let len1 = recv1.recv(&mut buf).unwrap();
+            let first = buf[..len1].to_vec();
+
+            // Simulate daemon restart: close and replace the socket inode.
+            drop(recv1);
+            std::fs::remove_file(&receiver_path).unwrap();
+            let recv2 = std::os::unix::net::UnixDatagram::bind(&receiver_path).unwrap();
+            recv2
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = replaced_tx.send(());
+
+            let len2 = recv2.recv(&mut buf).unwrap();
+            let second = buf[..len2].to_vec();
+            let _ = received_after_tx.send(());
+            (first, second)
+        });
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(move |ctx| async move {
+                let batch1 = syslog_pdata(&[b"<13>before_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(1, 1).into(),
+                    1,
+                );
+                ctx.send_pdata(batch1).await.unwrap();
+                replaced_rx.await.unwrap();
+
+                // Second batch fails against the replaced inode (NACKed and resets cached socket).
+                let batch2 = syslog_pdata(&[b"<13>during_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(2, 2).into(),
+                    1,
+                );
+                ctx.send_pdata(batch2).await.unwrap();
+
+                // Third batch reconnects to the new socket inode and delivers.
+                let batch3 = syslog_pdata(&[b"<13>after_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(3, 3).into(),
+                    1,
+                );
+                ctx.send_pdata(batch3).await.unwrap();
+                received_after_rx.await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                let mut rx = ctx.take_pipeline_completion_receiver().unwrap();
+                let c1 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(c1, PipelineCompletionMsg::DeliverAck { .. }));
+
+                let c2 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    c2,
+                    PipelineCompletionMsg::DeliverNack { nack } if !nack.permanent
+                ));
+
+                let c3 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(c3, PipelineCompletionMsg::DeliverAck { .. }));
+
+                let (first, second) = receiver.join().unwrap();
+                assert_eq!(first, b"<13>before_restart");
+                assert_eq!(second, b"<13>after_restart");
+            });
     }
 }
