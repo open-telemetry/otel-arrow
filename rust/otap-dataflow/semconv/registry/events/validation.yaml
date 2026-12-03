@@ -1,0 +1,43 @@
+file_format: definition/2
+events:
+- name: validation.header_read.failed
+  brief: Emitted by OTAP Dataflow as `validation.header_read.failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-validation
+        severity_levels:
+        - error
+        sources:
+        - crates/validation/src/validation_exporter.rs
+        availability: []
+- name: validation.missing.source
+  brief: The validation.missing.source internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-validation
+        severity_levels:
+        - error
+        sources:
+        - crates/validation/src/validation_exporter.rs
+        availability: []

@@ -56,6 +56,7 @@ enum WalkStep {
     Deliver,
     Finished,
     Failed,
+    HandoffExpired,
 }
 
 impl Walker {
@@ -111,20 +112,22 @@ impl Walker {
         work_left: &mut u64,
         request: &mut impl FnMut(&Path) -> ProbeRequest,
         cancelled: &mut impl FnMut() -> bool,
-    ) {
+    ) -> ControlFlow<()> {
         // Never perform work that can emit an observation without a free slot.
         if batch.is_full() {
-            return;
+            return ControlFlow::Continue(());
         }
         match self.visit(
             context, batch, scratch, buffer, work_left, request, cancelled,
         ) {
             WalkStep::Descend(child) => self.stack.push(child),
             WalkStep::Deliver => (),
+            WalkStep::HandoffExpired => return ControlFlow::Break(()),
             WalkStep::Finished | WalkStep::Failed => {
                 recycle_frame(&mut self.stack, &mut self.free_frames)
             }
         }
+        ControlFlow::Continue(())
     }
     fn visit<P: MatchPolicy>(
         &mut self,
@@ -250,7 +253,7 @@ impl Walker {
                 );
             } else {
                 batch.emit(path, ScanReason::ProbeBusy, None);
-                probe(
+                let progress = probe(
                     context,
                     &file,
                     name,
@@ -261,6 +264,9 @@ impl Walker {
                     scratch,
                     cancelled,
                 );
+                if progress.is_break() {
+                    return WalkStep::HandoffExpired;
+                }
                 if batch.last_mut().reason == Some(ScanReason::Cancelled) {
                     return WalkStep::Failed;
                 }
@@ -351,7 +357,7 @@ fn prepare_directory<P: MatchPolicy>(
         frame.replay = !matches!(
             filesystem,
             nix::sys::statfs::EXT4_SUPER_MAGIC
-                | nix::sys::statfs::XFS_SUPER_MAGIC
+                | crate::receivers::filelog_receiver::source::XFS_SUPER_MAGIC
                 | nix::sys::statfs::BTRFS_SUPER_MAGIC
         );
         batch.emit(&frame.lexical, ScanReason::Directory, None);
@@ -443,7 +449,7 @@ fn classify_entry<P: MatchPolicy>(
     path: &Path,
 ) -> Result<EntryKind, (ScanReason, Option<i32>)> {
     let name = entry.file_name();
-    let should_descend = may_visit_directory(context.matcher, path);
+    let should_descend = context.config.recursive && may_visit_directory(context.matcher, path);
     let file_type = entry.file_type();
     let mut is_directory = file_type == FileType::Directory;
     let mut observed_regular = file_type == FileType::RegularFile;
@@ -610,6 +616,7 @@ mod tests {
     fn one_slot_mutation_then_failed_seek() {
         let dir = tempfile::tempdir().unwrap();
         let config = ScanConfig {
+            recursive: true,
             include_roots: vec![dir.path().to_owned()],
             exclusion_roots: vec![],
             symlinks: SymlinkPolicy::Reject,
@@ -649,7 +656,7 @@ mod tests {
         };
         let mut work = 10;
         for attempt in 0..2 {
-            walker.step(
+            let _ = walker.step(
                 &context,
                 &mut batch,
                 &mut scratch,

@@ -4,7 +4,7 @@
 //! # OTLP receiver architecture
 //!
 //! Once the TCP listener is bound the receiver builds three OTLP-specific gRPC servers (logs,
-//! metrics, traces). Each server is backed by the shared codecs in `otap_grpc::otlp::server`,
+//! metrics, traces). Each server is backed by the shared codecs in `grpc::otlp::server`,
 //! producing lazily-decoded [`OtapPdata`](otel_arrow_dfe_otap::pdata::OtapPdata) that are pushed straight into
 //! the pipeline. The `AckRegistry` aggregates the per-signal subscription maps that connect
 //! incoming requests with their ACK/NACK responses when `wait_for_result` is enabled.
@@ -23,8 +23,8 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 );
 
 use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
-use otel_arrow_dfe_otap::otap_grpc::otlp::server_new::{
-    AuthorizationLayer, LogsServiceServer, MetricsServiceServer, OtlpServerSettings, RouteResponse,
+use otel_arrow_dfe_otap::grpc::otlp::server::{
+    AuthorizationLayer, LogsServiceServer, MetricsServiceServer, OtlpServerSettings,
     TraceServiceServer,
 };
 use otel_arrow_dfe_otap::pdata::OtapPdata;
@@ -43,17 +43,19 @@ use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind, format_error_sources};
 use otel_arrow_dfe_engine::memory_limiter::SharedReceiverAdmissionState;
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::{ArrivalBinding, ContextDeclarationProvider};
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::shared::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer;
 use otel_arrow_dfe_engine::shared::receiver as shared;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
+use otel_arrow_dfe_otap::grpc;
+use otel_arrow_dfe_otap::grpc::settings::GrpcServerSettings;
+use otel_arrow_dfe_otap::http::settings::HttpServerSettings;
 use otel_arrow_dfe_otap::memory_pressure_layer::MemoryPressureLayer;
-use otel_arrow_dfe_otap::otap_grpc::common;
-use otel_arrow_dfe_otap::otap_grpc::common::AckRegistry;
-use otel_arrow_dfe_otap::otap_grpc::server_settings::GrpcServerSettings;
-use otel_arrow_dfe_otap::otlp_http::HttpServerSettings;
-use otel_arrow_dfe_otap::otlp_metrics::{OtlpProtocol, OtlpReceiverMetrics};
+use otel_arrow_dfe_otap::otlp::metrics::{OtlpProtocol, OtlpReceiverMetrics};
 use otel_arrow_dfe_otap::rate_limit_layer::RateLimitLayer;
+use otel_arrow_dfe_otap::receiver::ack;
+use otel_arrow_dfe_otap::receiver::ack::{AckRegistry, RouteResponse};
 use otel_arrow_dfe_otap::shared_concurrency::SharedConcurrencyLayer;
 use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 use parking_lot::Mutex;
@@ -236,7 +238,7 @@ pub static OTLP_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
                 .with_startup_readiness(),
         )
     },
-    context_declarations: None,
+    context_declarations: Some(ContextDeclarationProvider::arriving()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<Config>,
 };
@@ -306,10 +308,13 @@ impl OTLPReceiver {
 
         // Tune per-protocol limits relative to downstream capacity.
         if let Some(grpc) = self.config.protocols.grpc.as_mut() {
-            common::tune_max_concurrent_requests(grpc, downstream_capacity);
+            grpc::settings::tune_max_concurrent_requests(grpc, downstream_capacity);
         }
         if let Some(http) = self.config.protocols.http.as_mut() {
-            otel_arrow_dfe_otap::otlp_http::tune_max_concurrent_requests(http, downstream_capacity);
+            otel_arrow_dfe_otap::http::settings::tune_max_concurrent_requests(
+                http,
+                downstream_capacity,
+            );
         }
     }
 
@@ -347,15 +352,9 @@ impl OTLPReceiver {
             0
         };
 
-        let logs_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
-        let metrics_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
-        let traces_slot = wait_for_result_any.then(|| {
-            otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot::new(shared_ack_slot_capacity)
-        });
+        let logs_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
+        let metrics_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
+        let traces_slot = wait_for_result_any.then(|| ack::AckSlot::new(shared_ack_slot_capacity));
 
         // Build gRPC service servers only if gRPC is enabled.
         let (logs_server, metrics_server, traces_server) = if let Some(settings) = grpc_settings {
@@ -393,7 +392,7 @@ impl OTLPReceiver {
 
     fn handle_ack(&mut self, registry: &AckRegistry, ack: AckMsg<OtapPdata>) {
         let signal = ack.accepted.signal_type();
-        let resp = common::route_ack_response(registry, ack);
+        let resp = ack::route_ack_response(registry, ack);
         let mut metrics = self.metrics.lock();
         match resp {
             RouteResponse::Sent => metrics.record_acknowledgement(signal, Outcome::Success),
@@ -406,7 +405,7 @@ impl OTLPReceiver {
 
     fn handle_nack(&mut self, registry: &AckRegistry, nack: NackMsg<OtapPdata>) {
         let signal = nack.refused.signal_type();
-        let resp = common::route_nack_response(registry, nack);
+        let resp = ack::route_nack_response(registry, nack);
         let mut metrics = self.metrics.lock();
         match resp {
             RouteResponse::Sent => metrics.record_acknowledgement(signal, Outcome::Refused),
@@ -471,6 +470,17 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
         mut ctrl_msg_recv: shared::ControlChannel<OtapPdata>,
         effect_handler: shared::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        // Each request forms its whole context through the arrival binding.
+        let captures_identity = effect_handler
+            .node_bindings()
+            .and_then(|bindings| bindings.arrival())
+            .map(ArrivalBinding::captures_identity)
+            .ok_or_else(|| Error::ReceiverError {
+                receiver: effect_handler.receiver_id(),
+                kind: ReceiverErrorKind::Configuration,
+                error: "OTLP receiver requires a compiled arrival binding".to_owned(),
+                source_detail: String::new(),
+            })?;
         let grpc_enabled = self.config.protocols.grpc.is_some();
         let both_enabled = self.config.protocols.has_both();
 
@@ -521,7 +531,7 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
             .protocols
             .grpc
             .as_ref()
-            .map(|config| config.build_settings());
+            .map(OtlpServerSettings::from);
 
         let authorizer: Option<Arc<dyn BearerTokenAuthorizer>> =
             self.authorizer.take().map(Arc::from);
@@ -598,13 +608,12 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
                 )
             };
 
-            let forward_authorized_identity = effect_handler.authorized_identity_policy().is_some();
             let authorization_layer = authorizer.clone().map(|authorizer| {
                 AuthorizationLayer::new(
                     authorizer,
                     self.metrics.clone(),
                     grpc_config.timeout.unwrap_or(DEFAULT_AUTHORIZATION_TIMEOUT),
-                    forward_authorized_identity,
+                    captures_identity,
                 )
             });
             // ServiceBuilder runs layers in insertion order, so admission limits
@@ -613,11 +622,11 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
                 .layer(limit_layer)
                 .option_layer(authorization_layer);
             // Apply the HTTP/2 `max_concurrent_streams` limit here rather than in
-            // `common::apply_server_tuning`. OTLP uses unary RPCs (one short-lived HTTP/2 stream
+            // `grpc::server::apply_server_tuning`. OTLP uses unary RPCs (one short-lived HTTP/2 stream
             // per request), so tracking the request limit is safe: the stream limit only throttles
             // in-flight exports transiently. Streaming protocols (OTAP) need a different policy and
             // apply their own limit.
-            let tuned = common::apply_server_tuning(Server::builder(), grpc_config);
+            let tuned = grpc::server::apply_server_tuning(Server::builder(), grpc_config);
             let fallback_streams =
                 grpc_config.max_concurrent_requests.min(u32::MAX as usize) as u32;
             let max_concurrent_streams = grpc_config
@@ -676,7 +685,7 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
         let http_shutdown = CancellationToken::new();
         let http_task: Option<HttpServerTask> =
             if let Some(http_config) = self.config.protocols.http.clone() {
-                Some(Box::pin(otel_arrow_dfe_otap::otlp_http::serve(
+                Some(Box::pin(otel_arrow_dfe_otap::http::otlp::server::serve(
                     effect_handler.clone(),
                     http_config,
                     ack_registry.clone(),
@@ -941,8 +950,8 @@ mod tests {
         test_node,
     };
     use otel_arrow_dfe_otap::compression::CompressionMethod;
-    use otel_arrow_dfe_otap::otap_grpc::otlp::server_new::AckSlot;
-    use otel_arrow_dfe_otap::otlp_http::RpcStatus;
+    use otel_arrow_dfe_otap::receiver::ack::AckSlot;
+    use otel_arrow_dfe_otap::http::otlp::RpcStatus;
     use otel_arrow_dfe_otap::testing::{next_ack, next_nack};
     use otel_arrow_dfe_pdata_codec::builtins::resolve_otlp;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::logs_service_client::LogsServiceClient;
@@ -1079,7 +1088,11 @@ mod tests {
         )
     }
 
-    async fn start_receiver_expect_error(mut receiver: OTLPReceiver) -> Error {
+    async fn start_receiver_expect_error(receiver: OTLPReceiver) -> Error {
+        start_expect_error(receiver, true).await
+    }
+
+    async fn start_expect_error(mut receiver: OTLPReceiver, arrival_binding: bool) -> Error {
         receiver.tune_max_concurrent_requests(1);
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
         let _ctrl_tx = ctrl_tx;
@@ -1097,7 +1110,12 @@ mod tests {
             runtime_ctrl_tx,
             metrics_reporter,
             otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
-        )
+        );
+        let effect_handler = if arrival_binding {
+            otel_arrow_dfe_engine::testing::receiver::with_arrival_binding(effect_handler)
+        } else {
+            effect_handler
+        }
         .with_readiness_signaller_for_test(readiness_signaller);
 
         let error = match <OTLPReceiver as shared_receiver::Receiver<OtapPdata>>::start(
@@ -1116,6 +1134,31 @@ mod tests {
             "failed startup must not signal readiness"
         );
         error
+    }
+
+    /// Scenario: The OTLP receiver starts without a compiled arrival binding.
+    /// Guarantees: startup fails with a configuration error before listening,
+    /// instead of accepting requests whose context cannot be formed.
+    #[tokio::test]
+    async fn otlp_startup_requires_arrival_binding() {
+        let receiver = OTLPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({"protocols": {"grpc": {"listening_addr": "127.0.0.1:0"}}}),
+        )
+        .expect("valid OTLP config");
+
+        let error = start_expect_error(receiver, false).await;
+        assert!(
+            matches!(
+                &error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Configuration,
+                    error,
+                    ..
+                } if error.contains("compiled arrival binding")
+            ),
+            "unexpected startup error: {error:?}"
+        );
     }
 
     /// Scenario: The OTLP gRPC listening address is already owned by another TCP listener.
@@ -1443,9 +1486,9 @@ mod tests {
     async fn run_wait_for_result_dst_seed(seed: u64) {
         let sim_clock = SimClock::new();
         let _clock_guard = sim_clock.install();
-        let (rt, local_tasks) = otel_arrow_dfe_engine::testing::setup_test_runtime();
+        let rt = otel_arrow_dfe_engine::testing::setup_test_runtime();
 
-        rt.block_on(local_tasks.run_until(async move {
+        rt.block_on(async move {
             let scenario = seed % 4;
             let shutdown_reason = format!("dst shutdown seed {seed}");
 
@@ -1647,7 +1690,7 @@ mod tests {
                 .expect("receiver loop should finish")
                 .unwrap()
                 .expect("receiver loop should succeed");
-        }));
+        });
     }
 
     fn create_metrics_service_request() -> ExportMetricsServiceRequest {

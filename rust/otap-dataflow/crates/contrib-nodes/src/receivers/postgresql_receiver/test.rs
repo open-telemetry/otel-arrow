@@ -66,7 +66,7 @@ macro_rules! postgresql_module_tests {
 
             /// Builds one backend frame: tag, big-endian length including the
             /// length field itself, then the body.
-            fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            pub(super) fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
                 let mut bytes = vec![tag];
                 bytes.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
                 bytes.extend_from_slice(body);
@@ -254,26 +254,43 @@ macro_rules! postgresql_module_tests {
                 );
             }
 
-            /// Scenario: A PostgreSQL TLS CA file is missing or does not contain certificates.
-            /// Guarantees: Connection setup fails as configuration instead of ignoring invalid trust material.
+            /// Scenario: A PostgreSQL TLS CA file is missing, empty, malformed PEM, or invalid DER in either trust mode.
+            /// Guarantees: Connection setup fails with redacted configuration errors instead of ignoring invalid trust material or falling back to system roots.
             #[tokio::test]
             async fn tls_connector_rejects_invalid_ca_file() {
                 otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
                 let directory = tempfile::tempdir().expect("temporary CA directory");
-                let missing = directory.path().join("missing.pem");
-                let validated = super::super::tests::test_validated_with_ca(&missing);
-                assert_eq!(
-                    tls_connector(&validated.config.connection).await.err(),
-                    Some(Error::TlsCaRead(io::ErrorKind::NotFound))
-                );
-
-                let invalid = directory.path().join("invalid.pem");
-                std::fs::write(&invalid, "not a certificate").expect("write invalid CA file");
-                let validated = super::super::tests::test_validated_with_ca(&invalid);
-                assert_eq!(
-                    tls_connector(&validated.config.connection).await.err(),
-                    Some(Error::TlsCaParse)
-                );
+                for include_system in [true, false] {
+                    let path = directory.path().join(format!("ca-{include_system}.pem"));
+                    let validated = super::super::tests::test_validated_with_connection(
+                        serde_json::json!({
+                            "host": "localhost", "database": "fixture",
+                            "tls": {
+                                "ca_file": path,
+                                "include_system_ca_certs_pool": include_system,
+                            },
+                        }),
+                    );
+                    assert_eq!(
+                        tls_connector(&validated.config.connection).await.err(),
+                        Some(Error::TlsCaRead(io::ErrorKind::NotFound))
+                    );
+                    for invalid in [
+                        "",
+                        "not a certificate",
+                        "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+                        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                    ] {
+                        std::fs::write(&path, invalid).expect("invalid CA file");
+                        let error = tls_connector(&validated.config.connection)
+                            .await
+                            .err()
+                            .expect("invalid CA rejected");
+                        assert_eq!(error, Error::TlsCaParse);
+                        assert!(!error.to_string().contains(&path.display().to_string()));
+                        assert!(!error.to_string().contains("AAAA"));
+                    }
+                }
             }
 
             /// Scenario: A PostgreSQL peer accepts SSLRequest, reads ClientHello, and never finishes TLS.
@@ -374,43 +391,332 @@ macro_rules! postgresql_module_tests {
                 assert_eq!(lifetime_requests / adaptive_requests, 151);
             }
 
-            /// Scenario: PostgreSQL rebuilds an equivalent unique index with a new internal OID.
-            /// Guarantees: Physical index identity changes are accepted, while column-contract changes still fail closed.
+            /// Scenario: Equivalent result metadata is rediscovered without table or index provenance.
+            /// Guarantees: Stable schemas reuse the plan, while changed result types fail closed.
             #[test]
             fn equivalent_rebuilt_index_preserves_cached_schema() {
                 use tokio_postgres::types::Type;
 
                 let validated = super::super::tests::test_validated();
-                let mut signature = super::super::tests::mock_signature(
-                    &validated.plan,
-                    &[(Type::TIMESTAMPTZ, 6, true), (Type::INT8, -1, true)],
+                let mut schema = super::super::tests::mock_schema(
+                    &[("ts", Type::TIMESTAMPTZ, 6, true), ("id", Type::INT8, -1, true)],
                 );
                 let mut cache = None;
-                _ = resolve_schema(&mut cache, &validated, signature.clone())
+                _ = resolve_schema(&mut cache, &validated, schema.clone())
                     .expect("initial schema");
-                signature.keys[0].1[0].0 = 999;
-                _ = resolve_schema(&mut cache, &validated, signature.clone())
-                    .expect("equivalent rebuilt index");
-                signature
-                    .columns
-                    .get_mut(&validated.plan.projections[0])
-                    .expect("timestamp")
-                    .type_oid = Type::TEXT.oid();
-                assert!(resolve_schema(&mut cache, &validated, signature).is_err());
+                _ = resolve_schema(&mut cache, &validated, schema.clone())
+                    .expect("equivalent result schema");
+                schema.native_types[0] = Type::TEXT;
+                assert!(resolve_schema(&mut cache, &validated, schema).is_err());
             }
 
-            /// Scenario: RLS is enabled after catalog validation but before query execution.
-            /// Guarantees: Every session requests fail-closed PostgreSQL RLS behavior rather than filtered rows.
+            /// Scenario: Untyped preparation infers int4 for COALESCE($1, 0), while the selected cursor is bigint.
+            /// Guarantees: Discovery retries with bigint, caches the typed output, avoids unnecessary retries, and still rejects real schema drift.
+            #[tokio::test]
+            async fn discovery_uses_cursor_types_and_final_output_schema() {
+                use super::framing_tests::frame;
+                use otel_arrow_dfe_scraper::database::DriverAdapter;
+                use serde_json::json;
+                use tokio::{
+                    io::{AsyncReadExt, AsyncWriteExt},
+                    net::TcpListener,
+                };
+
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        for inferred in [Type::INT4, Type::INT8] {
+                            let listener = TcpListener::bind("127.0.0.1:0")
+                                .await
+                                .expect("reserved loopback listener");
+                            let port = listener.local_addr().unwrap().port();
+                            let state = tempfile::tempdir().unwrap();
+                            let raw = json!({
+                                "source_id":"typed-discovery",
+                                "connection":{"host":"127.0.0.1","port":port,"database":"fixture","tls":{"enabled":false}},
+                                "query":{
+                                    "statement":"SELECT e.id, COALESCE(:last_id, 0) AS previous_id FROM events e WHERE e.id > :last_id ORDER BY e.id",
+                                    "fetch_size_rows":1,"max_rows_per_poll":2,"max_batch_bytes":"1 MiB"
+                                },
+                                "watermark":{"mode":"scalar","column":"id","bind":"last_id","initial":{"type":"int64","value":0}},
+                                "checkpoint":{"directory":state.path()}
+                            });
+                            let validated = super::super::config::PostgreSqlReceiverConfig::parse(&raw)
+                                .and_then(super::super::config::PostgreSqlReceiverConfig::validate)
+                                .expect("receiver config");
+                            let query = validated.common.clone();
+                            let mut adapter = PostgreSqlAdapter::new(
+                                validated,
+                                super::super::tests::test_provider(),
+                            )
+                            .unwrap();
+                            let server = async {
+                                let (mut socket, _) = listener.accept().await.unwrap();
+                                let startup_len = socket.read_u32().await.unwrap();
+                                assert!((8..8192).contains(&startup_len));
+                                let mut startup = vec![0; startup_len as usize - 4];
+                                let _ = socket.read_exact(&mut startup).await.unwrap();
+                                assert_eq!(&startup[..4], &196608u32.to_be_bytes());
+                                let mut response = frame(b'R', &0u32.to_be_bytes());
+                                response.extend(frame(b'K', &[0; 8]));
+                                response.extend(frame(b'Z', b"I"));
+                                socket.write_all(&response).await.unwrap();
+
+                                let mut transaction = 0;
+                                let mut status = b'I';
+                                let mut parsed = None;
+                                let mut prepares = Vec::new();
+                                let mut terminated = false;
+                                for _ in 0..64 {
+                                    let tag = socket.read_u8().await.unwrap();
+                                    let length = socket.read_u32().await.unwrap();
+                                    assert!((4..65536).contains(&length));
+                                    let mut body = vec![0; length as usize - 4];
+                                    let _ = socket.read_exact(&mut body).await.unwrap();
+                                    let response = match tag {
+                                        b'Q' => {
+                                            let sql = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                                            let command = if sql == "ROLLBACK" {
+                                                status = b'I';
+                                                b"ROLLBACK\0".as_slice()
+                                            } else {
+                                                assert!(sql.contains("READ ONLY"), "{sql}");
+                                                transaction += 1;
+                                                status = b'T';
+                                                b"BEGIN\0".as_slice()
+                                            };
+                                            let mut response = frame(b'C', command);
+                                            response.extend(frame(b'Z', &[status]));
+                                            response
+                                        }
+                                        b'P' => {
+                                            let mut parts = body.splitn(3, |byte| *byte == 0);
+                                            let name = parts.next().unwrap().to_vec();
+                                            let sql = std::str::from_utf8(parts.next().unwrap()).unwrap().to_owned();
+                                            let parameters = parts.next().unwrap();
+                                            let count = u16::from_be_bytes(parameters[..2].try_into().unwrap());
+                                            assert_eq!(parameters.len(), 2 + usize::from(count) * 4);
+                                            let types: Vec<_> = parameters[2..]
+                                                .chunks_exact(4)
+                                                .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                                                .collect();
+                                            assert!(types.is_empty() || types == [Type::INT8.oid()]);
+                                            assert!(sql.contains("COALESCE($1, 0)"), "{sql}");
+                                            prepares.push((sql, types.clone()));
+                                            parsed = Some((name, types));
+                                            frame(b'1', &[])
+                                        }
+                                        b'D' => {
+                                            let (name, declared) = parsed.as_ref().unwrap();
+                                            assert_eq!(body[0], b'S');
+                                            assert_eq!(&body[1..body.len() - 1], name);
+                                            let parameter = if declared.is_empty() {
+                                                inferred.clone()
+                                            } else {
+                                                Type::INT8
+                                            };
+                                            let previous = if transaction == 3 && parameter == Type::INT8 {
+                                                Type::TEXT
+                                            } else {
+                                                parameter.clone()
+                                            };
+                                            let mut parameters = 1u16.to_be_bytes().to_vec();
+                                            parameters.extend(parameter.oid().to_be_bytes());
+                                            let mut response = frame(b't', &parameters);
+                                            let mut columns = 2u16.to_be_bytes().to_vec();
+                                            for (name, native) in [("id", Type::INT8), ("previous_id", previous)] {
+                                                columns.extend(name.as_bytes());
+                                                columns.push(0);
+                                                columns.extend(0u32.to_be_bytes());
+                                                columns.extend(0i16.to_be_bytes());
+                                                columns.extend(native.oid().to_be_bytes());
+                                                let size: i16 = match native {
+                                                    Type::INT4 => 4,
+                                                    Type::INT8 => 8,
+                                                    _ => -1,
+                                                };
+                                                columns.extend(size.to_be_bytes());
+                                                columns.extend((-1i32).to_be_bytes());
+                                                columns.extend(0i16.to_be_bytes());
+                                            }
+                                            response.extend(frame(b'T', &columns));
+                                            response
+                                        }
+                                        b'C' => frame(b'3', &[]),
+                                        b'S' => frame(b'Z', &[status]),
+                                        b'X' => {
+                                            terminated = true;
+                                            break;
+                                        }
+                                        _ => panic!("unexpected frontend message {tag}"),
+                                    };
+                                    socket.write_all(&response).await.unwrap();
+                                }
+                                assert!(terminated, "connection must close within the bounded exchange");
+                                assert_eq!(transaction, 3);
+                                prepares
+                            };
+                            let client = async {
+                                for _ in 0..2 {
+                                    _ = adapter.begin_operation().unwrap();
+                                    let columns = adapter.validate_query(&query).await.unwrap();
+                                    assert_eq!(
+                                        columns.iter().map(|column| (column.name.as_str(), column.source_type.as_str())).collect::<Vec<_>>(),
+                                        vec![("id", "int8"), ("previous_id", "int8")]
+                                    );
+                                }
+                                _ = adapter.begin_operation().unwrap();
+                                assert_eq!(adapter.validate_query(&query).await.err(), Some(Error::Metadata));
+                                adapter.shutdown().await.unwrap();
+                                assert!(adapter.session.is_none());
+                            };
+                            let (prepares, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+                                tokio::join!(server, client)
+                            })
+                            .await
+                            .expect("bounded native-protocol discovery scenario");
+                            let typed_source = prepares.iter()
+                                .filter(|(sql, types)| !sql.contains("\nLIMIT") && !types.is_empty())
+                                .count();
+                            assert_eq!(typed_source, if inferred == Type::INT4 { 3 } else { 0 });
+                            assert_eq!(prepares.iter().filter(|(sql, _)| sql.ends_with("\nLIMIT 3")).count(), 1);
+                        }
+                    })
+                    .await;
+            }
+
+            /// Scenario: A source uses database-managed row policies.
+            /// Guarantees: The session preserves read-only time-bounded execution without disabling native RLS.
             #[test]
             fn session_options_disable_filtered_rls_results() {
                 let options = session_options(Duration::from_secs(30));
-                assert!(options.contains("-c row_security=off"));
+                assert!(!options.contains("-c row_security=off"));
+                assert!(options.contains("-c default_transaction_read_only=on"));
                 assert!(options.contains("-c statement_timeout=30000"));
                 assert!(options.contains("-c idle_in_transaction_session_timeout=30000"));
             }
 
+            /// Scenario: A query fails and its transaction rollback is held pending, then succeeds or fails.
+            /// Guarantees: Failure metrics exclude rollback time without duplicate outcomes or changing rollback-error precedence.
+            #[tokio::test(start_paused = true)]
+            async fn query_failure_metrics_precede_rollback_cleanup() {
+                use super::framing_tests::frame;
+                use otel_arrow_dfe_scraper::database::DriverAdapter;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        for rollback_fails in [false, true] {
+                            let mut adapter = test_adapter();
+                            let query = adapter.validated.common.clone();
+                            let cursor = query.watermark().initial();
+                            let (pipeline, _registry) = otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests(
+                                otel_arrow_dfe_engine::Interests::NODE_OUTPUT_METRICS
+                                    | otel_arrow_dfe_engine::Interests::NODE_LOCAL_DURATION,
+                            );
+                            let mut metrics = otel_arrow_dfe_otap::metrics::ReceiverPullMetrics::register(&pipeline);
+                            let attempt = metrics.processing();
+                            let cancellation = attempt.cancellation_handle();
+                            let on_failure = || cancellation.cancel();
+                            // In-memory I/O keeps the paused clock independent of external scheduling.
+                            let (client_socket, mut server_socket) = tokio::io::duplex(8192);
+                            let server = async {
+                                let startup_len = server_socket.read_u32().await.unwrap();
+                                assert!((8..8192).contains(&startup_len));
+                                let mut startup = vec![0; startup_len as usize - 4];
+                                let _ = server_socket.read_exact(&mut startup).await.unwrap();
+                                let mut response = frame(b'R', &0u32.to_be_bytes());
+                                response.extend(frame(b'Z', b"I"));
+                                server_socket.write_all(&response).await.unwrap();
+
+                                let mut rolled_back = false;
+                                let mut terminated = false;
+                                for _ in 0..16 {
+                                    let tag = server_socket.read_u8().await.unwrap();
+                                    let length = server_socket.read_u32().await.unwrap();
+                                    assert!((4..65536).contains(&length));
+                                    let mut body = vec![0; length as usize - 4];
+                                    let _ = server_socket.read_exact(&mut body).await.unwrap();
+                                    let response = match tag {
+                                        b'Q' if body == b"ROLLBACK\0" => {
+                                            assert!(!rolled_back);
+                                            rolled_back = true;
+                                            let snapshots = metrics.terminal_snapshots();
+                                            assert_eq!(snapshots.len(), 2, "query failure must be recorded before rollback completes");
+                                            assert_eq!(snapshots[0].measurement_attribute_value("outcome"), Some("failure"));
+                                            assert_eq!(snapshots[0].get_metrics()[0].to_u64_lossy(), 1);
+                                            let otel_arrow_dfe_telemetry::metrics::MetricValue::Distribution(duration) =
+                                                &snapshots[1].get_metrics()[0]
+                                            else {
+                                                panic!("processing duration");
+                                            };
+                                            assert_eq!(duration.summary(), (1, 2.0, 2.0, 2.0));
+                                            tokio::time::advance(Duration::from_secs(3)).await;
+                                            assert!(metrics.terminal_snapshots().is_empty(), "pending rollback cannot add observations");
+                                            let mut response = if rollback_fails {
+                                                frame(b'E', b"SERROR\0C08006\0Mrollback failed\0\0")
+                                            } else {
+                                                frame(b'C', b"ROLLBACK\0")
+                                            };
+                                            response.extend(frame(b'Z', b"I"));
+                                            response
+                                        }
+                                        b'Q' => {
+                                            assert!(std::str::from_utf8(&body).unwrap().contains("READ ONLY"));
+                                            let mut response = frame(b'C', b"BEGIN\0");
+                                            response.extend(frame(b'Z', b"T"));
+                                            response
+                                        }
+                                        b'P' => {
+                                            tokio::time::advance(Duration::from_secs(2)).await;
+                                            frame(b'E', b"SERROR\0C22012\0Mquery failed\0\0")
+                                        }
+                                        b'D' => continue,
+                                        b'S' => frame(b'Z', b"E"),
+                                        b'X' => {
+                                            terminated = true;
+                                            break;
+                                        }
+                                        _ => panic!("unexpected frontend message {tag}"),
+                                    };
+                                    server_socket.write_all(&response).await.unwrap();
+                                }
+                                assert!(rolled_back, "failed query must still roll back");
+                                assert!(terminated, "connection driver must be joined");
+                            };
+                            let client = async {
+                                let mut config = tokio_postgres::Config::new();
+                                let _ = config.user("fixture");
+                                let (client, connection) = config
+                                    .connect_raw(client_socket, tokio_postgres::NoTls)
+                                    .await
+                                    .expect("in-memory connection");
+                                let receive_failure = ReceiveFailure::default();
+                                adapter.session = Some(Session {
+                                    client: Some(client),
+                                    driver: spawn_driver(connection, receive_failure.clone()),
+                                    statement: None,
+                                    receive_failure,
+                                });
+                                _ = adapter.begin_operation().unwrap();
+                                let result = adapter.execute(&query, &cursor, &on_failure).await;
+                                assert_eq!(result.err(), Some(if rollback_fails { Error::Unavailable } else { Error::Database }));
+                                drop(attempt);
+                                assert!(adapter.session.is_none());
+                                adapter.shutdown().await.expect("joined cleanup");
+                            };
+                            tokio::time::timeout(Duration::from_secs(30), async {
+                                tokio::join!(server, client)
+                            })
+                            .await
+                            .expect("bounded rollback scenario");
+                            assert!(metrics.terminal_snapshots().is_empty(), "cleanup cannot record a second outcome");
+                        }
+                    })
+                    .await;
+            }
+
             /// Scenario: A fetch and its local connection driver both remain silent after timeout and cancellation.
-            /// Guarantees: The pending driver is aborted and observably joined, then retry waits for the full server statement-timeout fence.
+            /// Guarantees: Failure metrics stop at timeout before cleanup; the joined driver and server fence still gate retry.
             #[tokio::test(start_paused = true)]
             async fn silent_fetch_recovers_after_server_query_fence() {
                 use futures::future;
@@ -426,22 +732,40 @@ macro_rules! postgresql_module_tests {
                             client: None,
                             driver: tokio::task::spawn_local(future::pending()),
                             statement: None,
-                            catalog: None,
                             receive_failure: ReceiveFailure::default(),
                         });
                         let operation = Operation::default();
                         let cancel = adapter.cancel.clone();
+                        let (pipeline, _registry) = otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests(
+                            otel_arrow_dfe_engine::Interests::NODE_OUTPUT_METRICS
+                                | otel_arrow_dfe_engine::Interests::NODE_LOCAL_DURATION,
+                        );
+                        let mut metrics = otel_arrow_dfe_otap::metrics::ReceiverPullMetrics::register(&pipeline);
+                        let attempt = metrics.processing();
+                        let cancellation = attempt.cancellation_handle();
+                        let on_failure = || cancellation.cancel();
                         let completion = {
                             let completion = await_operation(
                                 future::pending::<Result<Reply>>(),
                                 &operation,
                                 &cancel,
                                 Duration::from_secs(30),
+                                &on_failure,
                             );
                             tokio::pin!(completion);
                             assert!(futures::poll!(&mut completion).is_pending());
                             tokio::time::advance(Duration::from_secs(30)).await;
                             assert!(futures::poll!(&mut completion).is_pending());
+                            let snapshots = metrics.terminal_snapshots();
+                            assert_eq!(snapshots.len(), 2);
+                            assert_eq!(snapshots[0].measurement_attribute_value("outcome"), Some("failure"));
+                            assert_eq!(snapshots[0].get_metrics()[0].to_u64_lossy(), 1);
+                            let otel_arrow_dfe_telemetry::metrics::MetricValue::Distribution(duration) =
+                                &snapshots[1].get_metrics()[0]
+                            else {
+                                panic!("processing duration");
+                            };
+                            assert_eq!(duration.summary(), (1, 30.0, 30.0, 30.0));
                             tokio::time::advance(CANCEL_COMPLETION_TIMEOUT).await;
                             completion.await
                         };
@@ -449,6 +773,8 @@ macro_rules! postgresql_module_tests {
                             completion,
                             OperationCompletion::Incomplete(Error::Timeout)
                         ));
+                        drop(attempt);
+                        assert!(metrics.terminal_snapshots().is_empty(), "cleanup must not record a second outcome");
 
                         let error = {
                             let recovery = adapter.recover_incomplete_operation(Error::Timeout);
@@ -490,7 +816,6 @@ macro_rules! postgresql_module_tests {
                     client: None,
                     driver: tokio::task::spawn_local(async move { result }),
                     statement: None,
-                    catalog: None,
                     receive_failure: ReceiveFailure::default(),
                 });
                 // Let the driver task reach completion so the close path joins a
@@ -735,7 +1060,7 @@ macro_rules! postgresql_module_tests {
 
 use super::{
     config::PostgreSqlReceiverConfig as Config,
-    query::{NativeColumn, Plan, Signature, compatible_literal},
+    query::{ResolvedSchema, ResultColumn},
     value as convert,
 };
 use otel_arrow_dfe_engine::capability::{
@@ -744,7 +1069,6 @@ use otel_arrow_dfe_engine::capability::{
 };
 use otel_arrow_dfe_engine::local::capability::auth::basic_auth_provider::BasicAuthProvider;
 use serde_json::{Value, json};
-use sqlparser::ast::Value as SqlValue;
 use tokio_postgres::types::Type;
 
 struct TestCredentials;
@@ -791,8 +1115,181 @@ fn config(sql: &str) -> Value {
 fn sql(predicate: &str) -> String {
     format!("SELECT e.ts, e.id FROM public.events AS e WHERE {predicate} ORDER BY e.ts, e.id")
 }
-fn validate(value: &Value) -> super::adapter::Result<super::config::Validated> {
+fn validate(value: &Value) -> super::config::ValidationResult<super::config::Validated> {
     Config::parse(value)?.validate()
+}
+
+fn assert_private_config_values_redacted(diagnostic: &str) {
+    for private in [
+        "private_sql_marker",
+        "private_path_marker",
+        "private-host-marker",
+        "private_database_marker",
+        "private_credential_marker",
+        "private_cursor_marker",
+        "2026-10-17T12:34:56.123456Z",
+        "987654321",
+    ] {
+        assert!(
+            !diagnostic.contains(private),
+            "leaked {private}: {diagnostic}"
+        );
+    }
+}
+
+fn private_config() -> Value {
+    let mut raw = config(&format!("{} /* private_sql_marker */", sql(KEY)));
+    raw["connection"]["host"] = json!("private-host-marker.example");
+    raw["connection"]["database"] = json!("private_database_marker");
+    raw["connection"]["tls"] = json!({"ca_file": "private_path_marker.pem"});
+    raw["checkpoint"]["directory"] = json!("private_path_marker");
+    raw["query"]["fetch_size_rows"] = json!(300);
+    raw["query"]["catch_up"] = json!({"max_pages": 32, "max_duration": "10s"});
+    raw["checkpoint"]["nack_backoff"] = json!("1s");
+    raw["checkpoint"]["max_consecutive_failures"] = json!(5);
+    raw["watermark"]["timestamp"]["initial"] = json!("2026-10-17T12:34:56.123456Z");
+    raw["watermark"]["tie_breaker"]["initial"] = json!(987654321);
+    raw
+}
+
+/// Scenario: Factory validation receives invalid polling, catch-up, checkpoint, and statement bounds.
+/// Guarantees: Each rejection retains the shared field-specific rule while Display and Debug omit configured private values.
+#[test]
+fn configuration_diagnostics_preserve_shared_field_rules() {
+    let base = private_config();
+    (super::POSTGRESQL_RECEIVER.validate_config)(&base).expect("valid factory configuration");
+    let cases = [
+        (
+            "/query/fetch_size_rows",
+            json!(0),
+            "query.fetch_size_rows must be greater than zero",
+        ),
+        (
+            "/query/fetch_size_rows",
+            json!(10001),
+            "query.fetch_size_rows must not exceed 10000",
+        ),
+        (
+            "/query/fetch_size_rows",
+            json!(1001),
+            "query.fetch_size_rows must not exceed query.max_rows_per_poll",
+        ),
+        (
+            "/query/max_rows_per_poll",
+            json!(0),
+            "query.max_rows_per_poll must be greater than zero",
+        ),
+        (
+            "/query/max_rows_per_poll",
+            json!(10001),
+            "query.max_rows_per_poll must not exceed 10000",
+        ),
+        (
+            "/query/max_batch_bytes",
+            json!(0),
+            "query.max_batch_bytes must be greater than zero",
+        ),
+        (
+            "/query/max_batch_bytes",
+            json!(268435457),
+            "query.max_batch_bytes must not exceed 268435456 bytes",
+        ),
+        (
+            "/query/catch_up",
+            json!({"max_pages": 0}),
+            "query.catch_up.max_pages must be between 1 and 1024",
+        ),
+        (
+            "/query/catch_up",
+            json!({"max_pages": 1025}),
+            "query.catch_up.max_pages must be between 1 and 1024",
+        ),
+        (
+            "/query/catch_up",
+            json!({"max_duration": "301s"}),
+            "query.catch_up.max_duration must be between 1ms and 5min",
+        ),
+        (
+            "/checkpoint/directory",
+            json!("private_path_marker/../checkpoint"),
+            "checkpoint.directory must not contain '..' components",
+        ),
+        (
+            "/checkpoint/nack_backoff",
+            json!("0s"),
+            "checkpoint.nack_backoff must be between 1ms and 300s",
+        ),
+        (
+            "/checkpoint/max_consecutive_failures",
+            json!(0),
+            "checkpoint.max_consecutive_failures must be between 1 and 1000",
+        ),
+        (
+            "/checkpoint/max_consecutive_failures",
+            json!(1001),
+            "checkpoint.max_consecutive_failures must be between 1 and 1000",
+        ),
+        (
+            "/query/statement",
+            json!(""),
+            "query.statement must not be empty",
+        ),
+        (
+            "/query/statement",
+            json!("private_sql_marker".repeat(1024)),
+            "query.statement must be at most 16384 bytes",
+        ),
+        (
+            "/query/interval",
+            json!("60.5s"),
+            "query.interval must be whole seconds between 60s and 86400s",
+        ),
+    ];
+    for (field, value, expected) in cases {
+        let mut raw = base.clone();
+        *raw.pointer_mut(field).expect("existing field") = value;
+        let error = validate(&raw).err().expect("invalid configuration");
+        assert_eq!(
+            error.to_string(),
+            format!("postgresql: {expected}"),
+            "{field}"
+        );
+        assert_private_config_values_redacted(&format!("{error:?}"));
+        let error = (super::POSTGRESQL_RECEIVER.validate_config)(&raw)
+            .expect_err("factory rejects invalid configuration");
+        let otel_arrow_dfe_config::error::Error::InvalidUserConfig { error: diagnostic } = &error
+        else {
+            panic!("expected user configuration error");
+        };
+        assert_eq!(diagnostic, &format!("postgresql: {expected}"), "{field}");
+        assert_private_config_values_redacted(&error.to_string());
+        assert_private_config_values_redacted(&format!("{error:?}"));
+    }
+}
+
+/// Scenario: Sensitive values occur in malformed serde input, cursor timestamps, and native SQL.
+/// Guarantees: Factory diagnostics never forward deserializer, timestamp parser, or SQL parser details.
+#[test]
+fn configuration_diagnostics_redact_native_and_parse_failures() {
+    for (field, value) in [
+        (
+            "/connection",
+            json!({"host": "localhost", "database": "fixture", "password": "private_credential_marker"}),
+        ),
+        ("/query/fetch_size_rows", json!("private_credential_marker")),
+        (
+            "/watermark/timestamp/initial",
+            json!("private_cursor_marker"),
+        ),
+        ("/query/statement", json!("SELECT private_sql_marker FROM")),
+    ] {
+        let mut raw = private_config();
+        *raw.pointer_mut(field).expect("existing field") = value;
+        let error = (super::POSTGRESQL_RECEIVER.validate_config)(&raw)
+            .expect_err("factory rejects malformed configuration");
+        assert_private_config_values_redacted(&error.to_string());
+        assert_private_config_values_redacted(&format!("{error:?}"));
+    }
 }
 
 /// Scenario: PostgreSQL connection TLS settings are omitted or explicitly disabled.
@@ -803,6 +1300,14 @@ fn validates_tls_enablement_and_ca_file_contract() {
     let validated = validate(&base).expect("TLS defaults");
     assert!(validated.config.connection.tls_enabled());
     assert!(validated.config.connection.ca_file().is_none());
+    assert!(validated.config.connection.include_system_ca_certs_pool());
+
+    let mut ca_only = base.clone();
+    ca_only["connection"]["tls"] =
+        json!({"include_system_ca_certs_pool": false, "ca_file": "private-ca.pem"});
+    let validated = validate(&ca_only).expect("CA-only trust");
+    assert!(!validated.config.connection.include_system_ca_certs_pool());
+    assert!(validated.config.connection.tls_enabled());
 
     let mut plaintext = base.clone();
     plaintext["connection"]["tls"] = json!({"enabled": false});
@@ -822,7 +1327,7 @@ fn validates_tls_enablement_and_ca_file_contract() {
     assert!(validate(&empty).is_err());
 }
 
-/// Scenario: TLS fields are null, misspelled, incorrectly typed, or contain an invalid CA path.
+/// Scenario: TLS fields are null, misspelled (including the superseded unshipped trust key), incorrectly typed, or contain an invalid CA path.
 /// Guarantees: Invalid security configuration is rejected instead of silently disabling TLS or ignoring fields.
 #[test]
 fn rejects_invalid_tls_configuration() {
@@ -830,6 +1335,13 @@ fn rejects_invalid_tls_configuration() {
         json!(null),
         json!({"enabled": null}),
         json!({"ca_file": null}),
+        json!({"include_system_ca_certs": false, "ca_file": "ca.pem"}),
+        json!({"include_system_ca_certs_pool": null}),
+        json!({"include_system_ca_certs_pool": "false", "ca_file": "ca.pem"}),
+        json!({"include_system_ca_certs_pool": false}),
+        json!({"include_system_ca_certs_pool": false, "ca_file": ""}),
+        json!({"include_system_ca_certs_pool": false, "enabled": false}),
+        json!({"include_system_ca_certs_pool": false, "enabled": false, "ca_file": "ca.pem"}),
         json!({"enabled": "false"}),
         json!({"enabled": false, "ca_file": "ca.pem"}),
         json!({"ca_file": "  "}),
@@ -839,7 +1351,10 @@ fn rejects_invalid_tls_configuration() {
     ] {
         let mut raw = config(&sql(KEY));
         raw["connection"]["tls"] = tls;
-        assert_eq!(validate(&raw).err(), Some(super::adapter::Error::Config));
+        assert_eq!(
+            validate(&raw).err(),
+            Some(super::adapter::Error::Config.into())
+        );
     }
 }
 
@@ -860,6 +1375,11 @@ fn tls_settings_do_not_change_source_fingerprint() {
         validate(&custom_ca).expect("custom CA").fingerprint,
         expected
     );
+    custom_ca["connection"]["tls"]["include_system_ca_certs_pool"] = json!(false);
+    assert_eq!(
+        validate(&custom_ca).expect("CA-only trust").fingerprint,
+        expected
+    );
 
     let mut plaintext = base;
     plaintext["connection"]["tls"] = json!({"enabled": false});
@@ -872,7 +1392,7 @@ fn tls_settings_do_not_change_source_fingerprint() {
 }
 
 /// Scenario: One logical PostgreSQL source is configured with each watermark mode.
-/// Guarantees: Composite keeps its durable identity while scalar and snapshot cannot reuse its checkpoint.
+/// Guarantees: Source-query modes have distinct identities and cannot reinterpret each other's checkpoints.
 #[test]
 fn watermark_modes_have_distinct_source_fingerprints() {
     let composite = config(&sql(KEY));
@@ -902,6 +1422,51 @@ fn watermark_modes_have_distinct_source_fingerprints() {
     assert_ne!(fingerprints[1], fingerprints[2]);
 }
 
+/// Scenario: The original PostgreSQL v5 configurations and native parameter styles are reused.
+/// Guarantees: Frozen raw-SQL fingerprints reopen existing checkpoints for all collection modes.
+#[test]
+fn original_identity_payloads_reopen_checkpoints() {
+    use otel_arrow_dfe_scraper::database::{Cursor, ScalarValue};
+    use otel_arrow_dfe_scraper::{CheckpointStore, SourceLease};
+    const COMPOSITE: &str = r#"["postgresql/v5-watermark-time","postgresql","localhost",5432,"fixture","SELECT e.ts, e.id FROM public.events AS e WHERE ((e.ts > :last_timestamp) OR (e.ts = :last_timestamp AND e.id > :last_tie_breaker)) ORDER BY e.ts, e.id","named-parameters/v2",{"mode":"composite","timestamp":{"column":"ts","bind":"last_timestamp","initial":"2026-10-05T00:00:00.000000Z","timezone":"UTC"},"tie_breaker":{"column":"id","bind":"last_tie_breaker","initial":0}},"UTC/microseconds/native-v2"]"#;
+    const SCALAR: &str = r#"["postgresql/v5-watermark-time","postgresql","localhost",5432,"fixture","SELECT e.id FROM public.events AS e WHERE e.id > $1 ORDER BY e.id","named-parameters/v2",{"mode":"scalar","column":"id","bind":"last_value","initial":{"type":"int64","value":0}},"UTC/microseconds/native-v2"]"#;
+    const SNAPSHOT: &str = r#"["postgresql/v5-watermark-time","postgresql","localhost",5432,"fixture","SELECT e.ts, e.id FROM public.events AS e ORDER BY e.ts, e.id","named-parameters/v2",{"mode":"snapshot"},"UTC/microseconds/native-v2"]"#;
+    let mut scalar = config("SELECT e.id FROM public.events AS e WHERE e.id > $1 ORDER BY e.id");
+    scalar["watermark"] = json!({"mode":"scalar","column":"id","bind":"last_value","initial":{"type":"int64","value":0}});
+    let mut snapshot = config("SELECT e.ts, e.id FROM public.events AS e ORDER BY e.ts, e.id");
+    snapshot["watermark"] = json!({"mode":"snapshot"});
+    for (raw, legacy) in [
+        (config(&sql(KEY)), COMPOSITE),
+        (scalar, SCALAR),
+        (snapshot, SNAPSHOT),
+    ] {
+        let validated = validate(&raw).unwrap();
+        let expected = blake3::hash(legacy.as_bytes()).to_hex().to_string();
+        assert_eq!(validated.fingerprint, expected);
+        let dir = tempfile::tempdir().unwrap();
+        let old = CheckpointStore::new(dir.path(), "group", "pipeline", "pg", "source", expected);
+        let lease = SourceLease::acquire(old.lease_key()).unwrap();
+        let progress = match validated.common.watermark().initial() {
+            Cursor::Composite(mut cursor) => {
+                cursor.tie_breaker = 17;
+                Cursor::Composite(cursor)
+            }
+            Cursor::Scalar(_) => ScalarValue::Int64(17).into(),
+            Cursor::Snapshot => Cursor::Snapshot,
+        };
+        let (saved, _) = old.write(0, &progress).unwrap();
+        drop(lease);
+        let current = CheckpointStore::new(
+            dir.path(),
+            "group",
+            "pipeline",
+            "pg",
+            "source",
+            validated.fingerprint,
+        );
+        assert_eq!(current.read().unwrap(), Some(saved));
+    }
+}
 pub(super) fn test_validated() -> super::config::Validated {
     validate(&config(&sql(KEY))).expect("worker fixture")
 }
@@ -918,59 +1483,38 @@ pub(super) fn test_validated_with_connection(connection: Value) -> super::config
     validate(&raw).expect("transport fixture")
 }
 
-pub(super) fn mock_signature(plan: &Plan, columns: &[(Type, i32, bool)]) -> Signature {
-    assert_eq!(plan.projections.len(), columns.len());
-    Signature {
-        columns: plan
-            .projections
+pub(super) fn mock_schema(columns: &[(&str, Type, i32, bool)]) -> ResolvedSchema {
+    ResolvedSchema {
+        columns: columns
             .iter()
-            .zip(columns)
-            .enumerate()
-            .map(|(index, (reference, (native, modifier, not_null)))| {
-                (
-                    reference.clone(),
-                    NativeColumn {
-                        oid: 42,
-                        attribute: index as i16 + 1,
-                        type_oid: native.oid(),
-                        modifier: *modifier,
-                        not_null: *not_null,
-                        collation: 0,
-                    },
-                )
+            .map(|(name, native, modifier, nullable)| ResultColumn {
+                name: (*name).into(),
+                source_type: native.name().into(),
+                nullable: *nullable,
+                type_modifier: *modifier,
             })
             .collect(),
-        keys: vec![(42, vec![(43, vec![1, 2])])],
+        native_types: columns
+            .iter()
+            .map(|(_, native, _, _)| native.clone())
+            .collect(),
     }
 }
 
-/// Scenario: Legal SQL outside the experiment or an OR-bypass weakens the keyset contract.
-/// Guarantees: Rejected statements never reach native prepare, including all extra query/select clauses.
+/// Scenario: Source SQL attempts mutation, manual cursor binding, or conflicting pagination.
+/// Guarantees: The common contract rejects these operations before native preparation.
 #[test]
 fn unsafe_and_unsupported_sql_rejected() {
     let base = sql(KEY);
     for text in [
-        sql(&format!("{KEY} OR TRUE")),
-        sql(&format!("{KEY} AND ({KEY})")),
-        sql(&format!(
-            "{KEY} AND (e.ts, e.id) > (:last_timestamp, :last_tie_breaker)"
-        )),
+        sql("e.id > :last_tie_breaker"),
         sql("e.ts >= :last_timestamp OR (e.ts = :last_timestamp AND e.id > :last_tie_breaker)"),
         sql("e.ts > :last_timestamp OR (e.ts = :last_timestamp AND e.id >= :last_tie_breaker)"),
         sql("e.ts > :last_timestamp OR (e.id > :last_tie_breaker AND e.ts = :last_timestamp)"),
         sql("e.ts > :last_timestamp AND e.id > :last_tie_breaker"),
-        base.replace("e.ts, e.id FROM", "e.ts, abs(e.id) AS id FROM"),
-        base.replace("SELECT", "SELECT DISTINCT"),
         base.replace(" FROM", " INTO public.copy FROM"),
-        base.replace("e.ts, e.id FROM", "* FROM"),
-        base.replace("public.events AS e", "(SELECT * FROM public.events) AS e"),
-        base.replace(
-            "public.events AS e",
-            "public.events AS e LEFT JOIN public.x AS x ON e.id=x.id",
-        ),
         base.replace("ORDER BY e.ts, e.id", "ORDER BY e.id, e.ts"),
         base.replace("ORDER BY e.ts, e.id", "ORDER BY e.ts DESC, e.id"),
-        base.replace("ORDER BY e.ts, e.id", "ORDER BY e.ts NULLS FIRST, e.id"),
         format!("{base} LIMIT 1"),
         format!(
             "{base} LIMIT {}",
@@ -980,40 +1524,26 @@ fn unsafe_and_unsupported_sql_rejected() {
         format!("{base} FETCH FIRST 1 ROW ONLY"),
         format!("{base} FOR UPDATE"),
         format!("{base}; SELECT 1"),
-        format!("{base} UNION {base}"),
-        base.replace("ORDER BY", "GROUP BY e.ts, e.id ORDER BY"),
         format!("WITH x AS (DELETE FROM public.events) {base}"),
-        sql(&format!(
-            "{KEY} AND e.id = pg_catalog.set_config('a', 'b', false)"
-        )),
     ] {
         assert!(validate(&config(&text)).is_err(), "{text}");
     }
 }
 
-/// Scenario: Static date and timestamp filters use text literals across reconnects and restarts.
-/// Guarantees: Relative temporal literals are rejected so replay cannot silently skip unacknowledged rows.
+/// Scenario: Native filters use date literals, casts, relative expressions, and OR conditions.
+/// Guarantees: Query logic is delegated to PostgreSQL rather than a receiver expression allowlist.
 #[test]
-fn relative_temporal_literals_rejected() {
-    for (oid, literal, valid) in [
-        (Type::DATE.oid(), "2026-10-05", true),
-        (Type::DATE.oid(), "today", false),
-        (Type::TIMESTAMP.oid(), "2026-10-05 00:00:00", true),
-        (Type::TIMESTAMP.oid(), "2026-10-05T00:00:00.123456", true),
-        (
-            Type::TIMESTAMP.oid(),
-            "2026-10-05T00:00:00.123456789Z",
-            true,
-        ),
-        (Type::TIMESTAMP.oid(), "2026-10-05T00:00:00Z", true),
-        (Type::TIMESTAMP.oid(), "now", false),
-        (Type::TIMESTAMPTZ.oid(), "2026-10-05T00:00:00Z", true),
-        (Type::TIMESTAMPTZ.oid(), "2026-10-05T00:00:00-07:00", true),
-        (Type::TIMESTAMPTZ.oid(), "today", false),
-        (Type::TIMESTAMPTZ.oid(), "epoch", false),
+fn native_temporal_expressions_are_accepted() {
+    for predicate in [
+        "e.ts >= TIMESTAMPTZ '2026-10-05T00:00:00Z'",
+        "e.ts >= '2026-10-05T00:00:00Z'::timestamptz AND e.id BETWEEN 1 AND 10",
+        "e.ts >= now() - INTERVAL '1 day' OR e.id IN (1, 2)",
+        "e.ts >= 'today'",
     ] {
-        let literal = SqlValue::SingleQuotedString(literal.into());
-        assert_eq!(compatible_literal(oid, &literal).is_ok(), valid);
+        assert!(
+            validate(&config(&sql(&format!("{KEY} AND ({predicate})")))).is_ok(),
+            "{predicate}"
+        );
     }
 }
 

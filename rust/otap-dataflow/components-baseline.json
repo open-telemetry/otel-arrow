@@ -69,6 +69,12 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:exporter:geneva_metrics",
+    "category": "Exporter",
+    "description": null,
+    "attributes": {}
+  },
+  {
     "id": "urn:otel:exporter:kafka",
     "category": "Exporter",
     "description": null,
@@ -111,8 +117,26 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:exporter:syslog_cef",
+    "category": "Exporter",
+    "description": null,
+    "attributes": {}
+  },
+  {
     "id": "urn:otel:exporter:topic",
     "category": "Exporter",
+    "description": null,
+    "attributes": {}
+  },
+  {
+    "id": "urn:otel:extension:azure_key_vault_sasl_auth",
+    "category": "Extension",
+    "description": null,
+    "attributes": {}
+  },
+  {
+    "id": "urn:otel:extension:azure_key_vault_user_pass_auth",
+    "category": "Extension",
     "description": null,
     "attributes": {}
   },
@@ -135,7 +159,7 @@
     "attributes": {}
   },
   {
-    "id": "urn:otel:extension:oauth2_client_auth",
+    "id": "urn:otel:extension:gcp_auth",
     "category": "Extension",
     "description": null,
     "attributes": {}
@@ -315,6 +339,12 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:receiver:prometheus",
+    "category": "Receiver",
+    "description": null,
+    "attributes": {}
+  },
+  {
     "id": "urn:otel:receiver:sql_server",
     "category": "Receiver",
     "description": null,
@@ -354,18 +384,6 @@
     "id": "urn:otel:safety:memory_limiter",
     "category": "Safety",
     "description": "Engine memory pressure monitor and shedding controller",
-    "attributes": {}
-  },
-  {
-    "id": "urn:otel:extension:azure_key_vault_sasl_auth",
-    "category": "Extension",
-    "description": null,
-    "attributes": {}
-  },
-  {
-    "id": "urn:otel:extension:azure_key_vault_user_pass_auth",
-    "category": "Extension",
-    "description": null,
     "attributes": {}
   }
 ]

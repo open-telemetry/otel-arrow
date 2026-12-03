@@ -17,7 +17,7 @@ use datafusion::prelude::SessionContext;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 
 use otel_arrow_dfe_pdata::otap::filter::{
-    ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool, filter_otap_batch,
+    ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool, filter_otap_batch, otap_batch_selections,
 };
 use otel_arrow_dfe_pdata::otap::transform::concatenate::ConcatOptions;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -25,7 +25,7 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::Result;
 use crate::pipeline::concat::{
-    concatenate_attrs_record_batches, concatenate_logs, concatenate_metrics, concatenate_traces,
+    concatenate_attrs_record_batches, concatenate_metrics, concatenate_selected,
 };
 use crate::pipeline::expr::eval::{EvalContext, align_attrs_to_record, align_value_to_record};
 use crate::pipeline::expr::types::MetricDataPointType;
@@ -272,7 +272,7 @@ impl PipelineStage for ConditionalPipelineStage {
             // batch specifically containing the rows that have not already been selected and
             // feeding that into next iterations. This is extra overhead, but the resulting batch
             // would have less rows which could make filter faster.
-            let eval_ctx = EvalContext::new(session_ctx);
+            let eval_ctx = EvalContext::new(session_ctx, exec_state);
             let predicate_result = branch.condition.execute_as_value(&otap_batch, &eval_ctx)?;
 
             let predicate_selection_vec = match predicate_result {
@@ -330,28 +330,46 @@ impl PipelineStage for ConditionalPipelineStage {
 
         // handle the default branch - e.g. the rows that did not match the condition from any of
         // the previous branches
-        if already_selected_vec.true_count() != root_batch.num_rows() {
-            let mut default_branch_batch = filter_otap_batch(
-                &not(&already_selected_vec)?,
-                &otap_batch,
-                &mut self.id_bitmap_pool,
-            )?;
-
-            if let Some(default_branch) = self.default_branch.as_mut() {
-                for stage in default_branch.iter_mut() {
-                    default_branch_batch = stage
-                        .execute(
-                            default_branch_batch,
-                            session_ctx,
-                            config_options,
-                            task_context.clone(),
-                            exec_state,
-                        )
-                        .await?;
+        let mut branch_selections = None;
+        let matched_rows = already_selected_vec.true_count();
+        if matched_rows != root_batch.num_rows() {
+            if self.default_branch.is_none() && matched_rows == 0 {
+                branch_results.push(otap_batch.clone());
+            } else if self.default_branch.is_none() && !reindex_branch_results {
+                let mut default_input = otap_batch.clone();
+                let _ = default_input.remove(ArrowPayloadType::ScopeAttrs);
+                let _ = default_input.remove(ArrowPayloadType::ResourceAttrs);
+                let default_masks = otap_batch_selections(
+                    &not(&already_selected_vec)?,
+                    &default_input,
+                    &mut self.id_bitmap_pool,
+                )?;
+                let mut masks = vec![None; branch_results.len()];
+                masks.push(Some(default_masks));
+                branch_selections = Some(masks);
+                branch_results.push(default_input);
+            } else {
+                let mut default_branch_batch = filter_otap_batch(
+                    &not(&already_selected_vec)?,
+                    &otap_batch,
+                    &mut self.id_bitmap_pool,
+                )?;
+                if let Some(default_branch) = self.default_branch.as_mut() {
+                    for stage in default_branch.iter_mut() {
+                        default_branch_batch = stage
+                            .execute(
+                                default_branch_batch,
+                                session_ctx,
+                                config_options,
+                                task_context.clone(),
+                                exec_state,
+                            )
+                            .await?;
+                    }
+                    reindex_branch_results |= stages_require_parent_reindex(default_branch);
                 }
-                reindex_branch_results |= stages_require_parent_reindex(default_branch);
+                branch_results.push(default_branch_batch);
             }
-            branch_results.push(default_branch_batch);
         }
 
         if !reindex_branch_results {
@@ -382,11 +400,12 @@ impl PipelineStage for ConditionalPipelineStage {
         } else {
             ConcatOptions::preserve_ids()
         };
-        let mut result = match otap_batch.root_payload_type() {
-            ArrowPayloadType::Logs => concatenate_logs(&mut branch_results, concat_options)?,
-            ArrowPayloadType::Spans => concatenate_traces(&mut branch_results, concat_options)?,
-            _ => concatenate_metrics(&mut branch_results, concat_options)?,
-        };
+        let mut result = concatenate_selected(
+            &mut branch_results,
+            otap_batch.root_payload_type(),
+            concat_options,
+            branch_selections,
+        )?;
 
         if !reindex_branch_results {
             for payload_type in [
@@ -411,7 +430,7 @@ impl PipelineStage for ConditionalPipelineStage {
         session_ctx: &SessionContext,
         config_options: &ConfigOptions,
         task_context: Arc<TaskContext>,
-        exec_options: &mut ExecutionState,
+        exec_state: &mut ExecutionState,
     ) -> Result<RecordBatch> {
         if attrs_record_batch.num_rows() == 0 {
             // no branches would handle any rows, so nothing to do
@@ -436,9 +455,10 @@ impl PipelineStage for ConditionalPipelineStage {
             }
 
             // evaluate the branch condition directly on the attributes record batch
-            let predicate = branch
-                .condition
-                .evaluate_on_attrs_batch(&attrs_record_batch, &EvalContext::new(session_ctx))?;
+            let predicate = branch.condition.evaluate_on_attrs_batch(
+                &attrs_record_batch,
+                &EvalContext::new(session_ctx, exec_state),
+            )?;
             let predicate_selection_vec =
                 scoped_value_to_boolean_array(predicate, attrs_record_batch.num_rows())?;
 
@@ -460,7 +480,7 @@ impl PipelineStage for ConditionalPipelineStage {
                         session_ctx,
                         config_options,
                         task_context.clone(),
-                        exec_options,
+                        exec_state,
                     )
                     .await?;
             }
@@ -482,7 +502,7 @@ impl PipelineStage for ConditionalPipelineStage {
                             session_ctx,
                             config_options,
                             task_context.clone(),
-                            exec_options,
+                            exec_state,
                         )
                         .await?;
                 }
@@ -552,7 +572,8 @@ impl PipelineStage for ConditionalPipelineStage {
                     continue;
                 }
 
-                let eval_ctx = EvalContext::new_for_metrics_data_points(dp_type, session_ctx);
+                let eval_ctx =
+                    EvalContext::new_for_metrics_data_points(dp_type, session_ctx, exec_state);
                 let predicate_result = branch.condition.execute_as_value(&otap_batch, &eval_ctx)?;
 
                 match predicate_result {
@@ -741,7 +762,7 @@ mod test {
     use arrow::array::UInt16Array;
     use otel_arrow_contrib_data_engine_parser_abstractions::Parser;
     use otel_arrow_dfe_pdata::{
-        otap::Logs,
+        otap::{Logs, raw_batch_store::POSITION_LOOKUP},
         proto::opentelemetry::{
             arrow::v1::ArrowPayloadType,
             metrics::v1::Metric,
@@ -804,6 +825,146 @@ mod test {
                 .zip(actual.columns())
                 .all(|(expected, actual)| Arc::ptr_eq(expected, actual))
         );
+    }
+
+    /// Scenario: Selections split log, trace, and metric batches with shared parents.
+    /// Guarantees: Selected payload rows agree with materialized OTAP filtering.
+    #[test]
+    fn test_implicit_default_selections_match_filtering() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            Exemplar, Gauge, NumberDataPoint,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::span::Event;
+
+        let logs = LogsData::new(vec![ResourceLogs::new(
+            shared_resource(),
+            vec![ScopeLogs::new(
+                shared_scope(),
+                vec![
+                    LogRecord::build()
+                        .severity_text("a")
+                        .attributes(vec![KeyValue::new("key", AnyValue::new_string("one"))])
+                        .finish(),
+                    LogRecord::build()
+                        .severity_text("b")
+                        .attributes(vec![KeyValue::new("key", AnyValue::new_string("two"))])
+                        .finish(),
+                ],
+            )],
+        )]);
+        let metrics = MetricsData::new(vec![ResourceMetrics::new(
+            shared_resource(),
+            vec![ScopeMetrics::new(
+                shared_scope(),
+                vec![
+                    Metric::build()
+                        .name("a")
+                        .data_gauge(Gauge {
+                            data_points: vec![
+                                NumberDataPoint::build()
+                                    .value_int(1)
+                                    .attributes(vec![KeyValue::new("dp", AnyValue::new_int(1))])
+                                    .exemplars(vec![
+                                        Exemplar::build()
+                                            .filtered_attributes(vec![KeyValue::new(
+                                                "ex",
+                                                AnyValue::new_int(1),
+                                            )])
+                                            .finish(),
+                                    ])
+                                    .finish(),
+                            ],
+                        })
+                        .finish(),
+                    Metric::build()
+                        .name("b")
+                        .data_gauge(Gauge {
+                            data_points: vec![
+                                NumberDataPoint::build()
+                                    .value_int(2)
+                                    .attributes(vec![KeyValue::new("dp", AnyValue::new_int(2))])
+                                    .finish(),
+                            ],
+                        })
+                        .finish(),
+                ],
+            )],
+        )]);
+        let traces = otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::TracesData::new(vec![
+            ResourceSpans::new(
+                shared_resource(),
+                vec![ScopeSpans::new(
+                    shared_scope(),
+                    vec![
+                        Span::build()
+                            .name("a")
+                            .span_id([1; 8])
+                            .trace_id([1; 16])
+                            .events(vec![
+                                Event::build()
+                                    .name("event")
+                                    .attributes(vec![KeyValue::new("event", AnyValue::new_int(1))])
+                                    .finish(),
+                            ])
+                            .finish(),
+                        Span::build()
+                            .name("b")
+                            .span_id([2; 8])
+                            .trace_id([2; 16])
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+
+        for message in [
+            OtlpProtoMessage::Logs(logs),
+            OtlpProtoMessage::Metrics(metrics),
+            OtlpProtoMessage::Traces(traces),
+        ] {
+            let input = otlp_to_otap(&message);
+            for values in [[true, false], [false, true], [true, true], [false, false]] {
+                let selection = BooleanArray::from(values.to_vec());
+                let mut pool = IdBitmapPool::new();
+                let selections = otap_batch_selections(&selection, &input, &mut pool).unwrap();
+                let expected = filter_otap_batch(&selection, &input, &mut pool).unwrap();
+                assert_eq!(selections.len(), input.allowed_payload_types().len());
+                for &payload_type in input.allowed_payload_types() {
+                    let actual = input.get(payload_type).and_then(|batch| {
+                        selections[POSITION_LOOKUP[payload_type as usize]]
+                            .as_ref()
+                            .map(|mask| filter_record_batch(batch, mask).unwrap())
+                    });
+                    assert_eq!(
+                        actual.as_ref(),
+                        expected.get(payload_type),
+                        "{payload_type:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: An implicit default branch receives every log record.
+    /// Guarantees: Records and shared parent attributes are preserved unchanged.
+    #[tokio::test]
+    async fn test_implicit_default_with_no_matching_rows() {
+        let input = LogsData::new(vec![ResourceLogs::new(
+            shared_resource(),
+            vec![ScopeLogs::new(
+                shared_scope(),
+                vec![
+                    LogRecord::build().severity_text("a").finish(),
+                    LogRecord::build().severity_text("b").finish(),
+                ],
+            )],
+        )]);
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | if (severity_text == "missing") { set severity_text = "changed" }"#,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(result, input);
     }
 
     /// Scenario: Every parent attribute row remains referenced after branch merging.
@@ -1432,6 +1593,34 @@ mod test {
         ];
 
         pretty_assertions::assert_eq!(result.resource_logs[0].scope_logs[0].log_records, expected)
+    }
+
+    /// Scenario: Alternating log records with attributes enter a conditional without an else.
+    /// Guarantees: Branch updates and default records retain their associated attributes.
+    #[tokio::test]
+    async fn test_conditional_alternating_default_with_attributes() {
+        let make_record = |index: i64, severity: &str| {
+            LogRecord::build()
+                .severity_text(severity)
+                .attributes(vec![KeyValue::new("index", AnyValue::new_int(index))])
+                .finish()
+        };
+        let input = (0..1024)
+            .map(|index| make_record(index, if index % 2 == 0 { "a" } else { "b" }))
+            .collect();
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | if (severity_text == "a") { set severity_text = "changed" }"#,
+            to_logs_data(input),
+        )
+        .await;
+        let expected: Vec<_> = (0..1024)
+            .map(|index| make_record(index, if index % 2 == 0 { "changed" } else { "b" }))
+            .collect();
+        let actual = &result.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "record {index}");
+        }
     }
 
     /// Scenario: Evaluate a conditional branch using a nested serialized attribute leaf.

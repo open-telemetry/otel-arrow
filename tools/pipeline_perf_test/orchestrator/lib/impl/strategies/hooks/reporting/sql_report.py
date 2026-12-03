@@ -68,9 +68,8 @@ from .....core.framework.report import Report, ReportAggregation
 from .....core.telemetry.telemetry_client import TelemetryClient
 from .....runner.registry import hook_registry, PluginMeta, ReportMeta
 from .....runner.schema.reporting_hook_config import StandardReportingHookStrategyConfig
+from .....runner.schema.template_utils import expand_template_if_needed
 from .standard_reporting_strategy import StandardReportingStrategy
-from ..otlp_metrics_sink import PUSHED_METRIC_COLUMNS, get_otlp_metrics_sink
-
 
 STRATEGY_NAME = "sql_report"
 
@@ -131,6 +130,11 @@ class SQLReportDetails(BaseModel):
     write_tables: Optional[Dict[str, WriteTableConfig]] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def expand_from_template(cls, data: Any) -> Any:
+        return expand_template_if_needed(data)
 
 
 class SQLReport(Report):
@@ -317,18 +321,11 @@ hooks:
             logger.debug("Running sql query %s", query.name)
             self.conn.execute(query.sql)
 
-    def _register_in_memory_tables(self, metrics, spans, events, ctx: BaseContext):
+    def _register_in_memory_tables(self, metrics, spans, events):
         """Flatten and register in-memory telemetry tables and regaister in duckdb
 
         This method extracts the various attribute dicts into their own columns for easier querying.
         """
-        # Append OTLP-pushed rows (if any) to the framework metrics rows. The
-        # sink already emits MetricRow-shaped rows, so a plain concat lines the
-        # columns up; flatten_columns then explodes the shared attribute dicts.
-        pushed = self._pushed_metrics_rows(ctx)
-        if pushed is not None:
-            metrics = pd.concat([metrics, pushed], ignore_index=True)
-
         # Flatten and register metrics
         metrics = flatten_columns(
             metrics, ["metric_attributes", "resource_attributes", "scope_attributes"]
@@ -346,22 +343,11 @@ hooks:
         events = flatten_columns(events, ["attributes"])
         self.conn.register("events", events)
 
-    @staticmethod
-    def _pushed_metrics_rows(ctx: BaseContext) -> Optional[pd.DataFrame]:
-        """Return OTLP-pushed metric rows from the suite's sink, or an empty
-        frame when no sink is running."""
-        sink = get_otlp_metrics_sink(ctx)
-        if sink is None:
-            return None
-        return sink.to_dataframe().reset_index(drop=True)
-
     def _build_result_dataframes(self):
         """Loop through the result_tables config and convert them to result dataframes"""
         results = {}
         for table in self.config.report_config.result_tables:
-            dataframe = self.conn.execute(
-                f"SELECT * FROM {table.name}"
-            ).fetchdf()
+            dataframe = self.conn.execute(f"SELECT * FROM {table.name}").fetchdf()
             self._assert_required_values(table, dataframe)
             self._assert_finite_columns(table, dataframe)
             results[table.name] = dataframe
@@ -492,7 +478,7 @@ hooks:
         events = tc.spans.query_span_events(
             where=lambda df: df[df["name"] != "log"].reset_index(drop=True)
         )
-        self._register_in_memory_tables(metrics, spans, events, ctx)
+        self._register_in_memory_tables(metrics, spans, events)
 
         self._run_sql_queries(logger)
 

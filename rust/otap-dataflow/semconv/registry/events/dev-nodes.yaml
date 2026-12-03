@@ -1,0 +1,152 @@
+file_format: definition/2
+events:
+- name: perf_exporter.start
+  brief: The perf_exporter.start internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: frequency_ms
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.perf
+        severity_levels:
+        - info
+        sources:
+        - crates/dev-nodes/src/exporters/perf_exporter/mod.rs
+        availability: []
+- name: traffic_generator.completion_drain.deadline_reached
+  brief: Emitted by OTAP Dataflow as `traffic_generator.completion_drain.deadline_reached`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pending_batches
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []
+- name: traffic_generator.drain_ingress
+  brief: The traffic_generator.drain_ingress internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - info
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []
+- name: traffic_generator.open_run_behind
+  brief: The traffic_generator.open_run_behind internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: remaining
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - debug
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []
+- name: traffic_generator.shutdown
+  brief: The traffic_generator.shutdown internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - info
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []
+- name: traffic_generator.smooth_fallback_open
+  brief: The traffic_generator.smooth_fallback_open internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []
+- name: traffic_generator.smooth_run_behind
+  brief: The traffic_generator.smooth_run_behind internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: remaining
+    requirement_level: required
+  - ref: remaining_items
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
+        availability: []

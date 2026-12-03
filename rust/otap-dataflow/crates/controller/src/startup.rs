@@ -294,6 +294,7 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
     engine_cfg: &OtelDataflowSpec,
     factory: &PipelineFactory<PData>,
 ) -> Result<ResolvedOtelDataflowSpec, Box<dyn std::error::Error>> {
+    otel_arrow_dfe_engine::validate_local_runtime_settings(&engine_cfg.engine.runtime.tokio)?;
     // Empty groups have no resolved pipeline, but unused definitions and bindings
     // still need startup validation, including inherited root declarations.
     for (group_id, group) in &engine_cfg.groups {
@@ -391,10 +392,17 @@ pub fn system_info<PData: 'static + Clone + Debug>(
 
     // The startup banner only needs memory data. Avoid scanning every process
     // and CPU when generating CLI help or starting the engine.
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let total_memory_gb = sys.total_memory() as f64 / 1_073_741_824.0;
-    let available_memory_gb = sys.available_memory() as f64 / 1_073_741_824.0;
+    let memory_info = match System::new() {
+        Ok(mut sys) => {
+            sys.refresh_memory();
+            format!(
+                "{:.2} GB / {:.2} GB",
+                sys.available_memory() as f64 / 1_073_741_824.0,
+                sys.total_memory() as f64 / 1_073_741_824.0
+            )
+        }
+        Err(error) => format!("unavailable ({error})"),
+    };
 
     let debug_warning = if cfg!(debug_assertions) {
         "\n\n\u{26A0}\u{FE0F}  WARNING: This binary was compiled in debug mode.
@@ -425,7 +433,7 @@ pub fn system_info<PData: 'static + Clone + Debug>(
     format!(
         "System Information:
   Available CPU cores: {}
-  Available memory: {:.2} GB / {:.2} GB
+  Available memory: {}
   Build mode: {}
   Memory allocator: {}
 
@@ -437,8 +445,7 @@ Available Component URNs:
 
 Example configuration files can be found in the configs/ directory.{}",
         available_cores,
-        available_memory_gb,
-        total_memory_gb,
+        memory_info,
         build_mode,
         memory_allocator,
         receivers_sorted.join(", "),
@@ -746,6 +753,24 @@ extensions:
             "unexpected error: {msg}"
         );
         assert!(msg.contains("not-registered"), "unexpected error: {msg}");
+    }
+
+    /// Scenario: validation-only and startup preflight see a request for task poll timing.
+    /// Guarantees: this binary accepts the request only if it can actually enable Tokio histograms.
+    #[test]
+    fn preflight_checks_local_runtime_histogram_capability() {
+        let mut cfg = OtelDataflowSpec::from_yaml("version: otel_dataflow/v1\ngroups: {}").unwrap();
+        cfg.engine.runtime.tokio.task_poll_time_histogram = true;
+        let result = validate_engine_components(&cfg, &test_factory());
+        if cfg!(tokio_unstable) {
+            result.unwrap();
+        } else {
+            assert!(
+                result.unwrap_err().to_string().contains(
+                    "engine.runtime.tokio.task_poll_time_histogram requires tokio_unstable"
+                )
+            );
+        }
     }
 
     /// Scenario: a custom receiver is registered while a rate limiter is configured.

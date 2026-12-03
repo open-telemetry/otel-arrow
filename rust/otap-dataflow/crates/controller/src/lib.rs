@@ -1485,7 +1485,9 @@ impl<
         // Create the shared telemetry registry first - it is used by both the
         // observed state store and the internal telemetry system, and by the
         // controller context below.
-        let telemetry_registry = TelemetryRegistryHandle::new();
+        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(
+            engine.telemetry.metric_unregister_grace_period,
+        );
         let controller_ctx = ControllerContext::new(telemetry_registry.clone());
         let controller_ctx = match state_directory {
             Some(root) => controller_ctx.with_state_directory(root),
@@ -1516,6 +1518,8 @@ impl<
         // ToDo A hierarchical metrics system will be implemented to better support hardware with multiple NUMA nodes.
         let telemetry_config = &engine.telemetry;
         let telemetry_reporting_interval = engine.telemetry.reporting_interval;
+        let metrics_sampling_interval = engine.telemetry.metrics_sampling_interval;
+        let process_metrics_enabled = engine.telemetry.process_metrics;
         otel_info!(
             "controller.start",
             num_pipeline_groups = num_pipeline_groups,
@@ -1793,6 +1797,7 @@ impl<
                 engine_reporter,
                 engine_metrics_memory_pressure_state,
                 console_baseline,
+                process_metrics_enabled,
             );
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
@@ -1800,10 +1805,7 @@ impl<
             move |cancellation_token| async move {
                 use tokio::time::{MissedTickBehavior, interval};
 
-                // TODO: Make this interval configurable via engine config.
-                const ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(5);
-
-                let mut ticker = interval(ENGINE_METRICS_INTERVAL);
+                let mut ticker = interval(metrics_sampling_interval);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
                 loop {
@@ -2788,6 +2790,7 @@ impl<
         pipeline_completion_msg_rx: PipelineCompletionMsgReceiver<PData>,
         memory_pressure_rx: tokio::sync::watch::Receiver<MemoryPressureChanged>,
         tracing_setup: TracingSetup,
+        local_runtime_settings: otel_arrow_dfe_config::engine::TokioRuntimeSettings,
         internal_telemetry: Option<(
             InternalTelemetrySettings,
             std_mpsc::SyncSender<Result<(), EngineError>>,
@@ -2858,6 +2861,7 @@ impl<
                         source: Box::new(e),
                     }
                 })?;
+            runtime_pipeline.set_local_runtime_settings(local_runtime_settings);
 
             let startup_event_reporter = obs_evt_reporter.clone();
             let startup_pipeline_key = pipeline_key.clone();
