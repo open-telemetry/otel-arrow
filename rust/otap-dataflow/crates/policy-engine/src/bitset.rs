@@ -1,30 +1,54 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Lazily allocated dense bitset and reusable scratch buffer pool for predicate and rule masks.
+//! Lazily allocated dense bitset and reusable scratch buffer pool backed by Arrow buffer
+//! primitives for predicate and rule masks.
 
 // Crate-internal bitset and pool are exercised by unit tests until downstream engine modules wire
 // them up.
 #![allow(dead_code)]
 
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_buffer::bit_chunk_iterator::{BitChunks, UnalignedBitChunk};
+use arrow_buffer::bit_iterator::BitIndexU32Iterator;
+use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer, bit_util};
 
-/// Lazily allocated dense bitset backed by `Vec<u64>` words.
+/// Lazily allocated dense bitset backed by an Arrow [`MutableBuffer`] of LSB-first packed bits.
 ///
-/// Remains empty (0 heap bytes) until the first bit is inserted. Supports O(1) random-order
-/// inserts, word-wise bitwise set operations, and fast `trailing_zeros` iteration.
-#[derive(Debug, Clone, Default)]
+/// Remains empty (0 heap bytes) until the first bit is inserted. Keeps byte length a multiple of
+/// 8 bytes (64-bit words) so Arrow's word-wise bitwise helpers, [`BitIndexU32Iterator`], and
+/// zero-copy [`BooleanBuffer`] handoff work without extra copies.
+#[derive(Debug)]
 pub(crate) struct DenseBitset {
-    words: Vec<u64>,
+    buf: MutableBuffer,
+}
+
+impl Default for DenseBitset {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for DenseBitset {
+    fn clone(&self) -> Self {
+        if self.buf.is_empty() {
+            return Self::new();
+        }
+        let mut buf = MutableBuffer::with_capacity(self.buf.len());
+        buf.extend_from_slice(self.buf.as_slice());
+        Self { buf }
+    }
 }
 
 impl PartialEq for DenseBitset {
     fn eq(&self, other: &Self) -> bool {
-        let min_len = self.words.len().min(other.words.len());
-        self.words[..min_len] == other.words[..min_len]
-            && self.words[min_len..].iter().all(|&w| w == 0)
-            && other.words[min_len..].iter().all(|&w| w == 0)
+        let a = self.buf.as_slice();
+        let b = other.buf.as_slice();
+        let min_len = a.len().min(b.len());
+        a[..min_len] == b[..min_len]
+            && a[min_len..].iter().all(|&byte| byte == 0)
+            && b[min_len..].iter().all(|&byte| byte == 0)
     }
 }
 
@@ -34,8 +58,10 @@ impl DenseBitset {
     /// Creates an empty bitset with zero heap allocation.
     #[inline]
     #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self { words: Vec::new() }
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: MutableBuffer::new(0),
+        }
     }
 
     /// Creates a dense bitset with all bits in `0..num_rows` set, reusing a buffer from `pool`.
@@ -44,15 +70,14 @@ impl DenseBitset {
         if num_rows == 0 {
             return Self::new();
         }
-        let num_words = num_rows.div_ceil(64);
-        let mut words = pool.take_filled(num_words, u64::MAX);
+        let num_bytes = num_rows.div_ceil(64) * 8;
+        let mut buf = pool.take_filled(num_bytes, u8::MAX);
         let rem = num_rows & 63;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
+        if rem != 0 {
+            let tail = ((1u64 << rem) - 1).to_le_bytes();
+            buf.as_slice_mut()[num_bytes - 8..num_bytes].copy_from_slice(&tail);
         }
-        Self { words }
+        Self { buf }
     }
 
     /// Creates a bitset containing all indices from `iter` (used in unit tests).
@@ -66,42 +91,60 @@ impl DenseBitset {
         bs
     }
 
+    #[inline]
+    fn bit_len(&self) -> usize {
+        self.buf.len() * 8
+    }
+
+    /// Returns the number of allocated 64-bit words currently stored in this bitset.
+    #[inline]
+    #[must_use]
+    pub(crate) fn word_len(&self) -> usize {
+        self.buf.len() / 8
+    }
+
+    #[inline]
+    fn word_at(&self, word_idx: usize) -> u64 {
+        let start = word_idx * 8;
+        let s = &self.buf.as_slice()[start..start + 8];
+        u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    }
+
     /// Returns `true` if no bits are set.
     #[inline]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.words.iter().all(|&w| w == 0)
+        self.buf.as_slice().iter().all(|&b| b == 0)
     }
 
     /// Returns the number of set bits.
     #[inline]
     #[must_use]
     pub(crate) fn len(&self) -> u64 {
-        self.words.iter().map(|w| u64::from(w.count_ones())).sum()
+        UnalignedBitChunk::new(self.buf.as_slice(), 0, self.bit_len()).count_ones() as u64
     }
 
     /// Returns `true` if `idx` is set.
     #[inline]
     #[must_use]
     pub(crate) fn contains(&self, idx: u32) -> bool {
-        let word_idx = (idx as usize) >> 6;
-        self.words
-            .get(word_idx)
-            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+        let bit = idx as usize;
+        bit < self.bit_len() && bit_util::get_bit(self.buf.as_slice(), bit)
     }
 
-    /// Sets bit `idx`, growing the backing vector as needed.
+    /// Sets bit `idx`, growing the backing buffer as needed.
     #[inline]
     pub(crate) fn insert(&mut self, idx: u32) {
-        let word_idx = (idx as usize) >> 6;
-        if word_idx >= self.words.len() {
-            self.words.resize(word_idx + 1, 0);
+        let bit = idx as usize;
+        let needed_bytes = ((bit >> 6) + 1) * 8;
+        if needed_bytes > self.buf.len() {
+            self.buf.resize(needed_bytes, 0);
         }
-        self.words[word_idx] |= 1u64 << (idx & 63);
+        bit_util::set_bit(self.buf.as_slice_mut(), bit);
     }
 
-    /// Sets bit `idx`, drawing a pre-zeroed backing vector of at least `min_words` from `pool`
-    /// on first insertion.
+    /// Sets bit `idx`, drawing a pre-zeroed backing buffer of at least `min_words` 64-bit words
+    /// from `pool` on first insertion.
     #[inline]
     pub(crate) fn insert_with_pool(
         &mut self,
@@ -109,57 +152,54 @@ impl DenseBitset {
         min_words: usize,
         pool: &mut BitsetBufferPool,
     ) {
-        let word_idx = (idx as usize) >> 6;
-        if word_idx < self.words.len() {
-            self.words[word_idx] |= 1u64 << (idx & 63);
+        let bit = idx as usize;
+        if bit < self.bit_len() {
+            bit_util::set_bit(self.buf.as_slice_mut(), bit);
             return;
         }
-        self.insert_grow_with_pool(idx, min_words, pool);
+        self.insert_grow_with_pool(bit, min_words, pool);
     }
 
     #[cold]
-    fn insert_grow_with_pool(&mut self, idx: u32, min_words: usize, pool: &mut BitsetBufferPool) {
-        let word_idx = (idx as usize) >> 6;
-        let needed = min_words.max(word_idx + 1);
-        if self.words.capacity() == 0 {
-            self.words = pool.take_zeroed(needed);
+    fn insert_grow_with_pool(&mut self, bit: usize, min_words: usize, pool: &mut BitsetBufferPool) {
+        let needed_bytes = min_words.max((bit >> 6) + 1) * 8;
+        if self.buf.capacity() == 0 {
+            self.buf = pool.take_zeroed(needed_bytes);
         } else {
-            self.words.resize(needed, 0);
+            self.buf.resize(needed_bytes, 0);
         }
-        self.words[word_idx] |= 1u64 << (idx & 63);
-    }
-
-    /// Returns the underlying `u64` words slice.
-    #[inline]
-    #[must_use]
-    pub(crate) fn words(&self) -> &[u64] {
-        &self.words
+        bit_util::set_bit(self.buf.as_slice_mut(), bit);
     }
 
     /// Computes `self |= other` in place, drawing a backing buffer from `pool` when `self` has no
     /// allocation yet.
     #[inline]
     pub(crate) fn or_assign_with_pool(&mut self, other: &Self, pool: &mut BitsetBufferPool) {
-        if other.words.is_empty() {
+        if other.buf.is_empty() {
             return;
         }
-        if self.words.is_empty() {
+        if self.buf.is_empty() {
             if other.is_empty() {
                 return;
             }
-            if self.words.capacity() == 0 {
-                self.words = pool.take_slice(&other.words);
+            if self.buf.capacity() == 0 {
+                self.buf = pool.take_slice(other.buf.as_slice());
             } else {
-                self.words.extend_from_slice(&other.words);
+                self.buf.extend_from_slice(other.buf.as_slice());
             }
             return;
         }
-        if self.words.len() < other.words.len() {
-            self.words.resize(other.words.len(), 0);
+        if self.buf.len() < other.buf.len() {
+            self.buf.resize(other.buf.len(), 0);
         }
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
-        }
+        bit_util::apply_bitwise_binary_op(
+            self.buf.as_slice_mut(),
+            0,
+            other.buf.as_slice(),
+            0,
+            other.bit_len(),
+            |a, b| a | b,
+        );
     }
 
     /// Builds a [`DenseBitset`] from an Arrow [`BooleanArray`] intersected with an optional `mask`.
@@ -218,7 +258,7 @@ impl DenseBitset {
         }
         let num_words = len.div_ceil(64);
         let max_words = match mask {
-            Some(m) => num_words.min(m.words.len()),
+            Some(m) => num_words.min(m.word_len()),
             None => num_words,
         };
         if max_words == 0 {
@@ -241,7 +281,7 @@ impl DenseBitset {
             let n = null_iter
                 .as_mut()
                 .map_or(u64::MAX, |it| it.next().unwrap_or(0));
-            let m = mask.map_or(u64::MAX, |bs| bs.words[wi]);
+            let m = mask.map_or(u64::MAX, |bs| bs.word_at(wi));
             let tail = if wi == last_word_idx {
                 last_mask
             } else {
@@ -284,7 +324,7 @@ impl DenseBitset {
         let mut out = Self::new();
         let num_words = num_rows.div_ceil(64);
         let max_words = match mask {
-            Some(m) => num_words.min(m.words.len()),
+            Some(m) => num_words.min(m.word_len()),
             None => num_words,
         };
         if max_words == 0 {
@@ -309,7 +349,7 @@ impl DenseBitset {
             let p = parent_iter
                 .as_mut()
                 .map_or(u64::MAX, |it| it.next().unwrap_or(0));
-            let m = mask.map_or(u64::MAX, |bs| bs.words[wi]);
+            let m = mask.map_or(u64::MAX, |bs| bs.word_at(wi));
             let tail = if wi == last_word_idx {
                 last_mask
             } else {
@@ -323,7 +363,7 @@ impl DenseBitset {
         out
     }
 
-    /// Sets bits from `word` at `word_idx`, lazily drawing a backing vector from `pool` when
+    /// Sets bits from `word` at `word_idx`, lazily drawing a backing buffer from `pool` when
     /// `self` has no allocation yet.
     #[inline]
     pub(crate) fn or_word_with_pool(
@@ -336,57 +376,80 @@ impl DenseBitset {
         if word == 0 {
             return;
         }
-        if word_idx >= self.words.len() {
-            let needed = min_words.max(word_idx + 1);
-            if self.words.capacity() == 0 {
-                self.words = pool.take_zeroed(needed);
+        let byte_start = word_idx * 8;
+        let byte_end = byte_start + 8;
+        if byte_end > self.buf.len() {
+            let needed_bytes = min_words.max(word_idx + 1) * 8;
+            if self.buf.capacity() == 0 {
+                self.buf = pool.take_zeroed(needed_bytes);
             } else {
-                self.words.resize(needed, 0);
+                self.buf.resize(needed_bytes, 0);
             }
         }
-        self.words[word_idx] |= word;
+        for (dst, src) in self.buf.as_slice_mut()[byte_start..byte_end]
+            .iter_mut()
+            .zip(word.to_le_bytes())
+        {
+            *dst |= src;
+        }
     }
 
     /// Computes `self |= other` in place.
     #[inline]
     pub(crate) fn or_assign(&mut self, other: &Self) {
-        if other.words.is_empty() {
+        if other.buf.is_empty() {
             return;
         }
-        if self.words.len() < other.words.len() {
-            self.words.resize(other.words.len(), 0);
+        if self.buf.len() < other.buf.len() {
+            self.buf.resize(other.buf.len(), 0);
         }
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
-        }
+        bit_util::apply_bitwise_binary_op(
+            self.buf.as_slice_mut(),
+            0,
+            other.buf.as_slice(),
+            0,
+            other.bit_len(),
+            |a, b| a | b,
+        );
     }
 
     /// Computes `self &= other` in place.
     #[inline]
     pub(crate) fn and_assign(&mut self, other: &Self) {
-        if self.words.is_empty() {
+        if self.buf.is_empty() {
             return;
         }
-        let common = self.words.len().min(other.words.len());
-        if common == 0 {
-            self.words.clear();
+        let common_bytes = self.buf.len().min(other.buf.len());
+        if common_bytes == 0 {
+            self.buf.clear();
             return;
         }
-        for (a, &b) in self.words[..common].iter_mut().zip(&other.words[..common]) {
-            *a &= b;
-        }
-        self.words.truncate(common);
+        bit_util::apply_bitwise_binary_op(
+            self.buf.as_slice_mut(),
+            0,
+            other.buf.as_slice(),
+            0,
+            common_bytes * 8,
+            |a, b| a & b,
+        );
+        self.buf.truncate(common_bytes);
     }
 
     /// Computes `self &= !other` (`self - other`) in place.
     #[inline]
     pub(crate) fn sub_assign(&mut self, other: &Self) {
-        if self.words.is_empty() || other.words.is_empty() {
+        let common_bytes = self.buf.len().min(other.buf.len());
+        if common_bytes == 0 {
             return;
         }
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a &= !b;
-        }
+        bit_util::apply_bitwise_binary_op(
+            self.buf.as_slice_mut(),
+            0,
+            other.buf.as_slice(),
+            0,
+            common_bytes * 8,
+            |a, b| a & !b,
+        );
     }
 
     /// Clones `self` using a recycled backing buffer from `pool` when non-empty.
@@ -396,26 +459,27 @@ impl DenseBitset {
             return Self::new();
         }
         Self {
-            words: pool.take_slice(&self.words),
+            buf: pool.take_slice(self.buf.as_slice()),
         }
     }
 
     /// Returns a new bitset containing `self & other`, drawing its buffer from `pool`.
     #[must_use]
     pub(crate) fn and_with_pool(&self, other: &Self, pool: &mut BitsetBufferPool) -> Self {
-        let common = self.words.len().min(other.words.len());
-        if common == 0 {
+        let common_words = self.word_len().min(other.word_len());
+        if common_words == 0 {
             return Self::new();
         }
+        let common_bits = common_words * 64;
         let mut out = Self::new();
-        for (wi, (&a, &b)) in self.words[..common]
+        for (wi, (a, b)) in BitChunks::new(self.buf.as_slice(), 0, common_bits)
             .iter()
-            .zip(&other.words[..common])
+            .zip(BitChunks::new(other.buf.as_slice(), 0, common_bits).iter())
             .enumerate()
         {
             let v = a & b;
             if v != 0 {
-                out.or_word_with_pool(wi, v, common, pool);
+                out.or_word_with_pool(wi, v, common_words, pool);
             }
         }
         out
@@ -424,15 +488,24 @@ impl DenseBitset {
     /// Returns a new bitset containing `self - other`, drawing its buffer from `pool`.
     #[must_use]
     pub(crate) fn sub_with_pool(&self, other: &Self, pool: &mut BitsetBufferPool) -> Self {
-        if self.words.is_empty() {
+        let self_words = self.word_len();
+        if self_words == 0 {
             return Self::new();
         }
+        let other_words = other.word_len();
         let mut out = Self::new();
-        for (wi, &a) in self.words.iter().enumerate() {
-            let b = other.words.get(wi).copied().unwrap_or(0);
+        for (wi, a) in BitChunks::new(self.buf.as_slice(), 0, self.bit_len())
+            .iter()
+            .enumerate()
+        {
+            let b = if wi < other_words {
+                other.word_at(wi)
+            } else {
+                0
+            };
             let v = a & !b;
             if v != 0 {
-                out.or_word_with_pool(wi, v, self.words.len(), pool);
+                out.or_word_with_pool(wi, v, self_words, pool);
             }
         }
         out
@@ -442,25 +515,15 @@ impl DenseBitset {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn and(&self, other: &Self) -> Self {
-        let common = self.words.len().min(other.words.len());
-        if common == 0 {
-            return Self::new();
-        }
-        let mut words = Vec::with_capacity(common);
-        let mut any = false;
-        for (&a, &b) in self.words[..common].iter().zip(&other.words[..common]) {
-            let v = a & b;
-            any |= v != 0;
-            words.push(v);
-        }
-        if any { Self { words } } else { Self::new() }
+        let mut pool = BitsetBufferPool::default();
+        self.and_with_pool(other, &mut pool)
     }
 
     /// Returns a new bitset containing `self - other`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn sub(&self, other: &Self) -> Self {
-        if self.words.is_empty() {
+        if self.buf.is_empty() {
             return Self::new();
         }
         let mut out = self.clone();
@@ -481,109 +544,129 @@ impl DenseBitset {
     #[inline]
     #[must_use]
     pub(crate) fn intersection_len(&self, other: &Self) -> u64 {
-        self.words
+        let common_bits = self.buf.len().min(other.buf.len()) * 8;
+        if common_bits == 0 {
+            return 0;
+        }
+        BitChunks::new(self.buf.as_slice(), 0, common_bits)
             .iter()
-            .zip(&other.words)
-            .map(|(&a, &b)| u64::from((a & b).count_ones()))
+            .zip(BitChunks::new(other.buf.as_slice(), 0, common_bits).iter())
+            .map(|(a, b)| u64::from((a & b).count_ones()))
             .sum()
     }
 
-    /// Iterates over all set bit indices in ascending order.
+    /// Iterates over all set bit indices in ascending order using Arrow's [`BitIndexU32Iterator`].
     #[inline]
-    pub(crate) fn iter(&self) -> DenseBitsetIter<'_> {
-        DenseBitsetIter {
-            words: &self.words,
-            word_idx: 0,
-            current: 0,
-        }
+    pub(crate) fn iter(&self) -> BitIndexU32Iterator<'_> {
+        BitIndexU32Iterator::new(self.buf.as_slice(), 0, self.bit_len())
     }
 
-    /// Converts the lowest `num_rows` bits into an Apache Arrow `BooleanBuffer`.
+    /// Consumes `self` and hands its backing Arrow [`MutableBuffer`] directly to an Apache Arrow
+    /// [`BooleanBuffer`] of `num_rows` bits without copying already-allocated words.
+    ///
+    /// After Arrow filtering finishes, callers can pass the resulting [`BooleanBuffer`] to
+    /// [`BitsetBufferPool::recycle_boolean_buffer`] to reclaim the allocation when uniquely owned.
+    #[must_use]
+    pub(crate) fn into_boolean_buffer(mut self, num_rows: usize) -> BooleanBuffer {
+        let needed_bytes = bit_util::ceil(num_rows, 8);
+        if self.buf.len() < needed_bytes {
+            self.buf.resize(needed_bytes, 0);
+        }
+        BooleanBuffer::new(self.buf.into(), 0, num_rows)
+    }
+
+    /// Copies the lowest `num_rows` bits into an Apache Arrow [`BooleanBuffer`] without consuming
+    /// `self`.
     #[must_use]
     pub(crate) fn to_boolean_buffer(&self, num_rows: usize) -> BooleanBuffer {
-        let num_words = num_rows.div_ceil(64);
-        let mut bytes = Vec::with_capacity(num_words * 8);
-        for i in 0..num_words {
-            let w = self.words.get(i).copied().unwrap_or(0);
-            bytes.extend_from_slice(&w.to_le_bytes());
+        let needed_bytes = bit_util::ceil(num_rows, 8);
+        let mut buf = MutableBuffer::with_capacity(needed_bytes);
+        let copy_len = self.buf.len().min(needed_bytes);
+        buf.extend_from_slice(&self.buf.as_slice()[..copy_len]);
+        if copy_len < needed_bytes {
+            buf.resize(needed_bytes, 0);
         }
-        BooleanBuffer::new(Buffer::from_vec(bytes), 0, num_rows)
+        BooleanBuffer::new(buf.into(), 0, num_rows)
     }
 }
 
-/// Ascending iterator over set bit indices in a [`DenseBitset`].
-pub(crate) struct DenseBitsetIter<'a> {
-    words: &'a [u64],
-    word_idx: usize,
-    current: u64,
-}
-
-impl Iterator for DenseBitsetIter<'_> {
-    type Item = u32;
-
-    #[inline]
-    fn next(&mut self) -> Option<u32> {
-        while self.current == 0 {
-            self.current = *self.words.get(self.word_idx)?;
-            self.word_idx += 1;
-        }
-        let tz = self.current.trailing_zeros();
-        self.current &= self.current - 1;
-        Some((((self.word_idx - 1) << 6) as u32) + tz)
-    }
-}
-
-/// Maximum number of recycled `Vec<u64>` buffers retained by [`BitsetBufferPool`].
+/// Maximum number of recycled [`MutableBuffer`]s retained by [`BitsetBufferPool`].
 pub(crate) const MAX_POOLED_BUFFERS: usize = 256;
 
 /// Maximum per-buffer word capacity retained by [`BitsetBufferPool`] (`1024` words = 8 KiB,
 /// covering up to 65,536 rows without retaining transient burst allocations indefinitely).
 pub(crate) const MAX_POOLED_BUFFER_WORDS: usize = 1024;
 
-/// Bounded reusable pool of `Vec<u64>` backing buffers for [`DenseBitset`].
+const MAX_POOLED_BUFFER_BYTES: usize = MAX_POOLED_BUFFER_WORDS * 8;
+
+/// Bounded reusable pool of Arrow [`MutableBuffer`] backing buffers for [`DenseBitset`].
 ///
 /// Recycled across stages and batches inside `EvaluationScratch` so untouched predicates
-/// allocate zero heap bytes while active predicates reuse pre-allocated buffers.
+/// allocate zero heap bytes while active predicates reuse pre-allocated Arrow buffers.
 #[derive(Debug, Default)]
 pub(crate) struct BitsetBufferPool {
-    free_buffers: Vec<Vec<u64>>,
+    free_buffers: Vec<MutableBuffer>,
 }
 
 impl BitsetBufferPool {
-    /// Pops a recycled buffer (or allocates a new one) filled with `fill` to `num_words` words.
-    fn take_filled(&mut self, num_words: usize, fill: u64) -> Vec<u64> {
-        if let Some(mut buf) = self.free_buffers.pop() {
+    /// Pops a recycled buffer (or allocates a new one) filled with `fill` to `num_bytes` bytes.
+    fn take_filled(&mut self, num_bytes: usize, fill: u8) -> MutableBuffer {
+        if num_bytes <= MAX_POOLED_BUFFER_BYTES
+            && let Some(mut buf) = self.free_buffers.pop()
+        {
             buf.clear();
-            buf.resize(num_words, fill);
+            buf.resize(num_bytes, fill);
             buf
+        } else if fill == 0 {
+            MutableBuffer::from_len_zeroed(num_bytes)
         } else {
-            vec![fill; num_words]
+            let mut buf = MutableBuffer::with_capacity(num_bytes);
+            buf.resize(num_bytes, fill);
+            buf
         }
     }
 
-    /// Pops a recycled buffer (or allocates a new one) zero-initialized to `num_words` words.
-    fn take_zeroed(&mut self, num_words: usize) -> Vec<u64> {
-        self.take_filled(num_words, 0)
+    /// Pops a recycled buffer (or allocates a new one) zero-initialized to `num_bytes` bytes.
+    fn take_zeroed(&mut self, num_bytes: usize) -> MutableBuffer {
+        self.take_filled(num_bytes, 0)
     }
 
     /// Pops a recycled buffer (or allocates a new one) initialized with a copy of `src`.
-    fn take_slice(&mut self, src: &[u64]) -> Vec<u64> {
-        if let Some(mut buf) = self.free_buffers.pop() {
+    fn take_slice(&mut self, src: &[u8]) -> MutableBuffer {
+        if src.len() <= MAX_POOLED_BUFFER_BYTES
+            && let Some(mut buf) = self.free_buffers.pop()
+        {
             buf.clear();
             buf.extend_from_slice(src);
             buf
         } else {
-            src.to_vec()
+            let mut buf = MutableBuffer::with_capacity(src.len());
+            buf.extend_from_slice(src);
+            buf
+        }
+    }
+
+    #[inline]
+    fn recycle_mutable(&mut self, buf: MutableBuffer) {
+        let cap = buf.capacity();
+        if cap > 0 && cap <= MAX_POOLED_BUFFER_BYTES && self.free_buffers.len() < MAX_POOLED_BUFFERS
+        {
+            self.free_buffers.push(buf);
         }
     }
 
     /// Returns a single bitset's backing buffer to the pool if within pool count and size bounds.
     #[inline]
     pub(crate) fn recycle(&mut self, bs: DenseBitset) {
-        let cap = bs.words.capacity();
-        if cap > 0 && cap <= MAX_POOLED_BUFFER_WORDS && self.free_buffers.len() < MAX_POOLED_BUFFERS
-        {
-            self.free_buffers.push(bs.words);
+        self.recycle_mutable(bs.buf);
+    }
+
+    /// Reclaims a uniquely owned [`BooleanBuffer`]'s underlying Arrow allocation back into the
+    /// pool if within pool count and size bounds.
+    #[inline]
+    pub(crate) fn recycle_boolean_buffer(&mut self, buf: BooleanBuffer) {
+        if let Ok(mutable) = buf.into_inner().into_mutable() {
+            self.recycle_mutable(mutable);
         }
     }
 

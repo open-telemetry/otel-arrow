@@ -18,7 +18,7 @@ fn test_dense_bitset_ops_arrow_buffer_and_pool_reuse() {
     // 1. Empty, full, word-boundary inserts, iteration, and logical equality ignoring trailing zeroes.
     let mut init_pool = BitsetBufferPool::default();
     assert!(DenseBitset::new().is_empty());
-    assert!(DenseBitset::new().words().is_empty());
+    assert_eq!(DenseBitset::new().word_len(), 0);
     assert!(DenseBitset::full_with_pool(0, &mut init_pool).is_empty());
     let f64 = DenseBitset::full_with_pool(64, &mut init_pool);
     assert_eq!(f64.len(), 64);
@@ -76,28 +76,36 @@ fn test_dense_bitset_ops_arrow_buffer_and_pool_reuse() {
     assert!(grow.is_empty());
     assert_eq!(grow, DenseBitset::new());
 
-    // 2. to_boolean_buffer bit-for-bit parity with BooleanBuffer::collect_bool (both when
-    //    bitset has fewer words and more words than num_rows).
+    // 2. to_boolean_buffer and zero-copy into_boolean_buffer bit-for-bit parity with
+    //    BooleanBuffer::collect_bool (both when bitset has fewer words and more words than num_rows).
     for num_rows in [0usize, 1, 7, 63, 64, 65, 130] {
         let mut bs = DenseBitset::new();
         for r in (0..num_rows).step_by(3) {
             bs.insert(r as u32);
         }
-        let fast = bs.to_boolean_buffer(num_rows);
         let expected = BooleanBuffer::collect_bool(num_rows, |i| bs.contains(i as u32));
+        let fast = bs.to_boolean_buffer(num_rows);
         assert_eq!(
             fast, expected,
-            "BooleanBuffer mismatch at num_rows={num_rows}"
+            "to_boolean_buffer mismatch at num_rows={num_rows}"
+        );
+        let owned = bs.into_boolean_buffer(num_rows);
+        assert_eq!(
+            owned, expected,
+            "into_boolean_buffer mismatch at num_rows={num_rows}"
         );
     }
     // Truncation when bitset contains bits beyond num_rows, and zero-padding when empty.
     let over_bs = DenseBitset::from_indices([0, 3, 70, 129]);
-    assert_eq!(
-        over_bs.to_boolean_buffer(10),
-        BooleanBuffer::collect_bool(10, |i| i == 0 || i == 3)
-    );
+    let expected_trunc = BooleanBuffer::collect_bool(10, |i| i == 0 || i == 3);
+    assert_eq!(over_bs.to_boolean_buffer(10), expected_trunc);
+    assert_eq!(over_bs.into_boolean_buffer(10), expected_trunc);
     assert_eq!(
         DenseBitset::new().to_boolean_buffer(65),
+        BooleanBuffer::new_unset(65)
+    );
+    assert_eq!(
+        DenseBitset::new().into_boolean_buffer(65),
         BooleanBuffer::new_unset(65)
     );
 
@@ -123,7 +131,7 @@ fn test_dense_bitset_ops_arrow_buffer_and_pool_reuse() {
     // pooled buffer when `other` is non-empty.
     let mut target = DenseBitset::new();
     target.or_assign_with_pool(&cleared, &mut pool);
-    assert!(target.words().is_empty());
+    assert_eq!(target.word_len(), 0);
     assert_eq!(pool.free_len(), 1);
 
     target.or_assign_with_pool(&b, &mut pool);
@@ -258,7 +266,7 @@ fn test_dense_bitset_arrow_interop_sliced_nulls_and_validity() {
     let empty_mask = DenseBitset::new();
     let masked_out =
         DenseBitset::from_boolean_array(&non_empty_arr, true, Some(&empty_mask), &mut pool);
-    assert!(masked_out.words().is_empty());
+    assert_eq!(masked_out.word_len(), 0);
 
     assert!(
         pool.free_len() <= 2,
@@ -359,18 +367,18 @@ fn test_dense_bitset_arrow_set_null_bits_non_nullable_and_masked_word_cap() {
     let big_len = (MAX_POOLED_BUFFER_WORDS + 16) * 64;
     let big_arr = BooleanArray::new(BooleanBuffer::new_set(big_len), None);
     let low_mask = DenseBitset::from_indices([0, 7]);
-    assert_eq!(low_mask.words().len(), 1);
+    assert_eq!(low_mask.word_len(), 1);
 
     let bs_bool = DenseBitset::from_boolean_array(&big_arr, false, Some(&low_mask), &mut cap_pool);
     assert_eq!(bs_bool, low_mask);
-    assert_eq!(bs_bool.words().len(), 1);
+    assert_eq!(bs_bool.word_len(), 1);
     cap_pool.recycle(bs_bool);
     assert_eq!(cap_pool.free_len(), 1);
 
     let bs_val =
         DenseBitset::from_validity_buffers(big_len, None, None, Some(&low_mask), &mut cap_pool);
     assert_eq!(bs_val, low_mask);
-    assert_eq!(bs_val.words().len(), 1);
+    assert_eq!(bs_val.word_len(), 1);
     cap_pool.recycle(bs_val);
     assert_eq!(cap_pool.free_len(), 1);
 }
@@ -403,17 +411,47 @@ fn test_bitset_buffer_pool_enforces_buffer_and_word_caps() {
     let cloned = a.clone_with_pool(&mut pool);
     assert_eq!(cloned, a);
     let cloned_empty = DenseBitset::new().clone_with_pool(&mut pool);
-    assert!(cloned_empty.words().is_empty());
+    assert_eq!(cloned_empty.word_len(), 0);
     let inter = a.and_with_pool(&b, &mut pool);
     assert_eq!(inter, DenseBitset::from_indices([3, 5, 130]));
     let disjoint = a.and_with_pool(&DenseBitset::from_indices([2, 4]), &mut pool);
-    assert!(disjoint.words().is_empty());
+    assert_eq!(disjoint.word_len(), 0);
     let diff = a.sub_with_pool(&b, &mut pool);
     assert_eq!(diff, DenseBitset::from_indices([1, 65]));
     let diff_empty = a.sub_with_pool(&a, &mut pool);
-    assert!(diff_empty.words().is_empty());
+    assert_eq!(diff_empty.word_len(), 0);
     pool.recycle(cloned);
     pool.recycle(inter);
     pool.recycle(diff);
     assert_eq!(pool.free_len(), MAX_POOLED_BUFFERS);
+
+    // Zero-copy Arrow BooleanBuffer handoff & reclamation back into BitsetBufferPool.
+    let mut reclaim_pool = BitsetBufferPool::default();
+    let bs = DenseBitset::full_with_pool(130, &mut reclaim_pool);
+    let bool_buf = bs.into_boolean_buffer(130);
+    let orig_ptr = bool_buf.values().as_ptr();
+    let selection = BooleanArray::new(bool_buf, None);
+    let (reclaimed_buf, _) = selection.into_parts();
+    reclaim_pool.recycle_boolean_buffer(reclaimed_buf);
+    assert_eq!(reclaim_pool.free_len(), 1);
+
+    // Reusing the reclaimed buffer keeps the exact same underlying Arrow allocation pointer.
+    let reused = DenseBitset::full_with_pool(130, &mut reclaim_pool);
+    assert_eq!(reclaim_pool.free_len(), 0);
+    let reused_buf = reused.into_boolean_buffer(130);
+    assert_eq!(reused_buf.values().as_ptr(), orig_ptr);
+
+    // Shared BooleanBuffer cannot be reclaimed while another Arc reference is live.
+    let shared_clone = reused_buf.clone();
+    reclaim_pool.recycle_boolean_buffer(reused_buf);
+    assert_eq!(reclaim_pool.free_len(), 0);
+    reclaim_pool.recycle_boolean_buffer(shared_clone);
+    assert_eq!(reclaim_pool.free_len(), 1);
+
+    // Oversized BooleanBuffer exceeding MAX_POOLED_BUFFER_WORDS is not retained in the pool.
+    let huge_rows = (MAX_POOLED_BUFFER_WORDS + 16) * 64;
+    let huge_buf =
+        DenseBitset::full_with_pool(huge_rows, &mut reclaim_pool).into_boolean_buffer(huge_rows);
+    reclaim_pool.recycle_boolean_buffer(huge_buf);
+    assert_eq!(reclaim_pool.free_len(), 1);
 }
