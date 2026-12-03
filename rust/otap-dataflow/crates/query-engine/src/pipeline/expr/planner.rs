@@ -1956,7 +1956,15 @@ impl<'a> ExprPlanner<'a> {
         source.expr_type = expr_logical_type.clone();
 
         match &mut source.expr {
-            ScopedExpr::BitmapAnd(_, _) | ScopedExpr::BitmapOr(_, _) | ScopedExpr::BitmapNot(_) => {
+            ScopedExpr::BitmapAnd(_, _)
+            | ScopedExpr::BitmapOr(_, _)
+            | ScopedExpr::BitmapNot(_)
+            | ScopedExpr::JoinAndEval {
+                short_circuit: Some(_),
+                ..
+            } => {
+                // Cast the completed predicate. A short-circuit can return its boolean
+                // result without running the join's DataFusion expression.
                 let mut eval = LeafEval::new_df_expr(col(arg_column_name(0)), false)?;
                 cast_leaf_eval(&mut eval, arrow_type)?;
                 source.expr = ScopedExpr::JoinAndEval {
