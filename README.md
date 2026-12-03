@@ -208,8 +208,11 @@ See the [contribution guide's project team][team] for the roster and the
 
 ### Triagers
 
-Triagers review new issues and help contributors find work. The
-[issue triage guide][triage] explains how to get involved.
+- [Ben Du](https://github.com/bendu), Microsoft
+- [Chanly Ly](https://github.com/c1ly), F5
+- [Dipanshu Singh](https://github.com/Dipanshusinghh)
+- [Maksat Maratov](https://github.com/maksmara), Microsoft
+- [Pierre Mariani](https://github.com/pmariani), Microsoft
 
 ### Emeritus
 
