@@ -1,0 +1,106 @@
+file_format: definition/2
+metrics:
+- name: engine.console_output.bytes.written
+  brief: Bytes written to the stream.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
+- name: engine.console_output.diagnostics.dropped
+  brief: Best-effort diagnostics dropped because the queue was full or the frame exceeded the stream's
+    byte budget.
+  instrument: counter
+  unit: '{frame}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
+- name: engine.console_output.frames.enqueue.failed
+  brief: Frames rejected because the queue was closed or full, the frame was too large, or its writer
+    had failed.
+  instrument: counter
+  unit: '{frame}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
+- name: engine.console_output.frames.submitted
+  brief: Frames accepted into the stream's queue.
+  instrument: counter
+  unit: '{frame}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
+- name: engine.console_output.frames.written
+  brief: Frames written to the stream.
+  instrument: counter
+  unit: '{frame}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
+- name: engine.console_output.write.errors
+  brief: Failed writes or flushes. Each one stops the stream's writer.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: console.stream
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      metric_set: engine.console_output
+      recording: observed
