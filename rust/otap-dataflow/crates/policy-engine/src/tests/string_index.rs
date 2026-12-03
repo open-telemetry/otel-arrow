@@ -129,11 +129,17 @@ fn test_extract_required_ngrams_all_hir_kinds() {
         vec![b"head".to_vec()]
     );
 
-    // Alternation: common n-gram across non-prefix-factorable branches, disjoint 3-branch break
+    // Alternation: common n-gram across non-prefix-factorable branches, literal common suffix,
+    // and disjoint 3-branch break.
     assert_eq!(
         extract_required_ngrams(&parse_hir("(a.*tok|b.*tok)")),
         vec![b"tok".to_vec()]
     );
+    assert_eq!(
+        extract_required_ngrams(&parse_hir("api_error|rpc_error")),
+        vec![b"_error".to_vec()]
+    );
+    assert!(extract_required_ngrams(&parse_hir("apix|rpcx")).is_empty());
     assert!(extract_required_ngrams(&parse_hir("(foo|)")).is_empty());
     assert!(extract_required_ngrams(&parse_hir("(aaa.*1|bbb.*2|ccc.*3)")).is_empty());
     assert!(extract_required_ngrams(&Hir::alternation(vec![])).is_empty());
@@ -238,6 +244,9 @@ fn test_field_string_index_multigram_overlapping_glob_and_fallback() {
     // 10 & 11: overlapping n-grams ("ab" and "bc") inside "abc"
     builder.add_contains(10, "ab");
     builder.add_contains(11, "bc");
+    // 12: literal alternation sharing a common suffix ("_error")
+    let (h12, r12) = compile_matcher_regex("api_error|rpc_error").unwrap();
+    builder.add_compiled_regex(12, &h12, r12);
 
     let index = builder.build().unwrap();
     assert!(!index.is_empty());
@@ -281,6 +290,13 @@ fn test_field_string_index_multigram_overlapping_glob_and_fallback() {
     assert_eq!(eval_sorted(&index, "FATAL crash", &mut scratch), vec![6]);
     assert_eq!(eval_sorted(&index, "has z char", &mut scratch), vec![7]);
     assert_eq!(eval_sorted(&index, "a\u{03b1}c", &mut scratch), vec![9]);
+    // Literal alternation indexed via common suffix ("_error") matches in-middle and rejects
+    // non-matching prefixes via the verifier.
+    assert_eq!(
+        eval_sorted(&index, "api_error: retrying", &mut scratch),
+        vec![3, 12]
+    );
+    assert_eq!(eval_sorted(&index, "db_error", &mut scratch), vec![3]);
     assert!(eval_sorted(&index, "clean log", &mut scratch).is_empty());
 }
 

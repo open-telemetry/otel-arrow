@@ -11,6 +11,7 @@
 use ahash::{AHashMap, AHashSet};
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex_automata::meta::Regex as MetaRegex;
+use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use regex_syntax::hir::{Hir, HirKind};
 
 use crate::model::{PolicyError, matches_glob};
@@ -156,6 +157,18 @@ fn extract_ngrams_recursive(hir: &Hir, out: &mut Vec<Vec<u8>>) {
                     }
                     let branch_ngrams = extract_required_ngrams(branch);
                     common.retain(|c| branch_ngrams.iter().any(|b| b.as_slice() == c.as_slice()));
+                }
+                if common.is_empty()
+                    && branches
+                        .iter()
+                        .all(|b| matches!(b.kind(), HirKind::Literal(_)))
+                {
+                    let seq = Extractor::new().kind(ExtractKind::Suffix).extract(hir);
+                    if let Some(suffix) = seq.longest_common_suffix()
+                        && suffix.len() >= 2
+                    {
+                        common.push(suffix.to_vec());
+                    }
                 }
                 out.extend(common);
             }
