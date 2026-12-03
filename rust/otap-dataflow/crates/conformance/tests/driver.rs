@@ -13,7 +13,10 @@ fn engine_start_failure_preserves_the_component_report() {
     let dir = tempfile::tempdir().unwrap();
     let json = dir.path().join("result.json");
     // A directory exists for path resolution but cannot be executed as an engine.
-    let result = Command::new(env!("CARGO_BIN_EXE_conformance"))
+    // Nextest remaps the executable when CI runs from an extracted test archive.
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_conformance")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_conformance").into());
+    let result = Command::new(binary)
         .arg("--binary")
         .arg(dir.path())
         .arg(&json)

@@ -3,13 +3,19 @@
 
 use std::{fs, path::Path, process::Command};
 
+fn xtask() -> Command {
+    // Nextest sets the runtime path when CI unpacks a test archive on another worker.
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_xtask")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_xtask").into());
+    Command::new(binary)
+}
+
 /// Scenario: an author discovers the conformance command from xtask help or runs a previous spelling.
 /// Guarantees: the advertised command serves its own help and stale invocations fail with a migration hint.
 #[test]
 fn conformance_is_the_advertised_entry_point() {
-    let xtask = env!("CARGO_BIN_EXE_xtask");
     for args in [vec!["help"], vec!["conformance", "--help"]] {
-        let out = Command::new(xtask).args(&args).output().unwrap();
+        let out = xtask().args(&args).output().unwrap();
         assert!(out.status.success());
         let help = String::from_utf8(out.stdout).unwrap();
         let usage = help
@@ -27,10 +33,7 @@ fn conformance_is_the_advertised_entry_point() {
         assert!(!help.contains("check-contracts [--component"));
     }
     for previous_name in ["guarantees", "check-contracts"] {
-        let old = Command::new(xtask)
-            .args([previous_name, "--help"])
-            .output()
-            .unwrap();
+        let old = xtask().args([previous_name, "--help"]).output().unwrap();
         assert!(!old.status.success());
         assert!(
             String::from_utf8(old.stderr)
@@ -127,8 +130,7 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
         format!("{URN}: {{needs: offline fixture, verify: deliver a marked record}}\n"),
     )
     .unwrap();
-    let xtask = env!("CARGO_BIN_EXE_xtask");
-    let update = Command::new(xtask)
+    let update = xtask()
         .current_dir(root)
         .args(["conformance", "--write-support"])
         .output()
@@ -139,7 +141,7 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
         String::from_utf8_lossy(&update.stderr)
     );
     for base in ["baseline", "released", revision.as_str()] {
-        let run = Command::new(xtask)
+        let run = xtask()
             .current_dir(root)
             .args([
                 "conformance",
