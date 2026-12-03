@@ -107,11 +107,12 @@ impl HeaderContext {
 
     /// Returns context in which the header arrived once per value, in order.
     fn with_values(&self, values: &[&[u8]]) -> Metadata {
-        let headers: Vec<(&str, &[u8])> = values
-            .iter()
-            .map(|value| (self.header_name.as_str(), *value))
-            .collect();
-        self.fixture.form_headers(&headers)
+        let name = ContextEntryName::try_from(self.header_name.as_str()).unwrap();
+        let mut headers = TransportHeaders::new();
+        for value in values {
+            headers.push(TransportHeader::binary(name.clone(), value.to_vec()));
+        }
+        self.fixture.form_captured(&headers, None)
     }
 
     /// Returns context in which the header arrived once per text value, in order.
