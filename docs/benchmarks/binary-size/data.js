@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796322743629,
+  "lastUpdate": 1796333756284,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -103023,6 +103023,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/e50a9ef66392fd6f7d0ac5ea93a406ddb8bdfb7c"
         },
         "date": 1796322716378,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mmaratov@microsoft.com",
+            "name": "Maksat Maratov",
+            "username": "maksmara"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "2c8f1a0096247cd725103cb07886850862e5c919",
+          "message": "chore(context): move node tests and request_context bench to compiled bindings (#4951)\n\n# Chore Summary\n\nMoves every test outside `crates/engine`, and the `request_context`\nbench, off the legacy context accessors and onto compiled bindings. This\nfinishes step 4's exit criterion. No behavior changes.\n\n- New `engine::testing::context` fixture (test-utils): it compiles\n`arrival -> node(s)` once and returns the arrival, read and sink\nbindings from that compile. Inspectors return plain values, so step 6\nonly touches the fixture.\n- Migrated tests in otap, core-nodes, contrib-nodes (Kafka), dev-nodes,\ncontroller, query-engine and validation, including the query-engine\nmetadata tests added in #4734. Assertions keep their meaning.\n- Added `ContextEntryDefinition::normalize()` in config, shared by\n`resolve.rs` and the fixture so both compile entries the same way.\n- The bench now runs `form` + `SinkBinding::propagate`, and its IDs are\nrenamed. This gives step 6 a baseline. Conditional cases now include the\nper-captured-header pass the real sink path does, which the old\n`propagate_materialized_only` cases skipped.\n\nValidation:\n- `cargo xtask check`: passed\n- `cargo xtask quick-check`: passed\n- `cargo xtask check-benches`: passed\n- `cargo test -p otel-arrow-dfe-contrib-nodes --features kafka`: passed\n\n## Related issue\n\nPart of #4541 (step 5, PR 1 of 2).",
+          "timestamp": "2026-12-03T20:45:03Z",
+          "tree_id": "d7b76087d9fbc79fcf15e0b099082e62d4545ce6",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/2c8f1a0096247cd725103cb07886850862e5c919"
+        },
+        "date": 1796333723922,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
