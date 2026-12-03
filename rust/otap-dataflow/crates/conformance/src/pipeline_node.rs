@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Offline peer pipelines and operator-visible observations used by catalog fixtures.
+#[cfg(test)]
+mod tests;
+
 use super::fixtures::{ByOperation, ExpectedText, rendered};
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_conformance_model::Operation;
