@@ -43,12 +43,11 @@ Use the Project's single-select **Triage** field, not `triage:*` labels:
 | Accepted | Work we want, without a delivery commitment. |
 | Deferred | Postponed; record why and when to revisit. |
 
-Project auto-add brings new issues into the Project, where the Triage field
-defaults to Needs decision. Triagers update values manually; reopening and
-author replies do not reset them. Blank Triage means missing metadata, not a
-separate stage; set it to Needs decision unless another value is appropriate.
-Issues must belong to the Project, and repository issue searches do not
-expose Project Triage.
+- Project auto-add brings new issues into the Project, with _Triage_ defaulting to Needs decision.
+- Issues must belong to the Project to have a Triage value.
+- Triagers update Triage manually. Reopening an issue or author replies don't reset it.
+- A blank Triage value means missing metadata, not a separate stage. Set it to Needs decision unless another value fits.
+- Repository issue searches don't show Project Triage.
 
 ### Workflow status
 
