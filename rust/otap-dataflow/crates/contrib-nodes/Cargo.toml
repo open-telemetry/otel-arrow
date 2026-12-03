@@ -42,6 +42,7 @@ crc32fast = { workspace = true, optional = true }
 linkme.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tempfile = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
@@ -237,7 +238,7 @@ user-events = [
 windows-perf-counters = ["dep:humantime-serde", "dep:windows-sys"]
 
 # Processors.
-log-analytics-columnar = ["dep:parquet", "dep:uuid"]
+log-analytics-columnar = ["dep:humantime-serde", "dep:parquet", "dep:tempfile", "dep:uuid"]
 condense-attributes = []
 condense-attributes-bench = ["condense-attributes"]
 recordset-kql = [
