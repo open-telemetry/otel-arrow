@@ -567,14 +567,16 @@ where
     let payload_bytes =
         receiver_metrics.map(|_| u64::try_from(batch.encoded_len()).unwrap_or(u64::MAX));
 
-    let batch = consumer.consume_bar(&mut batch).map_err(|e| {
+    let records = consumer.consume_bar(&mut batch).map_err(|e| {
         if let Some(metrics) = receiver_metrics {
             metrics.record_item_rejection(ReceiverRejectionErrorType::InvalidRequest);
         }
         otel_error!("otap.batch.decode_failed", error = ?e, message = "Error decoding OTAP Batch. Closing stream");
     })?;
+    // consume_bar takes the payloads, but the wire message still owns its headers.
+    drop(batch);
 
-    let batch = from_record_messages::<T>(batch).map_err(|e| {
+    let batch = from_record_messages::<T>(records).map_err(|e| {
         if let Some(metrics) = receiver_metrics {
             metrics.record_item_rejection(ReceiverRejectionErrorType::InvalidRequest);
         }
@@ -813,8 +815,8 @@ mod tests {
 
     /// Scenario: A logs batch cannot form its arrival context and its response channel is full.
     /// Guarantees: The IPC reader and ACK slot are released before the wait, no pdata is sent,
-    /// and the stream handler receives a close result after sending Internal for that batch.
-    #[tokio::test]
+    /// and the stream handler receives a close result after sending one Internal status for that batch.
+    #[tokio::test(start_paused = true)]
     async fn context_failure_reports_batch_before_closing_stream() {
         use otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel;
         use otel_arrow_dfe_engine::shared::message::SharedSender;
@@ -892,7 +894,10 @@ mod tests {
         );
         assert!(state.is_empty(), "rejection retained the ACK slot");
         let _ = rx.try_recv().expect("prefilled response").expect("status");
-        assert!(accept.await.is_err(), "stream must close after rejection");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), accept)
+            .await
+            .expect("rejection did not finish after one response slot was freed");
+        assert!(result.is_err(), "stream must close after rejection");
         let status = rx.try_recv().expect("batch rejection").expect("status");
         assert_eq!(status.batch_id, batch_id);
         assert_eq!(status.status_code, StatusCode::Internal as i32);
