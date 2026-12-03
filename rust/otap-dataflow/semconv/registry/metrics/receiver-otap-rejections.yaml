@@ -1,0 +1,42 @@
+file_format: definition/2
+metrics:
+- name: receiver.otap.rejections.batches
+  brief: Number of rejected OTAP batches within admitted streams.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error.type
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.otap.rejections
+      availability: feature = "otap"
+- name: receiver.otap.rejections.streams
+  brief: Number of rejected OTAP streaming RPCs.
+  instrument: counter
+  unit: '{stream}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error.type
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.otap.rejections
+      availability: feature = "otap"

@@ -102,6 +102,15 @@
       ]
     },
     {
+      // Filelog's memory_model_audit_versions guard requires a codeowner audit.
+      // Keep these updates separate from routine Rust dependency updates.
+      "groupName": "filelog regex crates",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false,
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["regex-automata", "regex-syntax"]
+    },
+    {
       // avoids these Renovate PRs from trickling in throughout the week
       // (consolidating the review process)
       "matchUpdateTypes": [
@@ -271,7 +280,8 @@
     },
     {
       // Keep Python runtime pins together, separate from package updates.
-      // pip-compile selects Python from the generated lockfile headers.
+      // Renovate selects Python from pip-compile headers or uv's
+      // --python-version.
       "matchManagers": ["dockerfile", "github-actions"],
       "matchDepNames": ["python"],
       "groupName": "python runtime",
@@ -279,7 +289,7 @@
       "separateMinorPatch": false,
       "automerge": false,
       "prBodyNotes": [
-        "For interpreter upgrades, regenerate all three pip-compile lockfiles with the target Python, include any required companion dependency upgrades, and verify compatibility before merging."
+        "For interpreter upgrades, regenerate all three Python lockfiles with the target Python using the command in each header, include any required companion dependency upgrades, and verify compatibility before merging."
       ],
       "schedule": ["before 8am on Friday"]
     },
@@ -294,7 +304,7 @@
       ]
     },
   ],
-  // activate pip-compile manager on generated output lock files
+  // activate pip-compile and uv pip compile manager on generated lock files
   "pip-compile": {
     "managerFilePatterns": [
       "/(^|/)tools\\/(comparison_dashboard|pipeline_perf_test\\/.+)\\/requirements\\.lock\\.txt$/"

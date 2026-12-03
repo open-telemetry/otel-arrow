@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: exporter.clickhouse.rows.written
+  brief: Total number of rows written successfully into clickhouse
+  instrument: counter
+  unit: '{row}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: exporter.clickhouse.rows
+      availability: feature = "clickhouse"

@@ -8,8 +8,9 @@ use super::adapter::{
 };
 use otel_arrow_dfe_engine::local::capability::auth::basic_auth_provider::BasicAuthProvider;
 use otel_arrow_dfe_scraper::database::{
-    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseSystem, OutputConfig, PollingConfig,
-    ScalarValue, SourceQuery, WatermarkConfig,
+    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseEndpoint, DatabaseSystem,
+    LogicalSourceId, OutputConfig, PollingConfig, ScalarValue, SourceContext, SourceQuery,
+    WatermarkConfig,
 };
 use secrecy::zeroize::Zeroizing;
 use serde::de::Error as DeError;
@@ -39,6 +40,7 @@ pub struct OracleReceiverConfig {
     query: CompiledQuery,
     checkpoint: CheckpointConfig,
     config_fingerprint: String,
+    logical_source_id: LogicalSourceId,
 }
 
 impl<'de> Deserialize<'de> for OracleReceiverConfig {
@@ -54,6 +56,12 @@ impl<'de> Deserialize<'de> for OracleReceiverConfig {
 }
 
 impl OracleReceiverConfig {
+    /// Returns database/query identity independently of checkpoint paths and node names.
+    #[must_use]
+    pub fn logical_source_id(&self) -> &LogicalSourceId {
+        &self.logical_source_id
+    }
+
     /// Returns the stable source identifier attached to every emitted row.
     #[must_use]
     pub fn source_id(&self) -> &str {
@@ -127,8 +135,12 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
         config.query.polling().validate()?;
         config.watermark.validate()?;
         config.checkpoint.validate()?;
-        let output = match &mut config.watermark {
-            WatermarkConfig::Snapshot {} => OutputConfig::default(),
+        let timestamp_column = config
+            .watermark
+            .event_time_column(config.query.event_time_column.as_deref())?
+            .map(str::to_owned);
+        let validation_columns = match &mut config.watermark {
+            WatermarkConfig::Snapshot {} => vec![],
             WatermarkConfig::Composite {
                 timestamp,
                 tie_breaker,
@@ -137,10 +149,7 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
                 validate_result_name("watermark.tie_breaker.column", &tie_breaker.column)?;
                 timestamp.initial = normalize_cursor_timestamp(&timestamp.initial)
                     .map_err(|_| OracleConfigError::new("watermark.timestamp.initial must be a valid Oracle timestamp with at most nine digits per numeric component"))?;
-                OutputConfig {
-                    timestamp_column: Some(timestamp.column.clone()),
-                    validation_columns: vec![tie_breaker.column.clone()],
-                }
+                vec![tie_breaker.column.clone()]
             }
             WatermarkConfig::Scalar {
                 column, initial, ..
@@ -149,17 +158,11 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
                 validate_scalar_value(initial).map_err(|_| OracleConfigError::new(
                     "invalid Oracle scalar initial value: strings must be nonempty without NUL; timestamps must have supported precision; text is bounded to 1024 bytes",
                 ))?;
-                let timestamp_column = if let ScalarValue::Timestamp(text) = initial {
+                if let ScalarValue::Timestamp(text) = initial {
                     *text = normalize_cursor_timestamp(text)
                         .map_err(|_| OracleConfigError::new("invalid Oracle scalar timestamp"))?;
-                    Some(column.clone())
-                } else {
-                    None
-                };
-                OutputConfig {
-                    timestamp_column,
-                    validation_columns: vec![column.clone()],
                 }
+                vec![column.clone()]
             }
         };
         let statement =
@@ -169,7 +172,10 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
             config.query.polling(),
             &config.watermark,
             &config.checkpoint,
-            output,
+            OutputConfig {
+                timestamp_column,
+                validation_columns,
+            },
         )?;
         let source = SourceQuery::compile(&query, DatabaseSystem::Oracle)?;
         let fingerprint = match &config.watermark {
@@ -211,13 +217,27 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
             Zeroizing::new(fingerprint.map_err(|_| {
                 OracleConfigError::new("failed to fingerprint Oracle configuration")
             })?);
-        let config_fingerprint = blake3::hash(&fingerprint_bytes).to_hex().to_string();
+        let legacy = blake3::hash(&fingerprint_bytes).to_hex().to_string();
+        let config_fingerprint = config.source_context.as_ref().map_or_else(
+            || legacy.clone(),
+            |context| context.checkpoint_fingerprint(&legacy),
+        );
+        let logical_source_id = LogicalSourceId::new(
+            DatabaseSystem::Oracle,
+            DatabaseEndpoint::Oracle {
+                connect_string: &config.connection.connect_string,
+            },
+            source.fingerprint_sql(),
+            query.watermark(),
+            config.source_context.as_ref(),
+        );
         Ok(Self {
             source_id: config.source_id,
             connection: config.connection,
             query,
             checkpoint: config.checkpoint,
             config_fingerprint,
+            logical_source_id,
         })
     }
 }
@@ -258,6 +278,8 @@ struct FingerprintInput<'a> {
 #[serde(deny_unknown_fields)]
 struct RawOracleConfig {
     source_id: String,
+    #[serde(default)]
+    source_context: Option<SourceContext>,
     connection: OracleConnectionConfig,
     query: OracleQueryConfig,
     watermark: WatermarkConfig,
@@ -275,6 +297,8 @@ struct OracleConnectionConfig {
 #[serde(deny_unknown_fields)]
 struct OracleQueryConfig {
     statement: String,
+    #[serde(default, deserialize_with = "deserialize_event_time_column")]
+    event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     interval: Duration,
     #[serde(default = "default_fetch_size_rows")]
@@ -286,6 +310,12 @@ struct OracleQueryConfig {
     timeout: Duration,
     #[serde(default)]
     catch_up: CatchUpConfig,
+}
+
+fn deserialize_event_time_column<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl OracleQueryConfig {

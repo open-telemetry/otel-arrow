@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: receiver.journald.lifecycle.transitions
+  brief: Number of lifecycle transitions.
+  instrument: counter
+  unit: '{transition}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: transition.type
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.journald.lifecycle
+      availability: feature = "journald"

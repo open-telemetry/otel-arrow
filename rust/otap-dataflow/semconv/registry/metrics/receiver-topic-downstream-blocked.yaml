@@ -1,0 +1,19 @@
+file_format: definition/2
+metrics:
+- name: receiver.topic.downstream.blocked.duration
+  brief: Time blocked while forwarding one message to downstream.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
+      metric_set: receiver.topic.downstream.blocked
+      availability: feature = "topic"

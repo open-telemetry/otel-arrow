@@ -1,0 +1,26 @@
+file_format: definition/2
+metrics:
+- name: receiver.syslog_cef.rejections.items
+  brief: Number of items rejected
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error.type
+    requirement_level: recommended
+  - ref: protocol
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.syslog_cef.rejections
+      availability: feature = "syslog-cef"
