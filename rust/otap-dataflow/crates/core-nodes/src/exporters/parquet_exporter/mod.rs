@@ -661,7 +661,7 @@ mod test {
             };
             let peer = "127.0.0.1:4317".parse().unwrap();
             let pdata = OtapPdata::new_default(payload)
-                .with_peer_addr(peer)
+                .with_metadata(otel_arrow_dfe_engine::testing::context::peer_metadata(peer))
                 .test_subscribe_to(
                     Interests::NACKS | Interests::RETURN_DATA,
                     TestCallData::new_with(7, 0).into(),
@@ -696,7 +696,10 @@ mod test {
                         TestCallData::new_with(7, 0)
                     );
                     assert!(nack.permanent);
-                    assert_eq!(nack.refused.peer_addr(), Some(peer));
+                    assert_eq!(
+                        otel_arrow_dfe_engine::testing::context::peer(nack.refused.metadata()),
+                        Some(peer)
+                    );
                     assert_eq!(nack.refused.signal_type(), SignalType::Logs);
                     let payload = nack.refused.payload_ref();
                     assert_eq!(payload.encoding(), Some(codec.encoding()));
@@ -1094,6 +1097,8 @@ mod test {
             });
     }
 
+    /// Scenario: the parquet exporter's shutdown deadline expires.
+    /// Guarantees: shutdown respects its deadline instead of waiting indefinitely for completion.
     #[test]
     fn test_shutdown_timeout() {
         let test_runtime = TestRuntime::<OtapPdata>::new();
@@ -1121,7 +1126,7 @@ mod test {
         );
 
         let exporter_config = ExporterConfig::new("test_parquet_exporter");
-        let (rt, _) = setup_test_runtime();
+        let rt = setup_test_runtime();
         let control_sender = exporter.control_sender();
         let (pdata_tx, pdata_rx) = create_not_send_channel::<OtapPdata>(1);
         let pdata_tx = Sender::Local(LocalSender::mpsc(pdata_tx));
@@ -1259,6 +1264,8 @@ mod test {
         }
     }
 
+    /// Scenario: the parquet exporter holds buffered records until a periodic flush.
+    /// Guarantees: the flush interval makes the buffered data available without requiring shutdown.
     #[test]
     fn test_can_flush_on_interval() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1286,7 +1293,7 @@ mod test {
             test_runtime.config(),
         );
 
-        let (rt, _) = setup_test_runtime();
+        let rt = setup_test_runtime();
         let control_sender = exporter.control_sender();
         let (pdata_tx, pdata_rx) =
             create_not_send_channel::<OtapPdata>(test_runtime.config().control_channel.capacity);
@@ -1725,7 +1732,7 @@ mod test {
             test_runtime.config(),
         );
 
-        let (rt, local) = setup_test_runtime();
+        let rt = setup_test_runtime();
         let control_sender = exporter.control_sender();
 
         // pdata channel
@@ -1805,7 +1812,7 @@ mod test {
         }
 
         // Run everything on the local task set, including the metrics collector
-        let _ = rt.block_on(local.run_until(async move {
+        let _ = rt.block_on(async move {
             // Start collector in background
             let collector = metrics_system.collector();
             let _handle = tokio::task::spawn_local(collector.run_collection_loop());
@@ -1819,7 +1826,7 @@ mod test {
                 ),
                 drive_test(control_sender, pdata_tx, reporter.clone()),
             )
-        }));
+        });
 
         let mut saw_exports = false;
         telemetry_registry.visit_current_metrics(|desc, _attrs, iter| {

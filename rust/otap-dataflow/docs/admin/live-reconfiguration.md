@@ -29,6 +29,7 @@ pipeline groups, and deleting committed pipelines or groups.
 - Accept an effectively identical update as a `noop`.
 - Track rollout progress with a rollout id.
 - Shutdown a logical pipeline and track shutdown progress with a shutdown id.
+- Change the running engine's internal log level.
 - Read the full controller-owned engine config snapshot.
 - Reconcile the running engine against a desired full engine config.
 - Read, create, and delete committed pipeline groups.
@@ -454,6 +455,16 @@ Status codes:
 - `500 Internal Server Error`: the active control plane does not expose full
   config snapshots or failed unexpectedly
 
+### Change the internal log level
+
+`PUT /telemetry/logs/level` accepts a JSON body such as
+`{"level":"info,otel.receiver.otlp=debug"}`. It applies the same directives as
+`engine.telemetry.logs.level` and updates only that field in the live config.
+`DELETE /telemetry/logs/level` clears the field and restores the startup
+`RUST_LOG` filter or built-in default. Both return the effective filter as
+`{"level":"..."}` on success. An incompatible live operation returns
+`409 Conflict`.
+
 ### Reconcile full engine config
 
 `POST /config/reconcile`
@@ -493,9 +504,24 @@ Behavior:
 - When `deleteMissing=false`, omitted live pipelines and groups are preserved.
 - Engine-level and group-level metadata is committed only after the
   reconciliation succeeds.
+- Up to four pipeline rollouts run concurrently. Shared-topic rollouts keep
+  their plan order: CPU placement (`core_set`, `core_count`, then `all_cores`),
+  then group ID and pipeline ID, not YAML declaration order. If a consumer is
+  first, its rollout must succeed before the publisher starts.
+- If a rollout fails, later rollouts waiting on it directly or through a chain
+  of shared topics never start. Their `changes` entries report `skipped`
+  without a rollout ID. This also applies to two publishers sharing a topic.
+  Unrelated rollouts continue.
+- If one rollout gives up a known listener address and another takes that
+  same address and protocol, reconcile rejects the request before either
+  starts. Move the original listener first, then deploy the receiving pipeline.
+- Each rollout commits or rolls back its own pipeline. If a worker cannot
+  start, reconcile waits for workers already started and returns an error
+  without their individual outcomes.
 - Reconciliation is not atomic across pipelines. Pipeline rollouts that
-  succeeded before a later rollout failure remain applied and are reflected in
-  the committed live config.
+  succeeded remain applied and are reflected in the committed live config even
+  when another rollout fails. If any rollout fails, `deleteMissing` deletions
+  and engine/group metadata commits are skipped.
 - Runtime topic profile mutation is rejected with `422 Unprocessable Entity`.
 - Runtime memory limiter mutation is rejected with `422 Unprocessable Entity`.
 
@@ -894,11 +920,21 @@ original state.
 
 ## Transport Header Context Limitation
 
-Any live update that changes the effective context declarations or
-transport-header capture/propagation policy of a deployed pipeline is rejected
-and requires a full engine restart. This includes changes local to the pipeline
-being replaced because its old and new generations can overlap during rollout,
-as well as changes that would alter another pipeline's compiled bindings.
+Live updates may add, remove, or change nodes with context declarations and
+may change transport-header capture or propagation policy. Each pipeline
+generation runs on its own compiled context bindings, so old and new
+generations that overlap during a rollout keep their own behavior. A change
+to a composite context definition that a pipeline uses, at any policy scope,
+replaces that pipeline even when its node configuration is unchanged. Changes
+to unused definitions, moving a definition between scopes, and reordering a
+definition's parts do not.
+
+The one engine-wide restriction is original transport-header name retention.
+The engine decides at startup whether captured headers keep their original
+wire names, which header propagation with `name: preserve` requires. A live
+update that would require original names the running engine does not retain is
+rejected and requires a full engine restart. Removing the last consumer of
+original names is accepted, and the engine keeps retaining them until restart.
 
 Dependency-aware live context-policy updates remain follow-up work tracked in
 [issue #3917](https://github.com/open-telemetry/otel-arrow/issues/3917).

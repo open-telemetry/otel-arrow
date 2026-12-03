@@ -39,7 +39,6 @@ bytes.workspace = true
 chrono.workspace = true
 csv-core.workspace = true
 hashbrown.workspace = true
-otel-arrow-contrib-data-engine-expressions = { workspace = true, optional = true }
 otel-arrow-contrib-data-engine-kql-parser = { workspace = true, optional = true }
 futures.workspace = true
 futures-timer.workspace = true
@@ -81,7 +80,7 @@ xxhash-rust.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 nix.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [features]
 # Compatibility default: existing consumers continue to compile every core node.
@@ -110,6 +109,7 @@ core-exporters = [
     "otap",
     "otlp",
     "parquet",
+    "syslog-cef",
     "topic",
 ]
 
@@ -120,6 +120,7 @@ topic = []
 
 # Receivers.
 host-metrics = []
+experimental-filelog = []
 journald = []
 prometheus = ["dep:prometheus-expfmt"]
 syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef"]
@@ -131,7 +132,6 @@ partition = [
     "dep:otel-arrow-dfe-query-engine-languages",
 ]
 transform = [
-    "dep:otel-arrow-contrib-data-engine-expressions",
     "dep:otel-arrow-contrib-data-engine-kql-parser",
     "dep:otel-arrow-dfe-query-engine",
     "dep:otel-arrow-dfe-query-engine-languages",
@@ -162,7 +162,7 @@ arrow-schema.workspace = true
 fluke-hpack.workspace = true
 flume.workspace = true
 otel-arrow-dfe-channel = { workspace = true }
-otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
+otel-arrow-dfe-engine = { workspace = true, features = ["bench", "test-utils"] }
 otel-arrow-dfe-otap = { workspace = true, features = ["test-utils", "crypto-ring"] }
 otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
 otel-arrow-dfe-pdata-codec = { workspace = true, features = ["test-codecs"] }
@@ -179,6 +179,7 @@ zstd.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
 otel-arrow-dfe-test-net.workspace = true
+socket2.workspace = true
 otel-arrow-dfe-test-tls-certs.workspace = true
 criterion.workspace = true
 dhat.workspace = true
@@ -186,6 +187,7 @@ weaver_common.workspace = true
 weaver_forge.workspace = true
 weaver_resolver.workspace = true
 weaver_semconv.workspace = true
+otel-arrow-dfe-state.workspace = true
 
 [[bench]]
 name = "temporal_reaggregation_processor"

@@ -670,11 +670,10 @@ mod test {
         local::message::LocalSender,
         message::Sender,
         node::NodeWithPDataSender,
-        pdata_context::Metadata,
         testing::{
-            install_test_context_bindings,
+            context::{ContextFixture, captured_headers, headers_metadata, peer},
             processor::{TEST_OUT_PORT_NAME, TestContext, TestRuntime},
-            test_node, test_nodes,
+            single_node_test_context, test_node, test_nodes,
         },
     };
     use otel_arrow_dfe_pdata::{
@@ -848,7 +847,7 @@ mod test {
 
         let telemetry_registry_handle = runtime.metrics_registry();
         let controller_context = ControllerContext::new(telemetry_registry_handle);
-        let mut pipeline_context = controller_context.pipeline_context_with(
+        let pipeline_context = controller_context.pipeline_context_with(
             "group_id".into(),
             "pipeline_id".into(),
             0,
@@ -856,25 +855,15 @@ mod test {
             0,
         );
         let node_id = test_node("transform_processor");
-        let pipeline_config = serde_json::from_value(json!({
-            "nodes": { "transform_processor": &node_config }
-        }))
-        .unwrap();
-
-        install_test_context_bindings(
-            &mut pipeline_context,
+        let pipeline_context = single_node_test_context(
+            pipeline_context,
             &OTAP_PIPELINE_FACTORY,
-            pipeline_config,
+            "transform_processor",
+            &node_config,
         )
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),
         })?;
-        pipeline_context = pipeline_context.with_node_context(
-            "transform_processor".into(),
-            node_config.r#type.clone(),
-            node_config.kind(),
-            Default::default(),
-        );
         create_transform_processor(
             pipeline_context,
             node_id,
@@ -2228,9 +2217,8 @@ mod test {
                     "bar".to_string(),
                 ));
 
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // create another batch that doesn't have the transport header
@@ -2282,9 +2270,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // batch without the transport header -- should be filtered out
@@ -2340,9 +2327,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch.clone().into());
 
                 // create another batch that doesn't have the transport header
@@ -2361,6 +2347,74 @@ mod test {
                 assert_eq!(out[1].payload_ref().otap_ref().unwrap().num_items(), 0);
             })
             .validate(|_ctx| async move {})
+    }
+
+    /// Scenario: an OPL program conditionally routes batches based on the string value of a
+    /// transport header
+    /// Guarantees: transport_header_string_value is correctly planned and executed through the
+    /// full transform processor lifecycle including context declaration and node binding wiring
+    #[test]
+    fn test_route_based_on_transport_header_string_value() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let query = r#"signals | if (transport_header_string_value("tenant") == "acme") {
+            route_to "acme_route"
+        } else {
+            route_to "other_route"
+        }
+        "#;
+
+        let mut processor = try_create_with_opl_query(query, &runtime).expect("created processor");
+        let acme_rx = set_pdata_sender("acme_route", &mut processor);
+        let other_rx = set_pdata_sender("other_route", &mut processor);
+
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                // batch with tenant=acme header -- should route to acme_route
+                let batch1 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("acme_batch").finish(),
+                ])));
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("tenant").unwrap(),
+                    "acme".to_string(),
+                ));
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
+                let pdata1 = OtapPdata::new(context, batch1.into());
+
+                // batch with tenant=other header -- should route to other_route
+                let batch2 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("other_batch").finish(),
+                ])));
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("tenant").unwrap(),
+                    "other".to_string(),
+                ));
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
+                let pdata2 = OtapPdata::new(context, batch2.into());
+
+                ctx.process(Message::PData(pdata1.clone())).await.unwrap();
+                ctx.process(Message::PData(pdata2.clone())).await.unwrap();
+
+                let out = ctx.drain_pdata().await;
+                assert!(out.is_empty(), "everything should be routed");
+
+                let acme_batch = acme_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata1.payload_ref().otap_ref().unwrap(),
+                    acme_batch.payload_ref().otap_ref().unwrap()
+                );
+
+                let other_batch = other_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata2.payload_ref().otap_ref().unwrap(),
+                    other_batch.payload_ref().otap_ref().unwrap()
+                );
+            })
+            .validate(|_ctx| async move {});
     }
 
     #[test]
@@ -2740,8 +2794,13 @@ mod test {
                     1,
                     upstream_node_id,
                 )
-                .with_transport_headers(headers.clone())
-                .with_peer_addr(peer_addr);
+                .with_metadata(
+                    ContextFixture::builder()
+                        .capture(&headers)
+                        .retain_original_names()
+                        .compile_standalone()
+                        .form_captured(&headers, Some(peer_addr)),
+                );
 
                 ctx.process(Message::PData(pdata))
                     .await
@@ -2758,14 +2817,12 @@ mod test {
                     ("info_port", &info_ctx),
                 ] {
                     assert_eq!(
-                        context
-                            .transport_headers()
-                            .expect("transport headers retained"),
-                        &headers,
+                        captured_headers(context.metadata()).expect("transport headers retained"),
+                        headers,
                         "{port} lost the inbound transport headers"
                     );
                     assert_eq!(
-                        context.peer_addr(),
+                        peer(context.metadata()),
                         Some(peer_addr),
                         "{port} lost the inbound peer address"
                     );

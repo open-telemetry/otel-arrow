@@ -4,7 +4,7 @@
 // These tests live under identity's fixtures to inject faults through the existing store hooks.
 use super::*;
 use crate::receivers::filelog_receiver::delivery::{
-    Blocked, CheckpointOutcome, Delivery, DeliveryError, PendingOwner, SendOutcome,
+    Blocked, CheckpointOutcome, Delivery, DeliveryError, PendingOwner, RetainedBatch, SendOutcome,
     SyncOutcome as DeliverySyncOutcome, send_attempt,
     tests::{Builder, builder, handler},
 };
@@ -31,17 +31,10 @@ fn ack(d: &mut Delivery<Builder>, now: Instant) -> otel_arrow_dfe_engine::contro
     data
 }
 
-/// Scenario: A batch traverses the engine output, returns its matching Ack, and the checkpoint store is reopened afterward.
-/// Guarantees: Durable application precedes release and exact carry promotion; recovered progress includes only authorized bytes.
-#[tokio::test(flavor = "current_thread")]
-async fn ack_commits_before_release_and_recovery() {
-    let f = Fixture::new();
-    let path = f.write("app", b"abcdef");
-    let inputs = f.inputs(|_| {});
-    let mut owner = f.owner(&inputs);
-    let seed = commit(&mut owner, &path, Context::Unrelated);
-    let now = Instant::now();
-    let mut d = Delivery::new(batch(&seed), &inputs).unwrap();
+async fn send_and_ack(
+    d: &mut Delivery<impl RetainedBatch>,
+    now: Instant,
+) -> otel_arrow_dfe_engine::control::CallData {
     let (tx, rx) = otel_arrow_dfe_channel::mpsc::Channel::new(1);
     let handler = handler(tx);
     let attempt = d.next_attempt(now).unwrap().unwrap();
@@ -59,6 +52,21 @@ async fn ack_commits_before_release_and_recovery() {
     let id = received.context_mut().pop_frame().unwrap().route.calldata;
     assert_eq!(id, correlation.calldata());
     assert!(d.complete(&id, true, now).unwrap());
+    id
+}
+
+/// Scenario: A batch traverses the engine output, returns its matching Ack, and the checkpoint store is reopened afterward.
+/// Guarantees: Durable application precedes release and exact carry promotion; recovered progress includes only authorized bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn ack_commits_before_release_and_recovery() {
+    let f = Fixture::new();
+    let path = f.write("app", b"abcdef");
+    let inputs = f.inputs(|_| {});
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let now = Instant::now();
+    let mut d = Delivery::new(batch(&seed), &inputs).unwrap();
+    let id = send_and_ack(&mut d, now).await;
     assert_eq!(
         owner
             .state()
@@ -94,6 +102,98 @@ async fn ack_commits_before_release_and_recovery() {
             .unwrap()
             .committed_offset,
         3
+    );
+}
+
+/// Scenario: A short ASCII line larger than the history window is Acked with the preceding line, then the store reopens.
+/// Guarantees: Both that guard and the next record's guard cover their exact 64-byte suffix, and recovery emits only the next record.
+#[tokio::test(flavor = "current_thread")]
+async fn short_ascii_checkpoint_resumes_at_next_record() {
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use std::task::Waker;
+
+    let f = Fixture::new();
+    let mut bytes = b"first\n".to_vec();
+    bytes.extend((0..255).map(|i| b'!' + (i % 90) as u8));
+    bytes.push(b'\n');
+    let boundary = bytes.len();
+    bytes.extend_from_slice(b"next record\n");
+    let path = f.write("app", &bytes);
+    let inputs = f.inputs(|c| c.batch.max_records = 2);
+    let now = Instant::now();
+    let read_batch = |seed: ReaderSeed| {
+        let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+            open(&path).map_err(AccessFailure::from)
+        });
+        let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+        let (file_id, epoch, offset, resume) = (seed.file_id, seed.epoch, seed.offset, seed.resume);
+        let key = scheduler.admit(seed).unwrap();
+        let mut sink = Batcher::new(&inputs, || now, || 123);
+        sink.register(
+            key,
+            file_id,
+            epoch,
+            offset,
+            resume,
+            &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+        )
+        .unwrap();
+        let _ = scheduler.turn(
+            now,
+            Permission {
+                read: true,
+                process: true,
+                memory: true,
+            },
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        if sink.builder.retained().is_none() {
+            sink.builder.seal().unwrap();
+        }
+        sink
+    };
+
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let file_id = seed.file_id;
+    let sink = read_batch(seed);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 2);
+    let suffix = &bytes[boundary - 64..boundary];
+    let guard = cp::CommittedFrontierGuard::compute(boundary as u64, suffix).unwrap();
+    assert_eq!(batch.progress[0].new_committed_frontier_guard, guard);
+    let mut delivery = Delivery::new(sink, &inputs).unwrap();
+    let _ = send_and_ack(&mut delivery, now).await;
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Applied(_)
+    ));
+    assert_eq!(owner.synced_sequence(), 2);
+    drop(delivery);
+    drop(owner);
+
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    assert_eq!(seed.file_id, file_id);
+    assert_eq!(seed.offset, boundary as u64);
+    assert_eq!(seed.frontier.bytes(), suffix);
+    let sink = read_batch(seed);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1);
+    let range = batch.provenance[0].frame_range;
+    assert_eq!(
+        (range.start, range.end),
+        (boundary as u64, bytes.len() as u64)
+    );
+    assert_eq!(
+        batch.progress[0].new_committed_frontier_guard,
+        cp::CommittedFrontierGuard::compute(range.end, &bytes[bytes.len() - 64..]).unwrap()
     );
 }
 
@@ -150,6 +250,48 @@ fn checkpoint_failure_resolves_original_transaction_once() {
             3
         );
     }
+}
+
+/// Scenario: The destination Acked a batch, but pre-append compaction failed while writing the snapshot.
+/// Guarantees: The batch stays retained during backoff; recovery applies the original progress once without another send.
+#[test]
+fn interrupted_rollover_keeps_acked_batch_until_checkpoint() {
+    let f = Fixture::new();
+    let inputs = f.inputs(|c| c.checkpoint.compact_after_transactions = 1);
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &f.write("app", b"abc"), Context::Unrelated);
+    let now = Instant::now();
+    let mut delivery = Delivery::new(batch(&seed), &inputs).unwrap();
+    let id = ack(&mut delivery, now);
+    owner.store.inject_write_failure_after(12);
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Blocked(Blocked {
+            owner: PendingOwner::Batch,
+            cause: Some(_)
+        })
+    ));
+    assert!(owner.store.has_unresolved_compaction());
+    assert!(!delivery.builder().released);
+    assert!(delivery.next_attempt(now).unwrap().is_none());
+    let at = delivery.next_deadline().unwrap();
+    assert!(matches!(
+        delivery.checkpoint(&mut owner, at).unwrap(),
+        CheckpointOutcome::Applied(_)
+    ));
+    assert!(delivery.builder().released);
+    assert!(!delivery.complete(&id, true, at).unwrap());
+    assert_eq!(owner.synced_sequence(), 1);
+    drop(owner);
+    assert_eq!(
+        f.owner(&inputs)
+            .state()
+            .unwrap()
+            .get(&seed.file_id)
+            .unwrap()
+            .committed_offset,
+        3
+    );
 }
 
 /// Scenario: Required file synchronization fails after an Acked append.
@@ -890,4 +1032,63 @@ fn late_send_after_sync_failure_is_a_noop() {
         d.checkpoint(&mut owner, due).unwrap(),
         CheckpointOutcome::NotReady
     ));
+}
+
+/// Scenario: batch A awaits deferred sync and B enters retry backoff during drain; optional growth then needs repair.
+/// Guarantees: only the sync and maintenance deadlines wake delivery, A is synced live, and B remains retained and uncommitted.
+#[test]
+fn drain_deadlines_exclude_resend_but_include_sync_and_growth_repair() {
+    let f = Fixture::new();
+    let path = f.write("app", b"");
+    let inputs = f.inputs(|c| c.checkpoint.sync_interval = Duration::from_secs(2));
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    fs::write(&path, b"abcdef").unwrap();
+    assert!(owner.queue_fingerprint(&seed, b"abcdef").unwrap());
+    let now = Instant::now();
+    let mut b = batch(&seed);
+    b.reseal = Some(next_progress(&seed));
+    let mut d = Delivery::new(b, &inputs).unwrap();
+    let _ = ack(&mut d, now);
+    assert!(matches!(
+        d.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Applied(_)
+    ));
+    let id = d.next_attempt(now).unwrap().unwrap().correlation;
+    d.sent(id, SendOutcome::Accepted, now).unwrap();
+    d.begin_drain();
+    assert!(d.complete(&id.calldata(), false, now).unwrap());
+    let due = now + inputs.settings().checkpoint.sync_interval;
+    assert_eq!(d.next_deadline(), Some(due));
+    assert!(
+        d.next_attempt(now + inputs.settings().retry.initial_backoff)
+            .unwrap()
+            .is_none()
+    );
+    owner.store.inject_write_failure_after(0);
+    assert!(matches!(
+        d.sync(&mut owner, due).unwrap(),
+        DeliverySyncOutcome::Blocked(Blocked {
+            owner: PendingOwner::Growth,
+            ..
+        })
+    ));
+    assert_eq!(owner.synced_sequence(), 2);
+    let repair = due + inputs.settings().retry.max_backoff;
+    assert_eq!(d.next_deadline(), Some(repair));
+    assert!(matches!(
+        d.sync(&mut owner, repair).unwrap(),
+        DeliverySyncOutcome::Synced
+    ));
+    assert!(d.next_deadline().is_none());
+    assert!(d.next_attempt(repair).unwrap().is_none());
+    assert_eq!(
+        owner
+            .state()
+            .unwrap()
+            .get(&seed.file_id)
+            .unwrap()
+            .committed_offset,
+        3
+    );
 }

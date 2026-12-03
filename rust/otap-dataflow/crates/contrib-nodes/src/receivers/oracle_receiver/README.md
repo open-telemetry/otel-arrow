@@ -77,7 +77,8 @@ including `max_batch_bytes` and `nack_backoff`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `source_id` | string | **required** | Non-empty logical source identity, at most 256 UTF-8 bytes. Used in checkpoints and emitted telemetry; do not include credentials or sensitive connection details. |
+| `source_id` | string | **required** | Non-empty output label and checkpoint namespace, at most 256 UTF-8 bytes. Do not include credentials or sensitive connection details. |
+| `source_context` | object | omitted | Optional effective principal, default schema, and visibility revision; see [logical source context](#logical-source-context). |
 | `connection` | object | **required** | Oracle connection string and Instant Client directory. |
 | `query` | object | **required** | One SQL statement and its polling, row, byte, and timeout limits. |
 | `watermark` | object | **required** | Snapshot selection, or a scalar/composite cursor definition and initial position. |
@@ -86,6 +87,16 @@ including `max_batch_bytes` and `nack_backoff`.
 These fields belong inside a node's `config:` block, not at the pipeline root.
 There is no `queries` list, `query.name`, configurable `query.output`, or
 `query.error_policy` field.
+
+### Logical source context
+
+Optional top-level `source_context: {principal: audit_reader, schema: AUDIT,
+revision: "1"}` declares the effective login, default schema, and visibility
+policy version. Context changes reject existing saved progress; password-only
+rotation does not. This does not configure the session or coordinate readers.
+See [logical database-source identity and migration](../../../../scraper/README.md#logical-database-source-identity)
+before enabling it for an existing checkpoint. The output `source_id` is a label,
+not the path-independent database identity or an exclusive-reader guard.
 
 ### Connection
 
@@ -155,11 +166,12 @@ reuse a checkpoint for a different schema or source.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `query.statement` | string | **required** | One read-only [native query](#native-source-sql), retaining explicit cursor predicates/order in incremental modes, at most 16 KiB after trimming surrounding whitespace and the optional final semicolon. |
+| `query.event_time_column` | string | unset | Selected `DATE` or `TIMESTAMP` family column or alias for event time in any watermark mode. Values without a timezone are interpreted as UTC. |
 | `query.interval` | duration string | `1m` | Between `1m` and `24h`, inclusive, with whole-second precision. `1.5m` is valid (90 seconds); `60.5s` is not. Delay after a poll cycle ends; acknowledged catch-up pages do not wait this interval. |
 | `query.fetch_size_rows` | integer | `300` | Between `1` and `10000`, and no greater than `max_rows_per_poll`. Target rows per native fetch, further capped by row and byte budgets. |
 | `query.max_rows_per_poll` | integer | **required** | Between `1` and `10000`. Maximum rows fetched per page, including catch-up pages. |
 | `query.max_batch_bytes` | byte count or size string | **required** | Between 1 byte and 256 MiB, inclusive. For example, `10485760` or `10 MiB`. Applied separately to normalized row storage and encoded OTLP. |
-| `query.timeout` | duration string | `30s` | Positive whole seconds from `1s` through `5m`. Native Oracle call timeout, not a whole-query, whole-poll or downstream-ACK deadline. |
+| `query.timeout` | duration string | `30s` | Positive whole seconds from `1s` through `5m`. Whole-operation deadline for each validation, reconnect, or page fetch, plus bounded cleanup below. Not a whole-poll or downstream-ACK deadline. |
 | `query.catch_up.max_pages` | integer | `32` | Between `1` and `1024`. Maximum page fetches per cycle, including empty probes. Set to `1` for single-page cycles. |
 | `query.catch_up.max_duration` | duration string | `10s` | Between `1ms` and `5m`. Elapsed cycle budget for admitting another fetch, not an in-flight query deadline. |
 
@@ -276,9 +288,12 @@ Oracle timestamp family and precision. Configured initial timestamps are canonic
 to UTC before fingerprinting. Cursors are extracted from the already-normalized
 output row, without a second native decode.
 
-Only timestamp scalar keys are also used as the OTLP event timestamp. Integer
-and string keys remain ordinary body fields; their event time uses the shared
-observation-time fallback instead of treating a key as time.
+Set `query.event_time_column: EVENT_TIME` to use a selected timestamp column
+or result alias without changing paging or checkpoints. This takes precedence
+over the timestamp cursor in timestamp scalar and composite modes. If unset,
+the timestamp cursor supplies event time when present. With no mapped column,
+a null value, the Unix epoch, or a value outside OTLP's timestamp range, the
+record uses observation time. The column remains in the body.
 
 For example, consider an integer scalar watermark on `EVENT_ID` with
 `source_id: oracle-audit`. The query returns this input row:
@@ -364,8 +379,11 @@ Snapshot SQL retains the single read-only source restriction: no user
 parameters, `FOR UPDATE`, `INTO`, or additional executable statements.
 Native joins, CTEs, subqueries, expressions, comments, and set operations are
 allowed. Source ordering and row limits retain their native meaning.
-All returned columns are mapped to the log body. Event timestamps use observation
-time because snapshot mode selects no timestamp cursor column.
+All returned columns are mapped to the log body. To use a selected timestamp
+column or alias as event time, set `query.event_time_column`. Without this
+setting, or when the value is null or outside OTLP's range, event time is the
+poll observation time. Snapshot mode still returns the complete result on
+every poll, including unchanged rows.
 
 For example, if the query returns this result row:
 
@@ -496,7 +514,7 @@ format. No migration or reset is required for unchanged configurations.
 | --- | --- |
 | Signal | Logs only; one `LogRecord` per emitted row. |
 | Body | Structured key-value body containing all selected columns under their returned names. |
-| Event timestamp | Configured timestamp cursor column; observation time is used if the source time cannot fit OTLP's unsigned nanosecond range. |
+| Event timestamp | Explicit `query.event_time_column`, otherwise the timestamp cursor if present. Observation time is used if no column is mapped or the value is null, the Unix epoch, or outside OTLP's range. |
 | Observed timestamp | Time the page was observed by the receiver. |
 | Severity / event name | `INFO` / `database.query.row`. |
 | Resource attributes | `db.system.name=oracle.db` and `receiver.database.source_id=<source_id>`. |
@@ -585,10 +603,42 @@ formatting; it is not a durable production destination.
 The shared runtime owns retry scheduling: transient database failures retry at
 1, 2, 4, 8, 16 and then 30 seconds, capped, until recovery or stop. Oracle uses
 an explicit allowlist for broken sessions, listener/database unavailability and
-native call timeouts. Authentication, permissions, invalid SQL/schema/values,
+native call timeouts, plus whole-operation expiry after confirmed cleanup.
+Authentication, permissions, invalid SQL/schema/values,
 and unconfirmed worker cleanup are not retryable. A native operation must
 finish and drop failed session state on its worker before reporting a retryable
 failure; a stuck operation follows shared bounded cleanup and ownership quarantine.
+
+`query.timeout` bounds the entire adapter operation without resetting per OCI
+call. It defaults to `30s` and accepts whole seconds from `1s` through `5m`.
+Each validation, reconnect, and page fetch
+gets one fresh budget covering credential acquisition, worker queueing,
+connection startup, preparation/metadata, all fetches and conversions, and
+transaction completion. Long operations can time out even when individual
+native calls complete quickly; tune the query, page size, or timeout
+within the supported range.
+
+On expiry the adapter requests operation-scoped cancellation on the dedicated
+native cancellation worker. It allows up to five additional seconds total to
+join the operation and cancellation and destroy the session on the query worker,
+discarding all partial results. Only confirmed cleanup returns a retryable
+timeout. A native cancellation error does not skip session discard when both
+workers have completed; retry still requires successful discard within the same
+five-second budget and confirmed cancellation state. Worker or state failures,
+unfinished work, and failed or unconfirmed discard remain terminal.
+Deterministic local query failures, such as snapshot row/byte limits or
+incompatible result metadata, keep their original error and source-pause policy
+when teardown crosses the operation deadline but cleanup is confirmed within
+that budget. They do not become retryable timeouts. Native interruption errors
+are not treated as deterministic local failures.
+Shared recovery then reconnects/revalidates and replays from the
+committed cursor using the shared capped backoff; there is no
+adapter-local retry loop or separate retry budget. Unconfirmed cleanup fails closed
+and rejects new work. Shared shutdown owns its bounded cleanup attempt
+and retains source ownership if native cleanup cannot be confirmed.
+No async deadline can forcibly terminate a stuck OCI call or destructor; a
+quarantined source requires process restart. The query deadline does not cover
+downstream delivery/ACK, checkpoint I/O, a whole catch-up cycle, or all retries.
 
 Reconnect replaces the session on the existing query worker using the current
 provider credentials. Shared code revalidates metadata before fetching again.
@@ -824,6 +874,21 @@ cargo test -p otel-arrow-dfe-scraper
 cargo test -p otel-arrow-dfe-contrib-nodes --features oracle --example oracle_load_generator
 ```
 
+The `deadline_tests` unit tests use controlled Tokio time and explicitly gated
+native workers, not an Oracle database. They cover one budget across credential
+waits and queued native work in validation/reconnect/execution, retry only after
+cleanup, native cancellation errors followed by successful or failed discard,
+and non-retryable worker/state failures or unconfirmed cleanup. Test-only hooks
+inject numeric native errors on the cancellation worker and gate discard
+completion; they do not simulate OCI interruption or destruction.
+Live qualification requires
+a disposable database and supported Instant Client/OS combinations: a slow SELECT
+or fetch sequence exceeding the total budget while individual calls complete,
+cancellation during execute/fetch/connect, session destruction after cancellation,
+and shared reconnect/revalidation from unchanged committed progress. Also test
+stop racing with expiry and a non-responsive server/cancellation path. Passing
+unit tests or the opt-in row smoke test does not establish these OCI guarantees.
+
 The factory tests cover existing shared checkpoints, exact lease ownership and
 case-distinct sources. The generator regression test keeps its `NUMBER(18)`
 cursor compatible with the adapter's supported integer precision.
@@ -839,37 +904,20 @@ cargo test -p otel-arrow-dfe-contrib-nodes --features oracle emits_oracle_rows_w
 
 ## Telemetry
 
-The receiver uses the shared `receiver.database` metric set. These instruments
-describe receiver activity, not database monitoring metrics.
+The receiver uses shared collection metrics and database-specific diagnostics.
+These instruments describe receiver activity, not database monitoring metrics.
 
 ### Metric Sets
 
-#### `receiver.database`
+Oracle uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
+`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
+`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
+checkpoint, and operational diagnostics. The same contract applies to
+PostgreSQL and SQL Server.
 
-Metrics are counters except for the rejection-pause gauge, with no custom measurement attributes.
-Common engine resource and node context may still accompany them.
-
-| Metric | Unit | Description |
-| --- | --- | --- |
-| `receiver.database.starts` | `{start}` | Receiver starts. |
-| `receiver.database.polls` | `{poll}` | Attempted bounded query polls. |
-| `receiver.database.query_failures` | `{failure}` | Failed query executions. |
-| `receiver.database.reconnects` | `{attempt}` | Reconnect attempts after transient database failures. |
-| `receiver.database.batches_sent` | `{batch}` | Pages sent downstream. |
-| `receiver.database.rows_sent` | `{row}` | Rows sent downstream. |
-| `receiver.database.encoded_bytes_sent` | `By` | Encoded OTLP bytes sent downstream. |
-| `receiver.database.event_time_fallbacks` | `{record}` | Records using observation time because source time is outside OTLP's range. |
-| `receiver.database.acks` | `{ack}` | Matching downstream ACKs; not necessarily successful checkpoint commits. |
-| `receiver.database.nacks` | `{nack}` | Matching downstream NACKs. |
-| `receiver.database.rejection_paused` | `1` | Gauge: one while permanent rejection pauses this source, otherwise zero. |
-| `receiver.database.replays` | `{replay}` | Replay requests recorded when a matching NACK rewinds the pending page. |
-| `receiver.database.stale_feedback` | `{feedback}` | Correlated feedback rejected because it does not match the pending page. |
-| `receiver.database.checkpoint_commits` | `{commit}` | Successful checkpoint commits. |
-| `receiver.database.checkpoint_failures` | `{failure}` | Failed checkpoint writes. |
-| `receiver.database.checkpoint_cleanup_failures` | `{failure}` | Reported stale-revision cleanup failures. |
-| `receiver.database.cancellations` | `{cancellation}` | Cancellation requests for active operations. |
-| `receiver.database.drains` | `{drain}` | Ingress drain requests handled by the receiver. |
-| `receiver.database.shutdowns` | `{shutdown}` | Immediate shutdown requests handled by the receiver. |
+Collection succeeds after query validation and encoding, including empty
+results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
+separate from collection outcomes.
 
 ### Events
 
@@ -890,6 +938,8 @@ Common engine resource and node context may still accompany them.
 | `database_receiver.drain_deadline_reached` | `warn` | Drain deadline reached during unresolved delivery. |
 | `database_receiver.cancellation_failed` | `warn` | An active operation could not be interrupted. |
 | `database_receiver.worker_abandoned` | `warn` | Worker cleanup could not be joined; ownership retained until process exit. |
+| `database_receiver.telemetry_failed` | `warn` | Periodic metric reporting failed. |
+| `database_receiver.terminal_metrics_failed` | `warn` | Final metric reporting failed during a fatal exit. |
 
 ## Limits
 
