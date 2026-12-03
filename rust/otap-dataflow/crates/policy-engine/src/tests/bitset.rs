@@ -16,16 +16,17 @@ use crate::bitset::{BitsetBufferPool, DenseBitset, MAX_POOLED_BUFFER_WORDS, MAX_
 #[test]
 fn test_dense_bitset_ops_arrow_buffer_and_pool_reuse() {
     // 1. Empty, full, word-boundary inserts, iteration, and logical equality ignoring trailing zeroes.
+    let mut init_pool = BitsetBufferPool::default();
     assert!(DenseBitset::new().is_empty());
     assert!(DenseBitset::new().words().is_empty());
-    assert!(DenseBitset::full(0).is_empty());
-    let f64 = DenseBitset::full(64);
+    assert!(DenseBitset::full_with_pool(0, &mut init_pool).is_empty());
+    let f64 = DenseBitset::full_with_pool(64, &mut init_pool);
     assert_eq!(f64.len(), 64);
     assert!(f64.contains(0));
     assert!(f64.contains(63));
     assert!(!f64.contains(64));
 
-    let f65 = DenseBitset::full(65);
+    let f65 = DenseBitset::full_with_pool(65, &mut init_pool);
     assert_eq!(f65.len(), 65);
     assert!(f65.contains(64));
     assert!(!f65.contains(65));
@@ -242,7 +243,8 @@ fn test_dense_bitset_arrow_interop_sliced_nulls_and_validity() {
 
     // All-nulls None validity returns all rows in 0..num_rows.
     let all_valid = DenseBitset::from_validity_buffers(65, None, None, None, &mut pool);
-    assert_eq!(all_valid, DenseBitset::full(65));
+    let mut ref_pool = BitsetBufferPool::default();
+    assert_eq!(all_valid, DenseBitset::full_with_pool(65, &mut ref_pool));
     pool.recycle(all_valid);
 
     // Empty mask short-circuits without allocating.
@@ -291,7 +293,9 @@ fn test_dense_bitset_arrow_set_null_bits_non_nullable_and_masked_word_cap() {
             pool.recycle(bs_no_null);
 
             let bs_with_null = DenseBitset::from_boolean_array(&sliced, true, None, &mut pool);
-            assert_eq!(bs_with_null, DenseBitset::full(len));
+            let expected_full = DenseBitset::full_with_pool(len, &mut pool);
+            assert_eq!(bs_with_null, expected_full);
+            pool.recycle(expected_full);
             pool.recycle(bs_with_null);
 
             // Negated on all-1 value buffer: no slot is valid false, so result must be empty.

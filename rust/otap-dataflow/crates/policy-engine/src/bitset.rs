@@ -38,23 +38,6 @@ impl DenseBitset {
         Self { words: Vec::new() }
     }
 
-    /// Creates a bitset with all indices in `0..num_rows` set.
-    #[must_use]
-    pub(crate) fn full(num_rows: usize) -> Self {
-        if num_rows == 0 {
-            return Self::new();
-        }
-        let num_words = num_rows.div_ceil(64);
-        let mut words = vec![u64::MAX; num_words];
-        let rem = num_rows & 63;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
-        }
-        Self { words }
-    }
-
     /// Creates a dense bitset with all bits in `0..num_rows` set, reusing a buffer from `pool`.
     #[must_use]
     pub(crate) fn full_with_pool(num_rows: usize, pool: &mut BitsetBufferPool) -> Self {
