@@ -9,7 +9,8 @@ use std::{collections::BTreeSet, path::PathBuf};
 pub(super) const HELP: &str = r"cargo xtask conformance [--component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
   Validate the current working tree and print the conformance results.
   --component FULL_URN checks one factory, deployed scenarios and coverage gaps.
-  --base REF also checks for new or lost live rollout coverage against REF.
+  --base REF compares live rollout coverage, including uncommitted changes, with a local Git revision.
+             Use a branch (e.g. origin/main), tag, or commit SHA.
   --with NAME also runs fixtures requiring this prerequisite (repeatable).
   --html PATH exports a self-contained HTML report, including findings on an unsuccessful run.
   --open opens the HTML report in the default browser (default path: target/conformance.html).

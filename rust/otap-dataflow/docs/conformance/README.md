@@ -23,10 +23,16 @@ visible. Controller extensions get startup configuration preflight. The
 [check catalog](checks.yaml) describes each observation. The generated
 [support table](live-support.md) lists known gaps and their required environment.
 
-Use `--base REF` to identify new nodes without rollout evidence and lost
-coverage. Documented inherited gaps remain visible. The command writes requested
-reports before exiting unsuccessfully for a regression. Local runs require the
-normal Rust build prerequisites. Python and Docker are unnecessary.
+Use `--base REF` to compare the current working tree, including uncommitted
+changes, with any revision that resolves locally to a commit. For example,
+`--base origin/main` uses your local remote-tracking branch. A tag or a commit
+SHA also works. The comparison identifies new nodes without rollout evidence
+and lost coverage. Documented inherited gaps remain visible. The command writes
+requested reports before exiting unsuccessfully for a regression. Local runs
+require the normal Rust build prerequisites. Python and Docker are unnecessary.
+
+The Linux coverage job runs this same native suite alongside the workspace
+tests so Codecov includes the paths exercised by a live deployment.
 
 ### Checking one component
 
@@ -55,8 +61,10 @@ Independent behavior checks still run.
 
 ### Add a live fixture for a component
 
-Follow the [fixture authoring guide][authoring] to configure a component,
-prepare its input files, and choose an observable result for each rollout.
+The live rollout command and fixtures can be used on their own.
+Use the [fixture guide](../../crates/conformance/fixtures/README.md) to
+configure a component, prepare its input files, and choose an observable result
+for each rollout.
 It includes a complete processor fixture and follows the host-metrics receiver
 from its checked-in assets to the two running pipelines. The generated
 [support table](live-support.md) shows which components have a fixture and
@@ -66,5 +74,3 @@ The component fixture checks the behavior specified by its probe. Engine-wide
 scenarios also check that the committed generation keeps serving after an
 invalid graph or an attempt to change startup-owned settings, such as the
 observability pipeline. Controller extensions receive startup checks.
-
-[authoring]: ../../crates/conformance/fixtures/README.md

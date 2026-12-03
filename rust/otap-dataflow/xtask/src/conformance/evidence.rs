@@ -4,7 +4,7 @@
 //! Validate native deployment observations before reporting them.
 use super::coverage;
 use anyhow::{Context, Result, ensure};
-use otel_arrow_dfe_conformance_model::{Observations, Operation, OperationOutcome};
+use otel_arrow_dfe_conformance_model::{Observations, Operation, OperationOutcome, Scenario};
 use std::path::Path;
 
 /// Validate each job separately before combining jobs with different linked features or prerequisites.
@@ -17,15 +17,32 @@ pub(super) fn verify_artifact(root: &Path, report: &Observations) -> Result<()> 
         );
     }
     let catalog = otel_arrow_dfe_conformance_model::catalog()?;
-    for (urn, scenario) in otel_arrow_dfe_conformance_model::REQUIRED_ROLLOUTS {
-        if catalog
-            .iter()
-            .any(|(id, c)| c.scenario == Some(scenario) && report.checks.get(id) == Some(&true))
-        {
+    for (id, contract) in &catalog {
+        let Some(scenario @ (Scenario::LiveRollout | Scenario::ExtensionRollout)) =
+            contract.scenario
+        else {
+            continue;
+        };
+        if report.checks.get(id) != Some(&true) {
+            continue;
+        }
+        for (urn, group) in otel_arrow_dfe_conformance_model::REQUIRED_ROLLOUTS {
+            if group != scenario {
+                continue;
+            }
             ensure!(
                 report.rollouts.get(urn).is_some_and(|r| r.error.is_none()),
                 "missing required passing deployment for {urn}"
             );
+        }
+        for (urn, rollout) in &report.rollouts {
+            let role = urn.split(':').nth(2);
+            if contract.roles.iter().any(|r| Some(r.as_str()) == role) {
+                ensure!(
+                    rollout.error.is_none(),
+                    "{id} reported a pass despite a failed rollout for {urn}"
+                );
+            }
         }
     }
     let scheduled = coverage::scheduled_fixtures(root, report)?;
@@ -63,6 +80,47 @@ mod tests {
     use super::coverage::CATALOG;
     use super::*;
     use std::fs;
+
+    /// Scenario: a valid syslog rollout and a failed processor rollout are summarized as a passing live contract.
+    /// Guarantees: a required receiver's success cannot hide another scheduled node's failure, and an honest failure is reportable.
+    #[test]
+    fn passing_rollout_summary_requires_all_observed_nodes_in_its_scope_to_pass() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = dir.path().join(CATALOG);
+        fs::create_dir_all(catalog.parent().unwrap())?;
+        let receiver = "urn:otel:receiver:syslog_cef";
+        let processor = "urn:otel:processor:attribute";
+        fs::write(
+            catalog,
+            serde_json::to_vec(&serde_json::json!([
+                {"urn": receiver, "config": {}, "probe": {}},
+                {"urn": processor, "config": {}, "probe": {}}
+            ]))?,
+        )?;
+        let mut report = Observations {
+            checks: [("live-rollout".into(), true)].into(),
+            linked_validators: [(receiver.into(), true), (processor.into(), true)].into(),
+            rollouts: serde_json::from_value(serde_json::json!({
+                (receiver):{"operations":{
+                    "add":{"status":"passed"},"change":{"status":"passed"},"remove":{"status":"passed"}
+                },"error":null},
+                (processor):{"operations":{
+                    "add":{"status":"passed"},"change":{"status":"failed","reason":"wrong value"},
+                    "remove":{"status":"unexercised"}
+                },"error":"change: wrong value"}
+            }))?,
+            ..Default::default()
+        };
+        let error = verify_artifact(dir.path(), &report)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("live-rollout") && error.contains(processor),
+            "{error}"
+        );
+        let _ = report.checks.insert("live-rollout".to_owned(), false);
+        verify_artifact(dir.path(), &report)
+    }
 
     /// Scenario: two runs link a broker fixture, but only one has the broker available.
     /// Guarantees: only the eligible run owes results, and an omitted row or a pass after a failed stage is rejected.
