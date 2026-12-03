@@ -8219,7 +8219,8 @@ version = "0.68.0"
 dependencies = [
  "ahash",
  "aho-corasick",
- "arrow",
+ "arrow-array",
+ "arrow-buffer",
  "memchr",
  "regex-automata",
  "regex-syntax",

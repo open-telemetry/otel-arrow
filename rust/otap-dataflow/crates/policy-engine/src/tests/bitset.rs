@@ -1,8 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use arrow::array::{Array, BooleanArray};
-use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow_array::{Array, BooleanArray};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 
 use crate::bitset::{BitsetBufferPool, DenseBitset, MAX_POOLED_BUFFER_WORDS, MAX_POOLED_BUFFERS};
 

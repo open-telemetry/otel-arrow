@@ -7,8 +7,8 @@
 // them up.
 #![allow(dead_code)]
 
-use arrow::array::{Array, BooleanArray};
-use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_array::{Array, BooleanArray};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 
 /// Lazily allocated dense bitset backed by `Vec<u64>` words.
 ///
