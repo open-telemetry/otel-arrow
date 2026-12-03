@@ -217,7 +217,7 @@ fn invalid_input(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use otel_arrow_dfe_otap::crypto::ensure_crypto_provider;
     use otel_arrow_dfe_test_tls_certs::{
@@ -231,7 +231,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsConnector;
 
-    fn fixture() -> (tempfile::TempDir, GeneratedCa, GeneratedCa, Config) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, GeneratedCa, GeneratedCa, Config) {
         ensure_crypto_provider();
         let directory = tempfile::tempdir().unwrap();
         let server_ca = generate_ca("WEF server CA");
@@ -258,7 +258,7 @@ mod tests {
         (directory, server_ca, client_ca, config)
     }
 
-    fn connector(server_ca: &str, client: Option<&GeneratedCert>) -> TlsConnector {
+    pub(crate) fn connector(server_ca: &str, client: Option<&GeneratedCert>) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(server_ca.as_bytes()).unwrap())
