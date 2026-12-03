@@ -279,7 +279,7 @@ fn validate_engine_config_for_startup(
     engine_cfg: &OtelDataflowSpec,
     run_options: &ControllerRunOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    startup::validate_engine_components(engine_cfg, &OTAP_PIPELINE_FACTORY)?;
+    Controller::new(&OTAP_PIPELINE_FACTORY).validate_engine_components(engine_cfg)?;
     startup::validate_controller_extensions(engine_cfg, &run_options.extensions)?;
     _ = OTAP_PIPELINE_FACTORY.compile_initial_context(&engine_cfg.resolve())?;
     Ok(())
@@ -382,6 +382,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // final status: the controller only drains, because another run may follow it.
     startup::shutdown_console_and_exit(&result)
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "experimental-filelog",
+    any(feature = "topic", feature = "core-nodes")
+))]
+mod filelog_validate_topic;
 
 #[cfg(test)]
 mod tests {

@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    cell::RefCell,
     fmt,
     fmt::{Debug, Display, Write},
+    num::NonZeroUsize,
+    sync::Arc,
 };
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, TimeZone, Utc};
+use lru::LruCache;
 use regex::{Regex, RegexBuilder};
 use serde_json::json;
 
@@ -14,6 +18,17 @@ use crate::{
     ArrayValue, ExpressionError, MapValue, QueryLocation, ValueType, array_value, date_utils,
     map_value,
 };
+
+const REGEX_CACHE_CAPACITY: usize = 64;
+const REGEX_CACHE_MAX_PATTERN_BYTES: usize = 16 * 1024;
+type RegexCache = LruCache<String, Result<Arc<Regex>, regex::Error>>;
+
+thread_local! {
+    // Keep compilation reuse local to each worker without cross-thread locks.
+    static REGEX_CACHE: RefCell<RegexCache> = RefCell::new(RegexCache::new(
+        NonZeroUsize::new(REGEX_CACHE_CAPACITY).expect("regex cache capacity is nonzero"),
+    ));
+}
 
 #[derive(Debug, Clone)]
 pub enum Value<'a> {
@@ -45,16 +60,40 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Borrows regex values; other values use a 64-entry per-thread LRU compilation cache.
+    /// Both successful compilations and errors are cached by converted pattern text.
+    /// Cached successes share compiled and search state instead of cloning the regex.
+    /// Patterns over 16 KiB are compiled without caching either success or failure.
     pub fn convert_to_regex(&self) -> Result<ValueRegex<'a>, regex::Error> {
         match self {
             Value::Regex(r) => Ok(ValueRegex::Ref(r.get_value())),
             v => {
-                let s = v.convert_to_string();
-
-                Ok(ValueRegex::Owned(Regex::new(s.as_ref())?))
+                let pattern = v.convert_to_string();
+                REGEX_CACHE.with(|cache| {
+                    get_or_compile_regex(&mut cache.borrow_mut(), pattern, Regex::new)
+                        .map(ValueRegex::Shared)
+                })
             }
         }
     }
+}
+
+fn get_or_compile_regex(
+    cache: &mut RegexCache,
+    pattern: ValueString<'_>,
+    compile: impl FnOnce(&str) -> Result<Regex, regex::Error>,
+) -> Result<Arc<Regex>, regex::Error> {
+    if pattern.as_ref().len() > REGEX_CACHE_MAX_PATTERN_BYTES {
+        return compile(pattern.as_ref()).map(Arc::new);
+    }
+
+    if let Some(compiled) = cache.get(pattern.as_ref()) {
+        return compiled.clone();
+    }
+
+    let compiled = compile(pattern.as_ref()).map(Arc::new);
+    cache.put(pattern.into(), compiled.clone());
+    compiled
 }
 
 impl Value<'_> {
@@ -1066,6 +1105,8 @@ impl From<ValueString<'_>> for String {
 pub enum ValueRegex<'a> {
     Ref(&'a Regex),
     Owned(Regex),
+    /// Avoids cloning cached search state while keeping returned values thread-safe.
+    Shared(Arc<Regex>),
 }
 
 impl AsRef<Regex> for ValueRegex<'_> {
@@ -1073,6 +1114,7 @@ impl AsRef<Regex> for ValueRegex<'_> {
         match self {
             ValueRegex::Ref(r) => r,
             ValueRegex::Owned(r) => r,
+            ValueRegex::Shared(r) => r,
         }
     }
 }
@@ -1088,6 +1130,7 @@ impl From<ValueRegex<'_>> for Regex {
         match val {
             ValueRegex::Ref(r) => r.clone(),
             ValueRegex::Owned(o) => o,
+            ValueRegex::Shared(r) => Arc::unwrap_or_clone(r),
         }
     }
 }
@@ -1789,6 +1832,209 @@ mod tests {
                 .convert_to_regex()
                 .is_err()
         )
+    }
+
+    /// Scenario: A local cache repeatedly receives the same valid and invalid pattern text.
+    /// Guarantees: Each retained pattern is compiled once, successful hits share the same regex, and matching behavior and errors are preserved.
+    #[test]
+    fn regex_cache_reuses_successful_and_failed_compilations() {
+        let mut cache = RegexCache::new(NonZeroUsize::new(2).unwrap());
+        let mut compiled_patterns = vec![];
+        let mut errors = vec![];
+        let mut retained = None;
+        for pattern in ["^one$", "[", "^one$", "["] {
+            let result = get_or_compile_regex(&mut cache, ValueString::Ref(pattern), |pattern| {
+                compiled_patterns.push(pattern.to_owned());
+                Regex::new(pattern)
+            });
+            if pattern == "[" {
+                errors.push(result.expect_err("invalid pattern").to_string());
+            } else {
+                let regex = result.expect("valid pattern");
+                if let Some(retained) = &retained {
+                    assert!(Arc::ptr_eq(retained, &regex));
+                } else {
+                    retained = Some(Arc::clone(&regex));
+                }
+                assert!(regex.is_match("one"));
+                assert!(!regex.is_match("someone"));
+            }
+        }
+        assert_eq!(compiled_patterns, ["^one$", "["]);
+        assert_eq!(errors[0], errors[1]);
+    }
+
+    /// Scenario: Valid and invalid ASCII and multibyte patterns fall below, at, and above the 16 KiB cacheability limit.
+    /// Guarantees: Only eligible patterns are retained and compiled once; oversized patterns preserve results and errors without disturbing existing entries.
+    #[test]
+    fn regex_cache_limits_retained_pattern_bytes() {
+        for padding in [" ", "\u{00e9}"] {
+            for length in [16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1] {
+                for (prefix, valid) in [("(?x)^a$#", true), ("[", false)] {
+                    let mut cache = RegexCache::new(NonZeroUsize::new(2).unwrap());
+                    let retained =
+                        get_or_compile_regex(&mut cache, ValueString::Ref("^keep$"), Regex::new)
+                            .expect("valid retained pattern");
+                    let mut pattern = prefix.to_owned();
+                    pattern.push_str(&padding.repeat((length - pattern.len()) / padding.len()));
+                    pattern.push_str(&" ".repeat(length - pattern.len()));
+
+                    let mut compilation_count = 0;
+                    let mut compile = |pattern: &str| {
+                        compilation_count += 1;
+                        Regex::new(pattern)
+                    };
+                    let first =
+                        get_or_compile_regex(&mut cache, ValueString::Ref(&pattern), &mut compile);
+                    let second =
+                        get_or_compile_regex(&mut cache, ValueString::Ref(&pattern), &mut compile);
+                    let cacheable = length <= 16 * 1024;
+                    assert_eq!(compilation_count, if cacheable { 1 } else { 2 });
+                    assert_eq!(cache.len(), if cacheable { 2 } else { 1 });
+                    assert_eq!(cache.peek(pattern.as_str()).is_some(), cacheable);
+                    assert!(Arc::ptr_eq(
+                        cache
+                            .peek("^keep$")
+                            .expect("existing entry retained")
+                            .as_ref()
+                            .expect("successful existing compilation"),
+                        &retained,
+                    ));
+
+                    if valid {
+                        let first = first.expect("valid pattern");
+                        let second = second.expect("valid pattern");
+                        assert!(first.is_match("a"));
+                        assert!(!first.is_match("b"));
+                        assert!(second.is_match("a"));
+                        assert!(!second.is_match("b"));
+                        assert_eq!(Arc::ptr_eq(&first, &second), cacheable);
+                    } else {
+                        assert_eq!(
+                            first.expect_err("invalid pattern").to_string(),
+                            second.expect_err("invalid pattern").to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: A two-entry cache receives more distinct patterns, with intervening hits on an older entry.
+    /// Guarantees: Hits refresh recency, evicted patterns compile again, and returned handles remain usable and convertible to owned regexes after eviction.
+    #[test]
+    fn regex_cache_evicts_least_recently_used_compilations() {
+        let mut cache = RegexCache::new(NonZeroUsize::new(2).unwrap());
+        let mut compiled_patterns = vec![];
+        let mut compile = |pattern: &str| {
+            compiled_patterns.push(pattern.to_owned());
+            Regex::new(pattern)
+        };
+        let retained = get_or_compile_regex(&mut cache, ValueString::Ref("^a$"), &mut compile)
+            .expect("valid retained regex");
+        for pattern in ["^b$", "^a$", "^c$", "^a$", "^b$", "^d$"] {
+            get_or_compile_regex(&mut cache, ValueString::Ref(pattern), &mut compile)
+                .expect("valid pattern");
+        }
+        assert_eq!(compiled_patterns, ["^a$", "^b$", "^c$", "^b$", "^d$"]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.peek("^a$").is_none());
+        assert!(retained.is_match("a"));
+        let owned: Regex = ValueRegex::Shared(retained).into();
+        assert!(owned.is_match("a"));
+    }
+
+    /// Scenario: Independent worker threads convert patterns through matching, capture, and direct conversion, then exceed the cache capacity.
+    /// Guarantees: Each thread has an independent 64-entry LRU cache, converted pattern text is shared across types, and native regexes retain borrowing and flags.
+    #[test]
+    fn regex_conversion_cache_is_shared_bounded_and_thread_local() {
+        let precompiled = RegexBuilder::new("^shared$")
+            .case_insensitive(true)
+            .build()
+            .expect("valid precompiled regex");
+        for _ in 0..2 {
+            let precompiled = precompiled.clone();
+            std::thread::spawn(move || {
+                REGEX_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+                let location = QueryLocation::new_fake();
+                let pattern = StringScalarExpression::new(location.clone(), "^shared$");
+                let pattern = Value::String(&pattern);
+                let haystack = StringScalarExpression::new(location.clone(), "shared");
+                let uppercase = StringScalarExpression::new(location.clone(), "SHARED");
+
+                assert!(
+                    Value::matches(&location, &Value::String(&haystack), &pattern)
+                        .expect("valid match"),
+                );
+                assert_eq!(
+                    Value::capture(
+                        &location,
+                        &haystack,
+                        &pattern,
+                        &Value::Integer(&IntegerScalarExpression::new(location.clone(), 0)),
+                    )
+                    .expect("valid capture"),
+                    Some(0..6),
+                );
+                let ValueRegex::Shared(first) = pattern.convert_to_regex().expect("cached pattern")
+                else {
+                    panic!("cached regex should use a shared handle");
+                };
+                let ValueRegex::Shared(second) =
+                    pattern.convert_to_regex().expect("cached pattern")
+                else {
+                    panic!("cached regex should use a shared handle");
+                };
+                assert!(Arc::ptr_eq(&first, &second));
+                let owned: Regex = ValueRegex::Shared(Arc::clone(&first)).into();
+                assert!(owned.is_match("shared"));
+                let native = RegexScalarExpression::new(location.clone(), precompiled);
+                let ValueRegex::Ref(converted) = Value::Regex(&native)
+                    .convert_to_regex()
+                    .expect("native regex")
+                else {
+                    panic!("native regex should remain borrowed");
+                };
+                assert!(std::ptr::eq(converted, native.get_value()));
+                assert!(converted.is_match("SHARED"));
+                assert!(
+                    !Value::matches(&location, &Value::String(&uppercase), &pattern)
+                        .expect("case-sensitive string pattern"),
+                );
+                REGEX_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
+
+                Value::Integer(&IntegerScalarExpression::new(location.clone(), 42))
+                    .convert_to_regex()
+                    .expect("integer pattern");
+                Value::String(&StringScalarExpression::new(location.clone(), "42"))
+                    .convert_to_regex()
+                    .expect("equivalent string pattern");
+                REGEX_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 2));
+
+                for index in 0..64 {
+                    Value::String(&StringScalarExpression::new(
+                        location.clone(),
+                        &format!("^cache-{index}$"),
+                    ))
+                    .convert_to_regex()
+                    .expect("valid pattern");
+                }
+                for pattern in ["^cache-0$", "^cache-overflow$"] {
+                    Value::String(&StringScalarExpression::new(location.clone(), pattern))
+                        .convert_to_regex()
+                        .expect("valid pattern");
+                }
+                REGEX_CACHE.with(|cache| {
+                    let cache = cache.borrow();
+                    assert_eq!(cache.len(), 64);
+                    assert!(cache.peek("^cache-0$").is_some());
+                    assert!(cache.peek("^cache-1$").is_none());
+                    assert!(cache.peek("^cache-overflow$").is_some());
+                });
+            })
+            .join()
+            .expect("regex cache worker completed successfully");
+        }
     }
 
     #[test]

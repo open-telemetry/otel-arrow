@@ -532,11 +532,62 @@ impl<
         Self { pipeline_factory }
     }
 
-    /// Validates that every configured node resolves to a registered component and that the
-    /// static component-specific configuration validates.
+    /// Validate component configuration and direct topic delivery contracts without starting the engine.
     pub fn validate_engine_components(&self, engine_cfg: &OtelDataflowSpec) -> Result<(), String> {
-        startup::validate_engine_components(engine_cfg, self.pipeline_factory)
+        let resolved =
+            startup::resolve_and_validate_engine_components(engine_cfg, self.pipeline_factory)
+                .map_err(|error| error.to_string())?;
+        self.validate_direct_topic_routes(engine_cfg, &resolved)
             .map_err(|error| error.to_string())
+    }
+
+    fn validate_direct_topic_routes(
+        &self,
+        config: &OtelDataflowSpec,
+        resolved: &ResolvedOtelDataflowSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (global, groups) = Self::build_declared_topic_name_maps(config)?;
+        let (modes, _) = Self::infer_topic_modes(config, &global, &groups)?;
+        for pipeline in &resolved.pipelines {
+            let mut exporters = pipeline
+                .pipeline
+                .node_iter()
+                .filter(|(_, node)| node.r#type.as_str() == "urn:otel:exporter:topic")
+                .peekable();
+            if exporters.peek().is_none() {
+                continue;
+            }
+            let requirements = self
+                .pipeline_factory
+                .resolve_connection_wiring_contracts(&pipeline.pipeline)?;
+            for (name, node) in exporters {
+                let Some(required) = requirements.get(name) else {
+                    continue;
+                };
+                let topic = Self::parse_topic_name_from_node_config(node)
+                    .ok_or_else(|| format!("invalid topic in exporter `{name}`"))?;
+                let group = &pipeline.pipeline_group_id;
+                let declared =
+                    Self::resolve_declared_topic_name(group, &topic, &global, &groups)
+                        .ok_or_else(|| format!("unknown topic `{topic}` in exporter `{name}`"))?;
+                let spec = config
+                    .resolve_topic_spec(group, &topic)
+                    .expect("resolved declared topic has a specification");
+                let selected = Self::apply_topic_impl_selection_policy(
+                    modes[&declared],
+                    spec.impl_selection
+                        .unwrap_or(config.engine.topics.impl_selection),
+                );
+                Self::validate_topic_runtime_support(&declared, &spec, selected)?;
+                required.validate_topic(
+                    name,
+                    &topic,
+                    spec.policies.ack_propagation.mode,
+                    selected == InferredTopicMode::BalancedOnly,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Starts the controller with the given engine configurations.

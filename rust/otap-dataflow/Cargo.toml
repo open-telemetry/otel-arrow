@@ -88,6 +88,7 @@ otel-arrow-contrib-data-engine-recordset = "0.1.1"
 aws-config = "1.0"
 aws-msk-iam-sasl-signer = "1.0.1"
 ahash = "0.8.11"
+aho-corasick = "1.1.5"
 arc-swap = "1.7"
 arrow = { version = "59.3", features=["prettyprint"] }
 arrow-buffer = { version = "59.3" }
@@ -342,6 +343,7 @@ topic = ["otel-arrow-dfe-core-nodes/topic"]
 
 # Core receivers.
 host-metrics = ["otel-arrow-dfe-core-nodes/host-metrics"]
+experimental-filelog = ["otel-arrow-dfe-core-nodes/experimental-filelog"]
 journald = ["otel-arrow-dfe-core-nodes/journald"]
 prometheus = ["otel-arrow-dfe-core-nodes/prometheus"]
 syslog-cef = ["otel-arrow-dfe-core-nodes/syslog-cef"]
