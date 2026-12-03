@@ -1532,7 +1532,7 @@ mod tests {
                 |diagnostics| {
                     if use_failure {
                         assert_warning(
-                            &diagnostics,
+                            diagnostics,
                             "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
                         );
                     } else {
@@ -2184,7 +2184,7 @@ mod tests {
                             |diagnostics| {
                                 if level == ColumnarEngineDiagnosticLevel::Warn {
                                     assert_warning(
-                                        &diagnostics,
+                                        diagnostics,
                                         &if scalar {
                                             error.to_string()
                                         } else {
@@ -2909,7 +2909,7 @@ mod tests {
                     |diagnostics| {
                         if value_count == capacity {
                             assert_warning(
-                                &diagnostics,
+                                diagnostics,
                                 "Encountered 1 value(s) which could not be stored due to key overflow",
                             );
                         } else {
@@ -3419,7 +3419,7 @@ mod tests {
                                         } else {
                                             "Encountered 2 Timestamp value(s) which could not be converted into 'DateTime'".into()
                                         };
-                                        assert_warning(&diagnostics, &message);
+                                        assert_warning(diagnostics, &message);
                                     } else {
                                         assert!(diagnostics.is_empty());
                                     }
@@ -3526,7 +3526,7 @@ mod tests {
                                 } else {
                                     "Encountered 2 UInt64 value(s) which could not be converted into 'Integer'".into()
                                 };
-                                assert_warning(&diagnostics, &message);
+                                assert_warning(diagnostics, &message);
                             } else {
                                 assert!(diagnostics.is_empty());
                             }
@@ -3576,7 +3576,7 @@ mod tests {
                 |diagnostics| {
                     if level == ColumnarEngineDiagnosticLevel::Warn {
                         assert_warning(
-                            &diagnostics,
+                            diagnostics,
                             "Encountered 3 UInt64 value(s) which could not be converted into 'Integer'",
                         );
                     } else {
