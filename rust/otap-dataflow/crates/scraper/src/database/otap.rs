@@ -465,12 +465,14 @@ fn cell_to_any(value: CellValue) -> Result<AnyValue, OtlpMappingError> {
         | CellValue::String(value)
         | CellValue::Timestamp(value)
         | CellValue::TimestampTz(value)
+        | CellValue::NativeTimestampBeforeEpoch(value)
         | CellValue::Interval(value) => string_value(value),
     })
 }
 
 fn parse_event_time(value: &CellValue, column: &str) -> Result<Option<u64>, OtlpMappingError> {
     let text = match value {
+        CellValue::NativeTimestampBeforeEpoch(_) => return Ok(None),
         CellValue::Timestamp(value) | CellValue::TimestampTz(value) | CellValue::String(value) => {
             value
         }
@@ -491,12 +493,6 @@ fn parse_event_time(value: &CellValue, column: &str) -> Result<Option<u64>, Otlp
 /// Parses supported timestamp representations for both progress and event time.
 pub(crate) fn parse_utc_timestamp(text: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(text) {
-        return Ok(timestamp.with_timezone(&Utc));
-    }
-    // Native Oracle timestamps can have signed BC years, outside RFC 3339.
-    if text.starts_with('-')
-        && let Ok(timestamp) = DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%:z")
-    {
         return Ok(timestamp.with_timezone(&Utc));
     }
     if let Ok(timestamp) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %:z") {

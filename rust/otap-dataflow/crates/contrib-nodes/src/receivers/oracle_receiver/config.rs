@@ -155,7 +155,7 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
         };
         let statement =
             SourceQuery::trim_statement(&config.query.statement, DatabaseSystem::Oracle)?;
-        let query = CompiledQuery::compile(
+        let query = CompiledQuery::compile_receiver(
             statement,
             config.query.polling(),
             &config.watermark,

@@ -178,7 +178,7 @@ pub struct CheckpointConfig {
 /// Required output columns for the initial all-column body mapping.
 #[derive(Clone, Debug, Default)]
 pub struct OutputConfig {
-    /// Explicit event-time result column; compilation defaults to a timestamp cursor column.
+    /// Optional result column used as the OTLP event timestamp.
     pub timestamp_column: Option<String>,
     /// Result columns that must exist even when not emitted specially.
     pub validation_columns: Vec<String>,

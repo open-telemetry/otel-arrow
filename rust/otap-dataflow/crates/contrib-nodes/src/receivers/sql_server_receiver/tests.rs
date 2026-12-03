@@ -116,6 +116,41 @@ fn scalar_event_time_column_is_independent_of_sql_server_cursor() {
     rejects(raw);
 }
 
+/// Scenario: An explicit SQL Server event alias is blank, oversized, or contains controls.
+/// Guarantees: Shared blank-name errors precede vendor checks, which still enforce 128 UTF-16 units and reject controls.
+#[test]
+fn event_time_alias_validation_preserves_shared_and_vendor_rules() {
+    let mut raw = snapshot("SELECT CREATED_AT AS EVENT_TS FROM dbo.EVENTS");
+    for name in ["", " "] {
+        raw["query"]["event_time_column"] = json!(name);
+        let error = serde_json::from_value::<SqlServerReceiverConfig>(raw.clone())
+            .expect_err("blank alias");
+        assert_eq!(
+            error.to_string(),
+            "query.event_time_column names must not be empty"
+        );
+    }
+    for name in [
+        "x".repeat(129),
+        "\u{1f680}".repeat(65),
+        "EVENT\nTS".into(),
+        "EVENT\0TS".into(),
+    ] {
+        raw["query"]["event_time_column"] = json!(name);
+        let error = serde_json::from_value::<SqlServerReceiverConfig>(raw.clone())
+            .expect_err("invalid vendor alias");
+        assert_eq!(
+            error.to_string(),
+            "SQL Server result names must contain 1..128 UTF-16 units without control characters",
+        );
+    }
+    for name in ["x".repeat(128), "\u{1f680}".repeat(64)] {
+        raw["query"]["statement"] = json!(format!("SELECT CREATED_AT AS [{name}] FROM dbo.EVENTS"));
+        raw["query"]["event_time_column"] = json!(name);
+        assert!(serde_json::from_value::<SqlServerReceiverConfig>(raw.clone()).is_ok());
+    }
+}
+
 /// Scenario: A SQL Server snapshot projects a timestamp alias without defining a cursor.
 /// Guarantees: The alias becomes the event-time column without changing snapshot checkpoint identity.
 #[test]

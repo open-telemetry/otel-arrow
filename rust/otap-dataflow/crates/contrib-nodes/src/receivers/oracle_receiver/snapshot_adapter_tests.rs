@@ -3,30 +3,130 @@
 
 use super::*;
 
-/// Scenario: Oracle returns native BC dates or timestamps with and without timezone offsets.
-/// Guarantees: Signed years retain four digits so shared event-time parsing can reach observation-time fallback.
+/// Scenario: Driver-constructed BC fixtures include calendar dates Chrono cannot parse, without a live Oracle server.
+/// Guarantees: Only mapped native event times gain fallback provenance; body, scalar/composite cursor text, and checkpoint bytes remain unchanged.
 #[test]
-fn native_bc_timestamp_years_use_parseable_padding() {
-    for (year, expected) in [
-        (-1, "-0001"),
-        (-12, "-0012"),
-        (-123, "-0123"),
-        (-4712, "-4712"),
-        (1, "0001"),
-        (2026, "2026"),
+fn mapped_native_bc_event_time_preserves_body_and_cursor_text() {
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData;
+    use otel_arrow_dfe_scraper::database::{OutputConfig, encode_page};
+    use prost::Message;
+
+    for (year, month, day, date) in [
+        (-1, 1, 2, "-001-01-02"),
+        (-12, 1, 2, "-012-01-02"),
+        (-100, 2, 29, "-100-02-29"),
+        (-4712, 1, 2, "-4712-01-02"),
+        (1, 1, 2, "0001-01-02"),
+        (2026, 1, 2, "2026-01-02"),
     ] {
-        let timestamp = Timestamp::new(year, 1, 2, 3, 4, 5, 123_456_789)
-            .expect("native timestamp")
-            .and_tz_offset(19_800)
-            .expect("native timezone");
-        assert_eq!(
-            format_oracle_timestamp(&timestamp, false),
-            format!("{expected}-01-02T03:04:05.123456789"),
-        );
-        assert_eq!(
-            format_oracle_timestamp(&timestamp, true),
-            format!("{expected}-01-02T03:04:05.123456789+05:30"),
-        );
+        for (offset, suffix) in [(19_800, "+05:30"), (-19_800, "-05:30")] {
+            let timestamp = Timestamp::new(year, month, day, 3, 4, 5, 123_456_789)
+                .expect("driver-constructed fixture, not a live Oracle result")
+                .and_tz_offset(offset)
+                .expect("native timezone");
+            for zoned in [false, true] {
+                let expected = format!(
+                    "{date}T03:04:05.123456789{}",
+                    if zoned { suffix } else { "" }
+                );
+                let plain = normalize_native_timestamp(timestamp, zoned, false);
+                let event = normalize_native_timestamp(timestamp, zoned, true);
+                assert_eq!(
+                    plain,
+                    if zoned {
+                        CellValue::TimestampTz(expected.clone())
+                    } else {
+                        CellValue::Timestamp(expected.clone())
+                    },
+                );
+                if year > 0 {
+                    assert_eq!(event, plain);
+                    continue;
+                }
+                assert_eq!(
+                    event,
+                    CellValue::NativeTimestampBeforeEpoch(expected.clone())
+                );
+                assert!(!format!("{event:?}").contains(&expected));
+                let row = |value| Row {
+                    values: vec![value, CellValue::Int64(42)],
+                };
+                for columns in [
+                    CursorColumns::Scalar {
+                        index: 0,
+                        kind: ScalarKind::Timestamp,
+                    },
+                    CursorColumns::Composite {
+                        timestamp: 0,
+                        tie_breaker: 1,
+                    },
+                ] {
+                    let original = extract_normalized_watermark(&row(plain.clone()), columns)
+                        .map_err(|error| error.to_string());
+                    let marked = extract_normalized_watermark(&row(event.clone()), columns)
+                        .map_err(|error| error.to_string());
+                    assert_eq!(marked, original);
+                    if let (Ok(marked), Ok(original)) = (marked, original) {
+                        assert_eq!(marked.validate(), original.validate());
+                        assert_eq!(
+                            serde_json::to_vec(&marked).expect("marked checkpoint"),
+                            serde_json::to_vec(&original).expect("original checkpoint"),
+                        );
+                    }
+                }
+                let candidate: Cursor = ScalarValue::Int64(42).into();
+                let encoded = encode_page(
+                    QueryPage {
+                        completion: QueryCompletion::Complete,
+                        columns: vec![ColumnMetadata {
+                            name: "EVENT_TS".into(),
+                            source_type: "TIMESTAMP".into(),
+                            nullable: false,
+                        }],
+                        rows: vec![CursorRow {
+                            row: Row {
+                                values: vec![event],
+                            },
+                            cursor: candidate.clone(),
+                        }],
+                    },
+                    DatabaseSystem::Oracle,
+                    "oracle-fixture",
+                    &OutputConfig {
+                        timestamp_column: Some("EVENT_TS".into()),
+                        ..OutputConfig::default()
+                    },
+                    123,
+                    4096,
+                )
+                .expect("native event time encodes")
+                .expect("one row");
+                assert_eq!(encoded.event_time_fallbacks, 1);
+                assert_eq!(encoded.candidate, candidate);
+                let logs = LogsData::decode(
+                    encoded
+                        .pdata
+                        .payload_ref()
+                        .encoded_bytes()
+                        .expect("OTLP bytes")
+                        .as_ref(),
+                )
+                .expect("OTLP logs");
+                let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+                assert_eq!(record.time_unix_nano, 123);
+                assert_eq!(record.observed_time_unix_nano, 123);
+                let Some(any_value::Value::KvlistValue(body)) =
+                    record.body.as_ref().and_then(|value| value.value.as_ref())
+                else {
+                    panic!("structured body");
+                };
+                assert!(matches!(
+                    body.values[0].value.as_ref().and_then(|value| value.value.as_ref()),
+                    Some(any_value::Value::StringValue(text)) if text == &expected
+                ));
+            }
+        }
     }
 }
 

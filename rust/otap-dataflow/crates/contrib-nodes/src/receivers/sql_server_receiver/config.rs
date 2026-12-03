@@ -142,10 +142,7 @@ impl SqlServerReceiverConfig {
             timestamp_column: raw.query.event_time_column.clone(),
             validation_columns,
         };
-        if let Some(name) = raw.query.event_time_column.as_deref() {
-            super::sql::validate_column_name(name)?;
-        }
-        let query = CompiledQuery::compile(
+        let query = CompiledQuery::compile_receiver(
             raw.query.statement.clone(),
             polling,
             &raw.watermark,
@@ -153,6 +150,9 @@ impl SqlServerReceiverConfig {
             output,
         )
         .map_err(|e| SqlServerConfigError(e.to_string()))?;
+        if let Some(name) = raw.query.event_time_column.as_deref() {
+            super::sql::validate_column_name(name)?;
+        }
         let statement = SqlServerStatement::compile(&query)?;
         let fingerprint_input = Fingerprint {
             version: 1,

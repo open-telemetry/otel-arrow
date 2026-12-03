@@ -42,6 +42,30 @@ fn checkpoint_config() -> CheckpointConfig {
     }
 }
 
+/// Scenario: A generic caller deliberately omits event-time mapping for timestamp-keyed queries.
+/// Guarantees: Generic compilation preserves None rather than imposing a receiver-specific default.
+#[test]
+fn generic_compilation_preserves_unmapped_event_time() {
+    for watermark in [
+        watermark(),
+        WatermarkConfig::Scalar {
+            column: "KEY".into(),
+            bind: "last_key".into(),
+            initial: ScalarValue::Timestamp("2026-01-01T00:00:00Z".into()),
+        },
+    ] {
+        let query = CompiledQuery::compile(
+            "SELECT KEY, BODY FROM EVENTS".into(),
+            polling(),
+            &watermark,
+            &checkpoint_config(),
+            OutputConfig::default(),
+        )
+        .expect("generic query");
+        assert!(query.output().timestamp_column.is_none());
+    }
+}
+
 /// Scenario: Query compilation receives implicit or explicit event time in every watermark mode.
 /// Guarantees: Timestamp defaults and aliases are preserved, while invalid cursor aliases share configuration errors.
 #[test]
@@ -76,7 +100,7 @@ fn compilation_resolves_event_time_columns() {
             let expected = watermark
                 .event_time_column(explicit)
                 .map(|column| column.map(str::to_owned));
-            let query = CompiledQuery::compile(
+            let query = CompiledQuery::compile_receiver(
                 "SELECT * FROM EVENTS".into(),
                 polling(),
                 &watermark,

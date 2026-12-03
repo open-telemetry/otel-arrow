@@ -319,7 +319,7 @@ impl PostgreSqlReceiverConfig {
         };
         // Shared compilation validates the configured page/fetch/byte bounds
         // and catch-up settings, using the same contract as the Oracle receiver.
-        let common = CompiledQuery::compile(
+        let common = CompiledQuery::compile_receiver(
             query.statement.clone(),
             PollingConfig {
                 interval: query.interval,
