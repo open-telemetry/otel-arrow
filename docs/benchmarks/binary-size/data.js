@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796333756284,
+  "lastUpdate": 1796338119710,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -103167,6 +103167,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/2c8f1a0096247cd725103cb07886850862e5c919"
         },
         "date": 1796333723922,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.38,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "53a585e3fdea2b743141a4b0d5a1b862e53fe423",
+          "message": "chore(policy-engine): add pooled dense bitset and required n-gram string index (#4984)\n\n# Change summary\n\nAdds the lazily allocated dense bitset pool (`bitset.rs`) and per-field\nrequired n-gram string inverted index (`string_index.rs`) to\n`otel-arrow-dfe-policy-engine`.\n\nThis is PR 2 of the 6-PR incremental split from closed reference PR\n#4795:\n\n1. #4928: Crate scaffold, policy model (`model.rs`), RE2 AST\nvalidation/compilation, glob matching, and `i64`/`f64` comparison\nhelpers.\n2. **This PR**: Dense bitset pool and required n-gram string index\n(`bitset.rs`, `string_index.rs`).\n3. OTAP Arrow accessors, SIMD predicate kernels, and RFC 8949 CBOR\nreader (`otap_ops.rs`, `columnar.rs`).\n4. Filter engine (`compile.rs`, `field_eval.rs`, `engine.rs`).\n5. 4-stage log transforms (`transform.rs`).\n6. Criterion benchmarks (`benches/engine.rs`).\n\nKey design choices in PR 2:\n\n- **Zero new third-party crates**: Promotes `aho-corasick 1.1.5`\n(already present in `rust/otap-dataflow/Cargo.lock`) to\n`[workspace.dependencies]` and wires existing workspace crates `ahash`,\n`arrow-array`, and `arrow-buffer` directly into\n`otel-arrow-dfe-policy-engine` (avoiding the umbrella `arrow` crate).\n- **Lazily allocated pooled dense bitsets over Arrow primitives**:\n`DenseBitset` wraps `arrow_buffer::MutableBuffer`, `bit_util`\n(`get_bit`, `set_bit`, `apply_bitwise_binary_op`),\n`BitIndexU32Iterator`, and `UnalignedBitChunk::count_ones`. It allocates\nzero heap bytes until a bit is set, converts from Arrow `BooleanArray`\nand `NullBuffer` in fused 64-bit word loops (fast-pathing all-`None`\nvalidity to `full_with_pool`), hands completed masks directly to Arrow\nvia zero-copy `into_boolean_buffer`, and recycles/reclaims\n`MutableBuffer`s (`recycle` / `recycle_boolean_buffer`) through a\nbounded `BitsetBufferPool` (max 256 buffers, max 1,024 words / 8 KiB /\n65,536 rows per buffer; oversized burst allocations bypass the pool).\nMasked Arrow conversions cap allocated words by `mask.word_len()` so\nselective masks over large batches stay poolable.\n- **Required n-gram prefiltering with monotonic generation scratch**:\nWalks RE2 `Hir` nodes (including common suffixes of all-literal\nalternations via `regex_syntax::hir::literal::Extractor` with\n`ExtractKind::Suffix`) and glob literal runs to extract mandatory byte\nliterals (`len >= 2`, with repeated-literal expansion bounded to 16\nrepeats / 64 bytes and linear `AHashSet` spill deduplication for large\nglobs) into a single `AhoCorasick` (`MatchKind::Standard`) automaton per\nfield. `StringScanScratch` grows lazily without clearing when switching\nto smaller indices and stamps seen n-grams and pattern match counts with\na monotonic `u32` generation counter to avoid per-row clears and prevent\nstale collisions across dimension changes or wraparound; patterns with 0\nor `> u16::MAX` n-grams fall back directly to their verifier.\n- **Crate-private API with temporary `#![allow(dead_code)]`**: Both\n`bitset` and `string_index` are private modules so internal\nrepresentations do not leak into the public crate API; temporary\n`#![allow(dead_code)]` attributes match `model.rs` until downstream PRs\n3-4 wire them into the engine.\n\n## Related issue\n\n* Relates to #4726, #4718, #4928, and #4795\n\n## Validation\n\nUnit tests in `crates/policy-engine/src/tests/bitset.rs` and\n`crates/policy-engine/src/tests/string_index.rs` cover:\n\n- `DenseBitset` word-boundary operations (`0..500`), trailing-zero\nlogical equality, `to_boolean_buffer` and zero-copy\n`into_boolean_buffer` bit-for-bit parity with Arrow,\n`recycle_boolean_buffer` reclamation (including shared-`Arc` and\noversized-buffer safety), `BitsetBufferPool` buffer/word caps, and\ncleared-capacity reuse.\n- Arrow `BooleanArray` / `NullBuffer` interop across slice offsets, null\nslots carrying set (`1`) underlying value bits, non-nullable inverted\ntail masking, all-`None` validity fast path, and selective low-row masks\nover batches larger than `MAX_POOLED_BUFFER_WORDS * 64`.\n- `extract_required_ngrams` across all `HirKind` variants (including RE2\n`\\Q...\\E`, octal escapes, spaced literal braces, case-insensitive\npatterns, literal-alternation common suffixes, and capped repetitions)\nand `extract_glob_ngrams` (including `> 16`-segment hash-set spill).\n- `FieldStringIndex` overlapping n-grams, repeated haystack occurrences,\nshared postings, order-sensitive regex/glob verification, fallback-only\n(`ac: None`) indices, `> u16::MAX` glob fallback, and grow-only\n`StringScanScratch` transitions across differently sized indices plus\n`u32::MAX` wraparound.\n\nVerified locally with `cargo test --locked -p\notel-arrow-dfe-policy-engine --lib`, `clippy-driver` (`-D warnings`),\n`rustfmt --edition 2024 --check`, and `python3 tools/sanitycheck.py`.\n\n## User-facing changes\n\nNone",
+          "timestamp": "2026-12-03T22:05:55Z",
+          "tree_id": "8ba0f5b0fb3c33a3dc3917cc274ae087b5cc3ca5",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/53a585e3fdea2b743141a4b0d5a1b862e53fe423"
+        },
+        "date": 1796338094035,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
