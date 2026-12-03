@@ -22,8 +22,9 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
 
 1. **Recover the requirement.** Use `gh` with explicit `--repo owner/repo`.
    Read the issue, comments, timeline, and relevant linked discussions.
-   Inspect Priority, Triage, native Status, Workstream, issue Type, linked PRs,
-   and blockers. Read current allowed values from policy and live metadata.
+   Inspect Priority, Triage, native Status, Workstream, issue Type, labels,
+   linked PRs, and blockers. Read allowed values from policy and live metadata;
+   use `gh label list --repo owner/repo` with pagination as needed for labels.
    Extract observable criteria and the original reproduction. Separate the
    requested feature from workarounds and optional follow-ups.
 2. **Verify the revision.** Resolve upstream and its default branch; compare its
@@ -45,6 +46,9 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
   legacy Project Status priority values. Base it on impact and urgency, not age.
 - Type is the native issue type, not a label. Select the live supported type
   (currently Bug, Feature, Task) and the most relevant supported Workstream.
+- Suggest only existing labels supported by scope and policy: `area:*`,
+  language, `ci-repo`, and applicable discovery/stale labels. Multiple areas
+  are valid; `help wanted` and `good first issue` require the policy's criteria.
 - Preserve existing acceptance unless evidence warrants reconsideration.
   Accepted + Backlog is valid; remaining work does not automatically mean Todo.
 - Ordinary implementation choices do not block acceptance. A clear, scoped
@@ -70,8 +74,9 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
 - Give one small worked example: setup -> current outcome -> expected behavior
   or limitation.
 - Include a compact metadata table: **Field | Current | Suggested | Reason**,
-  covering **Priority, Triage, Status, Workstream, and Type**. Recommend a value
-  for each, explicitly retaining justified existing values. Do not invent
+  covering **Priority, Triage, Status, Workstream, Type, and Labels**. For labels,
+  identify additions, removals, and retained labels with reasons. Recommend a
+  value for each field, retaining justified existing values. Do not invent
   options or certainty; explain missing evidence and when leaving a field
   unset is appropriate.
 - End with **Next action:** a concrete recommendation and reason. Use policy

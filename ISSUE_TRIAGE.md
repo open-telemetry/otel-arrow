@@ -112,8 +112,8 @@ Repository access alone does not permit editing Project fields. See the
 [membership guide][membership].
 
 The optional [issue-triage skill][triage-skill] can gather implementation
-evidence and suggest Priority, Triage, Status, Workstream, Type, and a next
-action. Treat its output as hints, not decisions. **Human judgement is
+evidence and suggest Priority, Triage, Status, Workstream, Type, labels, and
+a next action. Treat its output as hints, not decisions. **Human judgement is
 required:** triagers must verify the evidence and recommendations before
 changing fields, commenting, or closing an issue. The skill is read-only.
 
