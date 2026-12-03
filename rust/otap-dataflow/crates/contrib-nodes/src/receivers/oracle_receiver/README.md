@@ -893,8 +893,9 @@ The existing [`ci/integration-test.json`](ci/integration-test.json) entry invoke
 [`ci/run.sh`](ci/run.sh) on Ubuntu 24.04, remains non-required, and retains its
 45-minute job budget. It uses the digest-pinned Oracle Free image and
 checksum-pinned Linux x64 Instant Client Basic Lite 23.26. The script allocates
-an owned container, ephemeral loopback port, and randomly named disposable
-schema. [`ci/cleanup.sh`](ci/cleanup.sh) removes only the recorded container and
+an owned bridge-network container and randomly named disposable schema. The
+Linux runner connects directly to the container address without publishing a
+host port. [`ci/cleanup.sh`](ci/cleanup.sh) removes only the recorded container and
 password file. The creating shell claims an exclusive fixture directory before
 registering an EXIT cleanup trap. Only that shell passes its ownership pointer
 to cleanup; the integration runner's separate cleanup invocation is harmless
@@ -912,8 +913,11 @@ The pinned database image ships with `DISABLE_OOB=ON` and
 owned container's `DISABLE_OOB` to `OFF`, retaining the poll setting, before
 opening receiver connections. This enables Oracle Net out-of-band interruption;
 it changes neither production receiver settings nor an external database.
-Client and transport must support this profile. In particular, Docker Desktop's
-published-port proxy can reject an OOB-enabled handshake with ORA-12637.
+Client and transport must support this profile. Docker's published-port proxy
+can reject an OOB-enabled handshake with ORA-12637, including on hosted Linux
+runners, so the fixture bypasses it. Docker Desktop does not expose its Linux
+bridge directly to the host; local qualification there needs a client in the
+owned database's network namespace rather than this hosted-runner entrypoint.
 
 Native investigation with Oracle Free 23.26.2 and Instant Client 23.26 showed
 that the default image profile completed the sleep function's normal marker

@@ -97,6 +97,54 @@ class FixtureOwnershipTests(unittest.TestCase):
         self.assertTrue((self.root / "oracle-container-id").exists())
         self.assertFalse((self.root / "oracle-password").exists())
 
+    # Scenario: The Linux fixture starts an OOB-enabled database behind Docker networking.
+    # Guarantees: Both credential consumers use the direct bridge endpoint, never a published proxy.
+    def test_connection_bypasses_published_port_proxy(self):
+        environment = self.environment.copy()
+        environment["FIXTURE_CONTAINER_ID"] = CONTAINER_ID
+        environment["EXPECTED_ENDPOINT"] = "//172.17.0.23:1521/FREEPDB1"
+        result = subprocess.run(
+            [
+                shutil.which("bash"), "-c",
+                r'''
+docker() {
+  case "$1" in
+    run)
+      shift
+      bridge=false
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --publish|--publish=*|-p) return 91 ;;
+          --network) [[ "$2" == bridge ]] || return 92; bridge=true; shift ;;
+          --cidfile) printf '%s' "$FIXTURE_CONTAINER_ID" > "$2"; shift ;;
+        esac
+        shift
+      done
+      "$bridge"
+      ;;
+    inspect) printf '172.17.0.23\n' ;;
+    logs|rm) return 0 ;;
+    *) return 93 ;;
+  esac
+}
+sudo() {
+  [[ "$ORACLE_CONNECT_STRING" == "$EXPECTED_ENDPOINT" ]] || return 94
+  printf 'DIRECT_ENDPOINT_CONFIRMED\n'
+  return 73
+}
+export -f docker sudo
+bash "$1"
+''',
+                "fixture-network-test", str(CI / "run.sh"),
+            ],
+            env=environment, capture_output=True, text=True, timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIn("DIRECT_ENDPOINT_CONFIRMED", result.stdout)
+        self.assertFalse(self.fixture.exists())
+        self.assertFalse((self.root / "oracle-container-id").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

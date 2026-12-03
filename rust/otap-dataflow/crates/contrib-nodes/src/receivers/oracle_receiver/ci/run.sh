@@ -39,7 +39,7 @@ export ORACLE_PWD="$oracle_password"
 umask 077
 container_file="$runner_temp/oracle-container-id"
 docker run --detach --cidfile "$container_file" \
-  --publish 127.0.0.1::1521 \
+  --network bridge \
   --env ORACLE_RANDOM_PASSWORD=true \
   --env APP_USER="$oracle_username" \
   --env APP_USER_PASSWORD="$oracle_password" \
@@ -50,8 +50,14 @@ docker run --detach --cidfile "$container_file" \
   gvenzl/oracle-free@sha256:0489e0c1f20b2ca632075653c66f284234689ccff62c9a39809d9a5b3e7c1642
 
 container_id="$(cat "$container_file")"
-oracle_port="$(docker port "$container_id" 1521/tcp)"
-export ORACLE_CONNECT_STRING="//${oracle_port}/FREEPDB1"
+# Docker's published-port proxy cannot carry the OOB handshake on some hosts.
+# The Linux runner can reach its owned container directly without a host port.
+oracle_address="$(docker inspect --format '{{(index .NetworkSettings.Networks "bridge").IPAddress}}' "$container_id")"
+if [[ -z "$oracle_address" ]]; then
+  echo "Oracle fixture did not receive a bridge address." >&2
+  exit 1
+fi
+export ORACLE_CONNECT_STRING="//${oracle_address}:1521/FREEPDB1"
 
 sudo apt-get update
 sudo apt-get install --yes libaio1t64 unzip
