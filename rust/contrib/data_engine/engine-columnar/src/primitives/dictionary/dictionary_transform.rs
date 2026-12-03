@@ -41,7 +41,7 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
-    /// Failure-free transforms need no extra key scan or reference bitmap for diagnostics.
+    /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
     /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
     pub(crate) fn evaluate_into_any<
@@ -178,7 +178,8 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Uses typed eager comparison for compact tables and lazy memoization for sparse slices.
-    /// Only referenced failures emit diagnostics; eager comparison may still visit unused values.
+    /// Only referenced failures emit diagnostics; disabled warnings skip diagnostic key scans.
+    /// Eager comparison may still visit unused values.
     /// Stored values are compared once; failures retain their original value indexes.
     /// Empty inputs and implicit prefixes never visit retained suffix values.
     #[inline]
@@ -478,7 +479,9 @@ fn report_referenced_comparison_failures<
     value_count: usize,
     failures: Vec<IndexedFailure<TError>>,
 ) {
-    if failures.is_empty() {
+    if failures.is_empty()
+        || !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+    {
         return;
     }
     let mut referenced = BooleanBufferBuilder::new(value_count);
@@ -1265,6 +1268,56 @@ mod tests {
             }
             BooleanArrayOrValue::Array(values) => {
                 assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    /// Scenario: Shared logical/general failure reporting receives repeated and null keys at every diagnostic level.
+    /// Guarantees: Disabled warnings and empty failures never scan keys; enabled warnings scan once and exclude unused failures.
+    #[test]
+    fn referenced_failure_reporting_skips_disabled_work() {
+        for level in [
+            ColumnarEngineDiagnosticLevel::Verbose,
+            ColumnarEngineDiagnosticLevel::Info,
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for has_failures in [false, true] {
+                let visited = std::cell::Cell::new(0);
+                let enabled = has_failures && level <= ColumnarEngineDiagnosticLevel::Warn;
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let failures = if has_failures {
+                            [0, 1]
+                                .into_iter()
+                                .map(|source_index| IndexedFailure {
+                                    source_index,
+                                    error: DictionaryComparisonFailure::Comparison(
+                                        ExpressionError::ValidationFailure(
+                                            QueryLocation::new_fake(),
+                                            "referenced failure".into(),
+                                        ),
+                                    ),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let keys = [Some(0), None, Some(0)].into_iter().inspect(|_| {
+                            visited.set(visited.get() + 1);
+                        });
+                        report_referenced_comparison_failures(receiver, keys, 2, failures);
+                        assert_eq!(visited.get(), if enabled { 3 } else { 0 });
+                    },
+                    |diagnostics| {
+                        if enabled {
+                            assert_warning(diagnostics, "referenced failure");
+                        } else {
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        }
+                    },
+                );
             }
         }
     }

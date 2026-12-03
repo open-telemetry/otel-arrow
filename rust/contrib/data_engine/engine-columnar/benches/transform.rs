@@ -11,7 +11,7 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, hint::black_box};
 
-use arrow::array::{Array, BooleanArray, StringArray};
+use arrow::array::{Array, BooleanArray, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{
     AsValue, ExpressionError, NullScalarExpression, QueryLocation,
@@ -450,6 +450,114 @@ fn bench_length_transform(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_warning_filtering(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let mut group = c.benchmark_group("transform/warning_filter");
+    for (name, invalid, referenced) in [
+        ("healthy", false, 16),
+        ("unused_failure", true, 15),
+        ("referenced_failure", true, 16),
+    ] {
+        let values = UInt64Array::from(
+            (0..16)
+                .map(|index| {
+                    if invalid && index == 15 {
+                        u64::MAX
+                    } else {
+                        index
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let dictionary = common::indexed(common::ROWS, (&values).into(), referenced, 0);
+        let expected = (0..common::ROWS)
+            .map(|row| {
+                let index = row % referenced;
+                if invalid && index == 15 {
+                    ValueOrRef::Null
+                } else {
+                    ValueOrRef::Integer(index as i64)
+                }
+            })
+            .collect::<Vec<_>>();
+        let logical = |value: &ValueOrRef<'_>| {
+            Ok(match value {
+                ValueOrRef::Null => None,
+                value => common::boolean_transform(value),
+            })
+        };
+        let compare = |value: &ValueOrRef<'_>| Ok(common::compare_number(value, 8));
+        for operation in ["general", "logical", "comparison"] {
+            for (level_name, level) in [
+                ("enabled", ColumnarEngineDiagnosticLevel::Warn),
+                ("disabled", ColumnarEngineDiagnosticLevel::Error),
+            ] {
+                let diagnostics = RefCell::new(Vec::new());
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let receiver = receiver.bind(&expression);
+                match operation {
+                    "general" => {
+                        let actual = dictionary
+                            .clone()
+                            .transform_into_any(&receiver, Clone::clone);
+                        assert_eq!(actual.len(), expected.len());
+                        assert_eq!(actual.keys().data_type(), dictionary.keys().data_type());
+                        for (row, expected) in expected.iter().enumerate() {
+                            assert_eq!(actual.get_value(row).as_ref(), Ok(expected));
+                        }
+                    }
+                    "logical" => common::assert_boolean_output(
+                        dictionary.clone().evaluate_into_boolean(&receiver, logical),
+                        &expected
+                            .iter()
+                            .map(|value| logical(value).expect("infallible fixture"))
+                            .collect::<Vec<_>>(),
+                    ),
+                    "comparison" => common::assert_boolean_output(
+                        dictionary.clone().compare_into_boolean(&receiver, compare),
+                        &expected
+                            .iter()
+                            .map(|value| Some(compare(value).expect("infallible fixture")))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => unreachable!("known benchmark operation"),
+                }
+                let warnings = if invalid && referenced == 16 && level_name == "enabled" {
+                    vec![
+                        "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'"
+                            .into(),
+                    ]
+                } else {
+                    vec![]
+                };
+                common::assert_diagnostics(&diagnostics, &warnings);
+                group.bench_function(
+                    BenchmarkId::new(operation, format!("{name}/{level_name}")),
+                    |b| {
+                        b.iter(|| {
+                            let input = black_box(dictionary.clone());
+                            match operation {
+                                "general" => {
+                                    black_box(input.transform_into_any(&receiver, Clone::clone));
+                                }
+                                "logical" => {
+                                    black_box(input.evaluate_into_boolean(&receiver, logical));
+                                }
+                                "comparison" => {
+                                    black_box(input.compare_into_boolean(&receiver, compare));
+                                }
+                                _ => unreachable!("known benchmark operation"),
+                            }
+                            diagnostics.borrow_mut().clear();
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
@@ -457,7 +565,7 @@ mod benches {
         name = benches;
         config = Criterion::default();
         targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
-            bench_length_transform
+            bench_length_transform, bench_warning_filtering
     );
 }
 
