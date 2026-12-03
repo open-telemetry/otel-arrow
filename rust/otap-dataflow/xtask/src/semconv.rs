@@ -75,20 +75,23 @@ struct MetricDefinition {
     canonical_name: String,
     metric_set: String,
     name: String,
-    brief: String,
     unit: String,
     instrument: String,
-    rust_instrument: String,
     value_type: String,
     temporality: Option<String>,
     package: String,
-    rust_type: String,
-    rust_types: BTreeSet<String>,
+    declarations: BTreeMap<String, MetricDeclaration>,
     registration_attribute_sets: BTreeSet<String>,
     measurement_attribute_sets: BTreeSet<String>,
     rust_field: String,
     source: String,
     availability: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MetricDeclaration {
+    brief: String,
+    instrument: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -557,15 +560,18 @@ impl Inventory {
                 canonical_name: canonical_name.clone(),
                 metric_set: metric_set.clone(),
                 name,
-                brief: doc_brief(&field.attrs),
                 unit,
                 instrument: shape.instrument,
-                rust_instrument: shape.rust_instrument,
                 value_type: shape.value_type,
                 temporality: shape.temporality,
                 package: package.to_owned(),
-                rust_type: item.ident.to_string(),
-                rust_types: [item.ident.to_string()].into_iter().collect(),
+                declarations: BTreeMap::from([(
+                    item.ident.to_string(),
+                    MetricDeclaration {
+                        brief: doc_brief(&field.attrs),
+                        instrument: shape.rust_instrument,
+                    },
+                )]),
                 registration_attribute_sets: registration_attributes.clone().into_iter().collect(),
                 measurement_attribute_sets: measurement_attributes.clone().into_iter().collect(),
                 rust_field: field_ident,
@@ -589,7 +595,17 @@ impl Inventory {
                         definition.rust_field
                     );
                 }
-                previous.rust_types.insert(definition.rust_type.clone());
+                for (ty, declaration) in definition.declarations {
+                    if previous
+                        .declarations
+                        .insert(ty.clone(), declaration)
+                        .is_some()
+                    {
+                        bail!(
+                            "duplicate declaration for canonical metric {canonical_name} on {ty}"
+                        );
+                    }
+                }
                 previous
                     .registration_attribute_sets
                     .extend(definition.registration_attribute_sets);
@@ -619,7 +635,7 @@ impl Inventory {
             |_| item.ident.to_string(),
         );
         let descriptor = explicit_descriptor
-            .unwrap_or_else(|| format!("{}.item", item.ident.to_string().to_lowercase()));
+            .unwrap_or_else(|| format!("{}.item", to_snake_case(&item.ident.to_string())));
         let fields = match &item.fields {
             syn::Fields::Named(fields) => &fields.named,
             syn::Fields::Unit => {
@@ -1712,17 +1728,14 @@ fn parse_event_macro(
     .to_owned();
 
     let mut attributes = BTreeMap::new();
-    let mut body_started = false;
     for segment in segments.iter().skip(name_index + 1) {
         if segment.is_empty() {
             continue;
         }
-        if starts_with_string_literal(segment) {
-            body_started = true;
-            continue;
-        }
-        if body_started {
-            continue;
+        // A standalone format string starts the message and its arguments.
+        // A quoted field assignment ("exception.type" = ...) is not a LitStr.
+        if syn::parse2::<syn::LitStr>(segment.clone()).is_ok() {
+            break;
         }
         if let Some((key, value_type)) = parse_event_field(segment)?
             && key != "message"
@@ -1779,10 +1792,6 @@ fn split_top_level_commas(tokens: TokenStream) -> Vec<TokenStream> {
         }
     }
     segments
-}
-
-fn starts_with_string_literal(tokens: &TokenStream) -> bool {
-    matches!(tokens.clone().into_iter().next(), Some(TokenTree::Literal(literal)) if literal.to_string().starts_with('"'))
 }
 
 fn parse_event_field(tokens: &TokenStream) -> Result<Option<(String, String)>> {
@@ -1914,6 +1923,15 @@ struct MeasurementBinding {
 struct MetricSetRustTypeSpec {
     r#type: String,
     metrics: BTreeSet<String>,
+    #[serde(default)]
+    overrides: BTreeMap<String, MetricDeclarationOverride>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricDeclarationOverride {
+    instrument: Option<String>,
+    brief: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1983,6 +2001,16 @@ impl MetricSetCatalog {
             }
 
             for rust_type in &spec.rust.types {
+                for (metric, fields) in &rust_type.overrides {
+                    if !rust_type.metrics.contains(metric)
+                        || (fields.brief.is_none() && fields.instrument.is_none())
+                    {
+                        errors.push(format!(
+                            "metric set {id}: invalid override for {} / {metric}",
+                            rust_type.r#type
+                        ));
+                    }
+                }
                 if rust_type.metrics.is_empty() {
                     errors.push(format!(
                         "metric set {id} Rust type {} has no metrics",
@@ -2385,7 +2413,14 @@ impl Registry {
             .values()
             .map(|attribute| (attribute.wire_key().to_owned(), attribute))
             .collect::<BTreeMap<_, _>>();
-        compare_keys("attribute", expected.keys(), actual.keys(), errors);
+        compare_keys(
+            "attribute",
+            expected
+                .keys()
+                .filter(|k| imported_attribute_type(k).is_none()),
+            actual.keys(),
+            errors,
+        );
         for (wire_key, expected_type) in expected {
             let Some(attribute) = actual.get(&wire_key) else {
                 continue;
@@ -2511,6 +2546,12 @@ impl Registry {
                         entity.r#type
                     ));
                 }
+                if key == "node.id" && descriptive {
+                    errors.push(format!(
+                        "entity {}: node.id must be identifying",
+                        entity.r#type
+                    ));
+                }
                 if matches!(key.as_str(), "node.type" | "node.urn")
                     && !(descriptive && attr.requirement_level.as_deref() == Some("required"))
                 {
@@ -2597,12 +2638,6 @@ impl Registry {
                 &format!("metric {name} unit"),
                 &metric.unit,
                 &expected.unit,
-                errors,
-            );
-            check_equal(
-                &format!("metric {name} brief"),
-                &metric.brief,
-                &expected.brief,
                 errors,
             );
             if let Some(binding) = metric_sets
@@ -2766,7 +2801,7 @@ impl Registry {
             );
             let mut actual_attributes = BTreeMap::new();
             for reference in &event.attributes {
-                let Some(key) = self.wire_attribute_key(&reference.r#ref) else {
+                let Some((key, value_type)) = self.wire_attribute(&reference.r#ref) else {
                     errors.push(format!(
                         "event {wire_name} references unknown local/upstream attribute {}",
                         reference.r#ref
@@ -2775,23 +2810,18 @@ impl Registry {
                 };
                 let observed = expected
                     .attributes
-                    .get(&key)
+                    .get(key)
                     .cloned()
                     .map(AttributeType::Primitive);
                 self.check_reference_type(wire_name, reference, observed.as_ref(), errors);
-                let value_type = self
-                    .attributes
-                    .get(&reference.r#ref)
-                    .map(|attribute| attribute.r#type.wire_type().to_owned())
-                    .unwrap_or_else(|| "upstream".to_owned());
-                actual_attributes.insert(key.clone(), value_type);
+                actual_attributes.insert(key.to_owned(), value_type.to_owned());
                 let expected_requirement = if expected
                     .attribute_occurrences
-                    .get(&key)
+                    .get(key)
                     .copied()
                     .unwrap_or_default()
                     == expected.callsite_count
-                    && !optional_event_value(wire_name, &key)
+                    && !optional_event_value(wire_name, key)
                 {
                     "required"
                 } else {
@@ -2863,16 +2893,15 @@ impl Registry {
     }
 
     fn wire_attribute_key(&self, reference: &str) -> Option<String> {
-        self.attributes.get(reference).map_or_else(
-            || {
-                matches!(
-                    reference,
-                    "service.instance.id" | "host.id" | "container.id"
-                )
-                .then(|| reference.to_owned())
-            },
-            |attribute| Some(attribute.wire_key().to_owned()),
-        )
+        self.wire_attribute(reference)
+            .map(|(key, _)| key.to_owned())
+    }
+
+    fn wire_attribute<'a>(&'a self, reference: &'a str) -> Option<(&'a str, &'a str)> {
+        self.attributes
+            .get(reference)
+            .map(|a| (a.wire_key(), a.r#type.wire_type()))
+            .or_else(|| imported_attribute_type(reference).map(|ty| (reference, ty)))
     }
 
     fn check_relationships(&self, errors: &mut Vec<String>) {
@@ -2937,6 +2966,19 @@ fn insert_unique<T>(
         );
     }
     Ok(())
+}
+
+// These keys are referenced from the registry's pinned OTel dependency, not
+// redeclared locally. Weaver validates the references against that dependency.
+fn imported_attribute_type(key: &str) -> Option<&'static str> {
+    match key {
+        "service.instance.id"
+        | "host.id"
+        | "container.id"
+        | "exception.type"
+        | "exception.message" => Some("string"),
+        _ => None,
+    }
 }
 
 fn expected_attributes(inventory: &Inventory) -> BTreeMap<String, AttributeType> {
@@ -3309,7 +3351,7 @@ fn check_generated_metric_contract(
     check_equal(
         &format!("metric {metric} derived rust.types"),
         &metric_sets.rust_types_for(&expected.metric_set, metric),
-        &expected.rust_types,
+        &expected.declarations.keys().cloned().collect(),
         errors,
     );
 
@@ -3379,12 +3421,32 @@ fn check_generated_metric_contract(
         ));
     }
     let effective_instrument = instrument_override.unwrap_or(derived_instrument);
-    check_equal(
-        &format!("metric {metric} effective Rust instrument"),
-        effective_instrument,
-        expected.rust_instrument.as_str(),
-        errors,
-    );
+    for (ty, declaration) in &expected.declarations {
+        let fields = metric_set
+            .rust
+            .types
+            .iter()
+            .find(|spec| spec.r#type == *ty)
+            .and_then(|spec| spec.overrides.get(metric));
+        let brief = fields
+            .and_then(|o| o.brief.as_deref())
+            .unwrap_or(&definition.brief);
+        let instrument = fields
+            .and_then(|o| o.instrument.as_deref())
+            .unwrap_or(effective_instrument);
+        check_equal(
+            &format!("metric {metric} ({ty}) brief"),
+            brief,
+            &declaration.brief,
+            errors,
+        );
+        check_equal(
+            &format!("metric {metric} ({ty}) Rust instrument"),
+            instrument,
+            &declaration.instrument,
+            errors,
+        );
+    }
     check_equal(
         &format!("metric {metric} derived temporality"),
         &derived_temporality,
@@ -3479,6 +3541,127 @@ mod tests {
 
     fn registry_fixture() -> Registry {
         Registry::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../semconv")).unwrap()
+    }
+
+    /// Scenario: A node scope moves node.id to description without adding or removing any keys.
+    /// Guarantees: The checker rejects losing the identifying role on every affected scope.
+    #[test]
+    fn node_id_must_remain_identifying() {
+        let registry = registry_fixture();
+        let mut checked = 0;
+        for entity in registry.entities.values() {
+            let Some(index) = entity.identity.iter().position(|a| a.r#ref == "node.id") else {
+                continue;
+            };
+            let keys = entity
+                .identity
+                .iter()
+                .chain(&entity.description)
+                .map(|a| registry.wire_attribute_key(&a.r#ref).unwrap())
+                .collect();
+            let mut changed = entity.clone();
+            changed.description.push(changed.identity.remove(index));
+            let mut errors = Vec::new();
+            registry.check_scope_attributes(&changed, &keys, &mut errors);
+            assert_eq!(
+                errors,
+                [format!(
+                    "entity {}: node.id must be identifying",
+                    entity.r#type
+                )]
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    /// Scenario: Item attribute sets have either an implicit descriptor or an explicit name.
+    /// Guarantees: Inventory uses the macro's snake_case default but preserves explicit names.
+    #[test]
+    fn inventory_uses_item_descriptor_names() {
+        let mut inventory = Inventory::default();
+        for item in [
+            syn::parse_quote!(
+                #[attribute_set(item)]
+                struct HostMetricsErrorAttributes;
+            ),
+            syn::parse_quote!(
+                #[attribute_set(item, name = "explicit.name")]
+                struct Other;
+            ),
+        ] {
+            inventory
+                .scan_attribute_set(&item, "pkg", "src/lib.rs", &[])
+                .unwrap();
+        }
+        let names: BTreeSet<_> = inventory
+            .attribute_sets
+            .values()
+            .map(|set| set.descriptor.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["explicit.name", "host_metrics_error_attributes.item"])
+        );
+    }
+
+    /// Scenario: Three resolution levels implement the same receiver duration wire metric.
+    /// Guarantees: All three declarations validate regardless of source order, and changing a
+    /// non-default implementation's concrete histogram or description is attributed to its Rust type.
+    #[test]
+    fn shared_metric_checks_each_declaration() {
+        let registry = registry_fixture();
+        let name = "receiver.processing.duration";
+        let definition = &registry.metrics[name];
+        let catalog = MetricSetCatalog::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(METRIC_SET_CATALOG),
+        )
+        .unwrap();
+        let mut inventory = Inventory::default();
+        let source = syn::parse_file(include_str!("../../crates/otap/src/metrics.rs")).unwrap();
+        for item in source.items.iter().rev() {
+            if let Item::Struct(s) = item
+                && s.ident.to_string().starts_with("ReceiverProcessing")
+            {
+                inventory
+                    .scan_metric_set(s, "otel-arrow-dfe-otap", "metrics.rs", &[])
+                    .unwrap();
+            }
+        }
+        let metric = inventory.metrics.get_mut(name).unwrap();
+        let check = |m: &MetricDefinition| {
+            let mut errors = Vec::new();
+            check_generated_metric_contract(
+                name,
+                m,
+                &definition.annotations.otap_dataflow,
+                definition,
+                &catalog,
+                &mut errors,
+            );
+            errors
+        };
+        assert!(check(metric).is_empty());
+        let normal = metric
+            .declarations
+            .get_mut("ReceiverProcessingNormalMetrics")
+            .unwrap();
+        normal.instrument = "HistogramDetailed".to_owned();
+        normal.brief = "Wrong boundary.".to_owned();
+        let errors = check(metric);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("(ReceiverProcessingNormalMetrics) brief"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("(ReceiverProcessingNormalMetrics) Rust instrument"))
+        );
     }
 
     /// Scenario: Node kind and URN remain on the scope after separating identity and description.
@@ -3982,6 +4165,33 @@ mod tests {
             Some("int")
         );
         assert_eq!(parsed.attributes.len(), 2);
+    }
+
+    /// Scenario: Quoted OTel field keys precede another field and a raw format string with arguments.
+    /// Guarantees: The exception fields and the later field survive; body arguments do not.
+    #[test]
+    fn event_parser_preserves_quoted_keys_before_body() {
+        let parsed = parse_event_macro(
+            "otel_error",
+            quote!("kafka.retry.fail", "exception.type" = "rdkafka", "exception.message" = %err,
+                   partition = 2, r#"error: {}"#, err),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.attributes,
+            BTreeMap::from([
+                ("exception.message".into(), "string".into()),
+                ("exception.type".into(), "string".into()),
+                ("partition".into(), "int".into()),
+            ])
+        );
+        let registry = registry_fixture();
+        for key in ["exception.message", "exception.type"] {
+            assert_eq!(registry.wire_attribute(key), Some((key, "string")));
+            assert!(!registry.attributes.contains_key(key));
+        }
+        assert!(registry.wire_attribute("exception.unknown").is_none());
     }
 
     /// Scenario: an event name is supplied through a unique string constant.

@@ -2909,6 +2909,10 @@ events:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: exception.message
+    requirement_level: required
+  - ref: exception.type
+    requirement_level: required
   - ref: phase
     requirement_level: required
   entity_associations:
@@ -3002,6 +3006,10 @@ events:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: exception.message
+    requirement_level: required
+  - ref: exception.type
+    requirement_level: required
   - ref: offset
     requirement_level: required
   - ref: operation

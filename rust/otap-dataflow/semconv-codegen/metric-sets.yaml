@@ -17,6 +17,13 @@ params:
         - channel.receiver.capacity
         - channel.receiver.queue.depth
       - type: ControlChannelReceiverMetrics
+        overrides:
+          channel.receiver.capacity:
+            brief: Configured maximum number of buffered control messages.
+          channel.receiver.messages:
+            brief: Control messages successfully dequeued from the channel.
+          channel.receiver.queue.depth:
+            brief: Current number of control messages buffered in the channel.
         metrics:
         - channel.receiver.capacity
         - channel.receiver.messages
@@ -32,9 +39,15 @@ params:
         metrics:
         - channel.sender.messages
       - type: ControlChannelSenderFailureMetrics
+        overrides:
+          channel.sender.failures:
+            brief: Failed or refused immediate control-message send attempts.
         metrics:
         - channel.sender.failures
       - type: ControlChannelSenderMetrics
+        overrides:
+          channel.sender.messages:
+            brief: Control messages whose immediate channel send attempt terminated.
         metrics:
         - channel.sender.messages
   - id: controller.monitor
@@ -57,9 +70,15 @@ params:
         metrics:
         - exporter.attempted.duration
       - type: ExporterAttemptedDurationDetailedMetrics
+        overrides:
+          exporter.attempted.duration:
+            instrument: HistogramDetailed
         metrics:
         - exporter.attempted.duration
       - type: ExporterAttemptedDurationNormalMetrics
+        overrides:
+          exporter.attempted.duration:
+            instrument: HistogramNormal
         metrics:
         - exporter.attempted.duration
       - type: ExporterAttemptedItemsMetrics
@@ -258,9 +277,15 @@ params:
         metrics:
         - flow.compute.duration
       - type: FlowDurationDetailedMetrics
+        overrides:
+          flow.compute.duration:
+            instrument: HistogramDetailed
         metrics:
         - flow.compute.duration
       - type: FlowDurationNormalMetrics
+        overrides:
+          flow.compute.duration:
+            instrument: HistogramNormal
         metrics:
         - flow.compute.duration
   - id: flow.dropped
@@ -623,9 +648,19 @@ params:
         metrics:
         - receiver.processing.duration
       - type: ReceiverProcessingDetailedMetrics
+        overrides:
+          receiver.processing.duration:
+            instrument: HistogramDetailed
         metrics:
         - receiver.processing.duration
       - type: ReceiverProcessingNormalMetrics
+        overrides:
+          receiver.processing.duration:
+            brief: >-
+              Node-defined receiver-local processing time. Each receiver documents its stable start
+              and end boundary. Downstream processing, batching wait, handoff wait, and Ack/Nack
+              completion are excluded.
+            instrument: HistogramNormal
         metrics:
         - receiver.processing.duration
   - id: receiver.prometheus
@@ -678,9 +713,15 @@ params:
         metrics:
         - receiver.topic.downstream.blocked.duration
       - type: TopicBlockedDurationDetailedMetrics
+        overrides:
+          receiver.topic.downstream.blocked.duration:
+            instrument: HistogramDetailed
         metrics:
         - receiver.topic.downstream.blocked.duration
       - type: TopicBlockedDurationNormalMetrics
+        overrides:
+          receiver.topic.downstream.blocked.duration:
+            instrument: HistogramNormal
         metrics:
         - receiver.topic.downstream.blocked.duration
   - id: receiver.topic.lag

@@ -102,6 +102,13 @@ associations separately. When the Rust syntax does not determine an attribute
 type, it preserves the compiler-audited registry type. Use
 `cargo xtask semconv-inventory` to inspect the source inventory as JSON.
 
+A wire metric can have several Rust implementations. The inventory lists each
+under `declarations`, keyed by Rust type. The checker compares each one's
+description and concrete instrument with the canonical metric. If a mapping
+intentionally differs (for example, a normal-resolution histogram), record
+only that difference in the catalog's `rust.types[].overrides`, keyed by
+canonical metric name. This does not create a second wire metric.
+
 ## Updating the contract
 
 When a production telemetry declaration changes, update the corresponding v2
