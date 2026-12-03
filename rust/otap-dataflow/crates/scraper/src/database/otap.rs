@@ -493,6 +493,12 @@ pub(crate) fn parse_utc_timestamp(text: &str) -> Result<DateTime<Utc>, chrono::P
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(text) {
         return Ok(timestamp.with_timezone(&Utc));
     }
+    // Native Oracle timestamps can have signed BC years, outside RFC 3339.
+    if text.starts_with('-')
+        && let Ok(timestamp) = DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%:z")
+    {
+        return Ok(timestamp.with_timezone(&Utc));
+    }
     if let Ok(timestamp) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %:z") {
         return Ok(timestamp.with_timezone(&Utc));
     }

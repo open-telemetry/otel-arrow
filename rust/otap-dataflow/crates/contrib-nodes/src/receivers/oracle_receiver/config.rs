@@ -127,10 +127,6 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
         config.query.polling().validate()?;
         config.watermark.validate()?;
         config.checkpoint.validate()?;
-        let timestamp_column = config
-            .watermark
-            .event_time_column(config.query.event_time_column.as_deref())?
-            .map(str::to_owned);
         let validation_columns = match &mut config.watermark {
             WatermarkConfig::Snapshot {} => vec![],
             WatermarkConfig::Composite {
@@ -165,7 +161,7 @@ impl TryFrom<RawOracleConfig> for OracleReceiverConfig {
             &config.watermark,
             &config.checkpoint,
             OutputConfig {
-                timestamp_column,
+                timestamp_column: config.query.event_time_column.clone(),
                 validation_columns,
             },
         )?;

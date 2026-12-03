@@ -111,11 +111,14 @@ impl CompiledQuery {
         config: PollingConfig,
         watermark: &WatermarkConfig,
         checkpoint: &CheckpointConfig,
-        output: OutputConfig,
+        mut output: OutputConfig,
     ) -> Result<Self, QueryError> {
         config.validate()?;
         watermark.validate()?;
         checkpoint.validate()?;
+        output.timestamp_column = watermark
+            .event_time_column(output.timestamp_column.as_deref())?
+            .map(str::to_owned);
         output.validate()?;
         if sql.len() > MAX_QUERY_BYTES {
             return Err(QueryError::QueryTooLong {

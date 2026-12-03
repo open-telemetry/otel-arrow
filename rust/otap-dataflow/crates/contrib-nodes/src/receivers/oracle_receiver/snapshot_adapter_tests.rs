@@ -3,6 +3,33 @@
 
 use super::*;
 
+/// Scenario: Oracle returns native BC dates or timestamps with and without timezone offsets.
+/// Guarantees: Signed years retain four digits so shared event-time parsing can reach observation-time fallback.
+#[test]
+fn native_bc_timestamp_years_use_parseable_padding() {
+    for (year, expected) in [
+        (-1, "-0001"),
+        (-12, "-0012"),
+        (-123, "-0123"),
+        (-4712, "-4712"),
+        (1, "0001"),
+        (2026, "2026"),
+    ] {
+        let timestamp = Timestamp::new(year, 1, 2, 3, 4, 5, 123_456_789)
+            .expect("native timestamp")
+            .and_tz_offset(19_800)
+            .expect("native timezone");
+        assert_eq!(
+            format_oracle_timestamp(&timestamp, false),
+            format!("{expected}-01-02T03:04:05.123456789"),
+        );
+        assert_eq!(
+            format_oracle_timestamp(&timestamp, true),
+            format!("{expected}-01-02T03:04:05.123456789+05:30"),
+        );
+    }
+}
+
 /// Scenario: Snapshot metadata contains only nullable, non-cursor columns.
 /// Guarantees: No key column, timestamp type, or value extraction is required.
 #[test]

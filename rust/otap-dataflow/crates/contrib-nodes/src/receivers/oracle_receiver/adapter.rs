@@ -1781,9 +1781,10 @@ fn normalize_cell(
 
 /// Formats full timestamp precision and includes an offset only for zoned source types.
 fn format_oracle_timestamp(value: &Timestamp, with_timezone: bool) -> String {
+    let year = value.year();
+    let year_width = if year < 0 { 5 } else { 4 };
     let base = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}",
-        value.year(),
+        "{year:0year_width$}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}",
         value.month(),
         value.day(),
         value.hour(),

@@ -109,11 +109,6 @@ impl SqlServerReceiverConfig {
             .validate()
             .map_err(|e| SqlServerConfigError(e.to_string()))?;
 
-        let timestamp_column = raw
-            .watermark
-            .event_time_column(raw.query.event_time_column.as_deref())
-            .map_err(|e| SqlServerConfigError(e.to_string()))?
-            .map(str::to_owned);
         let validation_columns = match &mut raw.watermark {
             WatermarkConfig::Snapshot {} => vec![],
             WatermarkConfig::Scalar {
@@ -144,7 +139,7 @@ impl SqlServerReceiverConfig {
             }
         };
         let output = OutputConfig {
-            timestamp_column,
+            timestamp_column: raw.query.event_time_column.clone(),
             validation_columns,
         };
         if let Some(name) = raw.query.event_time_column.as_deref() {
