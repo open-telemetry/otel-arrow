@@ -275,10 +275,13 @@ impl DenseBitset {
     ) -> Self {
         debug_assert!(col_nulls.is_none_or(|n| n.len() == num_rows));
         debug_assert!(parent_nulls.is_none_or(|n| n.len() == num_rows));
-        let mut out = Self::new();
         if num_rows == 0 || mask.is_some_and(Self::is_empty) {
-            return out;
+            return Self::new();
         }
+        if col_nulls.is_none() && parent_nulls.is_none() && mask.is_none() {
+            return Self::full_with_pool(num_rows, pool);
+        }
+        let mut out = Self::new();
         let num_words = num_rows.div_ceil(64);
         let max_words = match mask {
             Some(m) => num_words.min(m.words.len()),

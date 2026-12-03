@@ -241,11 +241,17 @@ fn test_dense_bitset_arrow_interop_sliced_nulls_and_validity() {
         }
     }
 
-    // All-nulls None validity returns all rows in 0..num_rows.
-    let all_valid = DenseBitset::from_validity_buffers(65, None, None, None, &mut pool);
+    // All-nulls None validity returns all rows in 0..num_rows via full_with_pool fast path.
     let mut ref_pool = BitsetBufferPool::default();
-    assert_eq!(all_valid, DenseBitset::full_with_pool(65, &mut ref_pool));
-    pool.recycle(all_valid);
+    for all_valid_len in [0usize, 64, 65] {
+        let all_valid =
+            DenseBitset::from_validity_buffers(all_valid_len, None, None, None, &mut pool);
+        assert_eq!(
+            all_valid,
+            DenseBitset::full_with_pool(all_valid_len, &mut ref_pool)
+        );
+        pool.recycle(all_valid);
+    }
 
     // Empty mask short-circuits without allocating.
     let non_empty_arr = BooleanArray::from(vec![Some(true), Some(true)]);
