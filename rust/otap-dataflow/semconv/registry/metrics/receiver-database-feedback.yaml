@@ -1,0 +1,21 @@
+file_format: definition/2
+metrics:
+- name: receiver.database.feedback.responses
+  brief: ACKs (success), retryable NACKs (failure), or permanent NACKs (refused).
+  instrument: counter
+  unit: '{feedback}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.database.feedback
