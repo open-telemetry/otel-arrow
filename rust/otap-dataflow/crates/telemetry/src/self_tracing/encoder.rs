@@ -83,12 +83,21 @@ impl<'buf, B: BoundedBuf> DirectLogRecordEncoder<'buf, B> {
 }
 
 /// Truncation status.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Truncation {
     /// No truncation.
     None,
     /// Some truncation
     Some,
+}
+
+impl Truncation {
+    /// Combines two truncation statuses, preserving `Truncation::Some`.
+    const fn combine(&mut self, other: Self) {
+        if matches!(other, Self::Some) {
+            *self = Self::Some;
+        }
+    }
 }
 
 impl From<()> for Truncation {
@@ -400,7 +409,7 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
         });
     }
 
-    /// Appends a bounded integer attribute without constructing a tracing event.
+    /// Appends an integer attribute.
     pub fn write_u64(&mut self, key: &str, value: u64) {
         self.write_attribute(key, |buf| {
             bounded::primtiive_field(buf, ANY_VALUE_INT_VALUE, wire_types::VARINT, |buf| {
@@ -439,7 +448,7 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
     /// string. The saved record's own dropped count is included inside the map.
     pub fn record_log_record(&mut self, key: &str, record: &LogRecord) {
         let budget = self.buf.remaining().div_ceil(2);
-        let mut truncated = false;
+        let mut truncation = Truncation::None;
         let result = self.buf.try_atomic(|buf| {
             buf.with_max_remaining(budget, |buf| {
                 buf.encode_len_delimited(LOG_RECORD_ATTRIBUTES, |buf| {
@@ -447,61 +456,52 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
                     buf.encode_len_delimited(KEY_VALUE_VALUE, |buf| {
                         buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
                             let view = RawLogRecord::new(&record.body_attrs_bytes);
-                            truncated |= Self::map_entry(buf, b"event_name", |buf| {
-                                let res = bounded::string_truncating(
+                            truncation.combine(Self::map_entry(buf, b"event_name", |buf| {
+                                bounded::string_truncating(
                                     buf,
                                     ANY_VALUE_STRING_VALUE,
                                     record.callsite().name(),
-                                )?;
-                                Ok(res == Truncation::Some)
-                            });
-                            truncated |= Self::map_entry(buf, b"severity_number", |buf| {
-                                buf.encode_field_tag(ANY_VALUE_INT_VALUE, wire_types::VARINT)?;
-                                buf.encode_varint(u64::from(level_to_severity_number(
-                                    record.callsite().level(),
-                                )))?;
-                                Ok(false)
-                            });
-                            truncated |= Self::map_entry(buf, b"scope", |buf| {
-                                let res = bounded::string_truncating(
+                                )
+                            }));
+                            truncation.combine(Self::map_entry(buf, b"scope", |buf| {
+                                bounded::string_truncating(
                                     buf,
                                     ANY_VALUE_STRING_VALUE,
                                     record.callsite().target(),
-                                )?;
-                                Ok(res == Truncation::Some)
-                            });
+                                )
+                            }));
                             if let Some(body) = view.body() {
-                                truncated |= Self::map_entry(buf, b"body", |buf| {
+                                truncation.combine(Self::map_entry(buf, b"body", |buf| {
                                     Self::encode_value_view(buf, &body, 0)
-                                });
+                                }));
                             }
-                            truncated |= Self::map_entry(buf, b"attributes", |buf| {
-                                let mut lost = false;
-                                buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
-                                    for attr in view.attributes() {
-                                        lost |= Self::map_entry(buf, attr.key(), |buf| match attr
-                                            .value()
-                                        {
-                                            Some(value) => Self::encode_value_view(buf, &value, 0),
-                                            None => Ok(false),
-                                        });
-                                    }
-                                    Ok::<_, EncodeFailure>(())
-                                })?;
-                                Ok(lost)
-                            });
-                            truncated |= Self::map_entry(buf, b"dropped_attributes_count", |buf| {
-                                buf.encode_field_tag(ANY_VALUE_INT_VALUE, wire_types::VARINT)?;
-                                buf.encode_varint(u64::from(record.dropped_attributes_count))?;
-                                Ok(false)
-                            });
+                            truncation.combine(Self::map_entry(buf, b"attributes", |buf| {
+                                Self::encode_kvlist(buf, view.attributes(), 0)
+                            }));
+                            truncation.combine(Self::map_entry(
+                                buf,
+                                b"dropped_attributes_count",
+                                |buf| {
+                                    bounded::primtiive_field(
+                                        buf,
+                                        ANY_VALUE_INT_VALUE,
+                                        wire_types::VARINT,
+                                        |buf| {
+                                            buf.encode_varint(u64::from(
+                                                record.dropped_attributes_count,
+                                            ))
+                                        },
+                                    )
+                                    .map(Truncation::from)
+                                },
+                            ));
                             Ok::<_, EncodeFailure>(())
                         })
                     })
                 })
             })
         });
-        if result.is_err() || truncated {
+        if result.is_err() || truncation == Truncation::Some {
             self.dropped_count = self.dropped_count.saturating_add(1);
         }
     }
@@ -510,22 +510,45 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
     fn map_entry(
         buf: &mut B,
         key: &[u8],
-        value: impl FnOnce(&mut B) -> Result<bool, EncodeFailure>,
-    ) -> bool {
+        value: impl FnOnce(&mut B) -> TruncateResult,
+    ) -> Truncation {
         let budget = buf.remaining().div_ceil(2);
-        let mut truncated = false;
+        let mut truncation = Truncation::None;
         let result = buf.try_atomic(|buf| {
             buf.with_max_remaining(budget, |buf| {
                 buf.encode_len_delimited(KEY_VALUE_LIST_VALUES, |buf| {
                     buf.encode_bytes(KEY_VALUE_KEY, key)?;
                     buf.encode_len_delimited(KEY_VALUE_VALUE, |buf| {
-                        truncated = value(buf)?;
+                        truncation = value(buf)?;
                         Ok::<_, EncodeFailure>(())
                     })
                 })
             })
         });
-        result.is_err() || truncated
+        if result.is_err() {
+            Truncation::Some
+        } else {
+            truncation
+        }
+    }
+
+    /// Encodes borrowed key-value entries into an OTLP `kvlist_value`.
+    fn encode_kvlist<A: AttributeView>(
+        buf: &mut B,
+        attrs: impl IntoIterator<Item = A>,
+        depth: usize,
+    ) -> TruncateResult {
+        let mut truncation = Truncation::None;
+        buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
+            for attr in attrs {
+                truncation.combine(Self::map_entry(buf, attr.key(), |buf| match attr.value() {
+                    Some(value) => Self::encode_value_view(buf, &value, depth),
+                    None => Ok(Truncation::None),
+                }));
+            }
+            Ok::<_, EncodeFailure>(())
+        })?;
+        Ok(truncation)
     }
 
     /// Converts borrowed values directly to bounded protobuf without a value tree.
@@ -533,72 +556,71 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
         buf: &mut B,
         value: &V,
         depth: usize,
-    ) -> Result<bool, EncodeFailure> {
+    ) -> TruncateResult {
         if depth == 16 {
             return Err(EncodeFailure::Dropped);
         }
         match value.value_type() {
-            ValueType::Empty => {}
+            ValueType::Empty => Ok(Truncation::None),
             ValueType::String => {
                 let text = std::str::from_utf8(value.as_string().expect("string view"))
                     .map_err(|_| EncodeFailure::Dropped)?;
-                let res = bounded::string_truncating(buf, ANY_VALUE_STRING_VALUE, text)?;
-                return Ok(res == Truncation::Some);
+                bounded::string_truncating(buf, ANY_VALUE_STRING_VALUE, text)
             }
             ValueType::Bool => {
-                buf.encode_field_tag(ANY_VALUE_BOOL_VALUE, wire_types::VARINT)?;
-                buf.encode_varint(u64::from(value.as_bool().expect("bool view")))?;
+                bounded::primtiive_field(buf, ANY_VALUE_BOOL_VALUE, wire_types::VARINT, |buf| {
+                    buf.encode_varint(u64::from(value.as_bool().expect("bool view")))
+                })
+                .map(Truncation::from)
             }
             ValueType::Int64 => {
-                buf.encode_field_tag(ANY_VALUE_INT_VALUE, wire_types::VARINT)?;
-                buf.encode_varint(value.as_int64().expect("integer view") as u64)?;
+                bounded::primtiive_field(buf, ANY_VALUE_INT_VALUE, wire_types::VARINT, |buf| {
+                    buf.encode_varint(value.as_int64().expect("integer view") as u64)
+                })
+                .map(Truncation::from)
             }
             ValueType::Double => {
-                buf.encode_field_tag(ANY_VALUE_DOUBLE_VALUE, wire_types::FIXED64)?;
-                buf.extend_from_slice(&value.as_double().expect("double view").to_le_bytes())?;
+                bounded::primtiive_field(buf, ANY_VALUE_DOUBLE_VALUE, wire_types::FIXED64, |buf| {
+                    buf.try_extend_slice(&value.as_double().expect("double view").to_le_bytes())
+                })
+                .map(Truncation::from)
             }
             ValueType::Bytes => {
                 buf.encode_bytes(ANY_VALUE_BYTES_VALUE, value.as_bytes().expect("bytes view"))?;
+                Ok(Truncation::None)
             }
             ValueType::Array => {
-                let mut truncated = false;
+                let mut truncation = Truncation::None;
                 buf.encode_len_delimited(ANY_VALUE_ARRAY_VALUE, |buf| {
                     for child in value.as_array().expect("array view") {
                         let budget = buf.remaining().div_ceil(2);
-                        let mut lost = false;
+                        let mut item_truncation = Truncation::None;
                         let result = buf.try_atomic(|buf| {
                             buf.with_max_remaining(budget, |buf| {
                                 buf.encode_len_delimited(ARRAY_VALUE_VALUES, |buf| {
-                                    lost = Self::encode_value_view(buf, &child, depth + 1)?;
+                                    item_truncation =
+                                        Self::encode_value_view(buf, &child, depth + 1)?;
                                     Ok::<_, EncodeFailure>(())
                                 })
                             })
                         });
-                        truncated |= result.is_err() || lost;
-                        if result.is_err() {
-                            // Keep a prefix rather than changing array element positions.
-                            break;
+                        match result {
+                            Ok(()) => truncation.combine(item_truncation),
+                            Err(_) => {
+                                // Keep a prefix rather than changing array element positions.
+                                truncation = Truncation::Some;
+                                break;
+                            }
                         }
                     }
                     Ok::<_, EncodeFailure>(())
                 })?;
-                return Ok(truncated);
+                Ok(truncation)
             }
             ValueType::KeyValueList => {
-                let mut truncated = false;
-                buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
-                    for child in value.as_kvlist().expect("map view") {
-                        truncated |= Self::map_entry(buf, child.key(), |buf| match child.value() {
-                            Some(value) => Self::encode_value_view(buf, &value, depth + 1),
-                            None => Ok(false),
-                        });
-                    }
-                    Ok::<_, EncodeFailure>(())
-                })?;
-                return Ok(truncated);
+                Self::encode_kvlist(buf, value.as_kvlist().expect("map view"), depth + 1)
             }
         }
-        Ok(false)
     }
 }
 

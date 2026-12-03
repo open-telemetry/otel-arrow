@@ -463,8 +463,8 @@ The first warning's encoded body and attributes are retained without formatting
 the record into a string. Later warnings do not replace this start snapshot.
 Success-triggered summaries reuse it; recovery is a separate INFO statement.
 
-The recovery attribute `episode.start_event` contains `event_name`,
-`severity_number`, `scope`, `body`, `attributes`, and `dropped_attributes_count`.
+The recovery attribute `episode.start_event` contains `event_name`, `scope`,
+`body`, `attributes`, and `dropped_attributes_count`.
 It is an OTLP map-valued AnyValue, converted to CBOR by the ordinary OTAP map
 encoding. The body's and attributes' values are read through borrowed views
 and encoded with per-item budgets, not escaped as log text.

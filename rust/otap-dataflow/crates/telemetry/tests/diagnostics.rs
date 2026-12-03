@@ -198,7 +198,7 @@ fn recovery_retains_first_event_and_exact_counts() {
         attr(&saved.values, "body"),
         first.body.as_ref().unwrap().value.as_ref().unwrap()
     );
-    assert_eq!(attr(&saved.values, "severity_number"), &Value::IntValue(13));
+    assert!(!saved.values.iter().any(|a| a.key == "severity_number"));
     assert!(!end.attributes.iter().any(|a| a.key == "retryable"));
     assert_eq!(record.dropped_attributes_count, 0);
     otel_arrow_dfe_pdata::testing::round_trip::test_logs_round_trip(
