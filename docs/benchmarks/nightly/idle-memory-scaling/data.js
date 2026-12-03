@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796262909529,
+  "lastUpdate": 1796321288345,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -4180,6 +4180,82 @@ window.BENCHMARK_DATA = {
             "value": 41.37,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=41.8 MiB, error=0.9%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ben Du",
+            "username": "bendu",
+            "email": "5668844+bendu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d034733cc60c53bf6f03cf16a5fe95d2cf2215f7",
+          "message": "feat(scraper): Support explicit event-time columns for database receivers (#4897)\n\n# Change summary\n\n> Chore PR? Open **Preview**, then [use the chore\ntemplate](?template=chore.md).\n\n<!--Replace with a brief summary of the change in this PR-->\n\nAdd `query.event_time_column` to the Oracle, PostgreSQL, and SQL Server\nreceivers for snapshots and non-timestamp scalar watermarks. The\nselected column sets OTLP event time without changing observation time,\npaging, or checkpoints.\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\n* Relates to #3918\n\n## Validation\n\n<!--How did you confirm your change has the intended effect?-->\n\nFrom `rust/otap-dataflow`:\n- `cargo clippy --offline --quiet -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server --lib --tests -- -D warnings` — passed.\n- `cargo test --offline --quiet -p otel-arrow-dfe-scraper -p\notel-arrow-dfe-contrib-nodes --no-default-features --features\noracle,postgresql,sql-server --lib event_time_column` — 11 passed.\n- `cargo xtask check` — failed on an unrelated Kafka exporter test\nbecause the local Kafka build lacks Snappy support.\n\n## User-facing changes\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->\n\nSet `query.event_time_column` to a timestamp column or alias returned by\nthe query. Existing configurations keep their current behavior. A\nchangelog entry is included.\n\n---------\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-03T17:22:57Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d034733cc60c53bf6f03cf16a5fe95d2cf2215f7"
+        },
+        "date": 1796321287396,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.43,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.86,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9968,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.67,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.3 MiB, error=2.6%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.09,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.1 MiB, error=0.4%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 16.54,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=16.9 MiB, error=1.9%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.87,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.3 MiB, error=2.8%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.19,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.1 MiB, error=3.7%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.23,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.9 MiB, error=0.9%"
           }
         ]
       }
