@@ -1490,12 +1490,29 @@ const SD_NAME_CASES: &[&str] = &[
 ];
 
 /// Scenario: Structured data includes valid names or a malformed parameter followed by a message.
-/// Guarantees: Decoding preserves the field boundary and re-encoding reproduces the original bytes.
+/// Guarantees: The decoder keeps structured data separate from the message. The encoder leaves `hello`
+/// unchanged and adds a BOM before `[WARN]`, `[WARN]retry`, and ` [WARN]retry`.
 #[test]
 fn syslog_rfc5424_structured_data_name_decode() {
     let mut encoder = SyslogEncoder::for_format(EncodePolicy::default(), Format::Rfc5424);
-    for &element in SD_NAME_CASES {
-        let wire = format!("<14>1 - host app - - {element} hello");
+    let cases = SD_NAME_CASES
+        .iter()
+        .map(|&element| (element, "hello", "hello"))
+        .chain([
+            (
+                r#"[meta[app@32473 k="v"]"#,
+                "[WARN]retry",
+                "\u{feff}[WARN]retry",
+            ),
+            ("[a[b][c]", "[WARN]", "\u{feff}[WARN]"),
+            (
+                r#"[id first="[quoted\]" k[="v"]"#,
+                " [WARN]retry",
+                "\u{feff} [WARN]retry",
+            ),
+        ]);
+    for (element, message, encoded_message) in cases {
+        let wire = format!("<14>1 - host app - - {element} {message}");
         let mut builder = SyslogBatchBuilder::new();
         builder.append_with_year(wire.as_bytes(), 2024).unwrap();
         let logs = decode(builder.finish(123).unwrap().into_parts().0);
@@ -1514,12 +1531,13 @@ fn syslog_rfc5424_structured_data_name_decode() {
             actual,
             vec![
                 text("syslog.structured_data", element),
-                text("syslog.message", "hello")
+                text("syslog.message", message)
             ],
             "{wire}"
         );
-        let relayed = encoder.encode(records(logs, vec![])).unwrap();
-        assert_eq!(messages(&relayed), [wire.as_bytes()]);
+        let encoded = encoder.encode(records(logs, vec![])).unwrap();
+        let expected = format!("<14>1 - host app - - {element} {encoded_message}");
+        assert_eq!(messages(&encoded), [expected.as_bytes()]);
     }
 }
 

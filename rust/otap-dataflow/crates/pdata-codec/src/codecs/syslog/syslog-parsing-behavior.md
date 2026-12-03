@@ -155,10 +155,16 @@ tries formats in this order:
 - **RFC 5424 is strict on PRI+VERSION** -- requires valid
   `<PRI>VERSION ` structure; any deviation causes it to
   fall through to RFC 3164.
-- **Structured data is lenient** -- unclosed brackets are
-  captured as-is rather than causing errors; escaped
-  characters (`\"`, `\]`, `\\`) inside quoted values
-  are handled correctly.
+- **RFC 5424 field boundaries** -- `[` is legal in an element ID or parameter
+  name. `[one][two]` is one structured-data field; in `[one] [two]`, the
+  message is `[two]`. The first space after structured data separates it
+  from the message. Any further spaces are part of the message. If the input
+  ends at the structured-data field, there is no message. If it ends just after the
+  separator, the message is empty.
+- **Malformed structured data** -- unclosed brackets are captured as-is
+  rather than causing errors. Inside quoted values, `\"`, `\]`, and `\\`
+  do not end the element. See the [RFC 5424 parser examples](rfc5424-parser-examples.md)
+  for exact inputs, returned fields, and RFC validity.
 - **CEF attributes contain semantic values** -- headers unescape `\|` and
   `\\`; extension values unescape `\\`, `\=`, `\n`, and `\r`.
   Extension names remain bare wire keys, including repeated occurrences.

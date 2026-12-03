@@ -77,9 +77,10 @@ pub(super) fn mark_message(
     body_start: usize,
 ) -> Result<usize, CodecError> {
     let body = &message[body_start..];
-    // The receiver skips spaces when looking for another SD element and strips
-    // one leading BOM. Mark Unicode as UTF-8 and protect those boundaries without
-    // changing a literal BOM already present in the semantic message.
+    // Mark non-ASCII text as UTF-8. The decoder removes one BOM, so a BOM
+    // already in the message text is kept.
+    // Also mark empty messages. After structured data,
+    // mark messages whose first non-space byte is `[`.
     if !body.is_ascii()
         || body.is_empty()
         || (structured_data != b"-" && body.iter().find(|byte| **byte != b' ') == Some(&b'['))

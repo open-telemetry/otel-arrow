@@ -283,6 +283,10 @@ fn bench_rfc5424_structured_data(c: &mut Criterion) {
             ("ordinary_valid", format!(r#"[id k="{value}"] hello"#)),
             ("ordinary_missing_quote", format!(r#"[id k="{value}"#)),
             ("bracketed_valid", format!(r#"[a[b k="{value}"] hello"#)),
+            (
+                "late_bracketed_name_valid",
+                format!(r#"[id first="{value}" k[="v"] hello"#),
+            ),
             ("bracketed_late_error", format!(r#"[a[b k="{value}" !]"#)),
         ] {
             let wire = format!("<14>1 - host app - - {element}");

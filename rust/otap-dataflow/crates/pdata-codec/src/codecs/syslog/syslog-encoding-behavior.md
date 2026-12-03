@@ -69,6 +69,9 @@ still match. RFC 5424 preserves `syslog.version` (`0..=255`),
 brackets, and literal BOMs. Other profiles reject non-NIL structured data.
 Unclosed structured data cannot be combined with a message.
 Non-ASCII RFC 5424 messages, including wrapped CEF, carry a UTF-8 BOM.
+The encoder also adds a BOM to a present but empty message. When structured
+data is present, it adds a BOM if the first non-space byte of the message is
+`[`. The decoder removes one leading BOM, so the message text stays the same.
 
 CEF requires `cef.device_vendor`, `cef.device_product`, `cef.device_version`,
 `cef.device_event_class_id`, `cef.name`, and `cef.severity`. Generated headers

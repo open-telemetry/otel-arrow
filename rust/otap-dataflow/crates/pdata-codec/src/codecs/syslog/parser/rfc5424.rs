@@ -184,101 +184,72 @@ fn rfc_elements_len(input: &[u8]) -> Option<usize> {
     matches!(rest.first(), None | Some(b' ')).then_some(input.len() - rest.len())
 }
 
+/// Skip brackets inside quotes. In `[id k="[x\]"]`, only the final `]` closes
+/// the element. An escaped quote does not end the value.
+fn next_unquoted_bracket(bytes: &mut std::slice::Iter<'_, u8>) -> Option<u8> {
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'[' | b']' => return Some(byte),
+            b'"' => loop {
+                match bytes.next()? {
+                    b'"' => break,
+                    b'\\' => {
+                        let _ = bytes.next()?;
+                    }
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    None
+}
+
+/// `[one][two]` is one field. In `[one] [two]`, the message starts with `[two]`.
+/// Only check the element syntax when another `[` appears outside quotes: it may
+/// belong to a name, as in `[a[b]`. If the syntax is invalid, count brackets to
+/// keep malformed input such as `[a[b broken] tail]` together.
+fn structured_data_end(input: &[u8]) -> usize {
+    let mut element = input;
+    loop {
+        let mut bytes = element[1..].iter();
+        match next_unquoted_bracket(&mut bytes) {
+            Some(b']') => (),
+            Some(_) => {
+                if let Some(len) = rfc_elements_len(element) {
+                    return input.len() - element.len() + len;
+                }
+                let mut depth = 2usize;
+                while depth != 0 {
+                    match next_unquoted_bracket(&mut bytes) {
+                        Some(b'[') => depth += 1,
+                        Some(_) => depth -= 1,
+                        None => return input.len(),
+                    }
+                }
+            }
+            None => return input.len(),
+        }
+        let tail = bytes.as_slice();
+        if !tail.starts_with(b"[") {
+            return input.len() - tail.len();
+        }
+        element = tail;
+    }
+}
+
 pub(crate) fn parse_structured_data(remaining: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
     if remaining.is_empty() {
         (None, None)
     } else if remaining.starts_with(b"-") {
-        let msg_start = remaining
-            .iter()
-            .position(|&b| b == b' ')
-            .map(|i| i + 1)
-            .unwrap_or(remaining.len());
-        let message = if msg_start < remaining.len() {
-            Some(&remaining[msg_start..])
-        } else {
-            None
-        };
+        let message = remaining.splitn(2, |&byte| byte == b' ').nth(1);
         (None, message)
     } else if remaining.starts_with(b"[") {
-        // Find end of all consecutive structured data elements
-        let mut bracket_count = 0;
-        let mut end_pos = 0;
-        let mut i = 0;
-        let mut in_quotes = false;
-        let mut escaped = false;
-        let mut element_start = None;
-
-        while i < remaining.len() {
-            let byte = remaining[i];
-
-            if escaped {
-                escaped = false;
-                // Skip this character - it's escaped
-                i += 1;
-                continue;
-            } else if byte == b'\\' && in_quotes {
-                // Only treat backslash as escape character inside quotes
-                escaped = true;
-            } else if byte == b'"' {
-                in_quotes = !in_quotes;
-            } else if !in_quotes {
-                if byte == b'[' {
-                    // An extra '[' may be part of a name. Check once per element;
-                    // if the check fails, keep counting brackets without trying again.
-                    if bracket_count == 0 {
-                        element_start = Some(i);
-                    } else if let Some(start) = element_start.take()
-                        && let Some(len) = rfc_elements_len(&remaining[start..])
-                    {
-                        i = start + len - 1;
-                        continue;
-                    }
-                    bracket_count += 1;
-                } else if byte == b']' {
-                    bracket_count -= 1;
-                    if bracket_count == 0 {
-                        // Found end of current SD-ELEMENT, check if there's another one
-                        let mut j = i + 1;
-
-                        // Skip any whitespace
-                        while j < remaining.len() && remaining[j] == b' ' {
-                            j += 1;
-                        }
-
-                        // If next non-space character is '[', continue parsing more SD-ELEMENTs
-                        if j < remaining.len() && remaining[j] == b'[' {
-                            i = j - 1; // Will be incremented at end of loop
-                        } else {
-                            // No more SD-ELEMENTs, this is the end
-                            end_pos = i + 1;
-                            break;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-
-        // If we didn't find a closing bracket, treat the rest as structured data
-        if end_pos == 0 && bracket_count > 0 {
-            // Unclosed structured data - take everything
-            (Some(remaining), None)
-        } else if end_pos > 0 {
-            let sd = &remaining[..end_pos];
-            let msg_start = if end_pos < remaining.len() && remaining[end_pos] == b' ' {
-                end_pos + 1
-            } else {
-                end_pos
-            };
-            let message = if msg_start < remaining.len() {
-                Some(&remaining[msg_start..])
-            } else {
-                None
-            };
-            (Some(sd), message)
-        } else {
-            (None, Some(remaining))
-        }
+        let (sd, tail) = remaining.split_at(structured_data_end(remaining));
+        (
+            Some(sd),
+            (!tail.is_empty()).then(|| tail.strip_prefix(b" ").unwrap_or(tail)),
+        )
     } else {
         (None, Some(remaining))
     }
@@ -373,10 +344,10 @@ mod tests {
     #[test]
     fn test_structured_data_with_actual_utf8_bom() {
         // Test with actual UTF-8 BOM after structured data
-        // This represents Example 4 from RFC 5424 Section 6.5
-        let mut input = b"<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - [exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"] ".to_vec();
+        // This represents Example 3 from RFC 5424 Section 6.5
+        let mut input = b"<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 [exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"] ".to_vec();
         input.extend_from_slice(&[0xEF, 0xBB, 0xBF]); // UTF-8 BOM
-        input.extend_from_slice(b"An application event log entry");
+        input.extend_from_slice(b"An application event log entry...");
 
         let result = expect_rfc5424(&input);
 
@@ -390,14 +361,14 @@ mod tests {
         // Message should have BOM stripped
         assert_eq!(
             result.message,
-            Some(b"An application event log entry".as_slice())
+            Some(b"An application event log entry...".as_slice())
         );
     }
 
     #[test]
     fn test_rfc5424_minimal_message() {
         // Minimal valid RFC 5424 message
-        let input = b"<34>1 - - - - - - ";
+        let input = b"<34>1 - - - - - -";
         let result = expect_rfc5424(input);
 
         assert_eq!(result.version, 1);
@@ -454,6 +425,160 @@ mod tests {
         assert_eq!(result.message, Some(b"Message text".as_slice()));
     }
 
+    /// Scenario: A message can follow `-`, one element, or several adjacent elements.
+    /// Guarantees: Only the separator space is removed. An empty message is different from no message.
+    #[test]
+    fn rfc5424_boundary_matrix() {
+        let mut fields = vec!["-".to_owned()];
+        for id in [
+            "meta@32473",
+            "meta[app@32473",
+            "1234567890123456789012345[@32473",
+        ] {
+            let mut params = vec![String::new()];
+            for name in ["k", "[", "k[", "1234567890123456789012345678901["] {
+                for value in [
+                    "",
+                    "[",
+                    "a b",
+                    r#"\""#,
+                    r"\\",
+                    r"\]",
+                    r"bad\q",
+                    "\u{20ac}\0",
+                ] {
+                    params.push(format!(r#" {name}="{value}""#));
+                    params.push(format!(r#" first="v" {name}="{value}""#));
+                }
+            }
+            for param in params {
+                for (prefix, suffix) in [
+                    ("", ""),
+                    ("[origin]", ""),
+                    ("", "[origin]"),
+                    ("[timeQuality]", "[origin]"),
+                ] {
+                    fields.push(format!("{prefix}[{id}{param}]{suffix}"));
+                }
+            }
+        }
+        let mut bodies: Vec<&[u8]> = vec![
+            b"",
+            b" [WARN]retry",
+            b"[id][next]",
+            b"  ",
+            b"\xef\xbb\xbf",
+            b"\xef\xbb\xbf[WARN]",
+        ];
+        let octets: Vec<_> = (u8::MIN..=u8::MAX).map(|byte| [byte]).collect();
+        bodies.extend(octets.iter().map(<[_; 1]>::as_slice));
+        for field in fields {
+            let sd = (field != "-").then_some(field.as_bytes());
+            let mut wire = field.as_bytes().to_vec();
+            assert_eq!(parse_structured_data(&wire), (sd, None), "{field}");
+            wire.push(b' ');
+            for &body in &bodies {
+                wire.truncate(field.len() + 1);
+                wire.extend_from_slice(body);
+                assert_eq!(
+                    parse_structured_data(&wire),
+                    (sd, Some(body)),
+                    "{field} {body:?}"
+                );
+            }
+        }
+    }
+
+    /// Scenario: Each field from section 6.3.5 follows the same header. Example 5 uses a sample signature.
+    /// Guarantees: A space between elements starts the message. The malformed field in example 4 stays unchanged.
+    #[test]
+    fn rfc5424_section_6_3_5_examples() {
+        let event = r#"[exampleSDID@32473 iut="3" eventSource="Application" eventID="1011"]"#;
+        let priority = r#"[examplePriority@32473 class="high"]"#;
+        let malformed = format!(
+            r#"[ exampleSDID@32473 iut="3" eventSource="Application" eventID="1011"]{priority}"#
+        );
+        let signature_completion = r#"[sigSig ver="1" rsID="1234" signature="sample"]"#;
+        let adjacent = format!("{event}{priority}");
+        let spaced = format!("{event} {priority}");
+
+        for (example, wire_tail, sd, message) in [
+            (1, event, event, None),
+            (2, adjacent.as_str(), adjacent.as_str(), None),
+            (3, spaced.as_str(), event, Some(priority)),
+            (4, malformed.as_str(), malformed.as_str(), None),
+            (5, signature_completion, signature_completion, None),
+        ] {
+            let wire = format!("<34>1 - - - - - {wire_tail}");
+            let result = expect_rfc5424(wire.as_bytes());
+            assert_eq!(
+                result.structured_data,
+                Some(sd.as_bytes()),
+                "example {example}"
+            );
+            assert_eq!(
+                result.message,
+                message.map(str::as_bytes),
+                "example {example}"
+            );
+        }
+    }
+
+    /// Scenario: Section 6.5 example 2 has a message without a BOM. Example 4 has no message.
+    /// Guarantees: The parser returns the text in example 2 and no message in example 4.
+    #[test]
+    fn rfc5424_section_6_5_unmarked_and_absent_messages() {
+        let unmarked = expect_rfc5424(b"<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - - %% It's time to make the do-nuts.");
+        assert_eq!(unmarked.structured_data, None);
+        assert_eq!(
+            unmarked.message,
+            Some(b"%% It's time to make the do-nuts.".as_slice())
+        );
+
+        let sd = r#"[exampleSDID@32473 iut="3" eventSource="Application" eventID="1011"][examplePriority@32473 class="high"]"#;
+        let wire =
+            format!("<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 {sd}");
+        let absent = expect_rfc5424(wire.as_bytes());
+        assert_eq!(absent.structured_data, Some(sd.as_bytes()));
+        assert_eq!(absent.message, None);
+    }
+
+    /// Scenario: Section 6.2.3.1 gives four valid timestamps and one invalid nine-digit fractional second.
+    /// Guarantees: The parser returns each timestamp as written, even the invalid one.
+    #[test]
+    fn rfc5424_timestamp_examples() {
+        for timestamp in [
+            "1985-04-12T23:20:50.52Z",
+            "1985-04-12T19:20:50.52-04:00",
+            "2003-10-11T22:14:15.003Z",
+            "2003-08-24T05:14:15.000003-07:00",
+            "2003-08-24T05:14:15.000000003-07:00",
+        ] {
+            let wire = format!("<0>1 {timestamp} - - - - -");
+            let parsed = expect_rfc5424(wire.as_bytes());
+            assert_eq!(parsed.timestamp, Some(timestamp.as_bytes()));
+        }
+    }
+
+    /// Scenario: Sections 7.1.4 and 7.2.5 show time quality and an origin with two IP addresses.
+    /// Guarantees: The parser keeps both IP addresses and returns `text` as the message.
+    #[test]
+    fn rfc5424_registered_element_examples() {
+        for sd in [
+            r#"[timeQuality tzKnown="0" isSynced="0"]"#,
+            r#"[timeQuality tzKnown="1" isSynced="1"]"#,
+            r#"[timeQuality tzKnown="1" isSynced="1" syncAccuracy="60000000"]"#,
+            r#"[origin ip="192.0.2.1" ip="192.0.2.129"]"#,
+        ] {
+            let wire = format!("<165>1 - - - - - {sd} text");
+            let parsed = expect_rfc5424(wire.as_bytes());
+            assert_eq!(parsed.structured_data, Some(sd.as_bytes()));
+            assert_eq!(parsed.message, Some(b"text".as_slice()));
+        }
+    }
+
+    /// Scenario: A space separates two apparent elements, as in RFC 5424 section 6.3.5 example 3.
+    /// Guarantees: Only the first element is structured data; the remaining bytes are the message.
     #[test]
     fn test_rfc5424_multiple_structured_data_with_spaces() {
         let input = b"<34>1 - - - - - [id1@123 key1=\"val1\"] [id2@456 key2=\"val2\"] [id3@789 key3=\"val3\"] Message text";
@@ -467,15 +592,14 @@ mod tests {
         assert_eq!(result.app_name, None);
         assert_eq!(result.proc_id, None);
         assert_eq!(result.msg_id, None);
-        // Captures all structured data elements including spaces
         assert_eq!(
             result.structured_data,
-            Some(
-                b"[id1@123 key1=\"val1\"] [id2@456 key2=\"val2\"] [id3@789 key3=\"val3\"]"
-                    .as_slice()
-            )
+            Some(b"[id1@123 key1=\"val1\"]".as_slice())
         );
-        assert_eq!(result.message, Some(b"Message text".as_slice()));
+        assert_eq!(
+            result.message,
+            Some(b"[id2@456 key2=\"val2\"] [id3@789 key3=\"val3\"] Message text".as_slice())
+        );
     }
 
     #[test]
