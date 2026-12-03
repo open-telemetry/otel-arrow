@@ -3,6 +3,7 @@
 
 //! Store delegation, bounded admission groups, and optional evidence maintenance.
 use super::*;
+use cp::store::AppendOutcome;
 
 impl IdentityOwner {
     /// Maximum plans per atomic admission group, accounting for three operations
@@ -57,16 +58,37 @@ impl IdentityOwner {
 
     fn pending_error(&mut self, error: StoreError) -> IdentityError {
         self.failures = self.failures.saturating_add(1);
-        let recoverable = matches!(
-            error,
-            StoreError::Io { .. } | StoreError::AuthoritativeGenerationUnreadable(_)
-        ) && self.store.can_resolve_pending();
+        let retry_compaction = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.compaction.is_some())
+            && (self.store.can_recover_compaction() || self.store.state().is_ok());
+        let recoverable = match &error {
+            StoreError::Io { .. } | StoreError::AuthoritativeGenerationUnreadable(_) => {
+                self.store.can_resolve_pending() || retry_compaction
+            }
+            StoreError::CompactionStagingInvalid { .. } => self.store.can_recover_compaction(),
+            _ => false,
+        };
         if !recoverable || self.failures >= self.failure_limit {
             self.stopped = true;
             IdentityError::Store(error)
         } else {
             IdentityError::PendingWrite(error)
         }
+    }
+
+    /// Recover the authoritative generation before retrying a failed rollover.
+    /// Only a published generation permits the original append to proceed.
+    fn compact_then_append(
+        &mut self,
+        write: &mut Option<CompactionWrite>,
+    ) -> Result<cp::store::AppendReceipt, StoreError> {
+        if !self.store.has_unresolved_compaction() || self.store.recover_compaction()?.is_none() {
+            let _ = self.store.compact()?;
+        }
+        let write = write.take().expect("retained pre-compaction transaction");
+        self.store.append(write.operations, write.durability)
     }
 
     fn execute(
@@ -78,15 +100,31 @@ impl IdentityOwner {
     ) -> Result<(cp::store::AppendReceipt, Vec<Completion>), IdentityError> {
         self.running()?;
         let next_revision = self.next_revision(&operations)?;
-        match self.store.append(operations, durability) {
+        let mut compaction = None;
+        let result = match self.store.try_append(operations, durability) {
+            Ok(AppendOutcome::Applied(receipt)) => Ok(receipt),
+            Ok(AppendOutcome::NeedsCompaction(operations)) if purpose == WritePurpose::Required => {
+                // No part of this write reached disk. Keep its authorization and leases
+                // across the lossless generation change, then append exactly once.
+                compaction = Some(CompactionWrite {
+                    operations,
+                    durability,
+                });
+                self.compact_then_append(&mut compaction)
+            }
+            Ok(AppendOutcome::NeedsCompaction(_)) => Err(StoreError::CompactionRequired),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(receipt) => {
                 self.identity_revision = next_revision;
                 self.failures = 0;
                 Ok((receipt, admissions))
             }
             Err(error) => {
-                if self.store.has_unresolved_append() {
+                if compaction.is_some() || self.store.has_unresolved_append() {
                     self.pending = Some(PendingWrite {
+                        compaction,
                         next_revision,
                         admissions,
                         purpose,
@@ -98,9 +136,8 @@ impl IdentityOwner {
                             error,
                             StoreError::CompactionRequired | StoreError::SnapshotLimit { .. }
                         );
-                    // A required snapshot rejection stops the whole owner, just like
-                    // required WAL exhaustion. It is not a per-source quarantine.
-                    // Optional evidence stays queued without blocking required sync.
+                    // Compaction cannot shrink a full live snapshot without removing records.
+                    // Required admission stops; optional evidence stays queued.
                     self.stopped = !optional_capacity
                         && !matches!(error, StoreError::Encode(_) | StoreError::Replay(_));
                     Err(IdentityError::AppendRejected(error))
@@ -150,9 +187,14 @@ impl IdentityOwner {
             self.stopped = true;
             IdentityError::RevisionExhausted
         })?;
-        match self.store.resolve_pending() {
+        let mut pending = self.pending.take().expect("checked pending outcome");
+        let result = if pending.compaction.is_some() {
+            self.compact_then_append(&mut pending.compaction)
+        } else {
+            self.store.resolve_pending()
+        };
+        match result {
             Ok(receipt) => {
-                let pending = self.pending.take().expect("checked pending outcome");
                 self.identity_revision = pending.next_revision;
                 self.failures = 0;
                 if pending.purpose == WritePurpose::FingerprintGrowth {
@@ -164,7 +206,10 @@ impl IdentityOwner {
                     admissions,
                 })
             }
-            Err(error) => Err(self.pending_error(error)),
+            Err(error) => {
+                self.pending = Some(pending);
+                Err(self.pending_error(error))
+            }
         }
     }
 

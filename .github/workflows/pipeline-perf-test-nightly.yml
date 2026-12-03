@@ -25,7 +25,7 @@ jobs:
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -361,6 +361,11 @@ jobs:
           # Prune dangling (unused) build cache and images only.
           docker builder prune -f 2>/dev/null || true
           docker image prune -f 2>/dev/null || true
+
+  # Windows idle benchmark on a GitHub-hosted runner, on the same schedule as
+  # the Linux idle benchmark above.
+  windows-idle-state:
+    uses: $/.github/workflows/pipeline-perf-windows-idle.yml
 
   update-benchmarks:
     runs-on: ubuntu-26.04
@@ -743,7 +748,8 @@ jobs:
     needs:
       - pipeline-perf-test
       - update-benchmarks
+      - windows-idle-state
     if: always()
-    uses: open-telemetry/shared-workflows/.github/workflows/workflow-failure-issue.yml@efc55838c9769c5476e0a5cf7183a8c5b4ae70a5 # v0.24.0
+    uses: open-telemetry/shared-workflows/.github/workflows/workflow-failure-issue.yml@38321f3f264e820a68c4d8dc4bb207638626bc54 # v0.27.0
     with:
-      success: ${{ needs.pipeline-perf-test.result == 'success' && needs.update-benchmarks.result == 'success' }}
+      success: ${{ needs.pipeline-perf-test.result == 'success' && needs.update-benchmarks.result == 'success' && needs.windows-idle-state.result == 'success' }}

@@ -151,13 +151,24 @@ use `CompiledQuery::compile`, which validates all four configuration inputs.
 | Field | Type | Default | Validation / meaning |
 | --- | --- | --- | --- |
 | `interval` | duration string | **required** | Between `1ms` and `24h`, inclusive. Delay after a cycle ends, not between its pages; unresolved downstream feedback blocks the next page. |
-| `timeout` | duration string | **required** | Must be greater than zero. The contract exposes a native-call timeout, not a guaranteed whole-poll deadline. |
+| `timeout` | duration string | **required** | Must be greater than zero, with no shared upper bound. Adapters may impose native limits and document call versus whole-operation scope; not a whole-poll deadline. |
 | `max_rows_per_poll` | integer | **required** | Between `1` and `10000`. Hard row ceiling the adapter must enforce while building its returned page. |
 | `fetch_size_rows` | integer rows | **required** | Between `1` and `10000`, and no larger than `max_rows_per_poll`. Target rows per native fetch, not bytes. |
 | `max_batch_bytes` | integer bytes | **required** | Between `1` and `268435456` (256 MiB). Applied separately to accounted normalized-row storage and the exact serialized OTLP payload; not a combined memory ceiling. |
 | `catch_up` | object | Default budgets below | Optional budget overrides for normal bounded paging. Omitted fields use defaults; null and unknown fields are rejected. |
 | `catch_up.max_pages` | integer | `32` | Between `1` and `1024`, inclusive. Maximum page fetches per cycle, including empty probes. Set to `1` for single-page cycles. |
 | `catch_up.max_duration` | duration string | `10s` | Between `1ms` and `5min`, inclusive. Elapsed cycle budget for admitting the next fetch; not a whole-poll hard deadline. |
+
+Shared validation, including directly compiled query plans, accepts any positive
+timeout. Vendor receivers define their defaults and adapter-specific limits;
+Oracle requires whole seconds from `1s` to `5m`. A whole-operation timeout
+starts before credential acquisition and includes connection setup, preparation,
+every fetch/conversion, and transaction completion. It must not reset per native
+call. Adapters implementing this scope discard partial results and confirm native
+cancellation and session cleanup before classifying expiry as retryable. A
+separately bounded cleanup failure is terminal; the receiver keeps source
+ownership until shutdown confirms cleanup, or quarantines it until process exit.
+This does not bound a multi-page cycle, downstream ACK wait, or retry duration.
 
 For example, this explicitly supplies the default cycle budgets without
 introducing another receiver URN or changing the per-page limits:
@@ -203,9 +214,20 @@ successful checkpoint write advances the durable revision. The cursor is JSON
 The next poll starts after `interval`, regardless of catch-up budgets. An empty
 snapshot emits nothing, leaves the checkpoint unchanged, and waits the interval.
 
-Adapters must return a complete bounded snapshot or fail. They must detect
-results exceeding `max_rows_per_poll` or the normalized-byte limit, rather than
-silently return a prefix. The shared encoder rejects snapshots exceeding the
+Adapters must return a complete bounded snapshot or fail. `QueryPage.completion`
+must be `QueryCompletion::Complete` only after a fetch proves exhaustion,
+including for an empty result. Reaching a row limit is not proof: adapters must
+probe for an extra row. A deferred successor or an early byte-bound stop leaves
+the result `Incomplete`. The shared receiver rejects incomplete snapshots before
+encoding or registering an ACK/checkpoint candidate; incremental keyset pages
+may remain incomplete only when they retain a row whose cursor resumes the query.
+An empty `Incomplete` page is invalid in every mode: it neither proves exhaustion
+nor supplies a resumable cursor. Both encoder entry points return
+`OtlpMappingError::EmptyIncompletePage` for this case; the receiver also rejects
+empty incomplete keyset pages as non-advancing. Only complete empty results
+return successful empty output.
+Adapters must detect results exceeding `max_rows_per_poll` or the normalized-byte
+limit, rather than silently return a prefix. The shared encoder rejects snapshots exceeding the
 serialized-byte limit; it never emits or checkpoints a prefix. Split an oversized
 source into independently configured queries or increase the supported bounds.
 An adapter can classify deterministic overflow as source-pausing: the receiver
@@ -361,7 +383,7 @@ max_consecutive_failures: 5
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `timestamp_column` | `None` | Optional non-empty result-column name for event-time mapping |
+| `timestamp_column` | `None` | Optional non-empty name of a native date or timestamp result column for event-time mapping |
 | `validation_columns` | Empty list | Non-empty column names that must exist during live metadata validation |
 
 The OTLP mapper uses a structured key-value body for selected columns.
@@ -1098,7 +1120,7 @@ The following operational instruments retain their names in the
 | `query.failures` | Failed query executions, including operation setup; a narrower diagnostic than collection failure. |
 | `reconnects` | Reconnect operations started after transient errors; not successful reconnections or scheduled retries. |
 | `batches.sent`, `rows.sent`, `encoded.bytes.sent` | Admitted pages, records, and encoded bytes. |
-| `event.time.fallbacks` | Records whose event time cannot fit the OTLP timestamp range. |
+| `event.time.fallbacks` | Records whose event time is outside the OTLP timestamp range or equals its reserved zero value. |
 | `replays`, `stale.feedback` | Scheduled NACK replays (not completed attempts) and rejected stale feedback. |
 | `checkpoint.cleanup.failures` | Stale-revision cleanup failures, independent of successful durable writes. |
 | `cancellations` | Cancellation requests for active operations; not counts of successful cleanup. |
