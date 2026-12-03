@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use std::{
     io,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -27,11 +27,11 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests;
 
-/// Shared only across the fixed workers and their async owner. The mutex makes
-/// the first cancellation's deadline atomic with respect to peer failure.
+/// Shared only across the fixed workers and their async owner. Publishing the
+/// first shutdown deadline signals synchronous workers before waking async waiters.
 struct Shutdown {
     token: CancellationToken,
-    deadline: Mutex<Option<Instant>>,
+    deadline: OnceLock<Instant>,
     timeout: Duration,
     #[cfg(test)]
     test_now: Mutex<Option<Instant>>,
@@ -51,7 +51,7 @@ impl Cancellation {
         }
         Ok(Self(Arc::new(Shutdown {
             token: CancellationToken::new(),
-            deadline: Mutex::new(None),
+            deadline: OnceLock::new(),
             timeout,
             #[cfg(test)]
             test_now: Mutex::new(None),
@@ -68,21 +68,18 @@ impl Cancellation {
 
     /// Starts one shared deadline. Subsequent requests return the original one.
     pub(crate) fn cancel(&self) -> Instant {
-        let deadline = {
-            let mut deadline = self.0.deadline.lock();
-            *deadline.get_or_insert_with(|| {
-                self.now()
-                    .checked_add(self.0.timeout)
-                    .expect("validated filelog worker shutdown timeout")
-            })
-        };
+        let deadline = *self.0.deadline.get_or_init(|| {
+            self.now()
+                .checked_add(self.0.timeout)
+                .expect("validated filelog worker shutdown timeout")
+        });
         self.0.token.cancel();
         deadline
     }
 
     /// Check between bounded scanner, source, and checkpoint work units.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.token.is_cancelled()
+        self.0.deadline.get().is_some()
     }
 
     /// Interrupt async work when either worker or its owner requests shutdown.
@@ -144,6 +141,8 @@ pub(crate) fn channels<O, B, C>(
             batches: batches_tx,
             commands: commands_rx,
             last_was_command: false,
+            #[cfg(test)]
+            test_clock: None,
             cancellation: read_cancellation.clone(),
         },
         Async {
@@ -251,6 +250,8 @@ pub(crate) struct ReadCheckpoint<O, B, C> {
     batches: mpsc::Sender<B>,
     commands: mpsc::Receiver<C>,
     last_was_command: bool,
+    #[cfg(test)]
+    pub(super) test_clock: Option<tokio::sync::watch::Receiver<Instant>>,
     cancellation: Cancellation,
 }
 
@@ -271,6 +272,30 @@ impl<O, B, C> ReadCheckpoint<O, B, C> {
         intake_enabled: bool,
         deadline: Option<Instant>,
     ) -> Result<Input<O, C>, ChannelError> {
+        block_on(self.wait_until(intake_enabled, deadline))
+    }
+
+    /// Async wait so a host can also select a change in source permissions.
+    pub(crate) async fn wait_until(
+        &mut self,
+        intake_enabled: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Input<O, C>, ChannelError> {
+        #[cfg(test)]
+        if let Some(mut clock) = self.test_clock.clone() {
+            let timer = async move {
+                match deadline {
+                    Some(at) => {
+                        let _due = clock
+                            .wait_for(|now| *now >= at)
+                            .await
+                            .expect("worker test clock");
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            return self.next_async(intake_enabled, timer).await;
+        }
         if let Some(end) = deadline
             && end > self.cancellation.now()
             && let Some(input) = self
@@ -281,7 +306,8 @@ impl<O, B, C> ReadCheckpoint<O, B, C> {
             return input;
         }
         let remaining = deadline.map(|end| end.saturating_duration_since(self.cancellation.now()));
-        block_on(self.next_async(intake_enabled, deadline_timer(remaining)))
+        self.next_async(intake_enabled, deadline_timer(remaining))
+            .await
     }
 
     async fn next_async(
@@ -395,6 +421,11 @@ pub(crate) struct Async<B, C> {
 }
 
 impl<B, C> Async<B, C> {
+    #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+    pub(super) fn command_sender(&self) -> mpsc::Sender<C> {
+        self.commands.clone()
+    }
+
     /// Dropping this future while it waits for capacity drops the command.
     /// Use `reserve_command` when interruptible forwarding must retain an Ack.
     pub(crate) async fn command(&self, command: C) -> Result<(), ChannelError> {

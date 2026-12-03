@@ -4,9 +4,17 @@
 #![allow(unused)]
 
 use ahash::AHashMap;
-use arrow::{array::*, datatypes::*};
+use arrow::{array::*, buffer::*, datatypes::*};
+use otel_arrow_contrib_data_engine_expressions::ExpressionError;
 
 use crate::*;
+
+const SPARSE_COMPARISON_VALUE_RATIO: usize = 4;
+
+pub(crate) enum BooleanArrayOrValue {
+    Value(bool),
+    Array(BooleanArray),
+}
 
 impl<'a> Dictionary<'a> {
     /// Transforms values, reusing keys and validity buffers when indexes and null keys are unchanged.
@@ -141,6 +149,319 @@ impl<'a> Dictionary<'a> {
             }
         }
     }
+
+    /// Uses typed eager comparison for compact tables and lazy memoization for sparse slices.
+    /// Only referenced failures emit diagnostics; eager comparison may still visit unused values.
+    /// Stored values are compared once; failures retain their original value indexes.
+    /// Empty inputs and implicit prefixes never visit retained suffix values.
+    #[inline]
+    pub(crate) fn compare_into_boolean<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FCompare,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        compare: FCompare,
+    ) -> BooleanArrayOrValue
+    where
+        FCompare: FnMut(&ValueOrRef<'a>) -> Result<bool, ExpressionError>,
+    {
+        self.evaluate_into_boolean(diagnostic_receiver, compare)
+    }
+
+    /// Evaluates comparisons or nullable logical casts using the same hybrid traversal.
+    /// Callbacks return errors instead of emitting diagnostics for potentially unused values.
+    /// Failed comparisons become false; failed logical casts remain null.
+    pub(crate) fn evaluate_into_boolean<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FCompare,
+        TResult: BooleanEvaluationResult,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        mut compare: FCompare,
+    ) -> BooleanArrayOrValue
+    where
+        FCompare: FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+    {
+        if self.is_empty() {
+            return BooleanArrayOrValue::Array(BooleanArray::new_null(0));
+        }
+        let (keys, values) = self.into_parts();
+        if keys.is_null() || matches!(keys, DictionaryKeyArray::SingleValue { .. }) {
+            let mut failures = Vec::new();
+            let result = compare_dictionary_value(
+                &values,
+                keys.get_value_index_for_key_index(0),
+                &mut compare,
+                &mut failures,
+            );
+            report_comparison_failures(diagnostic_receiver, failures);
+            return match result.into_nullable() {
+                Some(value) => BooleanArrayOrValue::Value(value),
+                None => BooleanArrayOrValue::Array(BooleanArray::new_null(keys.len())),
+            };
+        }
+        match keys {
+            keys @ DictionaryKeyArray::UniqueValues(_) => BooleanArrayOrValue::Array(
+                values.evaluate_prefix_into_boolean(diagnostic_receiver, keys.len(), compare),
+            ),
+            DictionaryKeyArray::BooleanArray { values: keys, .. } => {
+                let outcome = values.evaluate_into_boolean(&mut compare);
+                report_referenced_comparison_failures(
+                    diagnostic_receiver,
+                    keys.iter().map(|key| key.map(usize::from)),
+                    values.len(),
+                    outcome.failures,
+                );
+                let results = outcome.output;
+                let mut failures = Vec::new();
+                let mut null_value = None;
+                if results.null_count() == 0 && !results.value(0) && results.value(1) {
+                    if keys.null_count() > 0 {
+                        null_value = Some(
+                            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+                                .into_nullable(),
+                        );
+                    }
+                    if null_value.is_none_or(|value| value.is_none()) {
+                        report_comparison_failures(diagnostic_receiver, failures);
+                        return BooleanArrayOrValue::Array(keys);
+                    }
+                }
+                let result = transform_keys_into_boolean(
+                    keys.iter().map(|key| key.map(usize::from)),
+                    keys.null_count() > 0,
+                    results,
+                    || {
+                        null_value.unwrap_or_else(|| {
+                            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+                                .into_nullable()
+                        })
+                    },
+                );
+                report_comparison_failures(diagnostic_receiver, failures);
+                result
+            }
+            DictionaryKeyArray::KeyArray(keys) => {
+                macro_rules! compare_keys {
+                    ($keys:expr) => {
+                        compare_primitive_keys(diagnostic_receiver, $keys, values, compare)
+                    };
+                }
+                match keys {
+                    DictionaryArrowKeyArray::Int8(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::Int16(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::Int32(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::Int64(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::UInt8(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::UInt16(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::UInt32(keys) => compare_keys!(keys),
+                    DictionaryArrowKeyArray::UInt64(keys) => compare_keys!(keys),
+                }
+            }
+            DictionaryKeyArray::SingleValue { .. } => {
+                unreachable!("single-value keys handled above")
+            }
+        }
+    }
+
+    /// Transforms each stored value once and maps the results back to rows.
+    /// Original null keys share one callback result; produced nulls are not transformed again.
+    /// Conversion failures are transformed as null and emit aggregated warnings.
+    pub(crate) fn transform_into_boolean<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FTransform,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        mut transform: FTransform,
+    ) -> BooleanArrayOrValue
+    where
+        FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
+    {
+        let (keys, values) = self.into_parts();
+
+        match keys {
+            DictionaryKeyArray::KeyArray(key_array) => transform_primitive_array_into_boolean(
+                diagnostic_receiver,
+                key_array,
+                values,
+                transform,
+            ),
+            DictionaryKeyArray::BooleanArray {
+                data_type: _,
+                values: key_array,
+            } => {
+                let transformed_values =
+                    values.transform_into_boolean(diagnostic_receiver, &mut transform);
+                let mut null_value = None;
+                if transformed_values.null_count() == 0
+                    && !transformed_values.value(0)
+                    && transformed_values.value(1)
+                {
+                    if key_array.null_count() > 0 {
+                        null_value = Some(transform(&ValueOrRef::Null));
+                    }
+                    if null_value.is_none_or(|value| value.is_none()) {
+                        return BooleanArrayOrValue::Array(key_array);
+                    }
+                }
+                transform_keys_into_boolean(
+                    key_array.iter().map(|value| value.map(usize::from)),
+                    key_array.null_count() > 0,
+                    transformed_values,
+                    || null_value.unwrap_or_else(|| transform(&ValueOrRef::Null)),
+                )
+            }
+            keys @ DictionaryKeyArray::UniqueValues(_) => {
+                let length = keys.len();
+                // Implicit keys may address only a prefix of the stored values,
+                // so slice the output to preserve the dictionary's row count.
+                BooleanArrayOrValue::Array(
+                    values
+                        .transform_into_boolean(diagnostic_receiver, transform)
+                        .slice(0, length),
+                )
+            }
+            DictionaryKeyArray::SingleValue {
+                data_type: _,
+                length,
+                value_index,
+            } => {
+                let value = match value_index {
+                    None => ValueOrRef::Null,
+                    Some(value_index) => match values.get_value_at(value_index) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            diagnostic_receiver.add_diagnostic_if_enabled(
+                                ColumnarEngineDiagnosticLevel::Warn,
+                                || e.to_string(),
+                            );
+                            ValueOrRef::Null
+                        }
+                    },
+                };
+
+                match transform(&value) {
+                    None => BooleanArrayOrValue::Array(BooleanArray::new_null(length)),
+                    Some(v) => BooleanArrayOrValue::Value(v),
+                }
+            }
+        }
+    }
+}
+
+fn compare_primitive_keys<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TResult: BooleanEvaluationResult,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: PrimitiveArray<K>,
+    values: DictionaryValueArray<'a>,
+    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+) -> BooleanArrayOrValue {
+    let indexes = || keys.iter().map(|key| key.map(|key| key.as_usize()));
+    // Near-dense tables benefit from typed streaming rather than per-row hashing.
+    if values.len() > keys.len().saturating_mul(SPARSE_COMPARISON_VALUE_RATIO) {
+        return compare_keys_lazily(diagnostic_receiver, indexes(), &values, compare);
+    }
+
+    let outcome = values.evaluate_into_boolean(&mut compare);
+    report_referenced_comparison_failures(
+        diagnostic_receiver,
+        indexes(),
+        values.len(),
+        outcome.failures,
+    );
+    let mut failures = Vec::new();
+    let result =
+        transform_keys_into_boolean(indexes(), keys.null_count() > 0, outcome.output, || {
+            record_comparison_result(compare(&ValueOrRef::Null), &mut failures).into_nullable()
+        });
+    report_comparison_failures(diagnostic_receiver, failures);
+    result
+}
+
+fn compare_keys_lazily<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TResult: BooleanEvaluationResult,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: impl ExactSizeIterator<Item = Option<usize>>,
+    values: &DictionaryValueArray<'a>,
+    mut compare: impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+) -> BooleanArrayOrValue {
+    let mut lookup = AHashMap::with_capacity(keys.len().min(values.len()));
+    let mut null_value = None;
+    let mut failures = Vec::new();
+    let results = TResult::collect_boolean_iter(keys.map(|index| match index {
+        Some(index) => *lookup.entry(index).or_insert_with(|| {
+            compare_dictionary_value(values, Some(index), &mut compare, &mut failures)
+        }),
+        None => *null_value.get_or_insert_with(|| {
+            record_comparison_result(compare(&ValueOrRef::Null), &mut failures)
+        }),
+    }));
+    report_comparison_failures(diagnostic_receiver, failures);
+    let true_count = results.true_count();
+    if true_count == results.len() {
+        BooleanArrayOrValue::Value(true)
+    } else if true_count == 0 && results.null_count() == 0 {
+        BooleanArrayOrValue::Value(false)
+    } else {
+        BooleanArrayOrValue::Array(results)
+    }
+}
+
+fn compare_dictionary_value<'a, TResult: Default>(
+    values: &DictionaryValueArray<'a>,
+    index: Option<usize>,
+    compare: &mut impl FnMut(&ValueOrRef<'a>) -> Result<TResult, ExpressionError>,
+    failures: &mut Vec<DictionaryComparisonFailure>,
+) -> TResult {
+    let value = index.map_or(ValueOrRef::Null, |index| {
+        recover_value_conversion(values.get_value_at(index), |error| {
+            failures.push(DictionaryComparisonFailure::Conversion(error));
+        })
+    });
+    record_comparison_result(compare(&value), failures)
+}
+
+fn record_comparison_result<TResult: Default>(
+    result: Result<TResult, ExpressionError>,
+    failures: &mut Vec<DictionaryComparisonFailure>,
+) -> TResult {
+    result.unwrap_or_else(|error| {
+        failures.push(DictionaryComparisonFailure::Comparison(error));
+        TResult::default()
+    })
+}
+
+fn report_referenced_comparison_failures<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: impl Iterator<Item = Option<usize>>,
+    value_count: usize,
+    failures: Vec<IndexedFailure>,
+) {
+    if failures.is_empty() {
+        return;
+    }
+    let mut referenced = BooleanBufferBuilder::new(value_count);
+    referenced.append_n(value_count, false);
+    for index in keys.flatten() {
+        referenced.set_bit(index, true);
+    }
+    report_comparison_failures(
+        diagnostic_receiver,
+        failures
+            .into_iter()
+            .filter(|failure| referenced.get_bit(failure.source_index))
+            .map(|failure| failure.error),
+    );
 }
 
 fn transform_primitive_array_into_any<
@@ -253,6 +574,10 @@ where
         }
     }
 
+    if transformed_values.is_empty() && keys.null_count() == 0 {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
     let mut key_writer = key_builder.get_writer();
     let mut null_index = None;
@@ -262,7 +587,7 @@ where
     for (key_index, value_index) in keys.into_iter().enumerate() {
         if let Some(value_index) = value_index.map(<K as ArrowPrimitiveType>::Native::as_usize) {
             if let Some(value_index_lookup) = value_index_lookup.as_ref() {
-                if let Some(Some(transformed_value_index)) = value_index_lookup.get(&value_index) {
+                if let Some(Some(transformed_value_index)) = value_index_lookup.get(value_index) {
                     if unsafe {
                         key_writer
                             .set_value_index_unchecked(key_index, *transformed_value_index)
@@ -387,6 +712,10 @@ where
         }
     }
 
+    if transformed_values.is_empty() && keys.null_count() == 0 {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
     let mut key_writer = key_builder.get_writer();
     let mut null_index = None;
@@ -396,7 +725,7 @@ where
     for (key_index, value_index) in keys.into_iter().enumerate() {
         if let Some(value_index) = value_index.map(|v| if v { 1 } else { 0 }) {
             if let Some(value_index_lookup) = value_index_lookup.as_ref() {
-                if let Some(Some(transformed_value_index)) = value_index_lookup.get(&value_index) {
+                if let Some(Some(transformed_value_index)) = value_index_lookup.get(value_index) {
                     if unsafe {
                         key_writer
                             .set_value_index_unchecked(key_index, *transformed_value_index)
@@ -508,6 +837,10 @@ where
 
     let key_data_type = keys.data_type();
     let key_length = keys.len();
+    if transformed_values.is_empty() {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+
     match key_data_type {
         DictionaryKeyType::Int8 => transform_unique_values_into_any_typed::<Int8Type>(
             key_data_type,
@@ -564,7 +897,7 @@ fn transform_unique_values_into_any_typed<'a, K: ArrowDictionaryKeyType>(
     key_data_type: DictionaryKeyType,
     key_length: usize,
     transformed_values: ValueOrRefSet<'a>,
-    value_index_lookup: AHashMap<usize, Option<usize>>,
+    value_index_lookup: Vec<Option<usize>>,
 ) -> Dictionary<'a>
 where
     DictionaryKeyArray: From<PrimitiveArray<K>>,
@@ -574,7 +907,7 @@ where
 
     // Remapping can only decrease the indexes addressed by implicit keys.
     for key_index in 0..key_length {
-        if let Some(Some(transformed_value_index)) = value_index_lookup.get(&key_index) {
+        if let Some(Some(transformed_value_index)) = value_index_lookup.get(key_index) {
             unsafe {
                 key_writer
                     .set_value_index_unchecked(key_index, *transformed_value_index)
@@ -597,6 +930,155 @@ where
     }
 
     unsafe { Dictionary::new_unvalidated(key_builder.finish().into(), transformed_values.into()) }
+}
+
+fn transform_primitive_array_into_boolean<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    FTransform,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: DictionaryArrowKeyArray,
+    values: DictionaryValueArray<'a>,
+    transform: FTransform,
+) -> BooleanArrayOrValue
+where
+    FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
+{
+    match keys {
+        DictionaryArrowKeyArray::Int8(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::Int16(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::Int32(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::Int64(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+
+        DictionaryArrowKeyArray::UInt8(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::UInt16(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::UInt32(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+        DictionaryArrowKeyArray::UInt64(keys) => transform_primitive_array_into_boolean_typed(
+            diagnostic_receiver,
+            keys,
+            values,
+            transform,
+        ),
+    }
+}
+
+fn transform_primitive_array_into_boolean_typed<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    FTransform,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: PrimitiveArray<K>,
+    values: DictionaryValueArray<'a>,
+    mut transform: FTransform,
+) -> BooleanArrayOrValue
+where
+    FTransform: FnMut(&ValueOrRef<'a>) -> Option<bool>,
+{
+    let transformed_values = values.transform_into_boolean(diagnostic_receiver, &mut transform);
+    transform_keys_into_boolean(
+        keys.iter()
+            .map(|value| value.map(<K as ArrowPrimitiveType>::Native::as_usize)),
+        keys.null_count() > 0,
+        transformed_values,
+        || transform(&ValueOrRef::Null),
+    )
+}
+
+fn transform_keys_into_boolean(
+    keys: impl ExactSizeIterator<Item = Option<usize>>,
+    has_null_keys: bool,
+    values: BooleanArray,
+    mut transform_null: impl FnMut() -> Option<bool>,
+) -> BooleanArrayOrValue {
+    if !has_null_keys && !values.is_empty() {
+        let null_count = values.null_count();
+        if null_count == values.len() {
+            return BooleanArrayOrValue::Array(BooleanArray::new_null(keys.len()));
+        }
+        if null_count == 0 {
+            let true_count = values.true_count();
+            if true_count == values.len() {
+                return BooleanArrayOrValue::Value(true);
+            } else if true_count == 0 {
+                return BooleanArrayOrValue::Value(false);
+            }
+        }
+    }
+
+    let mut null_value = None;
+    if values.null_count() == 0 {
+        let null_result = if has_null_keys {
+            let result = transform_null();
+            null_value = Some(result);
+            result
+        } else {
+            // Without null keys, the fallback bit is never read.
+            Some(false)
+        };
+        if let Some(null_result) = null_result {
+            let mut keys = keys;
+            return BooleanArrayOrValue::Array(BooleanArray::new(
+                BooleanBuffer::collect_bool(keys.len(), |_| {
+                    keys.next()
+                        .expect("exact-size dictionary key iterator")
+                        .map_or(null_result, |index| values.value(index))
+                }),
+                None,
+            ));
+        }
+    }
+
+    BooleanArrayOrValue::Array(
+        keys.map(|value_index| match value_index {
+            Some(value_index) => {
+                if values.is_null(value_index) {
+                    None
+                } else {
+                    Some(values.value(value_index))
+                }
+            }
+            None => *null_value.get_or_insert_with(&mut transform_null),
+        })
+        .collect(),
+    )
 }
 
 fn dictionary_with_unchanged_keys<'a>(
@@ -622,6 +1104,7 @@ mod tests {
     use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
     use chrono::{TimeZone, Utc};
     use half::f16;
+    use otel_arrow_contrib_data_engine_expressions::QueryLocation;
 
     use super::*;
 
@@ -698,6 +1181,1025 @@ mod tests {
         );
         assert_eq!(diagnostics[0].get_message(), message);
         assert!(diagnostics[0].get_nested_diagnostics().is_none());
+    }
+
+    fn assert_boolean_rows(actual: BooleanArrayOrValue, expected: &[Option<bool>]) {
+        match actual {
+            BooleanArrayOrValue::Value(value) => {
+                assert!(expected.iter().all(|expected| *expected == Some(value)));
+            }
+            BooleanArrayOrValue::Array(values) => {
+                assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    /// Scenario: Empty, sliced, and word-boundary dictionaries transform every stored value to null, with optional replacement of original null keys.
+    /// Guarantees: General transforms still visit retained values, replace original null keys once without revisiting produced nulls, and preserve row counts and key types.
+    #[test]
+    fn general_null_outputs_preserve_stored_and_null_key_callbacks() {
+        for length in [0, 1, 63, 64, 65] {
+            for nullable in [false, true] {
+                let indexes = (0..=length)
+                    .map(|row| {
+                        if nullable && row % 4 == 0 {
+                            None
+                        } else {
+                            Some((row % 2) as u8)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let dictionaries = [
+                    Dictionary::new(
+                        UInt8Array::from(indexes.clone()).slice(1, length).into(),
+                        DictionaryValueArray::Boolean,
+                    )
+                    .expect("valid primitive keys"),
+                    Dictionary::new(
+                        UInt64Array::from(
+                            indexes
+                                .iter()
+                                .map(|index| index.map(u64::from))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length)
+                        .into(),
+                        DictionaryValueArray::Boolean,
+                    )
+                    .expect("valid wide primitive keys"),
+                    Dictionary::new_boolean(
+                        DictionaryKeyType::Int8,
+                        BooleanArray::from(
+                            indexes
+                                .iter()
+                                .map(|index| index.map(|index| index != 0))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length),
+                    ),
+                    Dictionary::new(
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int16, length),
+                        DictionaryValueArray::from(&Int64Array::from((0..128).collect::<Vec<_>>())),
+                    )
+                    .expect("valid retained implicit values"),
+                ];
+                for dictionary in dictionaries {
+                    for replace_null in [false, true] {
+                        run_bound_diagnostic_test(
+                            |receiver| {
+                                let stored = dictionary.values().len();
+                                let has_null_keys = (0..length)
+                                    .any(|row| dictionary.get_value_index(row).is_none());
+                                let mut calls = 0;
+                                let any = dictionary.clone().transform_into_any(receiver, |_| {
+                                    calls += 1;
+                                    if replace_null && calls > stored {
+                                        ValueOrRef::Integer(7)
+                                    } else {
+                                        ValueOrRef::Null
+                                    }
+                                });
+                                let expected = (0..length)
+                                    .map(|row| {
+                                        if replace_null && dictionary.get_value_index(row).is_none()
+                                        {
+                                            ValueOrRef::Integer(7)
+                                        } else {
+                                            ValueOrRef::Null
+                                        }
+                                    })
+                                    .collect::<Vec<_>>();
+                                assert_rows(&any, &expected);
+                                assert_eq!(any.keys().data_type(), dictionary.keys().data_type());
+                                assert_eq!(calls, stored + usize::from(has_null_keys));
+                                calls = 0;
+                                let boolean =
+                                    dictionary.clone().transform_into_boolean(receiver, |_| {
+                                        calls += 1;
+                                        (replace_null && calls > stored).then_some(true)
+                                    });
+                                assert!(matches!(boolean, BooleanArrayOrValue::Array(_)));
+                                assert_boolean_rows(
+                                    boolean,
+                                    &expected
+                                        .iter()
+                                        .map(|value| match value {
+                                            ValueOrRef::Null => None,
+                                            _ => Some(true),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                );
+                                assert_eq!(calls, stored + usize::from(has_null_keys));
+                            },
+                            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: Every integer key width compares repeated and null rows with value tables at and around the eager/lazy cutoff.
+    /// Guarantees: Compact tables retain eager traversal, sparse tables memoize referenced indexes, and each null-key result is evaluated once.
+    #[test]
+    fn hybrid_comparison_preserves_eager_and_sparse_evaluation() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for value_count in [2, 20, 21, 128] {
+                    let stored = (0..value_count)
+                        .map(|value| ValueOrRef::Integer(value as i64))
+                        .collect::<Vec<_>>();
+                    let array = Int64Array::from(
+                        (0..value_count)
+                            .map(|value| value as i64)
+                            .collect::<Vec<_>>(),
+                    );
+                    for values in [
+                        DictionaryValueArray::from(&array),
+                        stored.clone().into(),
+                        stored.into_iter().collect::<ValueOrRefSet<'_>>().into(),
+                    ] {
+                        for keys in primitive_keys(5) {
+                            let mut calls = Vec::new();
+                            let result = Dictionary::new(keys, values.clone())
+                                .expect("valid hybrid comparison")
+                                .compare_into_boolean(receiver, |value| {
+                                    let value = match value {
+                                        ValueOrRef::Integer(value) => Some(*value),
+                                        ValueOrRef::Null => None,
+                                        other => panic!("unexpected comparison input: {other:?}"),
+                                    };
+                                    calls.push(value);
+                                    Ok(value == Some(1))
+                                });
+                            assert_boolean_rows(
+                                result,
+                                &[
+                                    Some(false),
+                                    Some(true),
+                                    Some(false),
+                                    Some(false),
+                                    Some(false),
+                                ],
+                            );
+                            let mut expected = if value_count <= 20 {
+                                (0..value_count)
+                                    .map(|value| Some(value as i64))
+                                    .collect::<Vec<_>>()
+                            } else {
+                                vec![Some(0), Some(1)]
+                            };
+                            expected.push(None);
+                            assert_eq!(calls, expected);
+                        }
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+
+    /// Scenario: Sparse comparisons and nullable casts map sliced keys across empty, single-row, and bitmap-word boundaries.
+    /// Guarantees: Packed and nullable outputs preserve tail rows, and repeated source indexes and null keys invoke their callbacks only once.
+    #[test]
+    fn hybrid_comparison_preserves_sparse_bitmap_boundaries() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for length in [0, 1, 63, 64, 65] {
+                    for nullable in [false, true] {
+                        let keys = UInt8Array::from(
+                            (0..=length)
+                                .map(|row| {
+                                    (row % 4 != 0)
+                                        .then(|| u8::try_from(row % 2).expect("fixture key fits"))
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(1, length);
+                        let values = Int64Array::from((0..1024).collect::<Vec<i64>>());
+                        let dictionary =
+                            Dictionary::new(keys.into(), DictionaryValueArray::from(&values))
+                                .expect("valid sparse fixture");
+                        let mut calls = Vec::new();
+                        let mut compare = |value: &ValueOrRef<'_>| {
+                            let value = match value {
+                                ValueOrRef::Integer(value) => Some(*value),
+                                ValueOrRef::Null => None,
+                                other => panic!("unexpected comparison input: {other:?}"),
+                            };
+                            calls.push(value);
+                            value.map(|value| value == 1)
+                        };
+                        let result = if nullable {
+                            dictionary.evaluate_into_boolean(receiver, |value| Ok(compare(value)))
+                        } else {
+                            dictionary.compare_into_boolean(receiver, |value| {
+                                Ok(compare(value).unwrap_or(false))
+                            })
+                        };
+                        let expected = (1..=length)
+                            .map(|row| {
+                                if row % 4 == 0 && nullable {
+                                    None
+                                } else {
+                                    Some(row % 2 != 0)
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        assert_boolean_rows(result, &expected);
+                        let expected_calls = match length {
+                            0 => vec![],
+                            1 => vec![Some(1)],
+                            _ => vec![Some(1), Some(0), None],
+                        };
+                        assert_eq!(calls, expected_calls);
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+
+    /// Scenario: Eager or sparse comparisons encounter a referenced invalid conversion, repeated null keys, and invalid unused entries.
+    /// Guarantees: Entries are never retried, and only referenced conversion, comparison, and null-key failures warn once each, including uniform results.
+    #[test]
+    fn hybrid_comparison_reports_only_referenced_failures() {
+        for timestamp in [false, true] {
+            for value_count in [3, 21] {
+                for uniform in [false, true] {
+                    run_bound_diagnostic_test_with_level(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        |receiver| {
+                            let values = if timestamp {
+                                let mut values = vec![i64::MAX; value_count];
+                                values[2] = 0;
+                                DictionaryValueArray::from(&TimestampSecondArray::from(values))
+                            } else {
+                                let mut values = vec![u64::MAX; value_count];
+                                values[2] = 3;
+                                DictionaryValueArray::from(&UInt64Array::from(values))
+                            };
+                            let mut calls = Vec::new();
+                            let result = Dictionary::new(
+                                Int8Array::from(vec![Some(0), Some(0), Some(2), None, None]).into(),
+                                values,
+                            )
+                            .expect("valid retained conversion failures")
+                            .compare_into_boolean(receiver, |value| {
+                                calls.push(matches!(value, ValueOrRef::Null));
+                                if matches!(value, ValueOrRef::Null) {
+                                    Err(ExpressionError::TypeMismatch(
+                                        QueryLocation::new_fake(),
+                                        "comparison failed".into(),
+                                    ))
+                                } else {
+                                    Ok(!uniform)
+                                }
+                            });
+                            assert_eq!(
+                                calls,
+                                if value_count == 3 {
+                                    vec![true, true, false, true]
+                                } else {
+                                    vec![true, false, true]
+                                }
+                            );
+                            assert_boolean_rows(
+                                result,
+                                &[
+                                    Some(false),
+                                    Some(false),
+                                    Some(!uniform),
+                                    Some(false),
+                                    Some(false),
+                                ],
+                            );
+                        },
+                        |diagnostics| {
+                            assert_eq!(diagnostics.len(), 3);
+                            assert!(
+                                diagnostics
+                                    .iter()
+                                    .all(|diagnostic| diagnostic.get_diagnostic_level()
+                                        == ColumnarEngineDiagnosticLevel::Warn)
+                            );
+                            let (source, target) = if timestamp {
+                                ("Timestamp", "DateTime")
+                            } else {
+                                ("UInt64", "Integer")
+                            };
+                            let conversion = format!(
+                                "Encountered 1 {source} value(s) which could not be converted into '{target}'"
+                            );
+                            assert_eq!(
+                                diagnostics
+                                    .iter()
+                                    .filter(|diagnostic| diagnostic.get_message() == conversion)
+                                    .count(),
+                                1
+                            );
+                            assert_eq!(
+                                diagnostics
+                                    .iter()
+                                    .filter(|diagnostic| diagnostic.get_message()
+                                        == "comparison failed")
+                                    .count(),
+                                2
+                            );
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Non-null primitive keys reference either a successful value or a failed conversion while all comparison results are false.
+    /// Guarantees: Constant scalar normalization does not bypass referenced warnings or report failures from unused entries.
+    #[test]
+    fn hybrid_comparison_filters_failures_before_constant_result() {
+        for use_failure in [false, true] {
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Warn,
+                |receiver| {
+                    let result = Dictionary::new(
+                        Int8Array::from(vec![i8::from(use_failure); 5]).into(),
+                        DictionaryValueArray::from(&UInt64Array::from(vec![0, u64::MAX])),
+                    )
+                    .expect("valid uniform comparison")
+                    .compare_into_boolean(receiver, |_| Ok(false));
+                    assert!(matches!(result, BooleanArrayOrValue::Value(false)));
+                },
+                |diagnostics| {
+                    if use_failure {
+                        assert_warning(
+                            &diagnostics,
+                            "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                        );
+                    } else {
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    }
+                },
+            );
+        }
+    }
+
+    /// Scenario: Empty, implicit-prefix, single-value, all-null, and one-sided Boolean keys retain invalid unused values.
+    /// Guarantees: Empty inputs do no work, scalar/prefix paths stay bounded, and speculative Boolean failures produce no unused warnings.
+    #[test]
+    fn hybrid_comparison_handles_fast_path_references() {
+        run_bound_diagnostic_test_with_level(
+            ColumnarEngineDiagnosticLevel::Warn,
+            |receiver| {
+                let boolean_keys = |values| DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(values),
+                };
+                let single_keys = |length, value_index| DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int8,
+                    length,
+                    value_index,
+                };
+                for (keys, values, expected_calls) in [
+                    (Int8Array::from(Vec::<i8>::new()).into(), vec![u64::MAX], 0),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 0),
+                        vec![u64::MAX],
+                        0,
+                    ),
+                    (single_keys(0, Some(0)), vec![u64::MAX], 0),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 1),
+                        vec![3, u64::MAX],
+                        1,
+                    ),
+                    (single_keys(3, Some(1)), vec![u64::MAX, 3], 1),
+                    (single_keys(3, None), vec![u64::MAX], 1),
+                    (
+                        Int8Array::from(vec![None, None, None]).into(),
+                        vec![u64::MAX],
+                        1,
+                    ),
+                    (
+                        boolean_keys(vec![Some(false), None, Some(false)]),
+                        vec![3, u64::MAX],
+                        3,
+                    ),
+                    (
+                        boolean_keys(vec![Some(true), None, Some(true)]),
+                        vec![u64::MAX, 3],
+                        3,
+                    ),
+                    (boolean_keys(vec![None, None]), vec![u64::MAX; 2], 1),
+                    (boolean_keys(vec![]), vec![u64::MAX; 2], 0),
+                ] {
+                    let length = keys.len();
+                    let mut calls = 0;
+                    let result = Dictionary::new(
+                        keys,
+                        DictionaryValueArray::from(&UInt64Array::from(values)),
+                    )
+                    .expect("valid fast-path input")
+                    .compare_into_boolean(receiver, |_| {
+                        calls += 1;
+                        Ok(false)
+                    });
+                    assert_eq!(calls, expected_calls);
+                    if length == 0 {
+                        assert!(matches!(result, BooleanArrayOrValue::Array(_)));
+                    }
+                    assert_boolean_rows(result, &vec![Some(false); length]);
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+
+    /// Scenario: Sliced Boolean keys address non-Boolean values with every combination of false, true, and null comparison outcomes.
+    /// Guarantees: Row alignment, filled null keys, constant outputs, and zero-copy non-null identity mapping remain unchanged.
+    #[test]
+    fn hybrid_comparison_preserves_boolean_mappings() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for keys in [
+                    BooleanArray::from(vec![true, false, true, false]).slice(1, 3),
+                    BooleanArray::from(vec![
+                        None,
+                        Some(false),
+                        Some(true),
+                        None,
+                        Some(false),
+                        None,
+                    ])
+                    .slice(1, 5),
+                ] {
+                    for results in 0..8 {
+                        let result_for = |key| match key {
+                            Some(false) => results & 1 != 0,
+                            Some(true) => results & 2 != 0,
+                            None => results & 4 != 0,
+                        };
+                        let original = DictionaryKeyArray::BooleanArray {
+                            data_type: DictionaryKeyType::Int8,
+                            values: keys.clone(),
+                        };
+                        let expected = keys
+                            .iter()
+                            .map(|key| Some(result_for(key)))
+                            .collect::<Vec<_>>();
+                        let result = Dictionary::new(
+                            original.clone(),
+                            vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into(),
+                        )
+                        .expect("valid Boolean indexes")
+                        .compare_into_boolean(receiver, |value| {
+                            Ok(result_for(match value {
+                                ValueOrRef::Integer(10) => Some(false),
+                                ValueOrRef::Integer(20) => Some(true),
+                                ValueOrRef::Null => None,
+                                other => panic!("unexpected comparison input: {other:?}"),
+                            }))
+                        });
+                        if keys.null_count() == 0 && results & 3 == 2 {
+                            let BooleanArrayOrValue::Array(values) = &result else {
+                                panic!("expected reused identity array");
+                            };
+                            assert_key_buffers_reused(
+                                &original,
+                                &DictionaryKeyArray::BooleanArray {
+                                    data_type: DictionaryKeyType::Int8,
+                                    values: values.clone(),
+                                },
+                            );
+                        }
+                        assert_boolean_rows(result, &expected);
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Sliced value bitmaps and 65 sliced keys combine nullable results with every null-key replacement.
+    /// Guarantees: Row values and validity cross bitmap boundaries correctly, and only original null keys evaluate their replacement once.
+    #[test]
+    fn boolean_row_mapping_preserves_validity_and_null_callback_count() {
+        for nullable_values in [false, true] {
+            let expected_values = [Some(false), Some(true), (!nullable_values).then_some(false)];
+            let values = BooleanArray::from(vec![
+                Some(true),
+                expected_values[0],
+                expected_values[1],
+                expected_values[2],
+            ])
+            .slice(1, 3);
+            for nullable_keys in [false, true] {
+                let keys = Int32Array::from(
+                    (0..66)
+                        .map(|row| {
+                            if nullable_keys && row % 5 == 0 {
+                                None
+                            } else {
+                                Some(row % 3)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .slice(1, 65);
+                for null_result in [Some(false), Some(true), None] {
+                    let expected = keys
+                        .iter()
+                        .map(|key| key.map_or(null_result, |index| expected_values[index as usize]))
+                        .collect::<Vec<_>>();
+                    let mut calls = 0;
+                    let actual = transform_keys_into_boolean(
+                        keys.iter().map(|key| key.map(|index| index as usize)),
+                        nullable_keys,
+                        values.clone(),
+                        || {
+                            calls += 1;
+                            null_result
+                        },
+                    );
+                    assert_boolean_rows(actual, &expected);
+                    assert_eq!(calls, usize::from(nullable_keys));
+                }
+            }
+        }
+    }
+
+    /// Scenario: Every integer key type uses primitive, Boolean, or implicit keys with repeated and null rows.
+    /// Guarantees: Boolean callbacks apply to stored values and original nulls, while produced nulls are not transformed again.
+    #[test]
+    fn transform_into_boolean_preserves_callback_and_null_semantics() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for (false_value, true_value, null_value) in [
+                    (Some(true), Some(false), None),
+                    (None, Some(false), Some(true)),
+                    (Some(true), Some(true), Some(false)),
+                ] {
+                    for dictionary in dictionaries() {
+                        let implicit =
+                            matches!(dictionary.keys(), DictionaryKeyArray::UniqueValues(_));
+                        let mut calls = Vec::new();
+                        let transformed =
+                            dictionary.transform_into_boolean(receiver, |value| match value {
+                                ValueOrRef::Boolean(value) => {
+                                    calls.push(Some(*value));
+                                    if *value { true_value } else { false_value }
+                                }
+                                ValueOrRef::Null => {
+                                    calls.push(None);
+                                    null_value
+                                }
+                                other => panic!("unexpected value: {other:?}"),
+                            });
+                        assert_boolean_rows(
+                            transformed,
+                            &[false_value, true_value, false_value, null_value, null_value],
+                        );
+                        let expected_calls = if implicit {
+                            vec![Some(false), Some(true), Some(false), None, None]
+                        } else {
+                            vec![Some(false), Some(true), None]
+                        };
+                        assert_eq!(calls, expected_calls);
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Nullable primitive and Boolean keys are sliced at a non-byte-aligned offset across a bitmap boundary.
+    /// Guarantees: Boolean transformation preserves sliced row order and both retained and produced nulls.
+    #[test]
+    fn transform_into_boolean_preserves_sliced_rows() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                macro_rules! keys {
+                    ($array:ty) => {
+                        DictionaryKeyArray::from(
+                            <$array>::from(vec![
+                                Some(1),
+                                Some(0),
+                                None,
+                                Some(1),
+                                Some(0),
+                                None,
+                                Some(1),
+                                Some(0),
+                                Some(1),
+                                None,
+                                Some(0),
+                            ])
+                            .slice(1, 10),
+                        )
+                    };
+                }
+                let mut dictionaries = vec![
+                    keys!(Int8Array),
+                    keys!(Int16Array),
+                    keys!(Int32Array),
+                    keys!(Int64Array),
+                    keys!(UInt8Array),
+                    keys!(UInt16Array),
+                    keys!(UInt32Array),
+                    keys!(UInt64Array),
+                ]
+                .into_iter()
+                .map(|keys| Dictionary::new(keys, DictionaryValueArray::Boolean).expect("valid"))
+                .collect::<Vec<_>>();
+                dictionaries.push(
+                    Dictionary::new(
+                        DictionaryKeyArray::BooleanArray {
+                            data_type: DictionaryKeyType::Int8,
+                            values: BooleanArray::from(vec![
+                                Some(true),
+                                Some(false),
+                                None,
+                                Some(true),
+                                Some(false),
+                                None,
+                                Some(true),
+                                Some(false),
+                                Some(true),
+                                None,
+                                Some(false),
+                            ])
+                            .slice(1, 10),
+                        },
+                        vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into(),
+                    )
+                    .expect("valid Boolean keys with non-Boolean values"),
+                );
+                for dictionary in dictionaries {
+                    let transformed =
+                        dictionary.transform_into_boolean(receiver, |value| match value {
+                            ValueOrRef::Boolean(false) | ValueOrRef::Integer(10) => Some(true),
+                            ValueOrRef::Boolean(true) | ValueOrRef::Integer(20) => None,
+                            ValueOrRef::Null => Some(false),
+                            other => panic!("unexpected value: {other:?}"),
+                        });
+                    assert_boolean_rows(
+                        transformed,
+                        &[
+                            Some(true),
+                            Some(false),
+                            None,
+                            Some(true),
+                            Some(false),
+                            None,
+                            Some(true),
+                            None,
+                            Some(false),
+                            Some(true),
+                        ],
+                    );
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Non-null primitive keys reference values transformed into false/null, true/null, or only nulls.
+    /// Guarantees: Every key width preserves produced nulls and row order instead of incorrectly normalizing the output to a scalar.
+    #[test]
+    fn transform_into_boolean_preserves_null_results_without_null_keys() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for (false_value, true_value) in
+                    [(Some(false), None), (None, Some(true)), (None, None)]
+                {
+                    for keys in primitive_keys(3) {
+                        let mut calls = Vec::new();
+                        let transformed = Dictionary::new(keys, DictionaryValueArray::Boolean)
+                            .expect("valid non-null keys")
+                            .transform_into_boolean(receiver, |value| match value {
+                                ValueOrRef::Boolean(value) => {
+                                    calls.push(*value);
+                                    if *value { true_value } else { false_value }
+                                }
+                                other => panic!("unexpected input: {other:?}"),
+                            });
+                        assert!(matches!(transformed, BooleanArrayOrValue::Array(_)));
+                        assert_boolean_rows(transformed, &[false_value, true_value, false_value]);
+                        assert_eq!(calls, [false, true]);
+                    }
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Scalar and null dictionaries transform once, constant primitive values normalize, and implicit keys address only a prefix or no rows.
+    /// Guarantees: Scalar outputs are retained, empty arrays stay empty, and extra stored values do not change the implicit row count.
+    #[test]
+    fn transform_into_boolean_handles_scalars_empty_arrays_and_unique_prefixes() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for input in [Some(false), Some(true), None] {
+                    for output in [Some(false), Some(true), None] {
+                        let dictionary = match input {
+                            Some(value) => Dictionary::new_scalar(
+                                DictionaryKeyType::Int8,
+                                3,
+                                ValueOrRef::Boolean(value),
+                            ),
+                            None => Dictionary::new_null(DictionaryKeyType::Int8, 3),
+                        };
+                        let mut calls = 0;
+                        let transformed = dictionary.transform_into_boolean(receiver, |_| {
+                            calls += 1;
+                            output
+                        });
+                        assert_eq!(calls, 1);
+                        match (&transformed, output) {
+                            (BooleanArrayOrValue::Value(actual), Some(expected)) => {
+                                assert_eq!(*actual, expected);
+                            }
+                            (BooleanArrayOrValue::Array(actual), None) => {
+                                assert_eq!(actual.null_count(), 3);
+                            }
+                            _ => panic!("unexpected scalar output"),
+                        }
+                        assert_boolean_rows(transformed, &[output; 3]);
+                    }
+                }
+                for value in [false, true] {
+                    let transformed = Dictionary::new(
+                        UInt8Array::from(vec![0, 0, 0]).into(),
+                        vec![ValueOrRef::Integer(10)].into(),
+                    )
+                    .expect("valid")
+                    .transform_into_boolean(receiver, |_| Some(value));
+                    assert!(matches!(transformed, BooleanArrayOrValue::Value(v) if v == value));
+                }
+                for length in [0, 2] {
+                    let transformed = Dictionary::new(
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                        vec![
+                            ValueOrRef::Boolean(false),
+                            ValueOrRef::Null,
+                            ValueOrRef::Boolean(true),
+                        ]
+                        .into(),
+                    )
+                    .expect("valid implicit prefix")
+                    .transform_into_boolean(receiver, |value| match value {
+                        ValueOrRef::Boolean(value) => Some(!value),
+                        ValueOrRef::Null => None,
+                        other => panic!("unexpected value: {other:?}"),
+                    });
+                    assert!(matches!(transformed, BooleanArrayOrValue::Array(_)));
+                    assert_boolean_rows(transformed, &[Some(true), None][..length]);
+                }
+                let empty =
+                    Dictionary::new(UInt8Array::from(Vec::<u8>::new()).into(), vec![].into())
+                        .expect("valid empty dictionary")
+                        .transform_into_boolean(receiver, |_| {
+                            panic!("no stored values or null keys")
+                        });
+                assert!(matches!(empty, BooleanArrayOrValue::Array(_)));
+                assert_boolean_rows(empty, &[]);
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: An identity Boolean transform has either non-null rows or sliced rows whose nulls remain null.
+    /// Guarantees: Both value and validity buffers are reused, and null keys share one callback invocation.
+    #[test]
+    fn transform_into_boolean_reuses_identity_boolean_buffers() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                for values in [
+                    BooleanArray::from(vec![false, true, false]),
+                    BooleanArray::from(vec![
+                        None,
+                        Some(false),
+                        Some(true),
+                        None,
+                        Some(false),
+                        None,
+                    ])
+                    .slice(1, 5),
+                ] {
+                    let dictionary = Dictionary::new_boolean(DictionaryKeyType::Int8, values);
+                    let original_keys = dictionary.keys().clone();
+                    let expected_calls = 2 + usize::from(dictionary.nulls().is_some());
+                    let mut calls = 0;
+                    let transformed = dictionary.transform_into_boolean(receiver, |value| {
+                        calls += 1;
+                        match value {
+                            ValueOrRef::Boolean(value) => Some(*value),
+                            ValueOrRef::Null => None,
+                            other => panic!("unexpected value: {other:?}"),
+                        }
+                    });
+                    let BooleanArrayOrValue::Array(values) = transformed else {
+                        panic!("expected reused Boolean array");
+                    };
+                    assert_key_buffers_reused(
+                        &original_keys,
+                        &DictionaryKeyArray::BooleanArray {
+                            data_type: DictionaryKeyType::Int8,
+                            values,
+                        },
+                    );
+                    assert_eq!(calls, expected_calls);
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Sliced Boolean keys retain false and true while original nulls transform into either false or true.
+    /// Guarantees: The identity-buffer reuse fallback fills null rows, transforms null once, and leaves the source array unchanged.
+    #[test]
+    fn transform_into_boolean_replaces_nulls_after_identity_mapping() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let original = BooleanArray::from(vec![
+                    None,
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                    None,
+                ])
+                .slice(1, 5);
+                for replacement in [false, true] {
+                    let mut calls = Vec::new();
+                    let transformed =
+                        Dictionary::new_boolean(DictionaryKeyType::Int8, original.clone())
+                            .transform_into_boolean(receiver, |value| match value {
+                                ValueOrRef::Boolean(value) => {
+                                    calls.push(Some(*value));
+                                    Some(*value)
+                                }
+                                ValueOrRef::Null => {
+                                    calls.push(None);
+                                    Some(replacement)
+                                }
+                                other => panic!("unexpected input: {other:?}"),
+                            });
+                    assert!(matches!(transformed, BooleanArrayOrValue::Array(_)));
+                    assert_boolean_rows(
+                        transformed,
+                        &[
+                            Some(false),
+                            Some(true),
+                            Some(replacement),
+                            Some(false),
+                            Some(replacement),
+                        ],
+                    );
+                    assert_eq!(calls, [Some(false), Some(true), None]);
+                    assert_eq!(
+                        original.iter().collect::<Vec<_>>(),
+                        [Some(false), Some(true), None, Some(false), None],
+                    );
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Primitive, implicit, and scalar keys reference UInt64 and timestamp values with repeated conversion failures.
+    /// Guarantees: Failures are transformed as null, valid later values survive, and attributed warnings count stored failures rather than rows.
+    #[test]
+    fn transform_into_boolean_recovers_conversion_errors() {
+        let invalid = i64::MAX;
+        for (values, error, message) in [
+            (
+                DictionaryValueArray::from(&UInt64Array::from(vec![
+                    Some(0),
+                    Some(u64::MAX),
+                    None,
+                    Some(u64::MAX),
+                    Some(1),
+                ])),
+                DictionaryValueError::IntegerConversionFailure {
+                    original_value: u64::MAX,
+                },
+                "Encountered 2 UInt64 value(s) which could not be converted into 'Integer'",
+            ),
+            (
+                DictionaryValueArray::from(&TimestampSecondArray::from(vec![
+                    Some(0),
+                    Some(invalid),
+                    None,
+                    Some(invalid),
+                    Some(1),
+                ])),
+                DictionaryValueError::TimestampConversionFailure {
+                    original_value: invalid,
+                    time_unit: TimeUnit::Second,
+                },
+                "Encountered 2 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+            (
+                DictionaryValueArray::from(&TimestampMillisecondArray::from(vec![
+                    Some(0),
+                    Some(invalid),
+                    None,
+                    Some(invalid),
+                    Some(1),
+                ])),
+                DictionaryValueError::TimestampConversionFailure {
+                    original_value: invalid,
+                    time_unit: TimeUnit::Millisecond,
+                },
+                "Encountered 2 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+            (
+                DictionaryValueArray::from(&TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(invalid),
+                    None,
+                    Some(invalid),
+                    Some(1),
+                ])),
+                DictionaryValueError::TimestampConversionFailure {
+                    original_value: invalid,
+                    time_unit: TimeUnit::Microsecond,
+                },
+                "Encountered 2 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+        ] {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                for replacement in [None, Some(false)] {
+                    for keys in [
+                        DictionaryKeyArray::from(Int8Array::from(vec![
+                            Some(0),
+                            Some(1),
+                            Some(2),
+                            Some(3),
+                            Some(4),
+                            Some(1),
+                            None,
+                        ])),
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 5),
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: 3,
+                            value_index: Some(1),
+                        },
+                    ] {
+                        let scalar = matches!(keys, DictionaryKeyArray::SingleValue { .. });
+                        let primitive = matches!(keys, DictionaryKeyArray::KeyArray(_));
+                        run_bound_diagnostic_test_with_level(
+                            level,
+                            |receiver| {
+                                let expected = (0..keys.len())
+                                    .map(|index| match keys.get_value_index_for_key_index(index) {
+                                        Some(0 | 4) => Some(true),
+                                        _ => replacement,
+                                    })
+                                    .collect::<Vec<_>>();
+                                let mut null_calls = 0;
+                                let transformed = Dictionary::new(keys, values.clone())
+                                    .expect("valid")
+                                    .transform_into_boolean(receiver, |value| match value {
+                                        ValueOrRef::Null => {
+                                            null_calls += 1;
+                                            replacement
+                                        }
+                                        _ => Some(true),
+                                    });
+                                assert_boolean_rows(transformed, &expected);
+                                assert_eq!(
+                                    null_calls,
+                                    if scalar {
+                                        1
+                                    } else {
+                                        3 + usize::from(primitive)
+                                    }
+                                );
+                            },
+                            |diagnostics| {
+                                if level == ColumnarEngineDiagnosticLevel::Warn {
+                                    assert_warning(
+                                        &diagnostics,
+                                        &if scalar {
+                                            error.to_string()
+                                        } else {
+                                            message.into()
+                                        },
+                                    );
+                                } else {
+                                    assert!(diagnostics.is_empty());
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn assert_key_buffers_reused(original: &DictionaryKeyArray, actual: &DictionaryKeyArray) {
