@@ -742,6 +742,10 @@ attributes:
     - id: output_send
       value: output_send
       stability: development
+    - id: partial_error
+      value: partial_error
+      brief: Source read error skipped because other families succeeded.
+      stability: development
     - id: partial_rejection
       value: partial_rejection
       brief: The destination accepted only part of the export request.
@@ -800,6 +804,14 @@ attributes:
     - id: sanitization
       value: sanitization
       stability: development
+    - id: scraper_failure
+      value: scraper_failure
+      brief: Scraper background worker stopped or failed.
+      stability: development
+    - id: send_failure
+      value: send_failure
+      brief: Downstream send error or channel failure.
+      stability: development
     - id: server
       value: server
       brief: Geneva failed the upload with a server error.
@@ -811,6 +823,10 @@ attributes:
     - id: shutdown
       value: shutdown
       brief: The export was abandoned during exporter shutdown.
+      stability: development
+    - id: source_read_error
+      value: source_read_error
+      brief: Source read error seen during scrapes.
       stability: development
     - id: stream_cardinality_exceeded
       value: stream_cardinality_exceeded

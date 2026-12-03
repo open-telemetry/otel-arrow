@@ -528,7 +528,11 @@ params:
   - id: receiver.host_metrics
     rust:
       package: otel-arrow-dfe-core-nodes
-      type: HostMetricsReceiverMetrics
+      type: HostMetricsGeneralMetrics
+  - id: receiver.host_metrics.errors
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: HostMetricsErrorMetrics
   - id: receiver.journald.acknowledgements
     rust:
       package: otel-arrow-dfe-core-nodes

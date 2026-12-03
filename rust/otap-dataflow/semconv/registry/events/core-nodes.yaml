@@ -1460,6 +1460,29 @@ events:
         - crates/core-nodes/src/receivers/host_metrics_receiver/mod.rs
         availability:
         - feature = "host-metrics" && target_os = "linux"
+- name: host_metrics_receiver.terminal_metrics.fail
+  brief: The host metrics receiver could not report its final metrics after a failure.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.host_metrics
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/host_metrics_receiver/mod.rs
+        availability:
+        - feature = "host-metrics" && target_os = "linux"
 - name: journald_receiver.batch_sent
   brief: The journald_receiver.batch_sent internal telemetry event occurred.
   stability: development
