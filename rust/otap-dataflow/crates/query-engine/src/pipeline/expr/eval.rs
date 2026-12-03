@@ -194,11 +194,13 @@ impl ScopedExpr {
             Self::JoinAndEval {
                 children,
                 eval,
+                default_null_children,
                 short_circuit,
                 ..
             } => join_and_eval_on_attrs_batch(
                 children,
                 eval,
+                *default_null_children,
                 short_circuit.as_ref(),
                 attrs_record_batch,
                 parent_batch,
@@ -216,7 +218,6 @@ impl ScopedExpr {
                         physical_expr,
                         projection,
                         projection_opts,
-                        eval_anyval_as_struct,
                         missing_data_passes,
                         ..
                     },
@@ -226,18 +227,7 @@ impl ScopedExpr {
                     Some(projected_rb) => {
                         let values =
                             evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?;
-                        Ok(if *eval_anyval_as_struct {
-                            // The expression only reads a value (e.g. `value` in
-                            // `value == has_transport_header("foo")`), so it is not a predicate
-                            // and its nulls are kept for the expression consuming it.
-                            values
-                        } else {
-                            // Nulls are coerced the same way as in the `JoinAndEval` evaluation
-                            // below, so that combining a predicate with a batch predicate (e.g.
-                            // `and is Log`), which is planned as a `JoinAndEval`, does not change
-                            // how its null results are treated.
-                            coerce_nulls_for_predicate(values, *missing_data_passes)
-                        })
+                        Ok(attrs_expr_value(values, *missing_data_passes))
                     }
                     None => Ok(attrs_missing_data_value(*missing_data_passes)),
                 }
@@ -259,6 +249,7 @@ impl ScopedExpr {
 fn join_and_eval_on_attrs_batch(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
+    default_null_children: bool,
     short_circuit: Option<&ShortCircuitStrategy>,
     attrs_record_batch: &RecordBatch,
     parent_batch: &OtapArrowRecords,
@@ -286,22 +277,22 @@ fn join_and_eval_on_attrs_batch(
         let mut values =
             child.evaluate_on_attrs_batch(attrs_record_batch, parent_batch, eval_ctx)?;
 
-        // The data read by the child is absent from the attributes batch (see
-        // `attrs_missing_data_value`). As for records, absent data does not match: an `or`
-        // substitutes `false` for the child, and any other expression is null as a whole.
-        if matches!(values, ColumnarValue::Scalar(ScalarValue::Null)) {
-            match short_circuit.and_then(ShortCircuitStrategy::absent_child_default) {
-                Some(default) => values = default.values,
-                None => return Ok(attrs_missing_data_value(*missing_data_passes)),
+        if let Some(strategy) = short_circuit {
+            // AND and OR consume predicates. An absent column or a null Boolean is a
+            // non-match, including when a cast later consumes the combined result.
+            values = match values {
+                ColumnarValue::Scalar(ScalarValue::Null) => {
+                    ColumnarValue::Scalar(ScalarValue::Boolean(Some(false)))
+                }
+                values => coerce_nulls_for_predicate(values, false),
+            };
+            if strategy.should_short_circuit(&DataScope::Record(RecordScope::Signal), &values) {
+                return Ok(strategy.value().values);
             }
-        }
-
-        // Every row of the attributes batch has a result, so the result determines the outcome
-        // the same way it would for a record-scoped value.
-        if let Some(strategy) = short_circuit
-            && strategy.should_short_circuit(&DataScope::Record(RecordScope::Signal), &values)
+        } else if !default_null_children
+            && matches!(values, ColumnarValue::Scalar(ScalarValue::Null))
         {
-            return Ok(strategy.value().values);
+            return Ok(attrs_missing_data_value(*missing_data_passes));
         }
 
         let column = values.to_array(num_rows)?;
@@ -332,10 +323,17 @@ fn join_and_eval_on_attrs_batch(
         &projected_rb,
     )?;
 
-    Ok(coerce_nulls_for_predicate(
-        result_vals,
-        *missing_data_passes,
-    ))
+    Ok(attrs_expr_value(result_vals, *missing_data_passes))
+}
+
+/// Preserve nullable scalar arguments, including Boolean values. A predicate whose
+/// plan explicitly matches missing data (e.g. a pushed-down NOT) has its own null policy.
+fn attrs_expr_value(values: ColumnarValue, missing_data_passes: bool) -> ColumnarValue {
+    if missing_data_passes {
+        coerce_nulls_for_predicate(values, true)
+    } else {
+        values
+    }
 }
 
 /// The result of an expression evaluated on an attributes batch when the data it reads is

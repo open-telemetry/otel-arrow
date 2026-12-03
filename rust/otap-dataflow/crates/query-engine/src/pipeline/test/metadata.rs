@@ -510,6 +510,54 @@ async fn test_filter_nested_attrs_by_transport_header() {
     assert_eq!(execute_on_log_attrs(query, false).await, all_attrs);
 }
 
+/// Scenario: coalesce uses a transport header as the fallback for an untyped or Boolean null.
+/// Guarantees: each form keeps the selected attribute when the header exists and otherwise
+/// removes it while preserving the parent record.
+#[tokio::test]
+async fn test_filter_nested_attrs_coalesce_null_with_header() {
+    for with_header in [true, false] {
+        let expected = if with_header {
+            vec![KeyValue::new("b", AnyValue::new_string("2"))]
+        } else {
+            vec![]
+        };
+        for arg in ["null as Boolean", "null"] {
+            let query = format!(
+                r#"signals | apply attributes {{ where key == "b" | where coalesce({arg}, has_transport_header("foo")) }}"#
+            );
+            assert_eq!(
+                execute_on_log_attrs(&query, with_header).await,
+                expected,
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Scenario: a string comparison passed to coalesce is null for individual attribute rows
+/// or reads a string column absent from the whole batch.
+/// Guarantees: only missing comparison values use the header fallback, even when it is true.
+#[tokio::test]
+async fn test_filter_nested_attrs_coalesce_nullable_comparison() {
+    let query = r#"signals | apply attributes { where coalesce(value == "1", has_transport_header("foo")) }"#;
+    let a = KeyValue::new("a", AnyValue::new_string("1"));
+    let b = KeyValue::new("b", AnyValue::new_string("2"));
+    let n = KeyValue::new("n", AnyValue::new_int(5));
+    let mixed = vec![a.clone(), b, n.clone()];
+    assert_eq!(
+        execute_on_given_log_attrs(query, mixed.clone(), false).await,
+        vec![a.clone()]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(query, mixed, true).await,
+        vec![a, n.clone()]
+    );
+    assert_eq!(
+        execute_on_given_log_attrs(query, vec![n.clone()], true).await,
+        vec![n]
+    );
+}
+
 /// Scenario: a metadata access function is combined with a predicate on the attribute key using
 /// "and"/"or" in the filter of a nested attributes pipeline
 /// Guarantees: the combined predicate is planned and evaluated per attribute, with the metadata
@@ -680,6 +728,12 @@ async fn test_filter_nested_attrs_null_result_combined_with_signal_type() {
 #[tokio::test]
 async fn test_filter_nested_attrs_absent_column_combined_with_signal_type() {
     let attrs = vec![KeyValue::new("n", AnyValue::new_int(5))];
+
+    let query = r#"signals | apply attributes { where value == "1" or is Log }"#;
+    assert_eq!(
+        execute_on_given_log_attrs(query, attrs.clone(), false).await,
+        attrs
+    );
 
     for predicate in [
         r#"value == "1""#,
