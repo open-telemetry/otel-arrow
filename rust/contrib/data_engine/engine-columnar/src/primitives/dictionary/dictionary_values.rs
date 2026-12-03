@@ -30,7 +30,7 @@ pub(crate) struct IndexedFailure {
     pub error: DictionaryComparisonFailure,
 }
 
-// General transforms need category totals, while comparisons need source-indexed failures.
+// Infallible Boolean transforms only need category totals.
 #[derive(Default)]
 struct ConversionFailures {
     integer: usize,
@@ -114,8 +114,49 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
     {
-        let outcome = self.collect_values(SetValueCollector(transform));
-        outcome.failures.report(diagnostic_receiver);
+        let outcome = self.evaluate_into_set(transform);
+        report_comparison_failures(
+            diagnostic_receiver,
+            outcome.failures.into_iter().map(|failure| failure.error),
+        );
+        outcome.output
+    }
+
+    pub(crate) fn evaluate_into_set<FTransform, TResult>(
+        self,
+        transform: FTransform,
+    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    where
+        FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+        TResult: ValueEvaluationResult<'a>,
+    {
+        self.collect_values(SetValueCollector(transform))
+    }
+
+    pub(crate) fn evaluate_prefix_into_set<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FTransform,
+        TResult,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        length: usize,
+        transform: FTransform,
+    ) -> SetWithLookup<ValueOrRef<'a>>
+    where
+        FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+        TResult: ValueEvaluationResult<'a>,
+    {
+        debug_assert!(length <= self.len());
+        let outcome = if length == self.len() {
+            self.collect_values(SetValueCollector(transform))
+        } else {
+            self.collect_values(PrefixValueCollector(SetValueCollector(transform), length))
+        };
+        report_comparison_failures(
+            diagnostic_receiver,
+            outcome.failures.into_iter().map(|failure| failure.error),
+        );
         outcome.output
     }
 
@@ -548,20 +589,83 @@ trait DictionaryValueCollector<'a> {
 
 struct SetValueCollector<FTransform>(FTransform);
 
-impl<'a, FTransform> DictionaryValueCollector<'a> for SetValueCollector<FTransform>
+pub(crate) trait ValueEvaluationResult<'a> {
+    fn into_value(self, on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a>;
+
+    fn collect_set<I, TValue, FTransform>(
+        values: I,
+        mut transform: FTransform,
+    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    where
+        Self: Sized,
+        I: ExactSizeIterator<Item = TValue>,
+        TValue: Borrow<ValueOrRef<'a>>,
+        FTransform: FnMut(&ValueOrRef<'a>) -> Self,
+    {
+        let mut failures = Vec::new();
+        let output = iter_into_set(values.enumerate().map(|(index, value)| {
+            record_value_result(transform(value.borrow()), index, &mut failures)
+        }));
+        TransformOutcome { output, failures }
+    }
+}
+
+impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
+    #[inline]
+    fn into_value(self, _on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a> {
+        self
+    }
+
+    // Keep infallible streams free of per-value failure indexing.
+    fn collect_set<I, TValue, FTransform>(
+        values: I,
+        mut transform: FTransform,
+    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    where
+        I: ExactSizeIterator<Item = TValue>,
+        TValue: Borrow<ValueOrRef<'a>>,
+        FTransform: FnMut(&ValueOrRef<'a>) -> Self,
+    {
+        TransformOutcome {
+            output: iter_into_set(values.map(|value| transform(value.borrow()))),
+            failures: Vec::new(),
+        }
+    }
+}
+
+impl<'a> ValueEvaluationResult<'a> for Result<ValueOrRef<'a>, ExpressionError> {
+    #[inline]
+    fn into_value(self, on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a> {
+        self.unwrap_or_else(|error| {
+            on_error(error);
+            ValueOrRef::Null
+        })
+    }
+}
+
+impl<'a, FTransform, TResult> DictionaryValueCollector<'a> for SetValueCollector<FTransform>
 where
-    FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
+    FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
 {
-    type Output = TransformOutcome<SetWithLookup<ValueOrRef<'a>>, ConversionFailures>;
+    type Output = TransformOutcome<SetWithLookup<ValueOrRef<'a>>>;
 
     fn collect<I>(&mut self, values: I) -> Self::Output
     where
         I: Iterator<Item = Result<ValueOrRef<'a>, DictionaryValueError>> + ExactSizeIterator,
     {
-        let mut failures = ConversionFailures::default();
-        let output = iter_into_set(values.map(|value| {
-            let value = recover_value_conversion(value, |error| failures.record(error));
-            (self.0)(&value)
+        let mut failures = Vec::new();
+        let output = iter_into_set(values.enumerate().map(|(index, value)| {
+            let value = recover_value_conversion(value, |error| {
+                record_indexed_failure(
+                    &mut failures,
+                    IndexedFailure {
+                        source_index: index,
+                        error: DictionaryComparisonFailure::Conversion(error),
+                    },
+                );
+            });
+            record_value_result((self.0)(&value), index, &mut failures)
         }));
         TransformOutcome { output, failures }
     }
@@ -571,10 +675,7 @@ where
         I: Iterator<Item = TValue> + ExactSizeIterator,
         TValue: Borrow<ValueOrRef<'a>>,
     {
-        TransformOutcome {
-            output: iter_into_set(values.map(|value| (self.0)(value.borrow()))),
-            failures: ConversionFailures::default(),
-        }
+        TResult::collect_set(values, &mut self.0)
     }
 }
 
@@ -673,7 +774,7 @@ where
                     },
                 );
             });
-            record_boolean_comparison((self.0)(&value), index, &mut failures)
+            record_evaluation_result((self.0)(&value), index, &mut failures, TResult::default())
         });
         TransformOutcome { output, failures }
     }
@@ -686,7 +787,12 @@ where
         let mut failures = Vec::new();
         let output = TResult::collect_boolean(values.len(), |index| {
             let value = values.next().expect("exact-size dictionary value iterator");
-            record_boolean_comparison((self.0)(value.borrow()), index, &mut failures)
+            record_evaluation_result(
+                (self.0)(value.borrow()),
+                index,
+                &mut failures,
+                TResult::default(),
+            )
         });
         TransformOutcome { output, failures }
     }
@@ -837,10 +943,28 @@ fn collect_array_values<'a, TCollector: DictionaryValueCollector<'a>>(
 }
 
 #[inline]
-fn record_boolean_comparison<TResult: Default>(
+fn record_value_result<'a>(
+    result: impl ValueEvaluationResult<'a>,
+    source_index: usize,
+    failures: &mut Vec<IndexedFailure>,
+) -> ValueOrRef<'a> {
+    result.into_value(|error| {
+        record_indexed_failure(
+            failures,
+            IndexedFailure {
+                source_index,
+                error: DictionaryComparisonFailure::Comparison(error),
+            },
+        );
+    })
+}
+
+#[inline]
+fn record_evaluation_result<TResult>(
     result: Result<TResult, ExpressionError>,
     source_index: usize,
     failures: &mut Vec<IndexedFailure>,
+    fallback: TResult,
 ) -> TResult {
     result.unwrap_or_else(|error| {
         record_indexed_failure(
@@ -850,7 +974,7 @@ fn record_boolean_comparison<TResult: Default>(
                 error: DictionaryComparisonFailure::Comparison(error),
             },
         );
-        TResult::default()
+        fallback
     })
 }
 
@@ -1327,7 +1451,7 @@ mod tests {
         let outcome = collect_array_values(
             SetValueCollector(|value: &ValueOrRef<'_>| {
                 calls.push(matches!(value, ValueOrRef::Null));
-                ValueOrRef::Integer(7)
+                Ok(ValueOrRef::Integer(7))
             }),
             &values,
         );
@@ -1337,9 +1461,20 @@ mod tests {
             vec![ValueOrRef::Integer(7)]
         );
         assert_eq!(outcome.output.1, Some(vec![Some(0); 4]));
-        assert_eq!(outcome.failures.integer, 2);
-        assert_eq!(outcome.failures.datetime, 0);
-        assert!(outcome.failures.other.is_empty());
+        assert_eq!(
+            outcome
+                .failures
+                .iter()
+                .map(|failure| failure.source_index)
+                .collect::<Vec<_>>(),
+            vec![1, 3],
+        );
+        assert!(outcome.failures.iter().all(|failure| matches!(
+            failure.error,
+            DictionaryComparisonFailure::Conversion(
+                DictionaryValueError::IntegerConversionFailure { .. }
+            ),
+        )));
     }
 
     /// Scenario: A general collector encounters repeated integer failures, a timestamp failure, and an unexpected conversion error.
@@ -1371,7 +1506,7 @@ mod tests {
                 let mut calls = Vec::new();
                 let outcome = SetValueCollector(|value: &ValueOrRef<'_>| {
                     calls.push(matches!(value, ValueOrRef::Null));
-                    ValueOrRef::Integer(7)
+                    Ok(ValueOrRef::Integer(7))
                 })
                 .collect(values.into_iter());
                 assert_eq!(calls, vec![false, true, true, true, true, true]);
@@ -1379,7 +1514,10 @@ mod tests {
                     outcome.output.0.into_iter().collect::<Vec<_>>(),
                     vec![ValueOrRef::Integer(7)]
                 );
-                outcome.failures.report(receiver);
+                report_comparison_failures(
+                    receiver,
+                    outcome.failures.into_iter().map(|failure| failure.error),
+                );
             },
             |diagnostics| {
                 assert_eq!(diagnostics.len(), 3);

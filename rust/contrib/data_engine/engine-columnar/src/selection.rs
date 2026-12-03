@@ -36,19 +36,17 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                         None => None,
                     }
                     ResolvedScalarValue::Dictionary(d) => {
-                        Some(ResolvedScalarValue::Dictionary(d.transform_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
+                        Some(ResolvedScalarValue::Dictionary(d.evaluate_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
                             if let ValueOrRef::Map(m) = v {
-                                match m {
+                                Ok(match m {
                                     MapValueOrRef::Ref(m) => m.get(key.get_value()).map_or(ValueOrRef::Null, |v| v.to_value().into()),
                                     MapValueOrRef::Owned(m) => m.get_values().get(key.get_value()).map_or(ValueOrRef::Null, |v| v.clone())
-                                }
+                                })
                             } else {
-                                execution_context.add_diagnostic_if_enabled(
-                                    ColumnarEngineDiagnosticLevel::Warn,
-                                    selector,
-                                    || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), v.get_value_type()),
-                                );
-                                ValueOrRef::Null
+                                Err(ExpressionError::TypeMismatch(
+                                    selector.get_query_location().clone(),
+                                    format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), v.get_value_type()),
+                                ))
                             }
                         })))
                     }
@@ -71,7 +69,7 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                 },
                 ValueOrRef::Integer(index) => match current {
                     ResolvedScalarValue::Dictionary(d) => {
-                        Some(ResolvedScalarValue::Dictionary(d.transform_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
+                        Some(ResolvedScalarValue::Dictionary(d.evaluate_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
                             if let ValueOrRef::Array(a) = v {
                                 let len = a.len();
                                 let mut index = index.get_value();
@@ -79,22 +77,18 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                                     index += len as i64;
                                 }
                                 if index < 0 || index >= len as i64 {
-                                    execution_context.add_diagnostic_if_enabled(
-                                        ColumnarEngineDiagnosticLevel::Warn,
-                                        selector,
-                                        || format!("Array index '{index}' specified in accessor expression is invalid"),
-                                    );
-                                    ValueOrRef::Null
+                                    Err(ExpressionError::ValidationFailure(
+                                        selector.get_query_location().clone(),
+                                        format!("Array index '{index}' specified in accessor expression is invalid"),
+                                    ))
                                 } else {
-                                    a.get(index as usize)
+                                    Ok(a.get(index as usize))
                                 }
                             } else {
-                                execution_context.add_diagnostic_if_enabled(
-                                    ColumnarEngineDiagnosticLevel::Warn,
-                                    selector,
-                                    || format!("Could not search for array index '{}' specified in accessor expression because current node is a '{}' value", index.get_value(), v.get_value_type()),
-                                );
-                                ValueOrRef::Null
+                                Err(ExpressionError::TypeMismatch(
+                                    selector.get_query_location().clone(),
+                                    format!("Could not search for array index '{}' specified in accessor expression because current node is a '{}' value", index.get_value(), v.get_value_type()),
+                                ))
                             }
                         })))
                     }

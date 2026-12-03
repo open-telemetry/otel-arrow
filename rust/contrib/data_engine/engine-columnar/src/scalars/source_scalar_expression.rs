@@ -616,6 +616,61 @@ mod tests {
         );
     }
 
+    /// Scenario: Scalar map keys and array indexes select valid rows from dictionaries retaining unused integers.
+    /// Guarantees: Selection preserves the selected values without warning about unreferenced incompatible inputs.
+    #[test]
+    fn test_select_scalar_ignores_unreferenced_values() {
+        for (selector, value) in [
+            (
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    "selected",
+                )),
+                ValueOrRef::Map([("selected".into(), ValueOrRef::Integer(7))].into()),
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    0,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+            ),
+        ] {
+            let records = TestRecords::new().with_values(HashMap::from([(
+                "values".into(),
+                build_dictionary(vec![Some(0), Some(0)], vec![value, ValueOrRef::Integer(42)]),
+            )]));
+            let expression = ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), "values"),
+                    )),
+                    ScalarExpression::Static(selector),
+                ]),
+            ));
+
+            run_scalar_expression_test(records, expression, |result, diagnostics| {
+                let ResolvedScalarValue::Dictionary(actual) = result else {
+                    panic!("expected dictionary, got {result:?}");
+                };
+                assert_eq!(actual.len(), 2);
+                for row in 0..2 {
+                    assert_eq!(
+                        actual.get_value(row).expect("valid row"),
+                        ValueOrRef::Integer(7)
+                    );
+                }
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|d| d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn),
+                    "{diagnostics:?}",
+                );
+            });
+        }
+    }
+
     /// Scenario: Scalar indexes select array elements from mixed-type source rows.
     /// Guarantees: Negative indexes select from the end; invalid indexes and non-arrays yield null.
     #[test]

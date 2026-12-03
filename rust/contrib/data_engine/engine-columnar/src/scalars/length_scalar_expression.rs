@@ -39,29 +39,25 @@ pub fn execute_length_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords
         },
         |dictionary| {
             ResolvedScalarValue::Dictionary(
-                dictionary.transform_into_any(
+                dictionary.evaluate_into_any(
                     &execution_context
                         .get_diagnostic_receiver()
                         .bind(length_scalar_expression),
                     |v| match v {
-                        ValueOrRef::String(s) => ValueOrRef::Integer(s.char_len() as i64),
-                        ValueOrRef::Map(m) => ValueOrRef::Integer(m.as_map_value().len() as i64),
+                        ValueOrRef::String(s) => Ok(ValueOrRef::Integer(s.char_len() as i64)),
+                        ValueOrRef::Map(m) => {
+                            Ok(ValueOrRef::Integer(m.as_map_value().len() as i64))
+                        }
                         ValueOrRef::Array(a) => {
-                            ValueOrRef::Integer(a.as_array_value().len() as i64)
+                            Ok(ValueOrRef::Integer(a.as_array_value().len() as i64))
                         }
-                        v => {
-                            execution_context.add_diagnostic_if_enabled(
-                                ColumnarEngineDiagnosticLevel::Warn,
-                                length_scalar_expression,
-                                || {
-                                    format!(
-                                        "Cannot calculate the length of '{}' input",
-                                        v.get_value_type()
-                                    )
-                                },
-                            );
-                            ValueOrRef::Null
-                        }
+                        v => Err(ExpressionError::TypeMismatch(
+                            length_scalar_expression.get_query_location().clone(),
+                            format!(
+                                "Cannot calculate the length of '{}' input",
+                                v.get_value_type()
+                            ),
+                        )),
                     },
                 ),
             )
@@ -245,6 +241,56 @@ mod tests {
                 _ => panic!("test failure"),
             },
         );
+    }
+
+    /// Scenario: Compact, sparse, and empty dictionaries retain unsupported integers that no row selects.
+    /// Guarantees: Length preserves selected string lengths and empty row counts without warnings for unused values.
+    #[test]
+    fn test_length_dictionary_ignores_unreferenced_values() {
+        for (keys, stored) in [
+            (vec![Some(0), Some(0)], 2),
+            (vec![Some(0), Some(0)], 32),
+            (vec![], 32),
+        ] {
+            let row_count = keys.len();
+            let mut values = vec![ValueOrRef::Integer(42); stored];
+            values[0] = ValueOrRef::String(StringValueOrRef::new_ref("ok"));
+            let records = TestRecords::new().with_values(HashMap::from([(
+                "values".into(),
+                build_dictionary(keys, values),
+            )]));
+            let expression = ScalarExpression::Length(LengthScalarExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(SourceScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                        StaticScalarExpression::String(StringScalarExpression::new(
+                            QueryLocation::new_fake(),
+                            "values",
+                        )),
+                    )]),
+                )),
+            ));
+
+            run_scalar_expression_test(records, expression, |result, diagnostics| {
+                let ResolvedScalarValue::Dictionary(actual) = result else {
+                    panic!("expected dictionary, got {result:?}");
+                };
+                assert_eq!(actual.len(), row_count);
+                for row in 0..row_count {
+                    assert_eq!(
+                        actual.get_value(row).expect("valid row"),
+                        ValueOrRef::Integer(2)
+                    );
+                }
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|d| d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn),
+                    "{diagnostics:?}",
+                );
+            });
+        }
     }
 
     /// Scenario: Length receives an integer, boolean, or null scalar.

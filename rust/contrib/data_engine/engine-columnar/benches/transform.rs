@@ -13,7 +13,9 @@ use std::{cell::RefCell, hint::black_box};
 
 use arrow::array::{Array, BooleanArray};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{NullScalarExpression, QueryLocation};
+use otel_arrow_contrib_data_engine_expressions::{
+    ExpressionError, NullScalarExpression, QueryLocation,
+};
 
 mod common;
 
@@ -266,10 +268,13 @@ fn bench_null_output_transform(c: &mut Criterion) {
                     Dictionary::new_null(dictionary.keys().data_type(), dictionary.len())
                 );
             }
-            assert_eq!(
-                calls,
-                dictionary.values().len() + usize::from(has_null_keys)
-            );
+            let stored =
+                if !boolean && matches!(dictionary.keys(), DictionaryKeyArray::UniqueValues(_)) {
+                    dictionary.len()
+                } else {
+                    dictionary.values().len()
+                };
+            assert_eq!(calls, stored + usize::from(has_null_keys));
             common::assert_diagnostics(&diagnostics, &[]);
             group.bench_function(
                 BenchmarkId::new(if boolean { "boolean" } else { "any" }, name),
@@ -292,13 +297,78 @@ fn bench_null_output_transform(c: &mut Criterion) {
     group.finish();
 }
 
+fn fallible_deduplicate<'a>(value: &ValueOrRef<'a>) -> Result<ValueOrRef<'a>, ExpressionError> {
+    match value {
+        ValueOrRef::Integer(value) if *value < 0 => Err(ExpressionError::ValidationFailure(
+            QueryLocation::new_fake(),
+            "negative transform input".into(),
+        )),
+        value => Ok(common::deduplicate(value)),
+    }
+}
+
+fn bench_fallible_transform(c: &mut Criterion) {
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("transform/fallible_deduplicate");
+    for case in common::dictionary_cases().into_iter().filter(|case| {
+        matches!(
+            case.name,
+            "dense_repeated" | "high_cardinality" | "nullable_keys"
+        )
+    }) {
+        for deferred in [false, true] {
+            // Healthy fixtures isolate deferred reporting overhead from error formatting and logging.
+            let apply = |input: Dictionary<'static>| {
+                if deferred {
+                    input.evaluate_into_any(&receiver, fallible_deduplicate)
+                } else {
+                    input.transform_into_any(&receiver, |value| {
+                        fallible_deduplicate(value).unwrap_or_else(|error| {
+                            receiver.add_diagnostic_if_enabled(
+                                ColumnarEngineDiagnosticLevel::Warn,
+                                || error.into_parts().1,
+                            );
+                            ValueOrRef::Null
+                        })
+                    })
+                }
+            };
+            let actual = apply(case.dictionary.clone());
+            assert_eq!(actual.len(), case.dictionary.len());
+            for row in 0..actual.len() {
+                assert_eq!(
+                    actual.get_value(row).expect("valid transformed row"),
+                    common::deduplicate(&case.dictionary.get_value(row).expect("valid input row")),
+                );
+            }
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(
+                BenchmarkId::new(if deferred { "deferred" } else { "immediate" }, case.name),
+                |b| {
+                    b.iter(|| {
+                        black_box(apply(black_box(case.dictionary.clone())));
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_transform, bench_null_output_transform
+        targets = bench_transform, bench_null_output_transform, bench_fallible_transform
     );
 }
 
