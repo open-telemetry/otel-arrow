@@ -232,29 +232,26 @@ pub(crate) struct StringScanScratch {
 }
 
 impl StringScanScratch {
-    /// Ensures counter buffers match `(num_ngrams, num_patterns)`, reusing existing capacity on
-    /// steady-state batches.
+    /// Ensures counter buffers are at least `(num_ngrams, num_patterns)` long, growing only when
+    /// too short so alternating between differently sized indices requires no clearing.
     ///
     /// Never rewinds `cur_gen`: maintaining `forall i: seen_gen[i] <= cur_gen` guarantees that
-    /// partial dimension changes across stages or policy reloads (where only one of `num_ngrams`
-    /// or `num_patterns` changes) never collide with stale generation stamps in the unchanged vec.
+    /// switching between indices of different dimensions never collides with stale generation
+    /// stamps without needing to zero existing entries.
     #[inline]
     pub(crate) fn prepare(&mut self, num_ngrams: usize, num_patterns: usize) {
-        if self.ngram_seen_gen.len() != num_ngrams || self.pat_seen_gen.len() != num_patterns {
+        if self.ngram_seen_gen.len() < num_ngrams || self.pat_seen_gen.len() < num_patterns {
             self.prepare_slow(num_ngrams, num_patterns);
         }
     }
 
     #[cold]
     fn prepare_slow(&mut self, num_ngrams: usize, num_patterns: usize) {
-        if self.ngram_seen_gen.len() != num_ngrams {
-            self.ngram_seen_gen.clear();
+        if self.ngram_seen_gen.len() < num_ngrams {
             self.ngram_seen_gen.resize(num_ngrams, 0);
         }
-        if self.pat_seen_gen.len() != num_patterns {
-            self.pat_seen_gen.clear();
+        if self.pat_seen_gen.len() < num_patterns {
             self.pat_seen_gen.resize(num_patterns, 0);
-            self.pat_matched_count.clear();
             self.pat_matched_count.resize(num_patterns, 0);
         }
     }
@@ -273,6 +270,11 @@ impl StringScanScratch {
     #[cfg(test)]
     pub(crate) fn set_cur_gen_for_test(&mut self, gen_val: u32) {
         self.cur_gen = gen_val;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lengths_for_test(&self) -> (usize, usize) {
+        (self.ngram_seen_gen.len(), self.pat_seen_gen.len())
     }
 }
 

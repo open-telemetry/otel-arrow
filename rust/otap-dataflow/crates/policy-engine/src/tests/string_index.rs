@@ -343,12 +343,26 @@ fn test_string_scan_scratch_monotonic_generation_and_wraparound() {
         vec![20, 21]
     );
     idx_c.prepare_scratch(&mut scratch_bc);
+    // Switching to a smaller index keeps existing high-water scratch lengths without clearing.
+    assert_eq!(scratch_bc.lengths_for_test(), (2, 2));
     assert_eq!(
         eval_sorted(&idx_c, "alpha 123", &mut scratch_bc),
         vec![30, 31]
     );
     assert_eq!(eval_sorted(&idx_c, "alpha only", &mut scratch_bc), vec![31]);
     assert!(eval_sorted(&idx_c, "beta only", &mut scratch_bc).is_empty());
+    // Wrapping cur_gen while scanning a smaller index must still clear tail slots before
+    // alternating back to the larger index.
+    scratch_bc.set_cur_gen_for_test(u32::MAX);
+    assert_eq!(
+        eval_sorted(&idx_c, "alpha 123", &mut scratch_bc),
+        vec![30, 31]
+    );
+    assert_eq!(
+        eval_sorted(&idx_b, "alpha and beta", &mut scratch_bc),
+        vec![20, 21]
+    );
+    assert_eq!(scratch_bc.lengths_for_test(), (2, 2));
 
     // 3. u32::MAX wraparound on the same multi-ngram index (idx_a, required_ngrams = 2):
     //    One eval stamps `ngram_seen_gen = [1, 1]`, `pat_seen_gen = [1]`, `pat_matched_count = [2]`.
