@@ -159,8 +159,8 @@ tries formats in this order:
   name. `[one][two]` is one structured-data field; in `[one] [two]`, the
   message is `[two]`. The first space after structured data separates it
   from the message. Any further spaces are part of the message. If the input
-  ends at the structured-data field, there is no message. If it ends just after the
-  separator, the message is empty.
+  ends at the structured-data field, there is no message. If it ends just
+  after the separator, the message is empty.
 - **Malformed structured data** -- unclosed brackets are captured as-is
   rather than causing errors. Inside quoted values, `\"`, `\]`, and `\\`
   do not end the element. See the [RFC 5424 parser examples](rfc5424-parser-examples.md)
