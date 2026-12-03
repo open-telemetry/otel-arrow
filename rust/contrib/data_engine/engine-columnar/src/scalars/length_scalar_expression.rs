@@ -43,22 +43,7 @@ pub fn execute_length_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords
                     &execution_context
                         .get_diagnostic_receiver()
                         .bind(length_scalar_expression),
-                    |v| match v {
-                        ValueOrRef::String(s) => Ok(ValueOrRef::Integer(s.char_len() as i64)),
-                        ValueOrRef::Map(m) => {
-                            Ok(ValueOrRef::Integer(m.as_map_value().len() as i64))
-                        }
-                        ValueOrRef::Array(a) => {
-                            Ok(ValueOrRef::Integer(a.as_array_value().len() as i64))
-                        }
-                        v => Err(ExpressionError::TypeMismatch(
-                            length_scalar_expression.get_query_location().clone(),
-                            format!(
-                                "Cannot calculate the length of '{}' input",
-                                v.get_value_type()
-                            ),
-                        )),
-                    },
+                    evaluate_length,
                 ),
             )
         },
@@ -73,6 +58,19 @@ pub fn execute_length_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords
             ResolvedScalarValue::Single(ValueOrRef::Null)
         },
     )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot calculate the length of '{0}' input")]
+pub(crate) struct LengthError(ValueType);
+
+pub(crate) fn evaluate_length<'a>(value: &ValueOrRef<'a>) -> Result<ValueOrRef<'a>, LengthError> {
+    match value {
+        ValueOrRef::String(value) => Ok(ValueOrRef::Integer(value.char_len() as i64)),
+        ValueOrRef::Map(value) => Ok(ValueOrRef::Integer(value.as_map_value().len() as i64)),
+        ValueOrRef::Array(value) => Ok(ValueOrRef::Integer(value.as_array_value().len() as i64)),
+        value => Err(LengthError(value.get_value_type())),
+    }
 }
 
 #[cfg(test)]

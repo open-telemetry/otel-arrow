@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Borrow, marker::PhantomData, rc::Rc};
+use std::{borrow::Borrow, fmt::Display, marker::PhantomData, rc::Rc};
 
 use arrow::buffer::BooleanBuffer;
 
@@ -25,10 +25,13 @@ pub(crate) struct TransformOutcome<T, TFailures = Vec<IndexedFailure>> {
     pub failures: TFailures,
 }
 
-pub(crate) struct IndexedFailure {
+pub(crate) struct IndexedFailure<TError = ExpressionError> {
     pub source_index: usize,
-    pub error: DictionaryComparisonFailure,
+    pub error: DictionaryComparisonFailure<TError>,
 }
+
+pub(crate) type ValueEvaluationOutcome<'a, TError> =
+    TransformOutcome<SetWithLookup<ValueOrRef<'a>>, Vec<IndexedFailure<TError>>>;
 
 // Infallible Boolean transforms only need category totals.
 #[derive(Default)]
@@ -125,7 +128,7 @@ impl<'a> DictionaryValueArray<'a> {
     pub(crate) fn evaluate_into_set<FTransform, TResult>(
         self,
         transform: FTransform,
-    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    ) -> ValueEvaluationOutcome<'a, TResult::Error>
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
         TResult: ValueEvaluationResult<'a>,
@@ -548,9 +551,9 @@ pub enum DictionaryValueError {
     },
 }
 
-pub(crate) enum DictionaryComparisonFailure {
+pub(crate) enum DictionaryComparisonFailure<TError = ExpressionError> {
     Conversion(DictionaryValueError),
-    Comparison(ExpressionError),
+    Comparison(TError),
 }
 
 fn build_null_buffer(nulls: impl ExactSizeIterator<Item = bool>) -> Option<NullBuffer> {
@@ -590,12 +593,14 @@ trait DictionaryValueCollector<'a> {
 struct SetValueCollector<FTransform>(FTransform);
 
 pub(crate) trait ValueEvaluationResult<'a> {
-    fn into_value(self, on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a>;
+    type Error: Display;
+
+    fn into_value(self, on_error: impl FnOnce(Self::Error)) -> ValueOrRef<'a>;
 
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
-    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         Self: Sized,
         I: ExactSizeIterator<Item = TValue>,
@@ -611,6 +616,8 @@ pub(crate) trait ValueEvaluationResult<'a> {
 }
 
 impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
+    type Error = ExpressionError;
+
     #[inline]
     fn into_value(self, _on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a> {
         self
@@ -620,7 +627,7 @@ impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
-    ) -> TransformOutcome<SetWithLookup<ValueOrRef<'a>>>
+    ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         I: ExactSizeIterator<Item = TValue>,
         TValue: Borrow<ValueOrRef<'a>>,
@@ -633,9 +640,11 @@ impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
     }
 }
 
-impl<'a> ValueEvaluationResult<'a> for Result<ValueOrRef<'a>, ExpressionError> {
+impl<'a, TError: Display> ValueEvaluationResult<'a> for Result<ValueOrRef<'a>, TError> {
+    type Error = TError;
+
     #[inline]
-    fn into_value(self, on_error: impl FnOnce(ExpressionError)) -> ValueOrRef<'a> {
+    fn into_value(self, on_error: impl FnOnce(TError)) -> ValueOrRef<'a> {
         self.unwrap_or_else(|error| {
             on_error(error);
             ValueOrRef::Null
@@ -648,7 +657,7 @@ where
     FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
     TResult: ValueEvaluationResult<'a>,
 {
-    type Output = TransformOutcome<SetWithLookup<ValueOrRef<'a>>>;
+    type Output = ValueEvaluationOutcome<'a, TResult::Error>;
 
     fn collect<I>(&mut self, values: I) -> Self::Output
     where
@@ -943,10 +952,10 @@ fn collect_array_values<'a, TCollector: DictionaryValueCollector<'a>>(
 }
 
 #[inline]
-fn record_value_result<'a>(
-    result: impl ValueEvaluationResult<'a>,
+fn record_value_result<'a, TResult: ValueEvaluationResult<'a>>(
+    result: TResult,
     source_index: usize,
-    failures: &mut Vec<IndexedFailure>,
+    failures: &mut Vec<IndexedFailure<TResult::Error>>,
 ) -> ValueOrRef<'a> {
     result.into_value(|error| {
         record_indexed_failure(
@@ -1003,13 +1012,20 @@ impl ConversionFailures {
 }
 
 #[cold]
-fn record_indexed_failure(failures: &mut Vec<IndexedFailure>, failure: IndexedFailure) {
+fn record_indexed_failure<TError>(
+    failures: &mut Vec<IndexedFailure<TError>>,
+    failure: IndexedFailure<TError>,
+) {
     failures.push(failure);
 }
 
-pub(crate) fn report_comparison_failures<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+pub(crate) fn report_comparison_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TError: Display,
+>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-    failures: impl IntoIterator<Item = DictionaryComparisonFailure>,
+    failures: impl IntoIterator<Item = DictionaryComparisonFailure<TError>>,
 ) {
     let mut integer_conversion_failures = 0;
     let mut datetime_conversion_failures = 0;
@@ -1027,7 +1043,7 @@ pub(crate) fn report_comparison_failures<'a, TDiagnostics: ColumnarEngineDiagnos
                 }),
             DictionaryComparisonFailure::Comparison(error) => diagnostic_receiver
                 .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-                    error.into_parts().1
+                    error.to_string()
                 }),
         }
     }
@@ -1451,7 +1467,7 @@ mod tests {
         let outcome = collect_array_values(
             SetValueCollector(|value: &ValueOrRef<'_>| {
                 calls.push(matches!(value, ValueOrRef::Null));
-                Ok(ValueOrRef::Integer(7))
+                ValueOrRef::Integer(7)
             }),
             &values,
         );
@@ -1506,7 +1522,7 @@ mod tests {
                 let mut calls = Vec::new();
                 let outcome = SetValueCollector(|value: &ValueOrRef<'_>| {
                     calls.push(matches!(value, ValueOrRef::Null));
-                    Ok(ValueOrRef::Integer(7))
+                    ValueOrRef::Integer(7)
                 })
                 .collect(values.into_iter());
                 assert_eq!(calls, vec![false, true, true, true, true, true]);

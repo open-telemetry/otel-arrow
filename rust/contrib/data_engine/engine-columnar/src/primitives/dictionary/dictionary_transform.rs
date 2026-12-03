@@ -3,6 +3,8 @@
 
 #![allow(unused)]
 
+use std::fmt::Display;
+
 use ahash::AHashMap;
 use arrow::{array::*, buffer::*, datatypes::*};
 use otel_arrow_contrib_data_engine_expressions::ExpressionError;
@@ -41,6 +43,7 @@ impl<'a> Dictionary<'a> {
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
     /// Failure-free transforms need no extra key scan or reference bitmap for diagnostics.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
+    /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
     pub(crate) fn evaluate_into_any<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
         FTransform,
@@ -465,11 +468,15 @@ fn record_comparison_result<TResult: Default>(
     })
 }
 
-fn report_referenced_comparison_failures<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+fn report_referenced_comparison_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TError: Display,
+>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: impl Iterator<Item = Option<usize>>,
     value_count: usize,
-    failures: Vec<IndexedFailure>,
+    failures: Vec<IndexedFailure<TError>>,
 ) {
     if failures.is_empty() {
         return;
@@ -956,9 +963,8 @@ fn transform_any_value<
     transform: &mut impl FnMut(&ValueOrRef<'a>) -> TResult,
 ) -> ValueOrRef<'a> {
     transform(value).into_value(|error| {
-        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-            error.into_parts().1
-        });
+        diagnostic_receiver
+            .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || error.to_string());
     })
 }
 
@@ -1374,6 +1380,62 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Scenario: Compact callback errors occur in referenced or unused values with warnings enabled or disabled.
+    /// Guarantees: Only referenced, enabled warnings format their message, once per stored failure rather than once per referencing row.
+    #[test]
+    fn evaluate_into_any_formats_only_reported_failures() {
+        struct Failure<'a>(&'a std::cell::Cell<usize>);
+
+        impl Display for Failure<'_> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.write_str("invalid transform input")
+            }
+        }
+
+        for referenced in [false, true] {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                let formatted = std::cell::Cell::new(0);
+                let expected_warnings =
+                    usize::from(referenced && level == ColumnarEngineDiagnosticLevel::Warn);
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let keys = Int8Array::from(vec![i8::from(referenced); 3]);
+                        let actual = Dictionary::new(
+                            keys.into(),
+                            vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)].into(),
+                        )
+                        .expect("valid retained values")
+                        .evaluate_into_any(receiver, |value| {
+                            if matches!(value, ValueOrRef::Integer(9)) {
+                                Err(Failure(&formatted))
+                            } else {
+                                Ok(value.clone())
+                            }
+                        });
+                        let expected = if referenced {
+                            ValueOrRef::Null
+                        } else {
+                            ValueOrRef::Integer(7)
+                        };
+                        assert_rows(&actual, &[expected.clone(), expected.clone(), expected]);
+                    },
+                    |diagnostics| {
+                        assert_eq!(diagnostics.len(), expected_warnings);
+                        if expected_warnings > 0 {
+                            assert_warning(diagnostics, "invalid transform input");
+                        }
+                    },
+                );
+                assert_eq!(formatted.get(), expected_warnings);
             }
         }
     }

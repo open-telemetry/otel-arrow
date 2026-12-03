@@ -11,11 +11,12 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, hint::black_box};
 
-use arrow::array::{Array, BooleanArray};
+use arrow::array::{Array, BooleanArray, StringArray};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::{
-    ExpressionError, NullScalarExpression, QueryLocation,
+    AsValue, ExpressionError, NullScalarExpression, QueryLocation,
 };
+use scalars::length_scalar_expression::{LengthError, evaluate_length};
 
 mod common;
 
@@ -362,13 +363,101 @@ fn bench_fallible_transform(c: &mut Criterion) {
     group.finish();
 }
 
+fn evaluate_length_with_full_error<'a>(
+    value: &ValueOrRef<'a>,
+) -> Result<ValueOrRef<'a>, ExpressionError> {
+    match value {
+        ValueOrRef::String(value) => Ok(ValueOrRef::Integer(value.char_len() as i64)),
+        ValueOrRef::Map(value) => Ok(ValueOrRef::Integer(value.as_map_value().len() as i64)),
+        ValueOrRef::Array(value) => Ok(ValueOrRef::Integer(value.as_array_value().len() as i64)),
+        value => Err(ExpressionError::TypeMismatch(
+            QueryLocation::new_fake(),
+            format!(
+                "Cannot calculate the length of '{}' input",
+                value.get_value_type()
+            ),
+        )),
+    }
+}
+
+fn bench_length_transform(c: &mut Criterion) {
+    eprintln!(
+        "Length callback result sizes: rich={}, compact={}",
+        std::mem::size_of::<Result<ValueOrRef<'_>, ExpressionError>>(),
+        std::mem::size_of::<Result<ValueOrRef<'_>, LengthError>>(),
+    );
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("transform/length");
+    for (name, stored, nullable) in [
+        ("dense", 16, false),
+        ("large", common::ROWS, false),
+        ("nullable", 16, true),
+    ] {
+        let strings = StringArray::from_iter_values(
+            (0..stored).map(|index| format!("length benchmark value {index}")),
+        );
+        let dictionary = common::indexed(
+            common::ROWS,
+            (&strings).into(),
+            stored,
+            if nullable { 4 } else { 0 },
+        );
+        for compact in [false, true] {
+            let apply = |input: Dictionary<'static>| {
+                if compact {
+                    input.evaluate_into_any(&receiver, evaluate_length)
+                } else {
+                    input.evaluate_into_any(&receiver, evaluate_length_with_full_error)
+                }
+            };
+            let actual = apply(dictionary.clone());
+            assert_eq!(actual.len(), dictionary.len());
+            assert_eq!(actual.keys().data_type(), dictionary.keys().data_type());
+            for row in 0..dictionary.len() {
+                let expected = match dictionary.get_value(row).expect("valid string fixture") {
+                    ValueOrRef::String(value) => ValueOrRef::Integer(value.char_len() as i64),
+                    ValueOrRef::Null => ValueOrRef::Null,
+                    other => panic!("unexpected length input: {other:?}"),
+                };
+                assert_eq!(
+                    actual.get_value(row).expect("valid length result"),
+                    expected
+                );
+            }
+            let expected_warnings = if nullable {
+                vec!["Cannot calculate the length of 'Null' input".into()]
+            } else {
+                vec![]
+            };
+            common::assert_diagnostics(&diagnostics, &expected_warnings);
+            group.bench_function(
+                BenchmarkId::new(if compact { "compact" } else { "rich" }, name),
+                |b| {
+                    b.iter(|| {
+                        black_box(apply(black_box(dictionary.clone())));
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 mod benches {
     use super::*;
 
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_transform, bench_null_output_transform, bench_fallible_transform
+        targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
+            bench_length_transform
     );
 }
 

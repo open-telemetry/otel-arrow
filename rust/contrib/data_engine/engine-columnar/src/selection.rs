@@ -10,6 +10,20 @@ use crate::{
     execution_context::ExecutionContext, resolved_value::*, scalars::execute_scalar_expression, *,
 };
 
+#[derive(Debug, thiserror::Error)]
+enum SelectionError<'a> {
+    #[error(
+        "Could not search for map key '{key}' specified in accessor expression because current node is a '{value_type}' value"
+    )]
+    NotMap { key: &'a str, value_type: ValueType },
+    #[error(
+        "Could not search for array index '{index}' specified in accessor expression because current node is a '{value_type}' value"
+    )]
+    NotArray { index: i64, value_type: ValueType },
+    #[error("Array index '{0}' specified in accessor expression is invalid")]
+    InvalidIndex(i64),
+}
+
 pub fn select_from_record_table<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     execution_context: &ExecutionContext<'a, 'pipeline, TRecords>,
     root: &'a dyn RecordTable<'pipeline>,
@@ -43,10 +57,10 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                                     MapValueOrRef::Owned(m) => m.get_values().get(key.get_value()).map_or(ValueOrRef::Null, |v| v.clone())
                                 })
                             } else {
-                                Err(ExpressionError::TypeMismatch(
-                                    selector.get_query_location().clone(),
-                                    format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), v.get_value_type()),
-                                ))
+                                Err(SelectionError::NotMap {
+                                    key: key.get_value(),
+                                    value_type: v.get_value_type(),
+                                })
                             }
                         })))
                     }
@@ -77,18 +91,15 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                                     index += len as i64;
                                 }
                                 if index < 0 || index >= len as i64 {
-                                    Err(ExpressionError::ValidationFailure(
-                                        selector.get_query_location().clone(),
-                                        format!("Array index '{index}' specified in accessor expression is invalid"),
-                                    ))
+                                    Err(SelectionError::InvalidIndex(index))
                                 } else {
                                     Ok(a.get(index as usize))
                                 }
                             } else {
-                                Err(ExpressionError::TypeMismatch(
-                                    selector.get_query_location().clone(),
-                                    format!("Could not search for array index '{}' specified in accessor expression because current node is a '{}' value", index.get_value(), v.get_value_type()),
-                                ))
+                                Err(SelectionError::NotArray {
+                                    index: index.get_value(),
+                                    value_type: v.get_value_type(),
+                                })
                             }
                         })))
                     }

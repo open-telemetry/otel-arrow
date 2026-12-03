@@ -671,6 +671,82 @@ mod tests {
         }
     }
 
+    /// Scenario: Scalar selectors encounter non-map/non-array values or out-of-range positive and negative indexes.
+    /// Guarantees: Compact failures preserve null results, exact diagnostic text, and once-per-stored-value warning counts.
+    #[test]
+    fn test_select_scalar_preserves_failure_messages() {
+        for (selector, value, message) in [
+            (
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    "selected",
+                )),
+                ValueOrRef::Integer(42),
+                "Could not search for map key 'selected' specified in accessor expression because current node is a 'Integer' value",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    0,
+                )),
+                ValueOrRef::Integer(42),
+                "Could not search for array index '0' specified in accessor expression because current node is a 'Integer' value",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    5,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+                "Array index '5' specified in accessor expression is invalid",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    -3,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+                "Array index '-2' specified in accessor expression is invalid",
+            ),
+        ] {
+            let records = TestRecords::new().with_values(HashMap::from([(
+                "values".into(),
+                build_dictionary(vec![Some(0), Some(0)], vec![value, ValueOrRef::Integer(0)]),
+            )]));
+            let expression = ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), "values"),
+                    )),
+                    ScalarExpression::Static(selector),
+                ]),
+            ));
+
+            run_scalar_expression_test(records, expression, |result, diagnostics| {
+                let ResolvedScalarValue::Dictionary(actual) = result else {
+                    panic!("expected dictionary, got {result:?}");
+                };
+                assert_eq!(actual.len(), 2);
+                for row in 0..actual.len() {
+                    assert_eq!(actual.get_value(row).expect("valid row"), ValueOrRef::Null);
+                }
+                let warnings = diagnostics
+                    .iter()
+                    .filter(|diagnostic| {
+                        diagnostic.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(
+                    warnings[0].get_diagnostic_level(),
+                    ColumnarEngineDiagnosticLevel::Warn
+                );
+                assert_eq!(warnings[0].get_message(), message);
+            });
+        }
+    }
+
     /// Scenario: Scalar indexes select array elements from mixed-type source rows.
     /// Guarantees: Negative indexes select from the end; invalid indexes and non-arrays yield null.
     #[test]
