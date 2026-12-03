@@ -689,6 +689,28 @@ async fn test_filter_nested_attrs_by_negated_transport_header_and_key() {
     assert_eq!(execute_on_log_attrs(query, false).await, vec![attr_b]);
 }
 
+/// Scenario: a negated Boolean comparison runs on Boolean and string attributes.
+/// Guarantees: both comparisons keep the string attribute whose Boolean value is null.
+#[tokio::test]
+async fn test_filter_nested_attrs_negated_boolean_comparison() {
+    let false_attr = KeyValue::new("f", AnyValue::new_bool(false));
+    let string_attr = KeyValue::new("s", AnyValue::new_string("x"));
+    let true_attr = KeyValue::new("t", AnyValue::new_bool(true));
+    let attrs = vec![false_attr.clone(), string_attr.clone(), true_attr.clone()];
+
+    for (literal, expected) in [
+        (false, vec![string_attr.clone(), true_attr]),
+        (true, vec![false_attr, string_attr]),
+    ] {
+        let query = format!("signals | apply attributes {{ where not(value == {literal}) }}");
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs.clone(), false).await,
+            expected,
+            "{query}"
+        );
+    }
+}
+
 /// Scenario: a predicate whose result is null for some attributes (comparing the value of an int
 /// attribute to a string) is combined with a signal type check that is always true ("and is
 /// Log") or always false ("or is Span"), on its own and inverted with "not"

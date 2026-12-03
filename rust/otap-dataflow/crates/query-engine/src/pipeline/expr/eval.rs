@@ -764,7 +764,7 @@ fn coerce_nulls_for_predicate(
                 && let Some(nulls) = boolean_arr.nulls()
             {
                 let combined = if missing_data_passes {
-                    boolean_arr.values().clone()
+                    boolean_arr.values() | &!nulls.inner()
                 } else {
                     boolean_arr.values() & nulls.inner()
                 };
@@ -1674,6 +1674,28 @@ pub(crate) fn align_value_to_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: two null Boolean slots have different underlying value bits.
+    /// Guarantees: each null resolves to the predicate's missing-data default and valid
+    /// values are preserved.
+    #[test]
+    fn coerce_null_predicate_bits() {
+        let input = BooleanArray::new(
+            vec![false, true, false, true].into(),
+            Some(vec![true, true, false, false].into()),
+        );
+        let values = ColumnarValue::Array(Arc::new(input));
+        for default in [true, false] {
+            let ColumnarValue::Array(result) = coerce_nulls_for_predicate(values.clone(), default)
+            else {
+                panic!("expected an array");
+            };
+            assert_eq!(
+                result.as_boolean(),
+                &BooleanArray::from(vec![false, true, default, default])
+            );
+        }
+    }
 
     /// Scenario: a negated attribute predicate produces null or boolean results.
     /// Guarantees: null passes under negation and each non-null boolean is inverted.
