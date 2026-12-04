@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796415703155,
+  "lastUpdate": 1796416955998,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -104809,6 +104809,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-text-size",
             "value": 78.79,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "059a0c9956a58db56590e15177669cbdc197fd4e",
+          "message": "# chore(filelog): skip the raw byte copy for complete short ASCII lines (#4975)\n\n# Summary\n\nOn `main`, Filelog's standalone UTF-8 framer keeps both the decoded text\nand a copy of the original bytes for short ASCII lines under the default\n`PreserveRaw` policy. This PR skips the second copy once the framer has\nvalidated the complete line, since the text already contains the exact\nsource bytes. The line must fit the 512-byte lookahead (including LF)\nand its body must fit the configured size limit.\n\nUnder `PreserveRaw`, a partial line still needs its original bytes. If\none read ends with `good` and the next starts with byte `0xFF` followed\nby LF, Filelog emits the original `good` bytes followed by `0xFF`.\n\n## Benchmarks\n\n**Before** is upstream `main` at `3a75c9026`. **After** is this branch\nat `2f3cfa018`. Both include the merged cancellation and short-ASCII\nchanges.\n\nFor one million 128-byte lines with default batching, framer allocation\nevents fell from **2,001,954 to 1,002,931** and cumulative bytes\nrequested from the allocator fell from **254.1 MB to 127.3 MB**. The\nremoved copies were short-lived. Median peak process RSS stayed similar\nat **29.16 -> 29.82 MiB** with defaults and **42.19 -> 42.38 MiB** with\nlarger batches. On the 1 KiB fallback, both builds recorded 1,250,000\nframer allocations and 496 MB requested.\n\n| Input and batch settings | Process CPU (s), before → after | Elapsed\nto sink (s), before → after | Records/s, before → after | Throughput\nchange |\n| --- | ---: | ---: | ---: | ---: |\n| 128 B, defaults | 0.513 → 0.539 | 5.548 → 5.601 | 180,237 → 178,548 |\n-0.9% |\n| 128 B, 32,768 records / 25 ms | 0.445 → 0.435 | 0.608 → 0.601 |\n1,645,487 → 1,664,683 | +1.2% |\n| 1 KiB, defaults | 10.149 → 10.129 | 11.650 → 11.640 | 10,730 → 10,739\n| +0.1% |\n\nDefault short-line throughput was 0.9% lower, with each build faster in\nthree of six pairs. With larger batches, throughput was 1.2% higher and\nthe PR build was faster in five of six pairs.\n\nRelease results are medians of six interleaved before/after pairs per\nworkload. Each process read the same fully cached 128,000,000-byte file\non one pinned CPU and synced every checkpoint commit. CPU and elapsed\ntime end at final sink receipt. Every run recovered the expected final\noffset after graceful shutdown. Allocation figures come from separate\nDHAT runs.\n\n## Validation\n\nAll seven focused tests and the full `cargo xtask check` passed on\nLinux. The isolated allocation test drives the real `Partial::next()`\npath. After warm-up, 4,096 short records required exactly 4,096\nallocations and 520,192 requested bytes. It also verifies owned\npayloads, source offsets, and that live bytes return to their starting\nvalue after the records are dropped.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 69f5e597-e25c-4cf7-ae7e-3f4315c61d1e",
+          "timestamp": "2026-12-04T19:36:46Z",
+          "tree_id": "f4799c78fcc5154f42c538b2fc88c26992075174",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/059a0c9956a58db56590e15177669cbdc197fd4e"
+        },
+        "date": 1796416934827,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
             "unit": "MB"
           },
           {
