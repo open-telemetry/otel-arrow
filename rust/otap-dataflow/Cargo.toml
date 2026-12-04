@@ -195,7 +195,7 @@ quick-xml = "0.42"
 quote = "1.0"
 rand = "0.10.1"
 rcgen = "0.14"
-rdkafka = { version = "=0.39.0", features = ["tokio", "tracing"] }
+rdkafka = { version = "=0.40.0", features = ["tokio", "tracing"] }
 regex = "1.12"
 regex-automata = "0.4.18"
 regex-syntax = "0.8.11"
