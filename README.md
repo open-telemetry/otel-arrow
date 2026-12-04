@@ -293,7 +293,6 @@ See the [full list of contributors][contributors] on GitHub.
 [slack]: https://cloud-native.slack.com/archives/C07S4Q67LTF
 [slack-dev]: https://cloud-native.slack.com/archives/C08RRSJR7FD
 [team]: CONTRIBUTING.md#project-team
-[triage]: ISSUE_TRIAGE.md#triagers
 [validation]: docs/validation_process.md
 [wasm]: rust/otap-dataflow/crates/wasm-host/README.md
 [zoom-thursday]:
