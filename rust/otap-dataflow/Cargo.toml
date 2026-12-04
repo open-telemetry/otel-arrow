@@ -88,6 +88,7 @@ otel-arrow-contrib-data-engine-recordset = "0.1.1"
 aws-config = "1.0"
 aws-msk-iam-sasl-signer = "1.0.1"
 ahash = "0.8.11"
+aho-corasick = "1.1.5"
 arc-swap = "1.7"
 arrow = { version = "59.3", features=["prettyprint"] }
 arrow-buffer = { version = "59.3" }
@@ -160,7 +161,7 @@ memmap2 = "0.9"
 memory-stats = "1"
 libc = "0.2"
 libm = "0.2.16"
-nix = { version = "0.31.0", features = ["process", "signal", "fs", "mman"] }
+nix = { version = "0.32.0", features = ["process", "signal", "fs", "mman"] }
 notify = "8.0"  # Uses platform-native backend: inotify (Linux), kqueue (macOS), ReadDirectoryChanges (Windows)
 num_enum = "0.7"
 oauth2 = { version = "5", default-features = false }
@@ -196,7 +197,7 @@ quote = "1.0"
 rand = "0.10.1"
 rand_distr = { version = "0.6", default-features = false, features = ["std"] }
 rcgen = "0.14"
-rdkafka = { version = "=0.39.0", features = ["tokio", "tracing"] }
+rdkafka = { version = "=0.40.0", features = ["tokio", "tracing"] }
 regex = "1.12"
 regex-automata = "0.4.18"
 regex-syntax = "0.8.11"
@@ -244,7 +245,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"]
 tokio-stream = "0.1.17"
 tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime", "with-chrono-0_4"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
-sqlparser = { version = "=0.63.0", default-features = false, features = ["std", "recursive-protection"] }
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std", "recursive-protection"] }
 tokio-util = { version = "0.7.17" }
 tonic = { version = "0.14", default-features = false, features = [
     "channel",
@@ -295,7 +296,7 @@ flate2 = "1.1.5"
 reqwest = { version = "0.13.1", default-features = false, features = ["rustls-no-provider", "json", "query", "http2", "stream", "charset", "system-proxy"] }
 
 time = ">=0.3.47, <0.3.56"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wiremock = "0.6.5"
 anyhow = "1.0.98"
 crossterm = "0.29"
@@ -344,6 +345,7 @@ topic = ["otel-arrow-dfe-core-nodes/topic"]
 
 # Core receivers.
 host-metrics = ["otel-arrow-dfe-core-nodes/host-metrics"]
+experimental-filelog = ["otel-arrow-dfe-core-nodes/experimental-filelog"]
 journald = ["otel-arrow-dfe-core-nodes/journald"]
 prometheus = ["otel-arrow-dfe-core-nodes/prometheus"]
 syslog-cef = ["otel-arrow-dfe-core-nodes/syslog-cef"]
