@@ -7,9 +7,9 @@ See the [Phase 1 spec][settings] for all settings, defaults, and accepted values
 
 ## Experimental Linux receiver
 
-The experimental receiver reads **one stable file on Linux**. It does not yet
-support log rotation, multiple files, multiple destinations, or multi-core
-collection.
+The experimental receiver reads **multiple stable files on Linux**, including
+files discovered after startup. It does not yet support log rotation, multiple
+destinations, or multi-core collection.
 
 ### Set up the receiver
 
@@ -26,14 +26,20 @@ collection.
 Put these settings in the Filelog receiver's `config` block:
 
 ```yaml
-include: [/var/log/app.log]
+include: [/var/log/my-app/*.log]
+exclude: [/var/log/my-app/debug.log]
 start_at: beginning
+include_file_metadata: path
 ```
 
-Use one absolute filename in `include`, not a wildcard pattern. In a fresh
-checkpoint namespace, this example reads the existing file from its beginning.
-On restart with the same stable file and checkpoint namespace, Filelog resumes
-at the saved offset instead.
+Use absolute filenames or patterns in `include`; multiple entries are supported.
+Exclusion wins over inclusion. Overlapping includes and hardlink aliases do not
+create duplicate readers for an admitted file.
+
+In a fresh checkpoint namespace, this example reads matching files from their
+beginnings. Periodic discovery continues after admission and picks up new matches.
+On restart with the same stable files and checkpoint namespace, each file resumes
+at its own saved source-byte offset, even if `start_at` changes.
 
 Keep these settings at their defaults; other values are not supported by this
 experimental receiver:
@@ -51,16 +57,32 @@ the process's soft file-descriptor limit. It needs room for
 `limits.max_open_files + 11` descriptors (523 with the defaults) and warns when
 that requirement exceeds 80 percent of the limit.
 
-**Ready does not mean that the file has been found yet.** File discovery can
-finish after readiness is reported.
+**Ready does not mean that matching files have been found yet.** File discovery
+can finish after readiness is reported.
 
 ### Reading, delivery, and restart
 
-Filelog waits for the destination's reply before reading the next batch:
+Ready files receive bounded round-robin reading turns. `limits.max_open_files`
+caps resident handles independently of the number of tracked files; unfinished
+records retain their own framing state when a handle is closed and reopened.
+EOF reprobes are independent of directory discovery. Pending candidates and
+tracked identities remain bounded by their configured limits.
+
+There is still **one receiver-wide in-flight batch**, which may contain records
+from several files. Filelog waits for the destination's reply before reading the
+next batch:
 
 - **Ack:** the delivered bytes can be checkpointed.
 - **Nack:** the retained batch is retried during normal operation.
 - **No reply yet:** further reads remain paused.
+
+Ack applies the batch's per-file progress together; a Nack advances none of those
+offsets. Retried batches are not reread or reframed. Slow downstream delivery
+therefore pauses all files, discovery traversal, and source probes until delivery
+can progress. A full tracked-file table defers new identities without preventing
+validated recovery of existing ones, including before any readers have been
+rediscovered after restart. This slice does not remove tracked history
+automatically.
 
 During graceful shutdown, Filelog stops new reads and finishes delivery of
 records it has already read. It waits until the earlier of the engine's
@@ -71,11 +93,22 @@ configured checkpoint sync deadline.
 
 ### File and directory checks
 
-The configured file must be a regular file. Filelog checks that path directly;
-unrelated files in the directory do not consume its lookup budget. If the file
-changes between discovery and admission for reading, Filelog checks it again
-after `discovery.reconcile_interval`, with the configured jitter. Persistent
-scan failures produce a warning at most once per minute.
+Sources must be regular files. With one literal include, Filelog checks that path
+directly; unrelated directory entries do not consume its lookup budget. Multiple
+includes and wildcard patterns use bounded scanning and candidate selection.
+Incomplete scans never authorize removal of saved progress. Overflow candidates
+can be reconsidered on later passes.
+
+An unavailable include directory does not block a validated file under another
+healthy include directory. Required exclusion checks still apply to every
+candidate. Identity checks for new candidates yield between bounded steps so
+already-admitted files can continue reading.
+
+Discovery repeats after `discovery.reconcile_interval`, with the configured
+jitter, after the previous pass and its admission handoffs finish. Changed or
+temporarily unavailable candidates are checked again on later passes. Persistent
+scan failures produce a warning at most once per minute. New-file latency is not
+guaranteed when traversal, memory, tracked capacity, or delivery is blocked.
 
 A parent directory may be a symlink. Filelog uses the verified directory for
 discovery and reopening, but keeps the configured path in exported file
@@ -89,6 +122,12 @@ On a later reopen:
   Filelog stops and preserves the last durable offset.
 - If an exclusion mapping cannot be verified, Filelog retries with backoff
   rather than reading a file it cannot safely check.
+
+This is the stable multi-file milestone, not complete Phase 1 support. Runtime
+rotation/finalization, disappearance and exclusion retirement, automatic history
+retention, and broader failure-containment integration remain unsupported. A
+changed parent directory can block discovery until the receiver is restarted;
+restart still requires normal identity and continuity validation.
 
 ### Using a topic exporter
 

@@ -99,7 +99,7 @@ impl Default for ScanLimits {
 }
 
 /// Immutable scanner inputs; roots are absolute lexical directory prefixes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanConfig {
     /// Descend into eligible subdirectories below each configured include root.
     pub recursive: bool,
