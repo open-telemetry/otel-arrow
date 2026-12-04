@@ -770,9 +770,8 @@ fn string_payload_is_ascii(arr: &dyn Array) -> bool {
         DataType::Utf8 => values.as_string::<i32>().is_ascii(),
         DataType::LargeUtf8 => values.as_string::<i64>().is_ascii(),
         DataType::Utf8View => values.as_string_view().is_ascii(),
-        // non-string payloads never reach here: the caller gates on
-        // `is_stringlike_for_case_insensitive_compare` first. Treat anything else as non-ASCII so
-        // it takes the (correct) fold path rather than being silently skipped.
+        // Treat a non-string payload as non-ASCII so it takes the fold path, which handles it
+        // correctly, rather than the ASCII kernel, which would skip it.
         _ => false,
     }
 }
@@ -787,8 +786,8 @@ fn case_fold_datum(arr: &dyn Array) -> ArrayRef {
     case_fold_values(arr)
 }
 
-/// Apply Unicode full case folding to every value of a plain string array, preserving null
-/// positions. Any string encoding is normalized to `Utf8`.
+/// Apply Unicode full case folding to every value of a plain string array. Any string encoding is
+/// normalized to `Utf8`.
 fn case_fold_values(arr: &dyn Array) -> ArrayRef {
     let folded: StringArray = match arr.data_type() {
         DataType::Utf8 => fold_string_iter(arr.as_string::<i32>().iter()),
