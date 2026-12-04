@@ -6800,4 +6800,35 @@ mod test {
             &[log_records[0].clone()]
         );
     }
+
+    /// Scenario: `substring(event_name, 0, 1) == severity_text` where `event_name` is absent.
+    /// Guarantees: the comparison drops the row instead of failing on the absent field.
+    #[tokio::test]
+    async fn test_filter_function_over_absent_field_equals_field() {
+        let present = LogRecord::build()
+            .severity_text("I")
+            .event_name("INFO")
+            .finish();
+        let absent = LogRecord::build().severity_text("INFO").finish();
+
+        // Whole batch lacks event_name: the comparison must drop the row, not error.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where substring(event_name, 0, 1) == severity_text",
+            to_logs_data(vec![absent.clone()]),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        // Mixed batch: the record with event_name whose first character equals severity_text is
+        // kept; the record lacking event_name is dropped.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where substring(event_name, 0, 1) == severity_text",
+            to_logs_data(vec![absent, present.clone()]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[present]
+        );
+    }
 }
