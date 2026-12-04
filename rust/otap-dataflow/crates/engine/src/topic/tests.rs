@@ -3436,3 +3436,198 @@ async fn consensus_disconnect_does_not_nack_completed_ack() {
     );
     assert_eq!(receipt.wait_for_outcome().await, TrackedPublishOutcome::Ack);
 }
+
+#[tokio::test]
+async fn topic_metrics_snapshot_reports_balanced_queue_depth_and_capacity() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "balanced-metrics",
+            TopicOptions::BalancedOnly { capacity: 3 },
+        )
+        .unwrap();
+
+    // No consumer group subscribed yet.
+    let initial = topic.metrics_snapshot().unwrap();
+    assert!(initial.balanced_groups.is_empty());
+    assert!(initial.broadcast.is_none());
+
+    let mut sub = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("workers"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(sub.broadcast_unread_messages(), None);
+
+    topic.publish(Arc::new(1)).await.unwrap();
+    topic.publish(Arc::new(2)).await.unwrap();
+
+    let after_publish = topic.metrics_snapshot().unwrap();
+    assert_eq!(after_publish.balanced_groups.len(), 1);
+    assert_eq!(after_publish.balanced_groups[0].group, "workers".into());
+    assert_eq!(after_publish.balanced_groups[0].queue_depth, 2);
+    assert_eq!(after_publish.balanced_groups[0].capacity, 3);
+
+    let _ = sub.recv().await.unwrap();
+    let after_recv = topic.metrics_snapshot().unwrap();
+    assert_eq!(after_recv.balanced_groups[0].queue_depth, 1);
+    assert_eq!(after_recv.balanced_groups[0].capacity, 3);
+}
+
+#[tokio::test]
+async fn topic_metrics_snapshot_and_unread_track_broadcast_retention_and_lag() {
+    let broker = TopicBroker::<u64>::new();
+    // Requested capacity 3 rounds up to power-of-two ring capacity 4.
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-metrics",
+            TopicOptions::BroadcastOnly {
+                capacity: 3,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut fast_sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+    let mut slow_sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    let empty = topic.metrics_snapshot().unwrap();
+    assert!(empty.balanced_groups.is_empty());
+    let ring = empty.broadcast.unwrap();
+    assert_eq!(ring.retained_messages, 0);
+    assert_eq!(ring.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(0));
+
+    for i in 1..=2 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    let _ = fast_sub.recv().await.unwrap();
+    let _ = fast_sub.recv().await.unwrap();
+
+    // Retained slots stay occupied even after fast_sub consumed them.
+    let mid = topic.metrics_snapshot().unwrap().broadcast.unwrap();
+    assert_eq!(mid.retained_messages, 2);
+    assert_eq!(mid.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(2));
+
+    // Overwrite ring past capacity (total 6 publishes into 4-slot ring).
+    for i in 3..=6 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    let full = topic.metrics_snapshot().unwrap().broadcast.unwrap();
+    assert_eq!(full.retained_messages, 4);
+    assert_eq!(full.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(4));
+    // slow_sub missed 2 messages outside the 4-slot retained window; 4 remain available.
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(4));
+
+    assert!(matches!(
+        slow_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(4));
+    assert!(matches!(
+        slow_sub.recv().await.unwrap(),
+        RecvItem::Message(_)
+    ));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(3));
+}
+
+#[tokio::test]
+async fn broadcast_disconnect_on_lag_reports_zero_unread_after_lag() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-disconnect-metrics",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::Disconnect,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    for i in 1..=4 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert!(matches!(
+        sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+}
+
+#[tokio::test]
+async fn mixed_topic_metrics_snapshot_reports_all_balanced_groups_and_broadcast_ring() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "mixed-metrics",
+            TopicOptions::Mixed {
+                balanced_capacity: 5,
+                broadcast_capacity: 4,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut g1 = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g1"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    let _g2 = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g2"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    let _b = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    topic.publish(Arc::new(1)).await.unwrap();
+    topic.publish(Arc::new(2)).await.unwrap();
+    let _ = g1.recv().await.unwrap();
+
+    let snap = topic.metrics_snapshot().unwrap();
+    assert_eq!(snap.balanced_groups.len(), 2);
+    let g1_snap = snap
+        .balanced_groups
+        .iter()
+        .find(|g| g.group == "g1".into())
+        .unwrap();
+    let g2_snap = snap
+        .balanced_groups
+        .iter()
+        .find(|g| g.group == "g2".into())
+        .unwrap();
+    assert_eq!(g1_snap.queue_depth, 1);
+    assert_eq!(g1_snap.capacity, 5);
+    assert_eq!(g2_snap.queue_depth, 2);
+    assert_eq!(g2_snap.capacity, 5);
+
+    let ring = snap.broadcast.unwrap();
+    assert_eq!(ring.retained_messages, 2);
+    assert_eq!(ring.capacity, 4);
+}

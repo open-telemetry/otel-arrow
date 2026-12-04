@@ -17,8 +17,9 @@ use crate::error::Error::{
 use crate::topic::backend::{PublishFuture, PublishTrackedFuture, SubscriptionBackend, TopicState};
 use crate::topic::subscription::{Delivery, RecvDelivery};
 use crate::topic::types::{
-    AckFromResult, BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome,
-    SubscriberOptions, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
+    AckFromResult, BalancedGroupMetricsSnapshot, BroadcastRingMetricsSnapshot,
+    BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome, SubscriberOptions,
+    TopicMetricsSnapshot, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
     TrackedPublishReceipt, TrackedPublishTracker, TrackedTryPublishOutcome,
 };
 use futures_core::Stream;
@@ -259,6 +260,14 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         self.write_seq.load(Ordering::Acquire)
     }
 
+    pub(crate) fn metrics_snapshot(&self) -> BroadcastRingMetricsSnapshot {
+        let write_seq = self.current_seq();
+        BroadcastRingMetricsSnapshot {
+            retained_messages: write_seq.min(self.capacity as u64),
+            capacity: self.capacity,
+        }
+    }
+
     pub(crate) fn register_waker(&self, waker: &Waker) {
         self.waker_set.register(waker);
     }
@@ -426,6 +435,33 @@ impl<T: Send + Sync + 'static> TopicState<T> for TopicInner<T> {
             TopicInner::BroadcastOnly(topic) => topic.close(),
             TopicInner::Mixed(topic) => topic.close(),
         }
+    }
+
+    fn metrics_snapshot(&self) -> Option<TopicMetricsSnapshot> {
+        Some(match self {
+            TopicInner::BalancedOnly(topic) => TopicMetricsSnapshot {
+                balanced_groups: topic
+                    .group
+                    .get()
+                    .map(|group| {
+                        vec![BalancedGroupMetricsSnapshot {
+                            group: group.group_name.clone(),
+                            queue_depth: group.rx.len(),
+                            capacity: topic.balanced_capacity,
+                        }]
+                    })
+                    .unwrap_or_default(),
+                broadcast: None,
+            },
+            TopicInner::BroadcastOnly(topic) => TopicMetricsSnapshot {
+                balanced_groups: Vec::new(),
+                broadcast: Some(topic.broadcast_ring.metrics_snapshot()),
+            },
+            TopicInner::Mixed(topic) => TopicMetricsSnapshot {
+                balanced_groups: topic.balanced_metrics_snapshots(),
+                broadcast: Some(topic.broadcast_ring.metrics_snapshot()),
+            },
+        })
     }
 
     #[cfg(test)]
@@ -880,6 +916,18 @@ impl<T: Send + Sync + 'static> MixedTopic<T> {
             .collect()
     }
 
+    pub(crate) fn balanced_metrics_snapshots(&self) -> Vec<BalancedGroupMetricsSnapshot> {
+        self.groups
+            .read()
+            .iter()
+            .map(|(name, group)| BalancedGroupMetricsSnapshot {
+                group: name.clone(),
+                queue_depth: group.rx.len(),
+                capacity: self.balanced_capacity,
+            })
+            .collect()
+    }
+
     async fn publish(&self, msg: Arc<T>) -> Result<u64, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TopicClosed);
@@ -1206,6 +1254,30 @@ impl<T: Send + Sync + 'static> SubscriptionBackend<T> for BroadcastSub<T> {
 
     fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error> {
         self.ack_state.send_nack(id, reason)
+    }
+
+    fn broadcast_unread_messages(&self) -> Option<u64> {
+        Some(self.unread_messages())
+    }
+}
+
+impl<T: Send + Sync + 'static> BroadcastSub<T> {
+    fn unread_messages(&self) -> u64 {
+        let (read_seq, disconnected) = {
+            let cursor = self.cursor.lock();
+            (cursor.read_seq, cursor.disconnected_on_lag)
+        };
+        if disconnected {
+            return 0;
+        }
+        let write_seq = self.ring.current_seq();
+        if write_seq == 0 || read_seq > write_seq {
+            return 0;
+        }
+        let cap = self.ring.capacity as u64;
+        let oldest_retained = write_seq.saturating_sub(cap) + 1;
+        let effective_read = read_seq.max(oldest_retained);
+        write_seq - effective_read + 1
     }
 }
 

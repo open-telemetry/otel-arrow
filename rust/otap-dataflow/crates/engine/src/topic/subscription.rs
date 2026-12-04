@@ -220,4 +220,11 @@ impl<T: Send + Sync + 'static> Subscription<T> {
     pub fn nack(&self, id: u64, reason: impl Into<Arc<str>>) -> Result<(), Error> {
         self.inner.nack(id, reason.into())
     }
+
+    /// Return unread messages still available within the retained broadcast ring
+    /// window for this subscription, or `None` for non-broadcast subscriptions.
+    #[must_use]
+    pub fn broadcast_unread_messages(&self) -> Option<u64> {
+        self.inner.broadcast_unread_messages()
+    }
 }

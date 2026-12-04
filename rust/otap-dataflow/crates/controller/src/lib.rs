@@ -387,6 +387,21 @@ struct DeclaredTopics<PData: 'static + Clone + Send + Sync + std::fmt::Debug> {
     inferred_mode_reports: Vec<InferredTopicModeReport>,
 }
 
+impl<PData: 'static + Clone + Send + Sync + std::fmt::Debug> DeclaredTopics<PData> {
+    fn topic_handles(&self) -> Vec<otel_arrow_dfe_engine::topic::TopicHandle<PData>> {
+        let mut by_name = BTreeMap::new();
+        for scope_bindings in self.bindings_by_scope.values() {
+            for binding in scope_bindings.values() {
+                let handle = binding.handle();
+                let _ = by_name
+                    .entry(handle.name().as_ref().to_owned())
+                    .or_insert_with(|| handle.clone());
+            }
+        }
+        by_name.into_values().collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferredTopicMode {
     Mixed,
@@ -1839,17 +1854,23 @@ impl<
         let engine_registry = controller_ctx.telemetry_registry();
         let engine_reporter = metrics_reporter.clone();
         let engine_metrics_memory_pressure_state = memory_pressure_state.clone();
+        let topic_handles = runtime.declared_topics().topic_handles();
         #[cfg(test)]
         let fail_final_console_metrics = options.fail_final_console_metrics;
         let mut monitor =
             otel_arrow_dfe_engine::engine_metrics::EngineMetricsMonitor::with_console_baseline(
-                engine_registry,
+                engine_registry.clone(),
                 engine_entity_key,
-                engine_reporter,
+                engine_reporter.clone(),
                 engine_metrics_memory_pressure_state,
                 console_baseline,
                 process_metrics_enabled,
             );
+        let mut topic_monitor = otel_arrow_dfe_engine::topic_metrics::TopicMetricsMonitor::new(
+            engine_registry,
+            engine_reporter,
+            topic_handles,
+        );
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
             admin_tracing_setup.clone(),
@@ -1866,6 +1887,9 @@ impl<
                             if fail_final_console_metrics {
                                 return Err(otel_arrow_dfe_telemetry::error::Error::MetricsCollectorNotRunning);
                             }
+                            let _ = topic_monitor
+                                .finish_reporting_until(Instant::now() + Duration::from_secs(5))
+                                .await;
                             return Self::finish_console_metrics(
                                 &mut monitor,
                                 OutputServiceConfig::default().shutdown_drain_deadline,
@@ -1876,6 +1900,13 @@ impl<
                             if let Err(err) = monitor.report() {
                                 otel_warn!(
                                     "engine.metrics.reporting.fail",
+                                    error = err.to_string()
+                                );
+                            }
+                            topic_monitor.update();
+                            if let Err(err) = topic_monitor.report() {
+                                otel_warn!(
+                                    "topic.metrics.reporting.fail",
                                     error = err.to_string()
                                 );
                             }
@@ -6537,5 +6568,138 @@ groups:
             let signals = TerminationSignals::register();
             drop(signals);
         });
+    }
+
+    #[test]
+    fn declared_topics_collects_unique_topic_handles() {
+        let yaml = r#"
+version: otel_dataflow/v1
+topics:
+  shared: {}
+groups:
+  g1:
+    topics:
+      local_t: {}
+    pipelines:
+      p1:
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+            config: null
+          sink:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: recv
+            to: sink
+"#;
+        let config = OtelDataflowSpec::from_yaml(yaml).expect("test config should parse");
+        let declared = Controller::<()>::declare_topics(&config).expect("topics should declare");
+        let names: Vec<String> = declared
+            .topic_handles()
+            .into_iter()
+            .map(|h| h.name().as_ref().to_owned())
+            .collect();
+        assert_eq!(names, vec!["global::shared", "group::g1::local_t"]);
+    }
+
+    #[test]
+    fn controller_reports_topic_metrics_over_admin_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::controller_reports_topic_metrics_over_admin_endpoint",
+            );
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+        let address = listener.local_addr().expect("assigned port");
+        drop(listener);
+
+        let (options, context_rx) = admin_shutdown_test_options();
+        let config = OtelDataflowSpec::from_yaml(&format!(
+            r#"
+version: otel_dataflow/v1
+engine:
+  http_admin:
+    bind_address: "{address}"
+  telemetry:
+    metrics_sampling_interval: "100ms"
+    logs:
+      providers:
+        global: noop
+        engine: noop
+        admin: noop
+        internal: noop
+  controller:
+    extensions:
+      observe_shutdown:
+        type: urn:test:extension:observe_shutdown
+topics:
+  ingress:
+    impl_selection: force_mixed
+    policies:
+      broadcast:
+        queue_capacity: 3
+groups: {{}}
+"#
+        ))
+        .expect("topic metrics controller test config");
+
+        let controller = thread::spawn(move || {
+            Controller::new(test_pipeline_factory()).run_forever_with_options(config, options)
+        });
+        let context = context_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller extension starts");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let metrics_body = loop {
+            let attempt = (|| -> std::io::Result<String> {
+                let mut stream = TcpStream::connect(address)?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                stream.write_all(
+                    b"GET /api/v1/telemetry/metrics?format=json_compact&keep_all_zeroes=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )?;
+                let mut body = String::new();
+                let _ = stream.read_to_string(&mut body)?;
+                Ok(body)
+            })();
+            if let Ok(body) = attempt
+                && body.contains("\"topic.broadcast\"")
+                && body.contains("global::ingress")
+            {
+                break Ok(body);
+            }
+            if Instant::now() >= deadline {
+                break Err("timed out waiting for topic.broadcast on admin endpoint");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let _ = context.control_plane.shutdown_all(5);
+        let result = controller.join().expect("controller thread finishes");
+        result.expect("controller shuts down cleanly");
+
+        let body = metrics_body.expect("topic metrics should appear on /api/v1/telemetry/metrics");
+        let json_start = body.find('{').expect("HTTP response should contain JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body[json_start..]).expect("valid metrics JSON response");
+        let topic_broadcast = parsed["metric_sets"]
+            .as_array()
+            .expect("metric_sets array")
+            .iter()
+            .find(|set| set["name"] == "topic.broadcast")
+            .expect("topic.broadcast metric set present");
+        assert_eq!(
+            topic_broadcast["attributes"]["topic"],
+            serde_json::json!({ "String": "global::ingress" })
+        );
+        assert_eq!(topic_broadcast["metrics"]["retained.messages"], 0);
+        assert_eq!(topic_broadcast["metrics"]["capacity"], 4);
+        std::process::exit(0);
     }
 }
