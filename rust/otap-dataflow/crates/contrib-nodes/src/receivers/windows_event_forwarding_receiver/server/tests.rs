@@ -278,6 +278,7 @@ async fn rejects_invalid_and_oversized_requests() {
         result.unwrap();
         assert_status(&bytes, status);
     }
+
     h.server.transport.config.limits.max_request_bytes = xml.len() - 1;
     let (_, bytes) = exchange(&h, valid.as_bytes()).await;
     assert_status(&bytes, 413);
@@ -294,6 +295,243 @@ async fn rejects_invalid_and_oversized_requests() {
     assert!(h.output.recv().now_or_never().is_none());
 }
 
+/// Scenario: Generic and explicitly endian-qualified UTF-16 requests carry either BOM byte order.
+/// Guarantees: Generic UTF-16 follows the BOM, explicit mismatches fail, and existing unmarked little-endian WEF requests remain accepted.
+#[tokio::test]
+async fn honors_utf16_bom_without_overriding_explicit_charset() {
+    let h = harness(true).await;
+    let path = path(&h);
+    let xml = soap(&h, Action::Heartbeat, &path);
+    for little_endian in [true, false] {
+        let bom = if little_endian {
+            [0xff, 0xfe]
+        } else {
+            [0xfe, 0xff]
+        };
+        let body: Vec<u8> = bom
+            .into_iter()
+            .chain(xml.encode_utf16().flat_map(|unit| {
+                if little_endian {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            }))
+            .collect();
+        for charset in ["UTF-16", "\"utf-16\"", "utf-16le", "utf-16be"] {
+            let explicit_mismatch = (charset == "utf-16le" && !little_endian)
+                || (charset == "utf-16be" && little_endian);
+            let (result, bytes) = exchange(&h, &http(&path, &body, charset)).await;
+            result.unwrap();
+            assert_status(&bytes, if explicit_mismatch { 400 } else { 200 });
+            if !explicit_mismatch {
+                assert!(response_xml(&bytes).contains("/Ack"));
+            }
+        }
+    }
+    let unmarked: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (result, bytes) = exchange(&h, &http(&path, &unmarked, "utf-16")).await;
+    result.unwrap();
+    assert_status(&bytes, 200);
+}
+
+/// Scenario: Accept fails twice while an existing Events request awaits downstream feedback.
+/// Guarantees: Retries are delayed, Ack and response writes progress during backoff, and a later connection succeeds without losing committed progress.
+#[tokio::test]
+async fn accept_errors_back_off_without_cancelling_delivery() {
+    let h = harness(true).await;
+    let path = path(&h);
+    let request = http(&path, soap(&h, Action::Events, &path).as_bytes(), "utf-8");
+    let heartbeat = http(
+        &path,
+        soap(&h, Action::Heartbeat, &path).as_bytes(),
+        "utf-8",
+    );
+    let source = SourceIdentity::from_verified_certificate(
+        &CertificateDer::from_pem_slice(h.client.cert_pem.as_bytes()).unwrap(),
+        &h.server.transport.config.auth,
+    )
+    .unwrap();
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let peer = "127.0.0.1:1234".parse().unwrap();
+    let (mut input_tx, input_rx) = futures::channel::mpsc::channel(3);
+    input_tx.try_send(Ok((server_io, peer))).unwrap();
+    let attempts = Cell::new(0);
+    let incoming = input_rx.inspect(|_| attempts.set(attempts.get() + 1));
+    let (control_tx, control_rx) = Channel::new(8);
+    let control =
+        receiver::ControlChannel::new(EngineReceiver::Local(LocalReceiver::mpsc(control_rx)));
+    let mut run = Box::pin(h.server.transport.run(incoming, control, h.handler));
+    tokio::time::pause();
+    let (mut stream, pdata) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut run => panic!("server stopped before delivery: {result:?}"),
+            ready = async {
+                let mut stream = h.connector.connect(
+                    ServerName::try_from("localhost").unwrap(), client_io,
+                ).await.unwrap();
+                stream.write_all(&request).await.unwrap();
+                let pdata = h.output.recv().await.unwrap();
+                (stream, pdata)
+            } => ready,
+        }
+    })
+    .await
+    .expect("delivery reaches downstream");
+    input_tx
+        .try_send(Err(io::Error::other("temporary descriptor exhaustion")))
+        .unwrap();
+    input_tx
+        .try_send(Err(io::Error::from(io::ErrorKind::ConnectionAborted)))
+        .unwrap();
+    let (second_server, second_client) = tokio::io::duplex(64 * 1024);
+    input_tx.try_send(Ok((second_server, peer))).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| {
+            assert!(
+                run.as_mut().poll(cx).is_pending(),
+                "accept failure must not stop the server"
+            );
+            if attempts.get() == 2 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("first accept error is processed");
+    let failed_at = Instant::now();
+    tokio::time::advance(ACCEPT_RETRY_DELAY / 2).await;
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(attempts.get(), 2, "must not retry before backoff expires");
+    control_tx
+        .send(NodeControlMsg::Ack(next_ack(AckMsg::new(pdata)).unwrap().1))
+        .unwrap();
+    let bytes = tokio::time::timeout(ACCEPT_RETRY_DELAY / 4, async {
+        tokio::select! {
+            result = &mut run => panic!("accept backoff cancelled delivery: {result:?}"),
+            bytes = async {
+                let mut bytes = Vec::new();
+                let _ = stream.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            } => bytes,
+        }
+    })
+    .await
+    .expect("feedback and response must progress before accept retry");
+    assert_status(&bytes, 200);
+    assert!(response_xml(&bytes).contains("/Ack"));
+    assert!(
+        h.server
+            .transport
+            .delivery
+            .bookmark(&source)
+            .unwrap()
+            .as_xml()
+            .contains("cursor")
+    );
+    assert_eq!(attempts.get(), 2);
+    assert!(Instant::now() < failed_at + ACCEPT_RETRY_DELAY);
+
+    tokio::time::advance(ACCEPT_RETRY_DELAY).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| {
+            assert!(run.as_mut().poll(cx).is_pending());
+            if attempts.get() == 3 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("retry consumes the second error");
+    tokio::time::advance(ACCEPT_RETRY_DELAY / 2).await;
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(attempts.get(), 3, "each failure must restart backoff");
+    tokio::time::advance(ACCEPT_RETRY_DELAY).await;
+    let client = async {
+        let mut stream = h
+            .connector
+            .connect(ServerName::try_from("localhost").unwrap(), second_client)
+            .await
+            .unwrap();
+        stream.write_all(&heartbeat).await.unwrap();
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes).await.unwrap();
+        assert_status(&bytes, 200);
+        control_tx
+            .send(NodeControlMsg::Shutdown {
+                deadline: Instant::now().into_std(),
+                reason: "test".into(),
+            })
+            .unwrap();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, client) })
+            .await
+            .expect("accepting resumes after backoff");
+    result.unwrap();
+    assert_eq!(attempts.get(), 4);
+}
+
+/// Scenario: Drain or shutdown arrives while a listener is backing off after an accept error.
+/// Guarantees: Lifecycle controls complete without waiting for the retry timer or polling ingress again.
+#[tokio::test]
+async fn lifecycle_interrupts_accept_backoff() {
+    for drain in [false, true] {
+        let mut h = harness(false).await;
+        let attempts = Cell::new(0);
+        let incoming = futures::stream::poll_fn(|_| {
+            attempts.set(attempts.get() + 1);
+            std::task::Poll::Ready(Some(Err::<(tokio::io::DuplexStream, SocketAddr), _>(
+                io::Error::other("temporary descriptor exhaustion"),
+            )))
+        });
+        let (control_tx, control_rx) = Channel::new(8);
+        let control =
+            receiver::ControlChannel::new(EngineReceiver::Local(LocalReceiver::mpsc(control_rx)));
+        let mut run = Box::pin(h.server.transport.run(incoming, control, h.handler));
+        tokio::time::pause();
+        assert!(poll!(&mut run).is_pending());
+        assert_eq!(attempts.get(), 1);
+        let started = Instant::now();
+        if drain {
+            control_tx
+                .send(NodeControlMsg::DrainIngress {
+                    deadline: (started + Duration::from_secs(30)).into_std(),
+                    reason: "test".into(),
+                })
+                .unwrap();
+            tokio::time::timeout(ACCEPT_RETRY_DELAY / 2, async {
+                tokio::select! {
+                    result = &mut run => panic!("server stopped during drain: {result:?}"),
+                    message = h.runtime.recv() => assert!(matches!(
+                        message.unwrap(), RuntimeControlMsg::ReceiverDrained { .. }
+                    )),
+                }
+            })
+            .await
+            .expect("drain must interrupt accept backoff");
+        }
+        control_tx
+            .send(NodeControlMsg::Shutdown {
+                deadline: Instant::now().into_std(),
+                reason: "test".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(ACCEPT_RETRY_DELAY / 2, run)
+            .await
+            .expect("shutdown must interrupt accept backoff")
+            .unwrap();
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(Instant::now(), started);
+        tokio::time::resume();
+    }
+}
 /// Scenario: An Events request reaches downstream but its feedback is withheld.
 /// Guarantees: No HTTP response or bookmark commit occurs before Ack, and the complete response follows commit.
 #[tokio::test]

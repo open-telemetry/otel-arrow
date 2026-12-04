@@ -10,6 +10,10 @@
 //! allows the delivery deadline and one request-timeout budget for flushing.
 //! Hyper's header buffer is capped at 32 KiB and 64 headers. Compression,
 //! SubscriptionEnd, and resume-bookmark advertisement are not implemented.
+//! Failed accepts are logged and retried after one second without suspending
+//! active connections or engine controls; exhaustion of the incoming stream is
+//! terminal. Generic UTF-16 honors either BOM and retains WEF's little-endian
+//! interpretation for unmarked bodies; explicit endianness remains strict.
 
 use super::{
     config::Config,
@@ -43,7 +47,24 @@ use uuid::Uuid;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_XML_NODES: usize = 100_000;
+// Limit accept attempts under resource exhaustion without delaying active work.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 type Drain = Shared<oneshot::Receiver<()>>;
+
+enum BodyEncoding {
+    Explicit(Encoding),
+    Utf16,
+}
+
+impl BodyEncoding {
+    fn resolve(self, body: &[u8]) -> Encoding {
+        match self {
+            Self::Explicit(encoding) => encoding,
+            Self::Utf16 if body.starts_with(&[0xfe, 0xff]) => Encoding::Utf16Be,
+            Self::Utf16 => Encoding::Utf16Le,
+        }
+    }
+}
 
 /// One core's bound listener, credential snapshot, and delivery state.
 pub struct Server {
@@ -131,6 +152,7 @@ impl Transport {
         let mut drain_deadline = None;
         let mut notified = false;
         let mut incoming = Some(incoming);
+        let mut accept_after = Instant::now();
         let transport = self;
         // Also runs when the run future is cancelled or an engine operation fails.
         let _cleanup = StopDelivery(&transport.delivery);
@@ -190,15 +212,27 @@ impl Transport {
                     }
                 },
                 accepted = async {
+                    if Instant::now() < accept_after {
+                        tokio::time::sleep_until(accept_after).await;
+                    }
                     match &mut incoming {
                         Some(incoming) => incoming.next().await,
                         None => futures::future::pending().await,
                     }
                 }, if !draining.get() && connections.len() < transport.config.limits.max_connections => {
-                    let (stream, peer) = accepted.ok_or_else(|| {
+                    match accepted.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP listener closed")
-                    })??;
-                    connections.push(transport.connection(stream, peer, &handler, &draining, drain.clone()));
+                    })? {
+                        Ok((stream, peer)) => {
+                            connections.push(transport.connection(stream, peer, &handler, &draining, drain.clone()));
+                        }
+                        Err(error) => {
+                            // Resource-exhaustion errors are platform-specific; retry
+                            // yielded accept errors, but never a terminated listener.
+                            otel_warn!("wef.accept.failed", error = %error);
+                            accept_after = Instant::now() + ACCEPT_RETRY_DELAY;
+                        }
+                    }
                 },
             }
             tokio::task::yield_now().await;
@@ -349,8 +383,12 @@ impl Transport {
             () = tokio::time::sleep_until(deadline) => return Err(StatusCode::REQUEST_TIMEOUT),
             result = read => result?,
         };
-        let xml = wsman::decode_body(&bytes, encoding, self.config.limits.max_decompressed_bytes)
-            .map_err(protocol_status)?;
+        let xml = wsman::decode_body(
+            &bytes,
+            encoding.resolve(&bytes),
+            self.config.limits.max_decompressed_bytes,
+        )
+        .map_err(protocol_status)?;
         let envelope = Envelope::parse(
             &xml,
             self.config.limits.max_decompressed_bytes,
@@ -458,7 +496,7 @@ fn response(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
     response
 }
 
-fn encoding(headers: &HeaderMap) -> Result<Encoding, StatusCode> {
+fn encoding(headers: &HeaderMap) -> Result<BodyEncoding, StatusCode> {
     if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::TRAILER) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
@@ -495,11 +533,13 @@ fn encoding(headers: &HeaderMap) -> Result<Encoding, StatusCode> {
             .and_then(|value| value.strip_suffix('"'))
             .unwrap_or(value);
         encoding = Some(if value.eq_ignore_ascii_case("utf-8") {
-            Encoding::Utf8
-        } else if value.eq_ignore_ascii_case("utf-16") || value.eq_ignore_ascii_case("utf-16le") {
-            Encoding::Utf16Le
+            BodyEncoding::Explicit(Encoding::Utf8)
+        } else if value.eq_ignore_ascii_case("utf-16") {
+            BodyEncoding::Utf16
+        } else if value.eq_ignore_ascii_case("utf-16le") {
+            BodyEncoding::Explicit(Encoding::Utf16Le)
         } else if value.eq_ignore_ascii_case("utf-16be") {
-            Encoding::Utf16Be
+            BodyEncoding::Explicit(Encoding::Utf16Be)
         } else {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         });
