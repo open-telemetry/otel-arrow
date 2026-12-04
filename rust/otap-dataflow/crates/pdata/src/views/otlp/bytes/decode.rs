@@ -170,6 +170,12 @@ where
         }
     }
 
+    /// Returns the buffer containing the serialized proto message being parsed.
+    #[must_use]
+    pub fn buf(&self) -> &'a [u8] {
+        self.buf
+    }
+
     /// Advances the parser to the specified scalar field and returns its value as a byte slice,
     /// if found. Parsing proceeds from the current position in the buffer.
     #[inline]
@@ -215,15 +221,315 @@ where
     /// Advances the parser to find one of the fields specified in the `field_nums` argument.
     /// If found, it returns the byte slice containing the value for this field and the
     /// field number as a tuple.
+    ///
+    /// Protobuf oneof semantics are "last one wins": when more than one member of the oneof
+    /// appears on the wire, the last occurrence in wire order is the effective value. To honor
+    /// this we scan the whole message so the cached range for the oneof reflects the final
+    /// occurrence (the `FieldRanges` implementations for oneof fields overwrite on each
+    /// occurrence), then return whichever member the cache actually holds.
     #[must_use]
     pub fn advance_to_find_oneof(&self, field_nums: &[u64]) -> Option<(&'a [u8], u64)> {
+        // Drive parsing to the end of the buffer so every occurrence of the oneof has been
+        // observed. This guarantees the cached range is the wire-order last occurrence rather
+        // than the first one encountered or the first candidate in `field_nums`. Stop at the
+        // first malformed field so a valid prefix is still returned.
+        while self.state.pos.get() < self.buf.len() {
+            let pos = self.state.pos.get();
+
+            let Some((tag, next_pos)) = read_varint(self.buf, pos) else {
+                break;
+            };
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+
+            let Some((start, end)) = field_value_range(self.buf, wire_type, next_pos) else {
+                break;
+            };
+            self.state.pos.set(end);
+
+            self.state
+                .field_ranges
+                .set_field_range(field, wire_type, start, end);
+        }
+
+        // Among the candidate members, the cache holds at most one (they share storage in the
+        // `FieldRanges` implementation), and it is the last occurrence seen during the scan.
         for field_num in field_nums {
-            if let Some(buf) = self.advance_to_find_field(*field_num) {
-                return Some((buf, *field_num));
+            if let Some((start, end)) = self.state.field_ranges.get_field_range(*field_num) {
+                return Some((&self.buf[start..end], *field_num));
             }
         }
 
         None
+    }
+}
+
+/// A position within a merged parse: a linear walk over the sub-fields of every occurrence of a
+/// single outer field within a buffer.
+///
+/// This is a plain value (no interior mutability) so it can be either shared behind a `Cell`
+/// (for the scalar "parse once, resume later" path) or held locally by a repeated-field iterator
+/// (so a fresh iterator always restarts from the beginning, independent of other accessors).
+#[derive(Clone, Copy, Default)]
+struct MergedCursor {
+    /// Absolute position in the buffer of the next sub-field byte to parse.
+    pos: usize,
+
+    /// Absolute end of the occurrence body currently being parsed. `0` means "not yet positioned
+    /// inside an occurrence"; when `pos` reaches it the walk hops to the next occurrence.
+    occurrence_end: usize,
+
+    /// Absolute position from which to resume scanning the buffer for the next occurrence of the
+    /// outer field, so occurrences are found without rescanning from the start.
+    outer_scan_pos: usize,
+}
+
+impl MergedCursor {
+    /// Parse the next sub-field of the merged occurrence stream, recording its range in
+    /// `field_ranges`. Returns `(field_num, wire_type, start, end)`, or `None` at the end of
+    /// every occurrence. The cursor is advanced in place.
+    fn advance_one<T: FieldRanges>(
+        &mut self,
+        buf: &[u8],
+        outer_field: u64,
+        field_ranges: &T,
+        record_ranges: bool,
+    ) -> Option<(u64, u64, usize, usize)> {
+        loop {
+            if self.occurrence_end == 0 || self.pos >= self.occurrence_end {
+                // Current occurrence exhausted (or not yet positioned). Find the next occurrence
+                // of the outer field, scanning from where the outer scan left off.
+                match self.next_occurrence(buf, outer_field) {
+                    Some((body_start, body_end)) => {
+                        self.pos = body_start;
+                        self.occurrence_end = body_end;
+                        continue;
+                    }
+                    None => return None,
+                }
+            }
+
+            let (tag, next_pos) = read_varint(buf, self.pos)?;
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+            let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+
+            if end > self.occurrence_end {
+                // Malformed: a sub-field runs past the occurrence body. Treat the occurrence as
+                // exhausted so we move on rather than reading foreign bytes.
+                self.pos = self.occurrence_end;
+                continue;
+            }
+
+            self.pos = end;
+            if record_ranges {
+                field_ranges.set_field_range(field, wire_type, start, end);
+            }
+
+            return Some((field, wire_type, start, end));
+        }
+    }
+
+    /// Find the body range `(start, end)` of the next occurrence of `outer_field` at or after
+    /// `self.outer_scan_pos`, advancing `self.outer_scan_pos` past it. Returns `None` when no
+    /// further occurrence exists.
+    fn next_occurrence(&mut self, buf: &[u8], outer_field: u64) -> Option<(usize, usize)> {
+        let mut pos = self.outer_scan_pos;
+        while pos < buf.len() {
+            let (tag, next_pos) = read_varint(buf, pos)?;
+            let field = tag >> 3;
+            let wire_type = tag & 7;
+            let (start, end) = field_value_range(buf, wire_type, next_pos)?;
+            pos = end;
+
+            if field == outer_field && wire_type == wire_types::LEN {
+                self.outer_scan_pos = end;
+                return Some((start, end));
+            }
+        }
+
+        self.outer_scan_pos = buf.len();
+        None
+    }
+
+    /// Returns true if `self` has advanced strictly further through the stream than `other`,
+    /// so a shared cursor should be moved forward to it (never backward).
+    fn is_ahead_of(&self, other: &MergedCursor) -> bool {
+        self.outer_scan_pos > other.outer_scan_pos
+            || (self.outer_scan_pos == other.outer_scan_pos && self.pos > other.pos)
+    }
+}
+
+/// Shared scalar-parse state for a [`MergedFieldParser`].
+struct MergedParserState<T> {
+    /// Cursor for the shared scalar walk. Singular scalars are read by driving this to the end
+    /// of the stream, so the cache settles on the last occurrence that set each one.
+    scalar_cursor: Cell<MergedCursor>,
+
+    /// Set once the shared scalar walk has reached the end of every occurrence. Only then can a
+    /// singular scalar's cached range be trusted as the merged (last-set) value, because an
+    /// earlier occurrence may be overwritten by a later one.
+    sealed: Cell<bool>,
+
+    /// Field ranges hold absolute offsets into the buffer.
+    field_ranges: T,
+}
+
+/// `MergedFieldParser` parses the sub-fields of every occurrence of a single length-delimited
+/// outer field (a metric "data" oneof variant) within a Metric buffer, presenting them as one
+/// logical stream of fields that share a single [`FieldRanges`] cache.
+///
+/// Protobuf merge semantics require that repeated occurrences of the winning oneof variant are
+/// merged: their repeated `data_points` are concatenated and their singular scalar sub-fields
+/// take the value from the last occurrence that sets one. To honor this while preserving the
+/// "parse once, in any access order" property of [`ProtoBytesParser`], all accessors of a
+/// variant view share one `MergedFieldParser`:
+///
+/// - Reading a singular scalar drives a shared cursor forward -- across occurrence boundaries if
+///   needed -- recording every sub-field it passes (so sibling scalars are discovered along the
+///   way), overwriting the scalar's cached range on each occurrence, and stopping only at the end
+///   of the stream. At that point the parse is "sealed" and the cached range is the merged
+///   last-set value, so a later read of any scalar already discovered is O(1).
+/// - Iterating the repeated `data_points` field via [`MergedRepeatedFieldIter`] uses its own
+///   local cursor (so each call restarts from the first data point) while pushing the shared
+///   scalar cursor forward as it goes. A partial data-point walk therefore lets a subsequent
+///   scalar read resume from the furthest point already reached rather than rescanning it.
+///
+/// The parser performs no heap allocation; all shared state lives behind `Cell`s.
+pub struct MergedFieldParser<'a, T: FieldRanges> {
+    /// The whole Metric buffer (not a single occurrence body).
+    buf: &'a [u8],
+
+    /// Field number of the winning "data" oneof variant whose occurrences are merged.
+    outer_field: u64,
+
+    /// Buffer offset of the first tag in the wire-order final run of `outer_field`.
+    merge_scan_start: usize,
+
+    /// Shared scalar cursor, seal flag and field ranges.
+    state: Rc<MergedParserState<T>>,
+}
+
+impl<'a, T> MergedFieldParser<'a, T>
+where
+    T: FieldRanges,
+{
+    /// Create a new merged parser over the occurrences of `outer_field` within `buf`.
+    ///
+    /// `merge_scan_start` is the absolute buffer offset of the first occurrence in the final
+    /// contiguous run of `outer_field`; earlier occurrences discarded by a oneof variant switch
+    /// are skipped.
+    #[must_use]
+    pub fn new(buf: &'a [u8], outer_field: u64, merge_scan_start: usize) -> Self {
+        let scalar_cursor = MergedCursor {
+            outer_scan_pos: merge_scan_start,
+            ..Default::default()
+        };
+        Self {
+            buf,
+            outer_field,
+            merge_scan_start,
+            state: Rc::new(MergedParserState {
+                scalar_cursor: Cell::new(scalar_cursor),
+                sealed: Cell::new(false),
+                field_ranges: T::new(),
+            }),
+        }
+    }
+
+    /// Advance the shared scalar cursor by one sub-field, recording its range. Returns whether a
+    /// field was parsed (`false` at end of stream).
+    fn advance_scalar_cursor(&self) -> bool {
+        let mut cursor = self.state.scalar_cursor.get();
+        let advanced = cursor
+            .advance_one(self.buf, self.outer_field, &self.state.field_ranges, true)
+            .is_some();
+        self.state.scalar_cursor.set(cursor);
+        advanced
+    }
+
+    /// Advance to a singular scalar sub-field and return its value as a byte slice, applying
+    /// merge semantics across occurrences.
+    ///
+    /// If the parse is already sealed, the cached range (the last-set value) is returned
+    /// immediately. Otherwise the shared cursor is driven to the end of the merged stream --
+    /// recording every sibling field it passes and overwriting the scalar on each occurrence --
+    /// so that on return the cache holds the wire-order last value. If a prior data-point walk
+    /// already advanced the shared cursor, this resumes from there rather than restarting.
+    #[must_use]
+    pub fn advance_to_find_field(&self, field_num: u64) -> Option<&'a [u8]> {
+        while !self.state.sealed.get() {
+            if !self.advance_scalar_cursor() {
+                self.state.sealed.set(true);
+                break;
+            }
+        }
+
+        let (start, end) = self.state.field_ranges.get_field_range(field_num)?;
+        Some(&self.buf[start..end])
+    }
+
+    /// Returns an iterator over the body slices of the repeated `field_num` field across all
+    /// occurrences of the outer field. The iterator keeps its own cursor so each call restarts
+    /// from the first data point, while sharing this parser's field-range cache and pushing its
+    /// shared scalar cursor forward as it advances.
+    #[must_use]
+    pub fn repeated_field_iter(&self, field_num: u64) -> MergedRepeatedFieldIter<'a, T> {
+        MergedRepeatedFieldIter {
+            buf: self.buf,
+            outer_field: self.outer_field,
+            state: self.state.clone(),
+            field_num,
+            cursor: MergedCursor {
+                outer_scan_pos: self.merge_scan_start,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Iterator over the body slices of a repeated sub-field, concatenated across every occurrence of
+/// the outer field.
+///
+/// It walks with its own local [`MergedCursor`] (so constructing a fresh iterator always restarts
+/// from the first data point, independent of other accessors), but records the fields it passes
+/// in the shared [`FieldRanges`] cache and pushes the parser's shared scalar cursor forward. A
+/// partial walk therefore lets a later scalar read resume from the furthest point reached.
+pub struct MergedRepeatedFieldIter<'a, T: FieldRanges> {
+    buf: &'a [u8],
+    outer_field: u64,
+    state: Rc<MergedParserState<T>>,
+    field_num: u64,
+    cursor: MergedCursor,
+}
+
+impl<'a, T> Iterator for MergedRepeatedFieldIter<'a, T>
+where
+    T: FieldRanges,
+{
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let record_ranges = !self.state.sealed.get()
+                || self.cursor.is_ahead_of(&self.state.scalar_cursor.get());
+            let parsed = self.cursor.advance_one(
+                self.buf,
+                self.outer_field,
+                &self.state.field_ranges,
+                record_ranges,
+            );
+
+            // Push the shared scalar cursor forward so a later scalar read can resume from here.
+            if self.cursor.is_ahead_of(&self.state.scalar_cursor.get()) {
+                self.state.scalar_cursor.set(self.cursor);
+            }
+
+            let (field, wire_type, start, end) = parsed?;
+            if field == self.field_num && wire_type == wire_types::LEN {
+                return Some(&self.buf[start..end]);
+            }
+        }
     }
 }
 
@@ -257,6 +563,49 @@ pub(crate) fn field_value_range(buf: &[u8], wire_type: u64, pos: usize) -> Optio
     };
 
     Some(range)
+}
+
+/// Returns the buffer offset of the first tag in the wire-order final run of `winning_field`.
+///
+/// When a metric's "data" oneof switches variant and later returns to the original member, only
+/// occurrences in the final contiguous run of the winning field are merged; earlier occurrences
+/// are discarded per protobuf oneof semantics.
+pub(crate) fn metric_data_oneof_merge_start(
+    buf: &[u8],
+    winning_field: u64,
+    data_fields: &[u64],
+) -> usize {
+    let mut occurrences: Vec<(u64, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag_start = pos;
+        let Some((tag, next_pos)) = read_varint(buf, pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wire_type = tag & 7;
+        let Some((_, end)) = field_value_range(buf, wire_type, next_pos) else {
+            break;
+        };
+        pos = end;
+        if wire_type == wire_types::LEN && data_fields.contains(&field) {
+            occurrences.push((field, tag_start));
+        }
+    }
+
+    let Some((_, mut final_run_start)) = occurrences.last().copied() else {
+        return 0;
+    };
+
+    for &(field, tag_start) in occurrences.iter().rev() {
+        if field == winning_field {
+            final_run_start = tag_start;
+        } else {
+            break;
+        }
+    }
+
+    final_run_start
 }
 
 /// `RepeatedFieldProtoBytesParser` is an iterator over byte slices for some field (represented by
@@ -777,7 +1126,93 @@ pub fn read_dropped_count(buf: Option<&[u8]>) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+
     use super::*;
+
+    /// Tracks the wire-order last occurrence among a synthetic two-member oneof.
+    struct SyntheticOneofFieldRanges {
+        left: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+        right: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+        winner: Cell<Option<u64>>,
+    }
+
+    impl FieldRanges for SyntheticOneofFieldRanges {
+        fn new() -> Self {
+            Self {
+                left: Cell::new(None),
+                right: Cell::new(None),
+                winner: Cell::new(None),
+            }
+        }
+
+        fn get_field_range(&self, field_num: u64) -> Option<(usize, usize)> {
+            let winner = self.winner.get()?;
+            if winner != field_num {
+                return None;
+            }
+            let range = match field_num {
+                5 => self.left.get(),
+                10 => self.right.get(),
+                _ => return None,
+            }?;
+            from_option_nonzero_range_to_primitive(Some(range))
+        }
+
+        fn set_field_range(&self, field_num: u64, wire_type: u64, start: usize, end: usize) {
+            if wire_type != wire_types::LEN {
+                return;
+            }
+            let range = match to_nonzero_range(start, end) {
+                Some(range) => range,
+                None => return,
+            };
+            match field_num {
+                5 => {
+                    self.left.set(Some(range));
+                    self.winner.set(Some(5));
+                }
+                10 => {
+                    self.right.set(Some(range));
+                    self.winner.set(Some(10));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Scenario: A protobuf message encodes two members of a oneof in wire order.
+    /// Guarantees: `advance_to_find_oneof` returns the last occurrence on the wire, not the first
+    /// match in the caller's candidate list.
+    #[test]
+    fn advance_to_find_oneof_reports_wire_order_last_variant() {
+        use crate::otlp::ProtoBuffer;
+        use crate::otlp::common::BoundedBuf;
+
+        let mut proto = ProtoBuffer::default();
+        proto
+            .encode_len_delimited(5, |p| p.extend_from_slice(&[0x01]))
+            .unwrap();
+        proto
+            .encode_len_delimited(10, |p| p.extend_from_slice(&[0x02]))
+            .unwrap();
+
+        let parser = ProtoBytesParser::<SyntheticOneofFieldRanges>::new(proto.as_ref());
+
+        let (body, field) = parser
+            .advance_to_find_oneof(&[10, 5])
+            .expect("oneof member present");
+        assert_eq!(field, 10);
+        assert_eq!(body, &[0x02]);
+
+        let parser = ProtoBytesParser::<SyntheticOneofFieldRanges>::new(proto.as_ref());
+        let (body, field) = parser
+            .advance_to_find_oneof(&[5, 10])
+            .expect("oneof member present");
+        assert_eq!(field, 10);
+        assert_eq!(body, &[0x02]);
+    }
 
     /// Scenario: A protobuf message starts with a varint key equal to `u32::MAX + 1`.
     /// Guarantees: Top-level wire validation rejects keys outside protobuf's 32-bit key range.
