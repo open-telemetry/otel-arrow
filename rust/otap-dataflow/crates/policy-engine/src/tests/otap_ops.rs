@@ -1564,4 +1564,27 @@ fn test_filter_otap_logs_by_bitmap() {
     let none = DenseBitset::new();
     let kept_none = filter_otap_logs_by_bitmap(&batch, &none, 3, &mut id_pool).unwrap();
     assert!(LogsBatchView::try_new(&kept_none).unwrap().is_none());
+
+    // 5. Transport-optimized batch: decoding IDs before partial filtering keeps the right
+    //    parent/child attribute pairs when dropping middle row 1.
+    let mut encoded = batch.clone();
+    encoded.encode_transport_optimized().unwrap();
+    encoded.decode_transport_optimized_ids().unwrap();
+    let kept_decoded = filter_otap_logs_by_bitmap(&encoded, &subset, 3, &mut id_pool).unwrap();
+    let dec_view = LogsBatchView::try_new(&kept_decoded).unwrap().unwrap();
+    assert_eq!(dec_view.num_rows, 2);
+    assert_eq!(
+        dec_view.extract_field_at_row(
+            &LogFieldSelector::LogAttribute(AttributePath::single("k")),
+            0
+        ),
+        Some(ExtractedValue::Str(Cow::Borrowed("v0")))
+    );
+    assert_eq!(
+        dec_view.extract_field_at_row(
+            &LogFieldSelector::LogAttribute(AttributePath::single("k")),
+            1
+        ),
+        Some(ExtractedValue::Str(Cow::Borrowed("v2")))
+    );
 }

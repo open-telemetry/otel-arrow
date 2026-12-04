@@ -1580,6 +1580,11 @@ fn extract_attr_from_batch<'a>(
 ///
 /// Only bit positions in `0..num_rows` are consulted; if all rows in `0..num_rows` are set,
 /// returns a cheap clone of `batch` without invoking `filter_otap_batch`.
+///
+/// For partial filtering (when at least one row in `0..num_rows` is dropped), callers must first
+/// call `OtapArrowRecords::decode_transport_optimized_ids()` so `filter_otap_batch` matches
+/// materialized plain parent/child IDs rather than delta-encoded IDs (consistent with
+/// `LogsBatchView`, `ParentIdColumn`, and `pdata::otap::filter::filter_otap_batch`).
 pub(crate) fn filter_otap_logs_by_bitmap(
     batch: &OtapArrowRecords,
     keep_rows: &DenseBitset,
