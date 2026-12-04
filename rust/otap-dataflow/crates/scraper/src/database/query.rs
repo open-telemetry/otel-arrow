@@ -100,6 +100,23 @@ pub struct CompiledQuery {
 }
 
 impl CompiledQuery {
+    /// Compiles a receiver query using its explicit event-time alias or timestamp cursor default.
+    ///
+    /// Unlike [`Self::compile`], this applies the database receivers' event-time
+    /// defaults and rejects aliases that conflict with non-temporal cursor columns.
+    pub fn compile_receiver(
+        sql: String,
+        config: PollingConfig,
+        watermark: &WatermarkConfig,
+        checkpoint: &CheckpointConfig,
+        mut output: OutputConfig,
+    ) -> Result<Self, QueryError> {
+        output.timestamp_column = watermark
+            .event_time_column(output.timestamp_column.as_deref())?
+            .map(str::to_owned);
+        Self::compile(sql, config, watermark, checkpoint, output)
+    }
+
     /// Validates and compiles one operator-authored watermark query.
     ///
     /// SQL checks here cover length and nonempty input only.
