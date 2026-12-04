@@ -69,22 +69,24 @@ that default to 5 seconds and 30 seconds respectively. TLS is not part of this p
 The exporter sends messages sequentially with one pipeline-local connection
 or connected datagram socket and no extra queue, so slow sends backpressure the
 upstream channel. Network operations time out after `io_timeout`, and an entire
-batch after `batch_timeout`. TCP connects on the first batch and reconnects
-after a failed write. UDP and Unix datagram sockets send one message per datagram
-and reconnect after a failed send.
+batch after `batch_timeout`. TCP connects on the first batch and reconnects after a failed write. UDP and
+Unix datagram sockets send one message per datagram and reconnect after transport
+errors; Unix datagram sends also retry transient buffer exhaustion (`ENOBUFS`)
+on the current datagram with bounded backoff under active timeouts.
 
 The exporter rejects empty messages. Newline framing rejects messages that
 contain LF or exceed the receiver's 16 KiB frame limit including the delimiter.
 UDP rejects messages that reach the receiver's 16 KiB receive buffer limit.
-Octet-counted TCP and Unix datagrams accept messages up to 16 KiB (subject to
-OS socket datagram limits). These checks happen for the entire batch before the
-first send.
+Octet-counted TCP and Unix datagrams accept messages up to 16 KiB, or the OS
+Unix datagram socket send limit when smaller and known beforehand. These checks
+happen for the entire batch before the first send.
 
 Successful writes count as local transport acceptance, not receiver processing.
 The exporter ACKs a batch only after all its messages are written. On a send
-failure, it NACKs the batch; messages written earlier in that batch may be
-duplicated if an upstream retry resends it. TCP has no per-message delivery
-confirmation, and UDP may drop datagrams after a successful local send.
+failure, it emits a retryable NACK (or a permanent `Refused` NACK if the OS
+reports `EMSGSIZE`); messages written earlier in that batch may be duplicated if
+an upstream retry resends it. TCP has no per-message delivery confirmation, and
+UDP may drop datagrams after a successful local send.
 
 ## Telemetry
 

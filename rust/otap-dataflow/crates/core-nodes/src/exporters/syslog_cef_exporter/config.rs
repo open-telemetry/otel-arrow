@@ -134,24 +134,20 @@ impl SyslogCefExporterConfig {
 fn sanitize_and_validate_unix_path(path: &mut PathBuf) -> Result<(), ConfigError> {
     if let Some(raw) = path.to_str() {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ConfigError::InvalidUserConfig {
-                error: "unix_datagram path cannot be empty".into(),
-            });
-        }
-        if trimmed.contains('\0') {
-            return Err(ConfigError::InvalidUserConfig {
-                error: "unix_datagram path cannot contain NUL bytes".into(),
-            });
-        }
         if trimmed.len() != raw.len() {
             *path = PathBuf::from(trimmed);
         }
-    } else if path.as_os_str().is_empty() {
+    }
+    if path.as_os_str().is_empty() {
         return Err(ConfigError::InvalidUserConfig {
             error: "unix_datagram path cannot be empty".into(),
         });
     }
+    _ = std::os::unix::net::SocketAddr::from_pathname(path.as_path()).map_err(|error| {
+        ConfigError::InvalidUserConfig {
+            error: format!("invalid unix_datagram path '{}': {error}", path.display()),
+        }
+    })?;
     Ok(())
 }
 
