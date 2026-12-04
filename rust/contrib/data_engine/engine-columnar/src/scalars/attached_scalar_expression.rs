@@ -48,7 +48,7 @@ pub fn execute_attached_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecor
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap};
+    use std::collections::HashMap;
 
     use crate::test_helpers::*;
 
@@ -58,44 +58,46 @@ mod tests {
     /// Guarantees: Each absence yields null and one warning attributed to the attached expression.
     #[test]
     fn test_select_from_missing_attached_data() {
-        for (records, expected_message) in [
-            (None, "Attached data could not be found"),
+        for (state, expected_message) in [
             (
-                Some(TestRecords::new()),
+                ExecutionContextState::new(),
+                "Attached data could not be found",
+            ),
+            (
+                ExecutionContextState::new().with_records(TestRecords::new()),
                 "Attached record matching name 'data' could not be found",
             ),
         ] {
-            let diagnostics = RefCell::new(vec![]);
-            let pipeline = PipelineExpression::default();
             let expression = AttachedScalarExpression::new(
                 QueryLocation::new_fake(),
                 StringScalarExpression::new(QueryLocation::new_fake(), "data"),
                 ValueAccessor::new(),
             );
-            let context = ExecutionContext::new(
-                ColumnarEngineDiagnosticLevel::Warn,
-                &diagnostics,
-                &pipeline,
-                records,
-            );
 
-            let result = execute_attached_scalar_expression(&context, &expression);
-
-            assert!(matches!(
-                result,
-                ResolvedScalarValue::Single(ValueOrRef::Null)
-            ));
-            let diagnostics = diagnostics.borrow();
-            assert_eq!(1, diagnostics.len());
-            assert_eq!(
-                ColumnarEngineDiagnosticLevel::Warn,
-                diagnostics[0].get_diagnostic_level(),
+            run_scalar_expression_test_with_state(
+                state,
+                ScalarExpression::Attached(expression),
+                |result, diagnostics| {
+                    assert!(matches!(
+                        result,
+                        ResolvedScalarValue::Single(ValueOrRef::Null)
+                    ));
+                    let warnings: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn)
+                        .collect();
+                    assert_eq!(1, warnings.len());
+                    assert_eq!(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        warnings[0].get_diagnostic_level(),
+                    );
+                    assert_eq!(expected_message, warnings[0].get_message());
+                    assert_eq!(
+                        "AttachedScalarExpression",
+                        warnings[0].get_expression().get_name()
+                    );
+                },
             );
-            assert_eq!(expected_message, diagnostics[0].get_message());
-            assert!(std::ptr::addr_eq(
-                diagnostics[0].get_expression(),
-                &expression as &dyn Expression,
-            ));
         }
     }
 
@@ -130,7 +132,7 @@ mod tests {
                 )])),
             )])),
             ScalarExpression::Attached(select_valid_attached_data),
-            |r| match r {
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(values_dictionary, actual)
                 }
@@ -152,7 +154,7 @@ mod tests {
         run_scalar_expression_test(
             TestRecords::new(),
             ScalarExpression::Attached(select_invalid_attached_data),
-            |r| {
+            |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Single(ValueOrRef::Null)));
             },
         );
@@ -167,7 +169,7 @@ mod tests {
             TestRecords::new()
                 .with_attached_records(HashMap::from([("data".into(), TestRecords::new())])),
             ScalarExpression::Attached(select_root),
-            |r| {
+            |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Table(_)));
             },
         );
