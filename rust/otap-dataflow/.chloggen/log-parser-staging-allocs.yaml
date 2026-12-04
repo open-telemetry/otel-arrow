@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: Eliminate per-record String and Rc<String> staging allocations in `log_parser_processor`.
+issues: [5024]
+subtext: Borrow regex and unescaped JSON bodies from input buffers, stage escaped JSON and CSV bodies in a contiguous arena cached per dictionary key, and borrow severity text from configured keys.
