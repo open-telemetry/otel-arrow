@@ -119,10 +119,14 @@ diagnostic; admin/metric presentation can be added with receiver integration.
 
 Unexpected participant exit or provider failure invalidates the whole authority
 domain. A failed create rolls back its candidate. After commit, the controller
-stops the affected logical pipeline and preserves the cause. Other pipelines
-continue serving. Normal drain stops admission first, keeps admitted completion
-paths alive, and joins hosts after pipeline shutdown. Providers must stop and
-join their workers when they receive the shutdown signal.
+stops the affected logical pipeline and preserves the cause. If an instance's
+control queue is full, the controller retries until its shutdown deadline.
+On expiry it reports the delivery failure and keeps the active instance
+available for an explicit shutdown. Other pipelines continue serving.
+
+Normal drain stops admission first, keeps admitted completion paths alive, and
+joins hosts after pipeline shutdown. Providers must stop and join their workers
+when they receive the shutdown signal.
 
 Timed-out or abandoned startup cleanup keeps the coordinator identity, binding,
 and host permit reserved. Reusing that identity is rejected until the native join

@@ -13,6 +13,17 @@
 
 use super::*;
 
+const COORDINATOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const COORDINATOR_REDELIVERY_INTERVAL: Duration = Duration::from_millis(10);
+
+pub(super) struct CoordinatorShutdown {
+    owner: std::sync::Weak<state::DeploymentCoordinators>,
+    key: DeployedPipelineKey,
+    sender: Arc<dyn PipelineAdminSender>,
+    deadline: Instant,
+    reason: String,
+}
+
 enum RecoveryReadyError {
     Cancelled,
     Failed(String),
@@ -338,7 +349,7 @@ impl<
         launched: LaunchedPipelineThread<PData>,
     ) {
         let context_bindings = Arc::clone(&launched.context_bindings);
-        let (should_compact, pending_exit, shutdown_sender, shutdown_deadline) = {
+        let (should_compact, pending_exit, scoped_failure, global_deadline) = {
             let mut state = self
                 .state
                 .lock()
@@ -353,16 +364,19 @@ impl<
                 .get(&key)
                 .filter(|deployment| {
                     deployment.baseline_generation == launched.pipeline_key.deployment_generation
+                        && launched.coordinator_owner.as_ref().is_some_and(|owner| {
+                            owner.ptr_eq(&Arc::downgrade(&deployment.work_coordinators))
+                        })
                 })
-                .and_then(|deployment| deployment.work_coordinators.failure.get())
-                .cloned();
-            let shutdown_reason = scoped_failure.or_else(|| {
-                state
-                    .global_shutdown_requested
-                    .then(|| "global shutdown (late registration)".to_owned())
-            });
-            let control_sender = Some(launched.control_sender.clone());
-
+                .and_then(|deployment| {
+                    let owner = &deployment.work_coordinators;
+                    Some((Arc::downgrade(owner), owner.failure.get()?.clone()))
+                });
+            // Claim a failed deployment's sender while registering it, just as the
+            // failure callback claims already-registered senders under this lock.
+            let control_sender = scoped_failure
+                .is_none()
+                .then(|| launched.control_sender.clone());
             _ = state.runtime_instances.insert(
                 launched.pipeline_key.clone(),
                 RuntimeInstanceRecord {
@@ -382,22 +396,36 @@ impl<
             };
             self.state_changed.notify_all();
 
-            let shutdown_sender = shutdown_reason.map(|reason| (launched.control_sender, reason));
-            let shutdown_deadline = state.global_shutdown_deadline;
+            let global_deadline = state.global_shutdown_requested.then(|| {
+                state
+                    .global_shutdown_deadline
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
+            });
 
             (
                 should_compact,
                 pending_exit,
-                shutdown_sender,
-                shutdown_deadline,
+                scoped_failure,
+                global_deadline,
             )
         };
 
-        if let Some((sender, reason)) = shutdown_sender {
-            // Send shutdown after releasing the state lock to avoid lock contention or deadlocks.
-            let deadline =
-                shutdown_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-            if let Err(err) = sender.try_send_shutdown(deadline, reason) {
+        if let Some((owner, reason)) = scoped_failure {
+            if pending_exit.is_none() {
+                let deadline = Instant::now() + COORDINATOR_DRAIN_TIMEOUT;
+                self.dispatch_coordinator_shutdown(CoordinatorShutdown {
+                    owner,
+                    key: launched.pipeline_key.clone(),
+                    sender: launched.control_sender,
+                    deadline: global_deadline.map_or(deadline, |global| deadline.min(global)),
+                    reason,
+                });
+            }
+        } else if let Some(deadline) = global_deadline {
+            if let Err(err) = launched
+                .control_sender
+                .try_send_shutdown(deadline, "global shutdown (late registration)".into())
+            {
                 otel_warn!(
                     "otelcol.pipeline.shutdown.dispatch_failed",
                     pipeline_group_id = %launched.pipeline_key.pipeline_group_id,
@@ -1439,14 +1467,14 @@ impl<
     /// Serialize failure with candidate commit. A candidate rolls back, while
     /// an already committed deployment stops only its own generation.
     pub(super) fn fail_coordinated_deployment(
-        &self,
+        self: &Arc<Self>,
         key: &PipelineKey,
         generation: u64,
         owner: &Arc<state::DeploymentCoordinators>,
         error: String,
     ) {
         let instances = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if owner.failure.set(error.clone()).is_err() {
                 return;
             }
@@ -1455,17 +1483,22 @@ impl<
                 .get(key)
                 .is_some_and(|deployment| Arc::ptr_eq(&deployment.work_coordinators, owner))
             {
+                let failed_owner = Arc::downgrade(owner);
                 state
                     .runtime_instances
-                    .iter()
+                    .iter_mut()
                     .filter(|(id, instance)| {
                         id.pipeline_group_id == *key.pipeline_group_id()
                             && id.pipeline_id == *key.pipeline_id()
                             && id.deployment_generation == generation
                             && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                            && instance
+                                .coordinator_owner
+                                .as_ref()
+                                .is_some_and(|current| current.ptr_eq(&failed_owner))
                     })
                     .filter_map(|(id, instance)| {
-                        Some((id.clone(), instance.control_sender.clone()?))
+                        Some((id.clone(), instance.control_sender.take()?))
                     })
                     .collect::<Vec<_>>()
             } else {
@@ -1476,15 +1509,114 @@ impl<
             hosts.bindings.stop();
         }
         otel_error!("work_coordinator.pipeline.failed", pipeline_group_id = %key.pipeline_group_id(), pipeline_id = %key.pipeline_id(), error = error.as_str());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + COORDINATOR_DRAIN_TIMEOUT;
         for (id, sender) in instances {
-            if let Err(reason) = sender.try_send_shutdown(deadline, error.clone()) {
-                otel_error!("work_coordinator.shutdown.dispatch_failed", error = %reason);
-            } else {
-                self.release_instance_control_sender(&id);
-            }
+            self.dispatch_coordinator_shutdown(CoordinatorShutdown {
+                owner: Arc::downgrade(owner),
+                key: id,
+                sender,
+                deadline,
+                reason: error.clone(),
+            });
         }
         self.state_changed.notify_all();
+    }
+
+    /// The failure callback can run on a pipeline or provider thread. Only a
+    /// full queue takes the background path, which shares one worker per engine.
+    fn dispatch_coordinator_shutdown(self: &Arc<Self>, request: CoordinatorShutdown) {
+        if !self.try_coordinator_shutdown(&request) {
+            return;
+        }
+        let mut retries = self
+            .coordinator_shutdown_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = &mut *retries {
+            queue.push(request);
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let tracing = self.engine_tracing_setup.clone();
+        match thread::Builder::new()
+            .name("coordinator-shutdown".into())
+            .spawn(move || {
+                tracing.with_subscriber(|| Self::retry_coordinator_shutdowns(weak));
+            }) {
+            Ok(_) => *retries = Some(vec![request]),
+            Err(error) => {
+                drop(retries);
+                self.coordinator_shutdown_failed(&request, error);
+            }
+        }
+    }
+
+    fn retry_coordinator_shutdowns(weak: std::sync::Weak<Self>) {
+        let mut pending = Vec::new();
+        loop {
+            thread::sleep(COORDINATOR_REDELIVERY_INTERVAL);
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            let mut retries = runtime
+                .coordinator_shutdown_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.append(retries.as_mut().expect("redelivery worker owns queue"));
+            if pending.is_empty() {
+                *retries = None;
+                return;
+            }
+            drop(retries);
+            pending.retain(|request| {
+                if Instant::now() >= request.deadline {
+                    runtime.coordinator_shutdown_failed(
+                        request,
+                        "control queue delivery deadline expired",
+                    );
+                    return false;
+                }
+                runtime.try_coordinator_shutdown(request)
+            });
+        }
+    }
+
+    /// Return true only while this instance is backpressuring the request.
+    fn try_coordinator_shutdown(&self, request: &CoordinatorShutdown) -> bool {
+        match request
+            .sender
+            .try_send_shutdown(request.deadline, request.reason.clone())
+        {
+            Ok(()) => false,
+            Err(EngineError::ChannelSendError { closed: false, .. }) => true,
+            Err(error) => {
+                self.coordinator_shutdown_failed(request, error);
+                false
+            }
+        }
+    }
+
+    fn coordinator_shutdown_failed(
+        &self,
+        request: &CoordinatorShutdown,
+        error: impl std::fmt::Display,
+    ) {
+        // An active instance remains eligible for an explicit shutdown after
+        // expiry. Never restore a sender on a terminal or removed instance.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(instance) = state.runtime_instances.get_mut(&request.key)
+            && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+            && instance
+                .coordinator_owner
+                .as_ref()
+                .is_some_and(|owner| owner.ptr_eq(&request.owner))
+            && instance.control_sender.is_none()
+        {
+            instance.control_sender = Some(Arc::clone(&request.sender));
+            drop(state);
+            self.state_changed.notify_all();
+            otel_error!("work_coordinator.shutdown.dispatch_failed", instance = deployed_instance_label(&request.key), error = %error);
+        }
     }
 
     /// Converts an unrecoverable core failure into coordinated engine failure.

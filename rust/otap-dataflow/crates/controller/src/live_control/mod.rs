@@ -117,6 +117,8 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
     work_coordinator_budget: Arc<work_coordinator::HostSupervisor>,
+    /// Some while the single redelivery worker is running. One request per claimed instance sender.
+    coordinator_shutdown_retries: Mutex<Option<Vec<runtime::CoordinatorShutdown>>>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -249,6 +251,7 @@ impl<
             }),
             state_changed: Condvar::new(),
             work_coordinator_budget: Arc::new(work_coordinator::HostSupervisor::new(128)),
+            coordinator_shutdown_retries: Mutex::new(None),
         }
     }
 

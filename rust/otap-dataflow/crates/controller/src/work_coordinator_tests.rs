@@ -402,6 +402,152 @@ fn basic_participant_failure_suppresses_per_core_recovery() {
     );
 }
 
+/// Register a real capacity-one control channel on the committed test deployment.
+fn register_coordinated_control(
+    runtime: &Arc<ControllerRuntime<()>>,
+    key: &PipelineKey,
+    core: usize,
+    full: bool,
+) -> RuntimeCtrlMsgReceiver<()> {
+    let (owner, bindings) = {
+        let state = runtime.state.lock().expect("state");
+        (
+            Arc::downgrade(&state.logical_pipelines[key].work_coordinators),
+            Arc::clone(&state.latest_context_bindings),
+        )
+    };
+    let (tx, rx) = runtime_ctrl_msg_channel(1);
+    if full {
+        tx.try_send(RuntimeControlMsg::CancelTimer { node_id: 7 })
+            .expect("fill sole slot");
+    }
+    runtime.register_launched_instance(LaunchedPipelineThread {
+        coordinator_owner: Some(owner),
+        pipeline_key: deployed_key(
+            key.pipeline_group_id().as_ref(),
+            key.pipeline_id().as_ref(),
+            core,
+            0,
+        ),
+        control_sender: Arc::new(tx),
+        context_bindings: bindings,
+        startup_ready: Arc::new(AtomicBool::new(true)),
+        _marker: std::marker::PhantomData,
+    });
+    rx
+}
+
+/// Scenario: a committed coordinator fails with a full control queue, and another full instance registers late.
+/// Guarantees: each receives one shutdown with the original cause when space returns, while a ready peer stops immediately and a sibling keeps serving.
+#[tokio::test]
+async fn coordinator_failure_redelivers_shutdown_to_full_control_queues() {
+    let config = coordinated_config("127.0.0.1:1", 3);
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let owner =
+        Arc::clone(&runtime.state.lock().expect("state").logical_pipelines[&key].work_coordinators);
+    let mut full = register_coordinated_control(&runtime, &key, 0, true);
+    let mut ready = register_coordinated_control(&runtime, &key, 1, false);
+    let mut sibling = register_runtime_instance(
+        &runtime,
+        "g1",
+        "other",
+        0,
+        0,
+        RuntimeInstanceLifecycle::Active,
+    );
+
+    runtime.fail_coordinated_deployment(&key, 0, &owner, "discovery failed".into());
+    let RuntimeControlMsg::Shutdown { deadline, reason } =
+        ready.try_recv().expect("ready peer stopped immediately")
+    else {
+        panic!("expected shutdown");
+    };
+    assert_eq!(reason, "discovery failed");
+    let mut late = register_coordinated_control(&runtime, &key, 2, true);
+    runtime.fail_coordinated_deployment(&key, 0, &owner, "duplicate failure".into());
+    // Neither queue has had a free slot since the first dispatch attempt.
+    for (rx, expected_deadline) in [(&mut late, None), (&mut full, Some(deadline))] {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RuntimeControlMsg::CancelTimer { node_id: 7 })
+        ));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let RuntimeControlMsg::Shutdown { deadline, reason } =
+                rx.recv().await.expect("automatic redelivery")
+            else {
+                panic!("expected shutdown");
+            };
+            assert_eq!(reason, "discovery failed");
+            if let Some(expected) = expected_deadline {
+                assert_eq!(
+                    deadline, expected,
+                    "retry preserves original drain deadline"
+                );
+            }
+            assert!(
+                rx.recv().await.is_err(),
+                "the sole sender was released after delivery"
+            );
+        })
+        .await
+        .expect("redelivery and sender release");
+    }
+    assert!(sibling.try_recv().is_err());
+    assert!(
+        !runtime
+            .state
+            .lock()
+            .expect("state")
+            .global_shutdown_requested
+    );
+}
+
+/// Scenario: a failed deployment's late instance registers with a full queue at an expired global drain deadline.
+/// Guarantees: redelivery stops at that deadline and releases the sender for a subsequent explicit shutdown.
+#[test]
+fn coordinator_failure_expires_redelivery_to_a_full_control_queue() {
+    let config = coordinated_config("127.0.0.1:1", 1);
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let instance = deployed_key("g1", "p1", 0, 0);
+    let owner =
+        Arc::clone(&runtime.state.lock().expect("state").logical_pipelines[&key].work_coordinators);
+    runtime.fail_coordinated_deployment(&key, 0, &owner, "discovery failed".into());
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.global_shutdown_requested = true;
+        state.global_shutdown_deadline = Some(Instant::now());
+    }
+    let mut rx = register_coordinated_control(&runtime, &key, 0, true);
+    // Free the slot after the deadline. Only an explicit request can now use it.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { node_id: 7 })
+    ));
+    let (state, _) = runtime
+        .state_changed
+        .wait_timeout_while(
+            runtime.state.lock().expect("state"),
+            Duration::from_secs(15),
+            |state| state.runtime_instances[&instance].control_sender.is_none(),
+        )
+        .expect("wait for retry to release the sender");
+    assert!(
+        state.runtime_instances[&instance].control_sender.is_some(),
+        "expired redelivery still holds sender"
+    );
+    drop(state);
+    runtime
+        .request_instance_shutdown(&instance, 10, "explicit shutdown")
+        .expect("sender restored");
+    assert!(
+        matches!(rx.try_recv(), Ok(RuntimeControlMsg::Shutdown { reason, .. }) if reason == "explicit shutdown")
+    );
+}
+
 /// Scenario: discovery fails after candidate readiness but before a create rollout commits.
 /// Guarantees: the candidate cannot commit or shut down a sibling, and rollback preserves the cause.
 #[test]
