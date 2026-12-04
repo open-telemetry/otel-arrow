@@ -3169,12 +3169,14 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
             &["otap.flow"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
             &["otap.node.topic", "otap.node.custom.topic"]
-        } else if name.contains("extension")
+        } else if name.starts_with("extension.")
+            || name.starts_with("opamp.controller_extension.")
             || event
                 .sources
                 .iter()
                 .any(|source| source.contains("contrib-extensions"))
         {
+            // Match extension emitters, not controller events about an extension.
             &["otap.extension"]
         } else if name.starts_with("pipeline.") || name.starts_with("tokio.metrics") {
             &["otap.pipeline"]
@@ -3541,6 +3543,40 @@ mod tests {
 
     fn registry_fixture() -> Registry {
         Registry::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../semconv")).unwrap()
+    }
+
+    /// Scenario: Both the controller and an extension report failures about extensions.
+    /// Guarantees: Only extension emitters use extension scope; the registry agrees.
+    #[test]
+    fn event_scope_distinguishes_extension_emitter_from_subject() {
+        let registry = registry_fixture();
+        for (name, scope) in [
+            ("controller.extension_runtime_failed", "otap.engine"),
+            (
+                "controller.extension_runtime_shutdown_failed",
+                "otap.engine",
+            ),
+            (
+                "opamp.controller_extension.ws_connect.error",
+                "otap.extension",
+            ),
+            ("extension.start.local", "otap.extension"),
+        ] {
+            let event = EventDefinition {
+                name: name.into(),
+                ..Default::default()
+            };
+            let expected = BTreeSet::from([scope.to_owned()]);
+            assert_eq!(expected_event_entities(&event), expected, "{name}");
+            assert_eq!(
+                registry.events[name]
+                    .annotations
+                    .otap_dataflow
+                    .scope_entities,
+                expected,
+                "{name}"
+            );
+        }
     }
 
     /// Scenario: A node scope moves node.id to description without adding or removing any keys.
