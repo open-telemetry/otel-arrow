@@ -2,27 +2,34 @@
 
 This stage provides side-effect-free configuration and query preparation behind
 the opt-in `mysql` feature. It validates explicit connection and verified-TLS
-settings, shared polling/checkpoint budgets, watermark shapes, and bounded
-read-only SQL with complete keyset predicates. Query plans preserve native SQL
-lexemes, bind cursor values separately, and include a bounded extra-row probe.
+settings, shared polling/checkpoint budgets, watermark shapes, and read-only SQL
+through the same `SourceQuery` compiler as Oracle, PostgreSQL, and SQL Server.
+Query plans preserve native SQL lexemes and bind cursor values separately.
 Diagnostics and Debug output redact operator-provided values. Preparation does
 not open files or connect to MySQL.
 
-Incremental `INTERSECT`/`EXCEPT` queries reject any operand subtree containing
-both cursor binds and window functions, even when the window is independent of
-the binds. This conservative restriction prevents cursor-dependent set
-membership from losing rows between pages. Compute a fixed derived set first,
-then apply the cursor filter and ordering outside it, for example:
+Incremental queries require one final `SELECT`, explicitly projected cursor
+columns, the shared strict cursor guard in `WHERE`, and ascending `ORDER BY`
+exactly matching the cursor keys. Set operations can be used inside a fixed
+derived source, not as the final incremental result:
 
 ```sql
-SELECT id, n FROM (
-  SELECT id, COUNT(*) OVER () AS n FROM events
-  INTERSECT SELECT id, 3 FROM events
-) fixed WHERE id > :last_id ORDER BY id
+SELECT id FROM (
+  SELECT id FROM events UNION ALL SELECT id FROM archive
+) source WHERE id > :last_id ORDER BY id
 ```
 
-Snapshots, ordinary safe set queries, and a fixed window-only opposite operand
-remain supported.
+Configured cursor binds may also appear in projections and other expressions,
+as allowed by the shared compiler. Validation checks the required guard; it does
+not prove arbitrary cursor-dependent filters preserve every row across pages.
+Source uniqueness, immutability, commit visibility, and stable filtering remain
+operator responsibilities.
+
+Incremental execution adds `LIMIT ?` for the extra-row probe. Snapshots retain
+authored limits and offsets without adding a limit parameter. A runtime consumer
+must observe snapshot EOF within its row, byte, and operation budgets or fail
+without emitting a prefix. MySQL parsing still accounts for native comments,
+escaping, and boolean precedence; transport must retain the checked SQL modes.
 
 Pure value conversion validates prepared-result metadata and preserves integer
 signedness, exact decimals and JSON text, binary/text distinctions, and temporal

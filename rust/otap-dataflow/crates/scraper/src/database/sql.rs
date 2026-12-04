@@ -29,6 +29,9 @@ const MAX_NESTING: usize = 128;
 #[path = "sql_pagination.rs"]
 mod pagination;
 
+#[path = "sql_mysql.rs"]
+mod mysql;
+
 /// One validated authored query, with native parameter names and a bounded fetch plan.
 ///
 /// Edits use token spans rather than AST rendering so literal escaping and
@@ -39,6 +42,7 @@ pub struct SourceQuery {
     execution: String,
     fingerprint: String,
     columns: Vec<String>,
+    parameter_order: Vec<usize>,
 }
 
 impl fmt::Debug for SourceQuery {
@@ -53,9 +57,6 @@ impl SourceQuery {
     /// Removes one real final statement terminator before applying an adapter's
     /// legacy trimmed-input bound, without stripping semicolons inside literals.
     pub fn trim_statement(sql: &str, system: DatabaseSystem) -> Result<String, SourceQueryError> {
-        if system == DatabaseSystem::MySql {
-            return Err(SourceQueryError::Dialect);
-        }
         let sql = sql.trim();
         let Some(before_terminator) = sql.strip_suffix(';') else {
             if sql.is_empty() || sql.len() > MAX_QUERY_BYTES {
@@ -71,7 +72,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
-            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
+            DatabaseSystem::MySql => &mysql::MySql {},
         };
         // Tokenize only the bounded body, not arbitrarily long whitespace before
         // its terminator. A trailing line comment may itself end in a semicolon.
@@ -101,7 +102,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
-            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
+            DatabaseSystem::MySql => &mysql::MySql {},
         };
         let authored = query.sql();
         if authored.trim().is_empty() || authored.len() > MAX_QUERY_BYTES {
@@ -112,7 +113,7 @@ impl SourceQuery {
             DatabaseSystem::PostgreSQL => authored.to_owned(),
             DatabaseSystem::Oracle => authored.trim().trim_end_matches(';').trim().to_owned(),
             DatabaseSystem::SqlServer => canonical_tsql(&tokens),
-            DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
+            DatabaseSystem::MySql => authored.to_owned(),
         };
         let (names, roles, string_key) = match query.watermark() {
             CompiledWatermark::Snapshot => (vec![], vec![], false),
@@ -133,11 +134,19 @@ impl SourceQuery {
                 false,
             ),
         };
-        let sql = compile_parameters(authored, &tokens, &roles, system, dialect)?;
+        let (sql, parameter_order) =
+            compile_parameters(authored, &tokens, &roles, system, dialect, |role| {
+                native_bind(system, &roles, role)
+            })?;
         let tokens = tokenize(&sql, dialect)?;
+        let proof_tokens = if system == DatabaseSystem::MySql {
+            mysql::proof_tokens(&tokens)
+        } else {
+            tokens.clone()
+        };
         let mut parser = Parser::new(dialect)
             .with_recursion_limit(MAX_NESTING)
-            .with_tokens_with_locations(tokens.clone());
+            .with_tokens_with_locations(proof_tokens);
         let statements = parser
             .parse_statements()
             .map_err(|_| SourceQueryError::Syntax)?;
@@ -164,11 +173,33 @@ impl SourceQuery {
                 query.max_rows(),
             )?
         };
+        let (sql, execution) = if system == DatabaseSystem::MySql {
+            let render = |text: &str| {
+                compile_parameters(
+                    text,
+                    &tokenize(text, dialect)?,
+                    &roles,
+                    system,
+                    dialect,
+                    |_| "?".to_owned(),
+                )
+                .map(|(sql, _)| sql)
+            };
+            let sql = render(&sql)?;
+            let mut execution = render(&execution)?;
+            if !names.is_empty() {
+                execution.push_str("\nLIMIT ?");
+            }
+            (sql, execution)
+        } else {
+            (sql, execution)
+        };
         Ok(Self {
             sql,
             execution,
             fingerprint,
             columns: names.into_iter().map(str::to_owned).collect(),
+            parameter_order,
         })
     }
 
@@ -176,6 +207,23 @@ impl SourceQuery {
     #[must_use]
     pub fn sql(&self) -> &str {
         &self.sql
+    }
+
+    /// Returns native execution SQL for preparation before result metadata is known.
+    ///
+    /// Call [`Self::paged_sql`] with the actual metadata before admitting results.
+    #[must_use]
+    pub fn execution_sql(&self) -> &str {
+        &self.execution
+    }
+
+    /// Returns cursor-role indices in lexical parameter-occurrence order.
+    ///
+    /// Scalar cursors have role 0; composite cursors use timestamp 0 and tie-breaker 1.
+    /// Repeated occurrences are retained. The generated page-limit bind is excluded.
+    #[must_use]
+    pub fn parameter_order(&self) -> &[usize] {
+        &self.parameter_order
     }
 
     /// Returns the original dialect's checkpoint-identity spelling.
@@ -208,8 +256,12 @@ impl SourceQuery {
 
 fn tokenize(sql: &str, dialect: &dyn Dialect) -> Result<Vec<TokenWithSpan>, SourceQueryError> {
     let tokens = Tokenizer::new(dialect, sql)
+        .with_unescape(!dialect.is::<sqlparser::dialect::MySqlDialect>())
         .tokenize_with_location()
         .map_err(|_| SourceQueryError::Syntax)?;
+    if dialect.is::<sqlparser::dialect::MySqlDialect>() {
+        mysql::validate_tokens(&tokens)?;
+    }
     // sqlparser 0.63 stops -- comments at CR only in its PostgreSQL dialect.
     // SQL Server also treats CR as a line end, so accepting the opaque token
     // could hide native executable SQL. Do not normalize literal contents.
@@ -316,17 +368,13 @@ fn byte_range(
     Ok(start..end)
 }
 
-fn native_bind(
-    system: DatabaseSystem,
-    roles: &[&str],
-    index: usize,
-) -> Result<String, SourceQueryError> {
-    Ok(match system {
+fn native_bind(system: DatabaseSystem, roles: &[&str], index: usize) -> String {
+    match system {
         DatabaseSystem::Oracle => format!(":{}", roles[index]),
         DatabaseSystem::SqlServer => format!("@P{}", index + 1),
         DatabaseSystem::PostgreSQL => format!("${}", index + 1),
-        DatabaseSystem::MySql => return Err(SourceQueryError::Dialect),
-    })
+        DatabaseSystem::MySql => format!(":{}", roles[index]),
+    }
 }
 
 struct ParameterLocations {
@@ -364,7 +412,8 @@ fn compile_parameters(
     roles: &[&str],
     system: DatabaseSystem,
     dialect: &dyn Dialect,
-) -> Result<String, SourceQueryError> {
+    mut bind: impl FnMut(usize) -> String,
+) -> Result<(String, Vec<usize>), SourceQueryError> {
     // Slice and JSON-constructor colons are syntax, not binds. Use native
     // expression context, including parameters nested inside those constructs.
     let parameter_locations = if matches!(
@@ -397,6 +446,7 @@ fn compile_parameters(
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
         .collect();
     let mut edits = Vec::new();
+    let mut order = Vec::new();
     let mut named = false;
     let mut positional = false;
     let mut index = 0;
@@ -440,7 +490,11 @@ fn compile_parameters(
                 Some(format!(":{}", word.value))
             }
             Token::Placeholder(value) => Some(value.clone()),
-            Token::Word(word) if word.quote_style.is_none() && word.value.starts_with('@') => {
+            Token::Word(word)
+                if system != DatabaseSystem::MySql
+                    && word.quote_style.is_none()
+                    && word.value.starts_with('@') =>
+            {
                 if word.value.starts_with("@@") {
                     None
                 } else {
@@ -480,15 +534,16 @@ fn compile_parameters(
             };
             edits.push(Edit {
                 range,
-                text: native_bind(system, roles, role)?,
+                text: bind(role),
             });
+            order.push(role);
         }
         index += 1;
     }
     if named && positional {
         return Err(SourceQueryError::Parameters);
     }
-    edit_sql(sql, edits).map(|sql| sql.trim().to_owned())
+    edit_sql(sql, edits).map(|sql| (sql.trim().to_owned(), order))
 }
 
 fn unnest(mut expr: &Expr) -> &Expr {
@@ -510,6 +565,8 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
     if system == DatabaseSystem::SqlServer {
         // SQL Server can use a case-sensitive collation; never infer alias equivalence.
         left.value == right.value
+    } else if system == DatabaseSystem::MySql {
+        left.value.eq_ignore_ascii_case(&right.value)
     } else {
         let fold = |id: &Ident| {
             if id.quote_style.is_some() {
@@ -528,10 +585,13 @@ fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     match (identifiers(left), identifiers(right)) {
         (Some(left), Some(right)) => {
             left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(a, b)| same_ident(a, b, system))
+                && left.iter().zip(right).enumerate().all(|(index, (a, b))| {
+                    if system == DatabaseSystem::MySql && index + 1 != left.len() {
+                        a.value == b.value
+                    } else {
+                        same_ident(a, b, system)
+                    }
+                })
         }
         _ => false,
     }
@@ -755,7 +815,7 @@ fn compile_keyset(
         .iter()
         .enumerate()
         .map(|(i, _)| native_bind(system, roles, i))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     pagination::validate(query, &binds, system)?;
     let mut found = Vec::new();
     guards(
@@ -858,6 +918,9 @@ impl Visitor for ReadOnly {
         if query.for_clause.is_some() || query.settings.is_some() || query.format_clause.is_some() {
             return ControlFlow::Break(SourceQueryError::Composition);
         }
+        if self.system == DatabaseSystem::MySql && !query.pipe_operators.is_empty() {
+            return ControlFlow::Break(SourceQueryError::Composition);
+        }
         ControlFlow::Continue(())
     }
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
@@ -866,7 +929,10 @@ impl Visitor for ReadOnly {
         }) { return ControlFlow::Break(SourceQueryError::Statement); }
         ControlFlow::Continue(())
     }
-    fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<Self::Break> {
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.system == DatabaseSystem::MySql && mysql::side_effecting(expr) {
+            return ControlFlow::Break(SourceQueryError::Statement);
+        }
         self.depth += 1;
         if self.depth > MAX_NESTING {
             return ControlFlow::Break(SourceQueryError::Complexity);
@@ -889,9 +955,6 @@ impl Visitor for ReadOnly {
 /// Redacted failures of the native query and checkpoint contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SourceQueryError {
-    /// MySQL has a separate compiler with its own native binding and identity contract.
-    #[error("MySQL requires its dialect-specific query compiler")]
-    Dialect,
     /// Missing or oversized query.
     #[error("query.statement must be nonempty and at most 16 KiB")]
     Size,

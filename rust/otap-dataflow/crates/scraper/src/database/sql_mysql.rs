@@ -1,0 +1,160 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! MySQL lexical and read-only rules for the shared source-query validator.
+
+use super::SourceQueryError;
+use sqlparser::{
+    ast::{Expr, FunctionArguments, Statement},
+    dialect::{BindPlaceholderStyle, Dialect, MySqlDialect, Precedence},
+    keywords::Keyword,
+    parser::{Parser, ParserError},
+    tokenizer::{Token, TokenWithSpan, Whitespace},
+};
+
+macro_rules! mysql_flags {
+    ($($name:ident),+ $(,)?) => {
+        $(fn $name(&self) -> bool { MySqlDialect {}.$name() })+
+    };
+}
+
+/// Keep executable comments opaque and XOR conservative under the checked session modes.
+#[derive(Debug)]
+pub(super) struct MySql;
+
+impl Dialect for MySql {
+    fn dialect(&self) -> std::any::TypeId {
+        MySqlDialect {}.dialect()
+    }
+    fn is_identifier_start(&self, ch: char) -> bool {
+        MySqlDialect {}.is_identifier_start(ch)
+    }
+    fn is_identifier_part(&self, ch: char) -> bool {
+        MySqlDialect {}.is_identifier_part(ch)
+    }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        MySqlDialect {}.is_delimited_identifier_start(ch)
+    }
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
+        MySqlDialect {}.identifier_quote_style(identifier)
+    }
+    fn ordered_bind_placeholder_style(&self) -> Option<BindPlaceholderStyle> {
+        MySqlDialect {}.ordered_bind_placeholder_style()
+    }
+    fn supports_string_literal_table_alias(&self, explicit: bool) -> bool {
+        MySqlDialect {}.supports_string_literal_table_alias(explicit)
+    }
+    fn parse_infix(
+        &self,
+        parser: &mut Parser<'_>,
+        expr: &Expr,
+        precedence: u8,
+    ) -> Option<Result<Expr, ParserError>> {
+        MySqlDialect {}.parse_infix(parser, expr, precedence)
+    }
+    fn parse_statement(&self, parser: &mut Parser<'_>) -> Option<Result<Statement, ParserError>> {
+        MySqlDialect {}.parse_statement(parser)
+    }
+    fn is_table_factor_alias(
+        &self,
+        explicit: bool,
+        keyword: &Keyword,
+        parser: &mut Parser<'_>,
+    ) -> bool {
+        MySqlDialect {}.is_table_factor_alias(explicit, keyword, parser)
+    }
+    fn get_next_precedence(&self, parser: &Parser<'_>) -> Option<Result<u8, ParserError>> {
+        if matches!(&parser.peek_token_ref().token, Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("XOR"))
+        {
+            Some(Ok(MySqlDialect {}.prec_value(Precedence::Or)))
+        } else {
+            MySqlDialect {}.get_next_precedence(parser)
+        }
+    }
+    // Deliberately omit executable-comment and optimizer-hint expansion.
+    mysql_flags!(
+        supports_string_literal_backslash_escape,
+        supports_string_literal_concatenation,
+        ignores_wildcard_escapes,
+        supports_numeric_prefix,
+        supports_literal_prefix_in_qualified_name,
+        supports_bitwise_shift_operators,
+        supports_singular_value_keyword,
+        require_interval_qualifier,
+        supports_limit_comma,
+        supports_create_table_select,
+        supports_insert_set,
+        supports_user_host_grantee,
+        supports_table_hints,
+        requires_single_line_comment_whitespace,
+        supports_hash_comment,
+        supports_match_against,
+        supports_select_modifiers,
+        supports_set_names,
+        supports_comma_separated_set_assignments,
+        supports_alter_column_position,
+        supports_update_order_by,
+        supports_data_type_signed_suffix,
+        supports_data_type_zerofill_suffix,
+        supports_cross_join_constraint,
+        supports_double_ampersand_operator,
+        supports_binary_kw_as_cast,
+        supports_constraint_keyword_without_name,
+        supports_key_column_option,
+        supports_table_partitions,
+        supports_group_by_with_modifier,
+        supports_left_associative_joins_without_parens,
+    );
+}
+
+pub(super) fn validate_tokens(tokens: &[TokenWithSpan]) -> Result<(), SourceQueryError> {
+    if tokens.iter().any(|token| match &token.token {
+        Token::Whitespace(Whitespace::MultiLineComment(text)) => {
+            text.starts_with(['!', '+']) || text.starts_with("M!")
+        }
+        Token::Assignment => true,
+        _ => false,
+    }) {
+        return Err(SourceQueryError::Statement);
+    }
+    Ok(())
+}
+
+pub(super) fn proof_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    tokens
+        .iter()
+        .cloned()
+        .map(|mut token| {
+            token.token = match token.token {
+                Token::StringConcat => Token::make_word("OR", None),
+                Token::Overlap => Token::make_word("AND", None),
+                other => other,
+            };
+            token
+        })
+        .collect()
+}
+
+pub(super) fn side_effecting(expr: &Expr) -> bool {
+    let Expr::Function(function) = expr else {
+        return false;
+    };
+    let Some(name) = function.name.0.last().and_then(|part| part.as_ident()) else {
+        return false;
+    };
+    let no_args = matches!((&function.parameters, &function.args),
+        (FunctionArguments::None, FunctionArguments::List(args)) if args.args.is_empty());
+    matches!(
+        name.value.to_ascii_uppercase().as_str(),
+        "GET_LOCK"
+            | "RELEASE_LOCK"
+            | "RELEASE_ALL_LOCKS"
+            | "LOAD_FILE"
+            | "SLEEP"
+            | "BENCHMARK"
+            | "MASTER_POS_WAIT"
+            | "SOURCE_POS_WAIT"
+            | "WAIT_FOR_EXECUTED_GTID_SET"
+    ) || name.value.eq_ignore_ascii_case("LAST_INSERT_ID") && !no_args
+}
