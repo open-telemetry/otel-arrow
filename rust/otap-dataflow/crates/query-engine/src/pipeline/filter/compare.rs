@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Datum, Scalar, StringArray, UInt8Array, make_array};
 use arrow::buffer::NullBuffer;
-use arrow::compute::kernels::cast::cast;
 use arrow::compute::kernels::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct};
 use arrow::compute::{and, eq_ignore_ascii_case, not, or};
 use arrow::datatypes::DataType;
@@ -726,22 +725,23 @@ fn case_insensitive_equals(
 /// null wherever either input is null (matching the [`eq_ignore_ascii_case`] kernel's output so
 /// the caller's null-coercion applies unchanged).
 ///
-/// When both sides are pure ASCII the vectorized [`eq_ignore_ascii_case`] kernel is used
-/// directly. When either side holds non-ASCII bytes it folds both sides with Unicode full case
-/// folding first, so pairs like `\u{00C9}` and `\u{00E9}` compare equal.
+/// When both sides are pure ASCII the vectorized [`eq_ignore_ascii_case`] kernel runs on the
+/// datums as-is. When either side holds non-ASCII bytes it folds both sides with Unicode full
+/// case folding first, so pairs like `\u{00C9}` and `\u{00E9}` compare equal. Dictionary encoding
+/// is preserved throughout: only the distinct values are inspected and folded, not every row.
 fn case_insensitive_str_compare(
     left: &dyn Datum,
     right: &dyn Datum,
 ) -> std::result::Result<BooleanArray, ArrowError> {
-    let (left_str, left_scalar) = datum_as_utf8(left)?;
-    let (right_str, right_scalar) = datum_as_utf8(right)?;
+    let (left_arr, left_scalar) = left.get();
+    let (right_arr, right_scalar) = right.get();
 
-    if left_str.is_ascii() && right_str.is_ascii() {
+    if string_payload_is_ascii(left_arr) && string_payload_is_ascii(right_arr) {
         return eq_ignore_ascii_case(left, right);
     }
 
-    let left_folded = case_fold_string_array(&left_str);
-    let right_folded = case_fold_string_array(&right_str);
+    let left_folded = case_fold_datum(left_arr);
+    let right_folded = case_fold_datum(right_arr);
 
     let left_scalar_datum;
     let right_scalar_datum;
@@ -761,22 +761,48 @@ fn case_insensitive_str_compare(
     eq_ignore_ascii_case(left_datum, right_datum)
 }
 
-/// Resolve a string datum to a plain `Utf8` array, unwrapping dictionary encoding, and report
-/// whether it was a scalar.
-fn datum_as_utf8(datum: &dyn Datum) -> std::result::Result<(StringArray, bool), ArrowError> {
-    let (arr, is_scalar) = datum.get();
-    let arr = if matches!(arr.data_type(), DataType::Utf8) {
-        arr.as_string::<i32>().clone()
-    } else {
-        cast(arr, &DataType::Utf8)?.as_string::<i32>().clone()
-    };
-    Ok((arr, is_scalar))
+/// Return whether the string payload of an array is pure ASCII. For a dictionary this inspects
+/// only the distinct values, so the scan is bounded by the dictionary cardinality rather than the
+/// row count.
+fn string_payload_is_ascii(arr: &dyn Array) -> bool {
+    let values = arr.as_any_dictionary_opt().map_or(arr, |d| d.values());
+    match values.data_type() {
+        DataType::Utf8 => values.as_string::<i32>().is_ascii(),
+        DataType::LargeUtf8 => values.as_string::<i64>().is_ascii(),
+        DataType::Utf8View => values.as_string_view().is_ascii(),
+        // non-string payloads never reach here: the caller gates on
+        // `is_stringlike_for_case_insensitive_compare` first. Treat anything else as non-ASCII so
+        // it takes the (correct) fold path rather than being silently skipped.
+        _ => false,
+    }
 }
 
-/// Apply Unicode full case folding to every value of a string array, preserving null positions.
-fn case_fold_string_array(arr: &StringArray) -> StringArray {
-    arr.iter()
-        .map(|v| v.map(caseless::default_case_fold_str))
+/// Apply Unicode full case folding to a string array, returning a new array. For a dictionary the
+/// distinct values are folded and the keys are reused, so each distinct value is folded once.
+fn case_fold_datum(arr: &dyn Array) -> ArrayRef {
+    if let Some(dict) = arr.as_any_dictionary_opt() {
+        let folded_values = case_fold_values(dict.values().as_ref());
+        return dict.with_values(folded_values);
+    }
+    case_fold_values(arr)
+}
+
+/// Apply Unicode full case folding to every value of a plain string array, preserving null
+/// positions. Any string encoding is normalized to `Utf8`.
+fn case_fold_values(arr: &dyn Array) -> ArrayRef {
+    let folded: StringArray = match arr.data_type() {
+        DataType::Utf8 => fold_string_iter(arr.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => fold_string_iter(arr.as_string::<i64>().iter()),
+        DataType::Utf8View => fold_string_iter(arr.as_string_view().iter()),
+        _ => return make_array(arr.to_data()),
+    };
+    Arc::new(folded)
+}
+
+/// Collect an iterator of optional string values into a `Utf8` array with each present value
+/// Unicode case folded.
+fn fold_string_iter<'a>(iter: impl Iterator<Item = Option<&'a str>>) -> StringArray {
+    iter.map(|v| v.map(caseless::default_case_fold_str))
         .collect()
 }
 
@@ -805,7 +831,7 @@ mod test {
     use arrow::{
         array::{
             BinaryArray, DictionaryArray, Int64Array, NullArray, StringArray, StructArray,
-            TimestampNanosecondArray, UInt16Array,
+            TimestampNanosecondArray, UInt8Array, UInt16Array,
         },
         buffer::{BooleanBuffer, NullBuffer},
         compute::not,
@@ -1873,6 +1899,50 @@ mod test {
         );
         let result = case_insensitive_equals(&l, &r).unwrap();
         let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true, false, false]), None);
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` compares a dictionary-encoded string array against a
+    /// plain `Utf8` array where the values differ in case outside ASCII.
+    /// Guarantees: a folded dictionary and a folded plain array compare correctly, so the mixed
+    /// encoding does not change the result.
+    #[test]
+    fn test_case_insensitive_equals_dictionary_vs_plain_unicode() {
+        let l = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1, 0]),
+            Arc::new(StringArray::from_iter([
+                Some("\u{00C9}"),
+                Some("caf\u{00C9}"),
+            ])),
+        );
+        let r = StringArray::from_iter([Some("\u{00E9}"), Some("caf\u{00E9}"), Some("x")]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true, false]), None);
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` compares two dictionary-encoded arrays with different
+    /// key types (`UInt16` and `UInt8`) whose values differ in case outside ASCII.
+    /// Guarantees: folding preserves each dictionary's key type and the comparison still matches
+    /// case-insensitively across the differing encodings.
+    #[test]
+    fn test_case_insensitive_equals_dictionary_mixed_key_types_unicode() {
+        let l = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1]),
+            Arc::new(StringArray::from_iter([
+                Some("\u{00C9}"),
+                Some("caf\u{00C9}"),
+            ])),
+        );
+        let r = DictionaryArray::new(
+            UInt8Array::from_iter_values([0, 1]),
+            Arc::new(StringArray::from_iter([
+                Some("\u{00E9}"),
+                Some("caf\u{00E9}"),
+            ])),
+        );
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true]), None);
         assert_eq!(result, expected);
     }
 
