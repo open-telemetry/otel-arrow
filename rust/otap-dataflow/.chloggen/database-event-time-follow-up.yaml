@@ -8,7 +8,7 @@ change_type: bug_fix
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Oracle BC event-time values fall back to observation time instead of failing the page; database receivers share event-time configuration errors.
+note: Native Oracle BC and pre-1582 century leap-day event times fall back to observation time; database receivers share event-time configuration errors.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [4897]
@@ -18,4 +18,4 @@ issues: [4897]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext:
+subtext: The original date remains in the log body. Watermark validation is unchanged; historical leap days rejected as cursors still require a separate supported cursor column.

@@ -3,22 +3,29 @@
 
 use super::*;
 
-/// Scenario: Driver-constructed BC fixtures include calendar dates Chrono cannot parse, without a live Oracle server.
+/// Scenario: Driver-constructed historical fixtures include calendar-disagreement leap days, without a live Oracle server.
 /// Guarantees: Only mapped native event times gain fallback provenance; body, scalar/composite cursor text, and checkpoint bytes remain unchanged.
 #[test]
-fn mapped_native_bc_event_time_preserves_body_and_cursor_text() {
+fn mapped_native_historical_event_time_preserves_body_and_cursor_text() {
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value;
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData;
     use otel_arrow_dfe_scraper::database::{OutputConfig, encode_page};
     use prost::Message;
 
-    for (year, month, day, date) in [
-        (-1, 1, 2, "-001-01-02"),
-        (-12, 1, 2, "-012-01-02"),
-        (-100, 2, 29, "-100-02-29"),
-        (-4712, 1, 2, "-4712-01-02"),
-        (1, 1, 2, "0001-01-02"),
-        (2026, 1, 2, "2026-01-02"),
+    for (year, month, day, date, native_fallback) in [
+        (-1, 1, 2, "-001-01-02", true),
+        (-12, 1, 2, "-012-01-02", true),
+        (-100, 2, 29, "-100-02-29", true),
+        (1400, 2, 29, "1400-02-29", true),
+        (1500, 2, 29, "1500-02-29", true),
+        (-4712, 1, 2, "-4712-01-02", true),
+        (1, 1, 2, "0001-01-02", false),
+        (1200, 2, 29, "1200-02-29", false),
+        (1500, 2, 28, "1500-02-28", false),
+        (1504, 2, 29, "1504-02-29", false),
+        (1700, 2, 29, "1700-02-29", false),
+        (1969, 12, 31, "1969-12-31", false),
+        (2026, 1, 2, "2026-01-02", false),
     ] {
         for (offset, suffix) in [(19_800, "+05:30"), (-19_800, "-05:30")] {
             let timestamp = Timestamp::new(year, month, day, 3, 4, 5, 123_456_789)
@@ -40,14 +47,11 @@ fn mapped_native_bc_event_time_preserves_body_and_cursor_text() {
                         CellValue::Timestamp(expected.clone())
                     },
                 );
-                if year > 0 {
+                if !native_fallback {
                     assert_eq!(event, plain);
                     continue;
                 }
-                assert_eq!(
-                    event,
-                    CellValue::NativeTimestampBeforeEpoch(expected.clone())
-                );
+                let has_native_provenance = matches!(&event, CellValue::NativeTimestampBeforeEpoch(text) if text == &expected);
                 assert!(!format!("{event:?}").contains(&expected));
                 let row = |value| Row {
                     values: vec![value, CellValue::Int64(42)],
@@ -102,6 +106,7 @@ fn mapped_native_bc_event_time_preserves_body_and_cursor_text() {
                 )
                 .expect("native event time encodes")
                 .expect("one row");
+                assert!(has_native_provenance);
                 assert_eq!(encoded.event_time_fallbacks, 1);
                 assert_eq!(encoded.candidate, candidate);
                 let logs = LogsData::decode(
@@ -128,6 +133,49 @@ fn mapped_native_bc_event_time_preserves_body_and_cursor_text() {
             }
         }
     }
+}
+
+/// Scenario: A driver-constructed historical AD leap day also serves as a timestamp watermark.
+/// Guarantees: Event-time provenance does not bypass existing scalar/composite cursor validation, ordering, or zoned binding failures.
+#[test]
+fn native_historical_ad_event_time_does_not_relax_cursor_validation() {
+    use otel_arrow_dfe_scraper::database::CursorError;
+
+    let timestamp = Timestamp::new(1500, 2, 29, 3, 4, 5, 0)
+        .expect("driver-constructed fixture, not a live Oracle result");
+    let row = Row {
+        values: vec![
+            normalize_native_timestamp(timestamp, false, true),
+            CellValue::Int64(42),
+        ],
+    };
+    assert!(matches!(
+        extract_normalized_watermark(
+            &row,
+            CursorColumns::Scalar {
+                index: 0,
+                kind: ScalarKind::Timestamp,
+            },
+        ),
+        Err(OracleAdapterError::InvalidScalarCursor)
+    ));
+    let cursor = extract_normalized_watermark(
+        &row,
+        CursorColumns::Composite {
+            timestamp: 0,
+            tie_breaker: 1,
+        },
+    )
+    .expect("composite cursor preserves native text");
+    assert_eq!(cursor.validate(), Err(CursorError::InvalidTimestamp));
+    assert_eq!(cursor.compare(&cursor), Err(CursorError::InvalidTimestamp));
+    assert!(matches!(
+        cursor_bind_timestamp(
+            timestamp.and_tz_offset(0).expect("native timezone"),
+            &OracleType::TimestampTZ(9),
+        ),
+        Err(OracleAdapterError::InvalidCursorTimestamp)
+    ));
 }
 
 /// Scenario: Snapshot metadata contains only nullable, non-cursor columns.

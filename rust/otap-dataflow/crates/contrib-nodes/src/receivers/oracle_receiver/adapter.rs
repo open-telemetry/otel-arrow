@@ -1806,14 +1806,22 @@ fn normalize_cell(
     }
 }
 
-/// Marks only mapped native BC event times without reinterpreting their calendar or cursor text.
+/// Marks mapped native historical event times without reinterpreting their calendar or cursor text.
 fn normalize_native_timestamp(
     value: Timestamp,
     with_timezone: bool,
     mapped_event_time: bool,
 ) -> CellValue {
     let text = format_oracle_timestamp(&value, with_timezone);
-    if mapped_event_time && value.year() < 0 {
+    let year = value.year();
+    // Historical Oracle field reports include century leap days outside Chrono's
+    // Gregorian calendar. These native fields are safely before the Unix epoch.
+    let historical_ad_leap_day = (1..1582).contains(&year)
+        && year % 100 == 0
+        && year % 400 != 0
+        && value.month() == 2
+        && value.day() == 29;
+    if mapped_event_time && (year < 0 || historical_ad_leap_day) {
         CellValue::NativeTimestampBeforeEpoch(text)
     } else if with_timezone {
         CellValue::TimestampTz(text)

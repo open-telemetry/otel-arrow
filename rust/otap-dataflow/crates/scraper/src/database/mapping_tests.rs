@@ -624,10 +624,10 @@ fn native_timestamp_offsets_preserve_nanosecond_instants() {
     }
 }
 
-/// Scenario: Adapter-confirmed BC event times include dates outside Chrono's calendar.
+/// Scenario: Adapter-confirmed historical event times include dates outside Chrono's calendar.
 /// Guarantees: Native provenance preserves body text and cursor progress with counted fallback; untrusted malformed text still fails.
 #[test]
-fn bc_event_time_falls_back_without_hiding_malformed_values() {
+fn historical_event_time_falls_back_without_hiding_malformed_values() {
     let output = OutputConfig {
         timestamp_column: Some("EVENT_TS".into()),
         ..OutputConfig::default()
@@ -638,6 +638,8 @@ fn bc_event_time_falls_back_without_hiding_malformed_values() {
         "-100-02-29T03:04:05.123456789-03:30",
         "-0100-02-29T03:04:05.123456789+00:00",
         "-4712-01-02T03:04:05.123456789+00:00",
+        "1400-02-29T03:04:05.123456789",
+        "1500-02-29T03:04:05.123456789+00:00",
     ] {
         let input = page(
             vec![column("EVENT_TS", "TIMESTAMP")],
@@ -665,23 +667,31 @@ fn bc_event_time_falls_back_without_hiding_malformed_values() {
         "-0100-02-29T03:04:05.123456789",
         "-0001-01-02T03:04:05.123456789+12::34",
         "-0000-01-02T03:04:05.123456789+00:00",
+        "1400-02-29T03:04:05.123456789",
+        "1500-02-29T03:04:05.123456789+00:00",
     ] {
-        assert!(matches!(
-            encode_page(
-                page(
-                    vec![column("EVENT_TS", "TIMESTAMP")],
-                    vec![Row {
-                        values: vec![CellValue::TimestampTz(text.into())]
-                    }],
+        for value in [
+            CellValue::Timestamp(text.into()),
+            CellValue::TimestampTz(text.into()),
+            CellValue::String(text.into()),
+        ] {
+            assert!(matches!(
+                encode_page(
+                    page(
+                        vec![column("EVENT_TS", "TIMESTAMP")],
+                        vec![Row {
+                            values: vec![value]
+                        }],
+                    ),
+                    DatabaseSystem::Oracle,
+                    "oracle-audit",
+                    &output,
+                    123,
+                    UNLIMITED_BYTES,
                 ),
-                DatabaseSystem::Oracle,
-                "oracle-audit",
-                &output,
-                123,
-                UNLIMITED_BYTES,
-            ),
-            Err(OtlpMappingError::InvalidEventTime { .. })
-        ));
+                Err(OtlpMappingError::InvalidEventTime { .. })
+            ));
+        }
     }
 }
 
