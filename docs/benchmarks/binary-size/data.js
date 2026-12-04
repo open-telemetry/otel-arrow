@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796418438227,
+  "lastUpdate": 1796425940751,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -105157,6 +105157,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "yashraj.dns@gmail.com",
+            "name": "Yash Verma",
+            "username": "yashdotrv"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "808c7ddc7d51ed01135e2d314d6f17531750af0c",
+          "message": "feat(syslog_cef): add Unix domain datagram socket transport support (#4999)\n\n# Change summary\n\nAdds Unix domain datagram socket (`unix_datagram`) transport support to\n`exporter:syslog_cef`, allowing operators on Unix platforms to forward\nencoded syslog/CEF messages directly to a local syslog socket (such as\n`/dev/log`):\n\n- **Configuration & validation (`config.rs`)**: Added\n`Protocol::UnixDatagram(UnixDatagramConfig)`\n(`protocol.unix_datagram.path`), trimming whitespace and rejecting empty\nor NUL-containing paths on Unix (`#[cfg(unix)]`), while rejecting\n`unix_datagram` during config validation on non-Unix platforms.\n- **Transport implementation (`mod.rs`)**: Consolidated transport socket\nstate into `TransportState` and added connected\n`tokio::net::UnixDatagram` sending (one encoded syslog message per\ndatagram) honoring `io_timeout`, `batch_timeout`, `shutdown_deadline`,\ntelemetry, and ACK/NACK semantics, plus resetting the cached socket on\nsend failure/timeout so socket replacement recovers on subsequent\nbatches.\n- **Docs & changelog**: Documented `protocol.unix_datagram.path` in the\nexporter `README.md` and added a `.chloggen` entry.\n\n## Related issue\n\n* Closes #4972\n\n## Validation\n\nRan inside `rust/otap-dataflow`:\n- `cargo test --locked -p otel-arrow-dfe-core-nodes --lib\nexporters::syslog_cef_exporter` (17 passed, 0 failed — includes new unit\nand `TestRuntime` tests for `unix_datagram` config validation,\nper-datagram delivery, ACK/retryable NACK behavior, and reconnection\nafter socket replacement)\n- `cargo fmt --check`, and `cargo clippy --locked -p\notel-arrow-dfe-core-nodes --all-targets -- -D warnings` (passed)\n- `cargo check --locked -p otel-arrow-dfe-core-nodes\n--no-default-features --features syslog-cef` (passed)\n\n## User-facing changes\n\n`exporter:syslog_cef` now supports `protocol.unix_datagram.path` on Unix\ntargets (validated via\n`rust/otap-dataflow/.chloggen/syslog-exporter-unix-datagram.yaml`):\n\n```yaml\ntype: exporter:syslog_cef\nconfig:\n  protocol:\n    unix_datagram:\n      path: \"/dev/log\"\n```",
+          "timestamp": "2026-12-04T22:27:39Z",
+          "tree_id": "1b1340314406203295991b4419a61ccc1a26aac8",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/808c7ddc7d51ed01135e2d314d6f17531750af0c"
+        },
+        "date": 1796425919327,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.79,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.4,
             "unit": "MB"
           }
         ]
