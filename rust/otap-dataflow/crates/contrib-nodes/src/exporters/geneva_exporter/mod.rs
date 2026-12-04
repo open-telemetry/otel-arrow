@@ -721,9 +721,10 @@ pub struct Config {
     /// Optional additional identity components (default: none), appended in
     /// order after the tenant, role, and role instance to each upload's source
     /// identity and blob metadata. Geneva exposes each one as a scoping field.
-    /// The uploader validates the names when the exporter starts.
-    #[serde(default)]
-    pub extra_identity_components: Vec<IdentityComponentConfig>,
+    /// Configured as a list of `name`/`value` entries. The uploader validates
+    /// the names when the exporter starts.
+    #[serde(default, deserialize_with = "deserialize_identity_components")]
+    pub extra_identity_components: Vec<(String, String)>,
     /// Authentication configuration
     pub auth: AuthConfig,
     /// Log table configuration
@@ -750,14 +751,28 @@ const fn default_buffer_size() -> usize {
     1000
 }
 
-/// One additional Geneva identity component, such as `Region`.
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+/// One `name`/`value` entry of `extra_identity_components`, used only to give
+/// the YAML named fields.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IdentityComponentConfig {
-    /// Component name, used as the scoping field name in Geneva.
-    pub name: String,
-    /// Component value.
-    pub value: String,
+struct IdentityComponentEntry {
+    name: String,
+    value: String,
+}
+
+/// Deserialize `extra_identity_components` entries into the `(name, value)`
+/// pairs the uploader takes.
+fn deserialize_identity_components<'de, D>(
+    deserializer: D,
+) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let entries: Vec<IdentityComponentEntry> = Vec::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.value))
+        .collect())
 }
 
 const fn default_max_concurrent() -> usize {
@@ -931,11 +946,7 @@ impl Config {
             tenant: self.tenant.clone(),
             role_name: self.role_name.clone(),
             role_instance: self.role_instance.clone(),
-            identity_components: self
-                .extra_identity_components
-                .iter()
-                .map(|component| (component.name.clone(), component.value.clone()))
-                .collect(),
+            identity_components: self.extra_identity_components.clone(),
             msi_resource: self.auth.msi_resource(),
             logs: logs_config,
             spans: traces_config,
@@ -1726,6 +1737,9 @@ impl GenevaExporter {
 /// Routes through [`Config::parse`] so the hook applies exactly the validation
 /// the exporter applies at creation time.
 fn validate_geneva_config(config: &serde_json::Value) -> Result<(), ConfigError> {
+    // TODO: also validate `extra_identity_components` here once geneva-uploader
+    // exposes its identity component validation; until then an invalid name is
+    // only rejected when the exporter creates its uploader client.
     Config::parse(config).map(|_| ())
 }
 
