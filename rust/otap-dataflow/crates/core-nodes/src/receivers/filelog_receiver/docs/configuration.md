@@ -78,9 +78,11 @@ next batch:
 
 Ack applies the batch's per-file progress together; a Nack advances none of those
 offsets. Retried batches are not reread or reframed. Slow downstream delivery
-therefore pauses all files, and also delays new admissions. A full tracked-file
-table defers new identities without preventing validated recovery of existing
-ones. This slice does not remove tracked history automatically.
+therefore pauses all files, discovery traversal, and source probes until delivery
+can progress. A full tracked-file table defers new identities without preventing
+validated recovery of existing ones, including before any readers have been
+rediscovered after restart. This slice does not remove tracked history
+automatically.
 
 During graceful shutdown, Filelog stops new reads and finishes delivery of
 records it has already read. It waits until the earlier of the engine's
@@ -96,6 +98,11 @@ directly; unrelated directory entries do not consume its lookup budget. Multiple
 includes and wildcard patterns use bounded scanning and candidate selection.
 Incomplete scans never authorize removal of saved progress. Overflow candidates
 can be reconsidered on later passes.
+
+An unavailable include directory does not block a validated file under another
+healthy include directory. Required exclusion checks still apply to every
+candidate. Identity checks for new candidates yield between bounded steps so
+already-admitted files can continue reading.
 
 Discovery repeats after `discovery.reconcile_interval`, with the configured
 jitter, after the previous pass and its admission handoffs finish. Changed or

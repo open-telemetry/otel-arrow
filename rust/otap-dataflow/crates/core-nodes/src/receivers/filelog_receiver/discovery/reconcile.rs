@@ -457,6 +457,7 @@ struct Pass {
 /// is unsupported. Transport/channel integration must preserve this ordering.
 pub struct Reconciler {
     limits: ReconcileLimits,
+    identity_capacity_available: bool,
     tracked: Records,
     locators: RecordIndex<FileLocator>,
     bindings: RecordIndex<OsStr>,
@@ -479,6 +480,7 @@ impl Reconciler {
         let limits = limits.validate()?;
         Ok(Self {
             limits,
+            identity_capacity_available: true,
             tracked: Records::new(limits.tracked),
             locators: RecordIndex::new(limits.tracked, |t| Some(&t.file.locator)),
             bindings: RecordIndex::new(limits.tracked, |t| {
@@ -504,6 +506,13 @@ impl Reconciler {
             binding_work: Vec::with_capacity(limits.tracked),
             binding_cursor: 0,
         })
+    }
+
+    /// Supplies the durable owner's capacity independently of discovered readers.
+    /// Recovered or nonresident identities can fill that table before this one.
+    /// Unclassified candidates remain eligible so existing identities can reconnect.
+    pub fn set_identity_capacity_available(&mut self, available: bool) {
+        self.identity_capacity_available = available;
     }
 
     /// Restores an identity-owner view during recovery/bootstrap between passes.
@@ -1492,7 +1501,7 @@ impl Reconciler {
         };
         self.candidates.finish(
             complete,
-            self.tracked.len() < self.limits.tracked,
+            self.identity_capacity_available && self.tracked.len() < self.limits.tracked,
             |locator| {
                 self.locators
                     .records(&locator, &self.tracked)

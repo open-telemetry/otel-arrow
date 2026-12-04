@@ -52,6 +52,12 @@ use tokio::sync::oneshot;
 
 const LIMIT: Duration = Duration::from_secs(60);
 type AdmissionGate = flume::Sender<flume::Sender<()>>;
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryEvent {
+    Pass,
+    DeliveryPaused,
+}
+
 struct Received {
     body: String,
     rows: Vec<(String, String)>,
@@ -92,6 +98,7 @@ pub(super) struct Probe {
     eof: flume::Sender<()>,
     file_eof: flume::Sender<std::path::PathBuf>,
     probe_waiting: flume::Sender<()>,
+    discovery: flume::Sender<DiscoveryEvent>,
     saw_eof: Arc<AtomicBool>,
     commands: flume::Sender<tokio::sync::mpsc::Sender<super::runtime_worker::Command>>,
     applied: flume::Sender<u64>,
@@ -156,6 +163,12 @@ impl Probe {
     }
     pub(super) fn probe_waiting(&self) {
         let _ = self.probe_waiting.try_send(());
+    }
+    pub(super) fn discovery_pass(&self) {
+        let _ = self.discovery.try_send(DiscoveryEvent::Pass);
+    }
+    pub(super) fn discovery_paused(&self) {
+        let _ = self.discovery.try_send(DiscoveryEvent::DeliveryPaused);
     }
     pub(super) fn register(
         &self,
@@ -384,6 +397,48 @@ impl Fixture {
         self.config["include_file_metadata"] = "path".into();
     }
 
+    fn retain_unrelated(&self, count: usize) {
+        use otel_arrow_dfe_filelog_checkpoint as cp;
+        let profile = Config::from_json(self.config.clone())
+            .expect("fixture config")
+            .compile("group", "main", "logs", self.temp.path())
+            .expect("compiled fixture")
+            .inputs()
+            .profile()
+            .digest()
+            .expect("profile digest");
+        let operations = (1..=count)
+            .map(|i| {
+                cp::Operation::RegisterFile(cp::RegisterFile {
+                    file_id: cp::FileId::from_bytes((i as u128).to_be_bytes()),
+                    file_epoch: 1,
+                    committed_offset: 0,
+                    committed_frontier_guard: cp::CommittedFrontierGuard::empty(),
+                    fingerprint: vec![b'x'; 16],
+                    ignored_header_bytes: 0,
+                    locator: cp::Locator::PosixDevIno {
+                        dev: 0,
+                        ino: i as u64,
+                    },
+                    framing_profile_version: cp::FRAMING_PROFILE_VERSION,
+                    framing_profile_digest: profile,
+                    framing_resume: cp::FramingResume::Clean,
+                    last_seen_time_unix_nano: 1,
+                    advisory_path: cp::AdvisoryPath::from_unix_bytes(
+                        format!("/retained/{i}").as_bytes(),
+                    )
+                    .expect("retained path"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut store = self.open_store();
+        for chunk in operations.chunks(128) {
+            let _ = store
+                .append(chunk.to_vec(), cp::store::Durability::Sync)
+                .expect("register retained identities");
+        }
+    }
+
     fn clock(&mut self) -> tokio::sync::watch::Sender<Instant> {
         let (clock, now) = tokio::sync::watch::channel(Instant::now());
         let (synced, _) = flume::bounded(8);
@@ -401,6 +456,7 @@ struct Pipeline {
     eof: flume::Receiver<()>,
     file_eof: flume::Receiver<std::path::PathBuf>,
     probe_waiting: flume::Receiver<()>,
+    discovery: flume::Receiver<DiscoveryEvent>,
     rescan: flume::Receiver<()>,
     retry: tokio::sync::watch::Receiver<Option<Instant>>,
     drain: tokio::sync::watch::Receiver<DrainEvent>,
@@ -427,6 +483,7 @@ impl Pipeline {
         let (eof, eof_rx) = flume::bounded(1);
         let (file_eof, file_eof_rx) = flume::bounded(64);
         let (probe_waiting, probe_waiting_rx) = flume::bounded(1);
+        let (discovery, discovery_rx) = flume::bounded(64);
         let (rescan, rescan_rx) = flume::bounded(1);
         let (retry, retry_rx) = tokio::sync::watch::channel(None);
         let (commands, endpoints) = flume::bounded(1);
@@ -438,6 +495,7 @@ impl Pipeline {
             eof,
             file_eof,
             probe_waiting,
+            discovery,
             saw_eof: Arc::default(),
             commands,
             applied,
@@ -542,6 +600,7 @@ impl Pipeline {
             eof: eof_rx,
             file_eof: file_eof_rx,
             probe_waiting: probe_waiting_rx,
+            discovery: discovery_rx,
             rescan: rescan_rx,
             retry: retry_rx,
             drain: drain_rx,
@@ -1191,6 +1250,163 @@ fn multi_file_start_at_end_and_changed_restart_policy() {
             std::fs::metadata(path).unwrap().len()
         );
     }
+}
+
+/// Scenario: recovered history fills the durable table before a new candidate and a later reappearing known file are discovered.
+/// Guarantees: the capacity-rejected oldest candidate cannot starve the known file's saved-offset recovery.
+#[test]
+fn multi_file_recovery_at_capacity_skips_new_candidate() {
+    let mut fixture = Fixture::new(b"acked\n");
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({
+        "max_tracked_files":1, "max_open_files":1, "max_pending_candidates":2,
+    });
+    let first = Pipeline::start(&fixture, None);
+    first.next("acked").reply.send(true).unwrap();
+    assert_eq!(first.applied.recv_timeout(LIMIT).unwrap(), 6);
+    first.shutdown();
+    first.join();
+    let hidden = fixture.temp.path().join("hidden.bin");
+    std::fs::rename(&fixture.path, &hidden).unwrap();
+    std::fs::write(fixture.temp.path().join("new.log"), b"new\n").unwrap();
+    let restarted = Pipeline::start(&fixture, None);
+    restarted
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("oldest candidate deferred at capacity");
+    std::fs::rename(hidden, &fixture.path).unwrap();
+    fixture.append(b"tail\n");
+    restarted.next("tail").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 11);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 11);
+}
+
+/// Scenario: one include root is healthy while another is absent and is created later.
+/// Guarantees: incomplete inventory does not veto positive admission from the healthy root; the later root is discovered without restarting.
+#[test]
+fn multi_file_missing_root_does_not_block_healthy_root() {
+    let mut fixture = Fixture::new(b"healthy\n");
+    let later = fixture.temp.path().join("later");
+    fixture.config["include"] =
+        serde_json::json!([fixture.temp.path().join("*.log"), later.join("*.log"),]);
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("healthy").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    std::fs::create_dir(&later).unwrap();
+    std::fs::write(later.join("app.log"), b"later\n").unwrap();
+    pipeline.next("later").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(
+        fixture.saved_offsets(),
+        std::collections::BTreeMap::from([
+            (fixture.path.to_str().unwrap().to_owned(), 8),
+            (later.join("app.log").to_str().unwrap().to_owned(), 6),
+        ])
+    );
+}
+
+/// Scenario: all files are tracked before a held Ack blocks delivery, with a new match created during that hold.
+/// Guarantees: discovery parks before further filesystem work, memory-pressure recovery cannot unpause it, and Ack resumes discovery.
+#[test]
+fn multi_file_delivery_backpressure_parks_discovery() {
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    std::fs::write(fixture.temp.path().join("peer.log"), b"").unwrap();
+    let clock = fixture.clock();
+    let mut pipeline = Pipeline::start(&fixture, None);
+    pipeline.wait_for_file_eofs(2);
+    fixture.append(b"held\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let held = pipeline.next("held");
+    let deadline = Instant::now() + LIMIT;
+    while pipeline
+        .discovery
+        .recv_deadline(deadline)
+        .expect("discovery backpressure boundary")
+        != DiscoveryEvent::DeliveryPaused
+    {}
+    std::fs::write(fixture.temp.path().join("late.log"), b"late\n").unwrap();
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+    assert!(matches!(
+        pipeline.discovery.try_recv(),
+        Err(flume::TryRecvError::Empty)
+    ));
+    let (offsets, frames) = pipeline.files_snapshot();
+    assert_eq!(offsets.len(), 2);
+    assert!(offsets.values().all(|offset| *offset == 0));
+    assert_eq!(frames, 1);
+    held.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    pipeline.next("late").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offsets().len(), 3);
+}
+
+/// Scenario: a new candidate needs several association steps while an admitted file receives more bytes and its Ack compacts the store.
+/// Guarantees: the admitted reader progresses before association finishes, and the invalidated scan is refreshed rather than failing the receiver.
+#[test]
+fn multi_file_reads_interleave_with_association_and_compaction() {
+    let mut fixture = Fixture::new(b"old\n");
+    fixture.multifile();
+    let first = Pipeline::start(&fixture, None);
+    first.next("old").reply.send(true).unwrap();
+    assert_eq!(first.applied.recv_timeout(LIMIT).unwrap(), 4);
+    first.shutdown();
+    first.join();
+    fixture.retain_unrelated(1000);
+    fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
+    let clock = fixture.clock();
+    let (gate, steps) = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(gate));
+    steps
+        .recv_timeout(LIMIT)
+        .expect("known file admission")
+        .send(())
+        .unwrap();
+    pipeline.wait_for_file_eofs(1);
+    let peer = fixture.temp.path().join("new.log");
+    std::fs::write(&peer, b"new\n").unwrap();
+    let resume = steps
+        .recv_timeout(LIMIT)
+        .expect("new candidate preparation");
+    fixture.append(b"tail\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let releases = std::thread::spawn(move || {
+        loop {
+            match steps.recv_timeout(LIMIT) {
+                Ok(step) => step.send(()).expect("continue bounded association"),
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    panic!("association worker did not finish")
+                }
+            }
+        }
+    });
+    resume.send(()).unwrap();
+    let tail = pipeline.next("tail");
+    let (offsets, frames) = pipeline.files_snapshot();
+    assert_eq!(offsets.len(), 1);
+    assert_eq!(offsets[fixture.path.to_str().unwrap()], 4);
+    assert_eq!(frames, 1);
+    tail.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("new").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    pipeline.shutdown();
+    pipeline.join();
+    releases.join().unwrap();
+    let saved = fixture.saved_offsets();
+    assert_eq!(saved[fixture.path.to_str().unwrap()], 9);
+    assert_eq!(saved[peer.to_str().unwrap()], 4);
 }
 
 /// Scenario: a stable file reaches temporary EOF mid-line and the destination Nacks then Acks.

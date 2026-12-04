@@ -146,7 +146,14 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    fn finish(mut self, feedback: IdentityFeedback) -> Result<(), Failure> {
+    fn finish(
+        mut self,
+        feedback: IdentityFeedback,
+        capacity_available: bool,
+    ) -> Result<(), Failure> {
+        self.state
+            .reconcile
+            .set_identity_capacity_available(capacity_available);
         self.state
             .reconcile
             .acknowledge(self.token, feedback, self.state.started.elapsed())?;
@@ -159,10 +166,18 @@ pub(super) struct ScannerSetup {
     state: Box<DiscoveryState>,
     interval: Duration,
     jitter: u8,
+    delivery_paused: tokio::sync::watch::Receiver<bool>,
+    #[cfg(test)]
+    probe: Option<super::runtime_tests::Probe>,
 }
 
 impl ScannerSetup {
-    fn new(scanner: Scanner<PathPolicy>, settings: &ValidatedInputs) -> Result<Self, Failure> {
+    fn new(
+        scanner: Scanner<PathPolicy>,
+        settings: &ValidatedInputs,
+        delivery_paused: tokio::sync::watch::Receiver<bool>,
+        capacity_available: bool,
+    ) -> Result<Self, Failure> {
         let config = settings.settings();
         let literal = if config.include.len() == 1 {
             scanner.literal_target(&config.include[0])
@@ -172,21 +187,26 @@ impl ScannerSetup {
         // A single literal has only one admissible stable binding. Do not allocate
         // or reset the full wildcard candidate table on each literal lookup.
         let population = if literal.is_some() { 1 } else { u64::MAX };
+        let mut reconcile = Reconciler::new(ReconcileLimits {
+            tracked: usize::try_from(config.limits.max_tracked_files.min(population))?,
+            pending: usize::try_from(config.limits.max_pending_candidates.min(population))?,
+            offers: usize::try_from(config.limits.max_open_files.min(population))?,
+            path_bytes: ScanLimits::default().path_bytes,
+            fingerprint_bytes: usize::try_from(config.identity.fingerprint_bytes)?,
+        })?;
+        reconcile.set_identity_capacity_available(capacity_available);
         Ok(Self {
             state: Box::new(DiscoveryState {
                 scanner,
-                reconcile: Reconciler::new(ReconcileLimits {
-                    tracked: usize::try_from(config.limits.max_tracked_files.min(population))?,
-                    pending: usize::try_from(config.limits.max_pending_candidates.min(population))?,
-                    offers: usize::try_from(config.limits.max_open_files.min(population))?,
-                    path_bytes: ScanLimits::default().path_bytes,
-                    fingerprint_bytes: usize::try_from(config.identity.fingerprint_bytes)?,
-                })?,
+                reconcile,
                 literal,
                 started: Instant::now(),
             }),
             interval: config.discovery.reconcile_interval,
             jitter: u8::try_from(config.discovery.reconcile_jitter_percent)?,
+            delivery_paused,
+            #[cfg(test)]
+            probe: None,
         })
     }
 }
@@ -212,15 +232,26 @@ impl Wake for ReaderWake {
 }
 
 impl Intake {
-    fn discovery_ready(&self, cancel: &Cancellation) -> bool {
-        if !*self.paused.borrow() {
+    fn discovery_ready(
+        &self,
+        delivery_paused: &tokio::sync::watch::Receiver<bool>,
+        cancel: &Cancellation,
+    ) -> bool {
+        if !*self.paused.borrow() && !*delivery_paused.borrow() {
             return !cancel.is_cancelled();
         }
         let mut paused = self.paused.clone();
+        let mut delivery = delivery_paused.clone();
         futures::executor::block_on(async {
-            tokio::select! {
-                _ = cancel.cancelled() => false,
-                result = paused.wait_for(|paused| !*paused) => result.is_ok(),
+            loop {
+                if !*paused.borrow() && !*delivery.borrow() {
+                    return !cancel.is_cancelled();
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    result = paused.changed() => if result.is_err() { return false; },
+                    result = delivery.changed() => if result.is_err() { return false; },
+                }
             }
         })
     }
@@ -257,11 +288,25 @@ pub(super) fn discover(
         mut state,
         interval,
         jitter,
+        delivery_paused,
+        #[cfg(test)]
+        probe,
     } = setup;
+    let source_paused = || *intake.paused.borrow() || *delivery_paused.borrow();
+    let source_cancelled = || cancel.is_cancelled() || source_paused();
+    let discovery_ready = || {
+        #[cfg(test)]
+        if *delivery_paused.borrow()
+            && let Some(probe) = &probe
+        {
+            probe.discovery_paused();
+        }
+        intake.discovery_ready(&delivery_paused, &cancel)
+    };
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
     while !cancel.is_cancelled() {
-        if !intake.discovery_ready(&cancel) {
+        if !discovery_ready() {
             return Ok(());
         }
         generation = generation
@@ -270,10 +315,15 @@ pub(super) fn discover(
         state
             .reconcile
             .begin(generation, state.started.elapsed(), rand::random())?;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.discovery_pass();
+        }
         let mut warning = None;
         let completion = if let Some(file) = &state.literal {
             // Keep literal lookup independent of unrelated directory entries.
-            let observed = lookup_literal(&mut state.scanner, &intake.budget, &cancel, file);
+            let observed =
+                lookup_literal(&mut state.scanner, &intake.budget, source_cancelled, file);
             match observed {
                 Ok(source) => {
                     state.reconcile.observe(
@@ -315,43 +365,38 @@ pub(super) fn discover(
                 started,
                 ..
             } = &mut *state;
-            let completion = scanner.scan(
-                generation,
-                &intake.budget,
-                || cancel.is_cancelled() || *intake.paused.borrow(),
-                |batch| {
-                    for observation in batch {
-                        if let Some(reason) = observation.reason
-                            && reason.invalidates_coverage()
-                        {
-                            warning = Some((reason, observation.errno));
-                        }
-                        if let Err(error) =
-                            reconcile.observe(generation, observation, started.elapsed(), |_| {})
-                        {
-                            failed = Some(error);
-                            return false;
-                        }
+            let completion = scanner.scan(generation, &intake.budget, source_cancelled, |batch| {
+                for observation in batch {
+                    if let Some(reason) = observation.reason
+                        && reason.invalidates_coverage()
+                    {
+                        warning = Some((reason, observation.errno));
                     }
-                    true
-                },
-            );
+                    if let Err(error) =
+                        reconcile.observe(generation, observation, started.elapsed(), |_| {})
+                    {
+                        failed = Some(error);
+                        return false;
+                    }
+                }
+                true
+            });
             if let Some(error) = failed {
                 return Err(error.into());
             }
             completion
         };
-        if !intake.discovery_ready(&cancel) {
+        if !discovery_ready() {
             return Ok(());
         }
         // Even an empty binding worklist must refresh required root context.
         match state
             .scanner
-            .binding_batch(&intake.budget, || cancel.is_cancelled())
+            .binding_batch(&intake.budget, source_cancelled)
         {
             Ok(mut batch) => {
                 while let Some(id) = state.reconcile.next_binding_check() {
-                    if !intake.discovery_ready(&cancel) {
+                    if !discovery_ready() {
                         return Ok(());
                     }
                     let request = state
@@ -376,7 +421,7 @@ pub(super) fn discover(
             .reconcile
             .finish(completion, state.started.elapsed(), |_| {})?;
         loop {
-            if !intake.discovery_ready(&cancel) {
+            if !discovery_ready() {
                 return Ok(());
             }
             let next = state.reconcile.offers()?.next().map(|offer| {
@@ -399,17 +444,18 @@ pub(super) fn discover(
                 )?;
                 continue;
             }
-            let source = match lookup_literal(&mut state.scanner, &intake.budget, &cancel, &path) {
-                Ok(source) if source.locator == locator => source,
-                _ => {
-                    state.reconcile.acknowledge(
-                        token,
-                        IdentityFeedback::Deferred,
-                        state.started.elapsed(),
-                    )?;
-                    continue;
-                }
-            };
+            let source =
+                match lookup_literal(&mut state.scanner, &intake.budget, source_cancelled, &path) {
+                    Ok(source) if source.locator == locator => source,
+                    _ => {
+                        state.reconcile.acknowledge(
+                            token,
+                            IdentityFeedback::Deferred,
+                            state.started.elapsed(),
+                        )?;
+                        continue;
+                    }
+                };
             let (reply, result) = oneshot::channel();
             if channels
                 .observe(Offer {
@@ -469,7 +515,7 @@ pub(super) fn discover(
 fn lookup_literal(
     scanner: &mut Scanner<PathPolicy>,
     budget: &ProbeBudget,
-    cancel: &Cancellation,
+    mut cancelled: impl FnMut() -> bool,
     file: &std::path::Path,
 ) -> Result<Source, (ScanReason, Option<i32>)> {
     scanner.check_verification().map_err(|e| {
@@ -481,7 +527,7 @@ fn lookup_literal(
         (reason, e.source_error().raw_os_error())
     })?;
     let mut bindings = scanner
-        .binding_batch(budget, || cancel.is_cancelled())
+        .candidate_batch(file, budget, &mut cancelled)
         .map_err(|e| (e.reason, e.errno))?;
     let (check, physical_parent) = bindings
         .check_with_parent(file, None)
@@ -578,8 +624,22 @@ pub(super) fn run(
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
     let reconcile_interval = settings.settings().discovery.reconcile_interval;
+    let tracked_limit = usize::try_from(settings.settings().limits.max_tracked_files)?;
+    let (discovery_pause, delivery_paused) = tokio::sync::watch::channel(false);
+    let setup = ScannerSetup::new(
+        scanner,
+        &settings,
+        delivery_paused,
+        owner.state()?.records().len() < tracked_limit,
+    )?;
+    #[cfg(test)]
+    let setup = {
+        let mut setup = setup;
+        setup.probe = probe.clone();
+        setup
+    };
     scanner_tx
-        .send(ScannerSetup::new(scanner, &settings)?)
+        .send(setup)
         .map_err(|_| "discovery worker stopped")?;
     ready.send(()).map_err(|_| "receiver stopped")?;
     #[cfg(test)]
@@ -594,6 +654,13 @@ pub(super) fn run(
     let mut pending: Option<(Offer, Option<Admission>, Instant)> = None;
     let probe_wake = Arc::new(ReaderWake(tokio::sync::Notify::new()));
     let waker = Waker::from(Arc::clone(&probe_wake));
+    let mut discovery_blocked = false;
+    let mut set_discovery_blocked = |blocked| {
+        if discovery_blocked != blocked {
+            discovery_blocked = blocked;
+            let _ = discovery_pause.send_replace(blocked);
+        }
+    };
     while !cancel.is_cancelled() {
         if probe_wake.0.notified().now_or_never().is_some() {
             scheduler.probe_available();
@@ -638,6 +705,11 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
+        set_discovery_blocked(
+            delivery.is_draining()
+                || delivery.builder().builder.retained().is_some()
+                || delivery.builder_mut(now).is_none(),
+        );
         let intake_allowed = permission.memory && !delivery.is_draining();
         if intake_allowed
             && pending.is_none()
@@ -649,9 +721,14 @@ pub(super) fn run(
             && pending.as_ref().is_some_and(|(_, _, at)| *at <= now)
             && let Some(sink) = delivery.builder_mut(now)
         {
-            // Finish existing progress before starting a registration. This leaves
-            // no delivery completion behind a possibly uncertain registration WAL write.
-            sink.builder.seal()?;
+            // Only registration must wait for existing delivery to settle.
+            // Association scans explicitly allow ordinary progress between steps.
+            if pending
+                .as_ref()
+                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))))
+            {
+                sink.builder.seal()?;
+            }
             if sink.builder.retained().is_none() {
                 let (mut offer, admission, _) = pending.take().expect("pending admission");
                 match admission {
@@ -677,14 +754,19 @@ pub(super) fn run(
                         pending = Some((offer, Some(admission), now));
                     }
                     Some(Admission::Scanning(mut scan)) if !scan.is_complete() => {
-                        let _ = owner.advance_association(&mut scan, || cancel.is_cancelled())?;
-                        #[cfg(test)]
-                        if !scan.is_complete()
-                            && let Some(probe) = &probe
-                        {
-                            probe.before_admission();
+                        match owner.advance_association(&mut scan, || cancel.is_cancelled()) {
+                            Ok(_) => {
+                                #[cfg(test)]
+                                if !scan.is_complete()
+                                    && let Some(probe) = &probe
+                                {
+                                    probe.before_admission();
+                                }
+                                pending = Some((offer, Some(Admission::Scanning(scan)), now));
+                            }
+                            Err(IdentityError::StalePlan) => pending = Some((offer, None, now)),
+                            Err(error) => return Err(error.into()),
                         }
-                        pending = Some((offer, Some(Admission::Scanning(scan)), now));
                     }
                     Some(Admission::Scanning(scan)) => {
                         let admission = classify_admission_open(owner.finish_prepare(
@@ -693,14 +775,19 @@ pub(super) fn run(
                             SystemTime::now(),
                             || offer.source.open(&mut offer.state.scanner, &cancel),
                             || cancel.is_cancelled(),
-                        ))?;
-                        let at = if matches!(admission, Admission::Scanning(_)) {
+                        ));
+                        let admission = match admission {
+                            Ok(admission) => Some(admission),
+                            Err(IdentityError::StalePlan) => None,
+                            Err(error) => return Err(error.into()),
+                        };
+                        let at = if matches!(admission, Some(Admission::Scanning(_))) {
                             now.checked_add(reconcile_interval)
                                 .ok_or("admission deadline overflow")?
                         } else {
                             now
                         };
-                        pending = Some((offer, Some(admission), at));
+                        pending = Some((offer, admission, at));
                     }
                     Some(Admission::Ready(plan)) => {
                         let mut seed = None;
@@ -713,52 +800,59 @@ pub(super) fn run(
                             resident: true,
                         };
                         next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
-                        let _ = offer
-                            .state
-                            .reconcile
-                            .admit_batch(
-                                vec![AdmissionChange {
-                                    token: offer.token,
-                                    file: tracked,
-                                    replace_id: None,
-                                }],
-                                |_| {
-                                    seed = commit_registration(
-                                        &mut owner,
-                                        plan,
-                                        &mut endpoint,
-                                        settings.settings().retry.max_backoff,
-                                        #[cfg(test)]
-                                        probe.as_ref(),
-                                    )?;
-                                    Ok::<_, Failure>(Some(offer.state.started.elapsed()))
-                                },
-                            )
-                            .map_err(|error| match error {
+                        let committed = offer.state.reconcile.admit_batch(
+                            vec![AdmissionChange {
+                                token: offer.token,
+                                file: tracked,
+                                replace_id: None,
+                            }],
+                            |_| {
+                                seed = commit_registration(
+                                    &mut owner,
+                                    plan,
+                                    &mut endpoint,
+                                    settings.settings().retry.max_backoff,
+                                    #[cfg(test)]
+                                    probe.as_ref(),
+                                )?;
+                                Ok::<_, Failure>(Some(offer.state.started.elapsed()))
+                            },
+                        );
+                        if matches!(&committed, Err(AdmissionError::Commit(error))
+                            if matches!(error.downcast_ref::<IdentityError>(), Some(IdentityError::StalePlan)))
+                        {
+                            pending = Some((offer, None, now));
+                        } else {
+                            let _ = committed.map_err(|error| match error {
                                 AdmissionError::Preflight(error) => Failure::from(error),
                                 AdmissionError::Commit(error) => error,
                             })?;
-                        let Some(seed) = seed else {
-                            let _ = owner.sync_checkpoint()?;
-                            return Ok(WorkerExit::Drained);
-                        };
-                        let id = seed.file_id;
-                        let record = owner.state()?.get(&id).ok_or("missing registered file")?;
-                        let key = scheduler
-                            .admit(seed)
-                            .map_err(|_| "reader admission failed")?;
-                        sink.register(
-                            key,
-                            id,
-                            record.file_epoch,
-                            record.committed_offset,
-                            record.framing_resume,
-                            &record.advisory_path,
-                        )?;
-                        let _ = readers.insert(id, key);
-                        offer.source.fingerprint = Vec::new();
-                        let _ = sources.borrow_mut().insert(key, offer.source);
-                        let _ = offer.reply.send(offer.state);
+                            let Some(seed) = seed else {
+                                let _ = owner.sync_checkpoint()?;
+                                return Ok(WorkerExit::Drained);
+                            };
+                            let id = seed.file_id;
+                            let record =
+                                owner.state()?.get(&id).ok_or("missing registered file")?;
+                            let key = scheduler
+                                .admit(seed)
+                                .map_err(|_| "reader admission failed")?;
+                            sink.register(
+                                key,
+                                id,
+                                record.file_epoch,
+                                record.committed_offset,
+                                record.framing_resume,
+                                &record.advisory_path,
+                            )?;
+                            let _ = readers.insert(id, key);
+                            offer.source.fingerprint = Vec::new();
+                            let _ = sources.borrow_mut().insert(key, offer.source);
+                            offer.state.reconcile.set_identity_capacity_available(
+                                owner.state()?.records().len() < tracked_limit,
+                            );
+                            let _ = offer.reply.send(offer.state);
+                        }
                     }
                     Some(
                         admission @ (Admission::Ignored
@@ -770,7 +864,7 @@ pub(super) fn run(
                             Admission::NeedsCapacity => IdentityFeedback::NeedsCapacity,
                             _ => IdentityFeedback::Deferred,
                         };
-                        offer.finish(feedback)?;
+                        offer.finish(feedback, owner.state()?.records().len() < tracked_limit)?;
                         #[cfg(test)]
                         if let Some(probe) = &probe {
                             probe.rescan_requested();
@@ -784,8 +878,14 @@ pub(super) fn run(
         let draining = delivery.is_draining();
         if let Some(sink) = delivery.builder_mut(now) {
             let scheduling = Permission {
-                read: permission.read && pending.is_none(),
-                process: permission.process && pending.is_none(),
+                read: permission.read
+                    && !pending.as_ref().is_some_and(|(_, admission, _)| {
+                        matches!(admission, Some(Admission::Ready(_)))
+                    }),
+                process: permission.process
+                    && !pending.as_ref().is_some_and(|(_, admission, _)| {
+                        matches!(admission, Some(Admission::Ready(_)))
+                    }),
                 ..permission
             };
             let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
@@ -824,6 +924,11 @@ pub(super) fn run(
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
+        set_discovery_blocked(
+            delivery.is_draining()
+                || delivery.builder().builder.retained().is_some()
+                || delivery.builder_mut(now).is_none(),
+        );
         // A drain never waits out a retry backoff to start another attempt.
         if let Some(attempt) = delivery.next_attempt(now)? {
             let mut command_error = None;
@@ -1054,7 +1159,8 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     }
     .compile("group", "main", "logs", dir.path())
     .unwrap();
-    let setup = ScannerSetup::new(scanner, settings.inputs()).unwrap();
+    let (_delivery_pause, delivery_paused) = tokio::sync::watch::channel(false);
+    let setup = ScannerSetup::new(scanner, settings.inputs(), delivery_paused, true).unwrap();
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let _worker = scope.spawn(move || discover(setup, out, intake, stop).unwrap());
@@ -1123,7 +1229,13 @@ fn retargeted_root_with_same_leaf_requires_new_observation() {
     let mut scanner = test_scanner(&file, 1);
     let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
     let cancel = workers.cancellation();
-    let source = lookup_literal(&mut scanner, &ProbeBudget::default(), &cancel, &file).unwrap();
+    let source = lookup_literal(
+        &mut scanner,
+        &ProbeBudget::default(),
+        || cancel.is_cancelled(),
+        &file,
+    )
+    .unwrap();
     fs::remove_file(&alias).unwrap();
     symlink(&other, &alias).unwrap();
     let replacement = FileLocator::from_metadata(&fs::metadata(&other).unwrap());
@@ -1149,10 +1261,10 @@ fn root_alias_does_not_authorize_leaf_symlinks() {
     let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
     let cancel = workers.cancellation();
     let budget = ProbeBudget::default();
-    let source = lookup_literal(&mut scanner, &budget, &cancel, &file).unwrap();
+    let source = lookup_literal(&mut scanner, &budget, || cancel.is_cancelled(), &file).unwrap();
     fs::rename(&file, real.join("original")).unwrap();
     symlink("original", &file).unwrap();
-    assert!(lookup_literal(&mut scanner, &budget, &cancel, &file).is_err());
+    assert!(lookup_literal(&mut scanner, &budget, || cancel.is_cancelled(), &file).is_err());
     assert!(matches!(
         source.open(&mut scanner, &cancel),
         Err(FileAccessError::NotRegular)
@@ -1176,13 +1288,13 @@ fn literal_lookup_classifies_invalid_names() {
         lookup_literal(
             &mut scanner,
             &budget,
-            &cancel,
+            || cancel.is_cancelled(),
             std::path::Path::new("app.log")
         ),
         Err((ScanReason::Policy, None))
     ));
     assert!(matches!(
-        lookup_literal(&mut scanner, &budget, &cancel, &overlong),
+        lookup_literal(&mut scanner, &budget, || cancel.is_cancelled(), &overlong),
         Err((ScanReason::Limit, None))
     ));
 }
