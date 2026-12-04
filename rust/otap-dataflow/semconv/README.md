@@ -89,8 +89,11 @@ The [entity type map](entity-signal-graph.svg) shows registry types, not a
 running topology. Solid arrows connect parent and enclosed scopes; dashed
 arrows connect base scopes and variants.
 
-GitHub's image preview is static. **Download the SVG and open it in a browser**
-to use the signal inspector offline:
+The [Self-observability guide](../docs/self-observability.md#entity-map-and-signal-catalog)
+links to the interactive map published from `main`. GitHub's image preview is
+static. To explore this revision offline, download its SVG and open it in a
+browser. The **Publish semconv entity map** workflow republishes changed SVGs
+after merge; maintainers can also run it manually from `main`.
 
 - Select an entity to see its events and metric sets. Expand **Shared context**
   for its identifying and descriptive attributes and the separate resource.
