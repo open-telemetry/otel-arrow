@@ -118,7 +118,7 @@ impl MetricSetHandler for FlatFileApiKeyAuthMetrics {
         if !MetricValue::from(self.auth_publishes.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.auth_success_latency.get()).is_zero() {
+        if !self.auth_success_latency.is_empty() {
             return true;
         }
         if !MetricValue::from(self.auth_successes.get()).is_zero() {

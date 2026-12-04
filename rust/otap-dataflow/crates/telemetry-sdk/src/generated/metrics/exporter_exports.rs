@@ -86,7 +86,7 @@ impl MetricSetHandler for ExporterExportMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration_seconds.get()).is_zero() {
+        if !self.duration_seconds.is_empty() {
             return true;
         }
         if !MetricValue::from(self.messages.get()).is_zero() {

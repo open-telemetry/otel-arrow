@@ -301,10 +301,10 @@ impl MetricSetHandler for RuntimeControlMetrics {
         if !MetricValue::from(self.downstream_shutdown_sent.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.drain_receiver_phase_duration_ns.get()).is_zero() {
+        if !self.drain_receiver_phase_duration_ns.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.drain_total_duration_ns.get()).is_zero() {
+        if !self.drain_total_duration_ns.is_empty() {
             return true;
         }
         if !MetricValue::from(self.drain_ingress_sent.get()).is_zero() {

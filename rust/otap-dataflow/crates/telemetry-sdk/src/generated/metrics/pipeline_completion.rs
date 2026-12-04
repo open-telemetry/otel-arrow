@@ -213,7 +213,7 @@ impl MetricSetHandler for PipelineCompletionMetrics {
         if !MetricValue::from(self.nack_dropped_no_interest.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.unwind_depth.get()).is_zero() {
+        if !self.unwind_depth.is_empty() {
             return true;
         }
         true

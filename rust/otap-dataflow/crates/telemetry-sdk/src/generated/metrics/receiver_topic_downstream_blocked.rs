@@ -70,7 +70,7 @@ impl MetricSetHandler for TopicBlockedDurationBasicMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -96,7 +96,7 @@ impl TopicBlockedDurationBasicMetrics {
 #[repr(C, align(64))]
 pub struct TopicBlockedDurationDetailedMetrics {
     /// Time blocked while forwarding one message to downstream.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramDetailed,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -109,7 +109,7 @@ static TOPIC_BLOCKED_DURATION_DETAILED_METRICS_DESCRIPTOR: MetricsDescriptor = M
         name: "duration",
         unit: "s",
         brief: "Time blocked while forwarding one message to downstream.",
-        instrument: Instrument::Mmsc,
+        instrument: Instrument::ExponentialHistogram,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::F64,
     }],
@@ -133,7 +133,7 @@ impl MetricSetHandler for TopicBlockedDurationDetailedMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -159,7 +159,7 @@ impl TopicBlockedDurationDetailedMetrics {
 #[repr(C, align(64))]
 pub struct TopicBlockedDurationNormalMetrics {
     /// Time blocked while forwarding one message to downstream.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramNormal,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -172,7 +172,7 @@ static TOPIC_BLOCKED_DURATION_NORMAL_METRICS_DESCRIPTOR: MetricsDescriptor = Met
         name: "duration",
         unit: "s",
         brief: "Time blocked while forwarding one message to downstream.",
-        instrument: Instrument::Mmsc,
+        instrument: Instrument::ExponentialHistogram,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::F64,
     }],
@@ -196,7 +196,7 @@ impl MetricSetHandler for TopicBlockedDurationNormalMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false

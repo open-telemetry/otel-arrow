@@ -155,11 +155,11 @@ impl ChannelReceiverStateMetrics {
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
 pub struct ControlChannelReceiverMetrics {
-    /// Configured maximum number of buffered messages.
+    /// Configured maximum number of buffered control messages.
     pub capacity: otel_arrow_dfe_telemetry::instrument::Gauge<u64>,
-    /// Messages successfully dequeued from the channel.
+    /// Control messages successfully dequeued from the channel.
     pub messages: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Current number of messages buffered in the channel.
+    /// Current number of control messages buffered in the channel.
     pub queue_depth: otel_arrow_dfe_telemetry::instrument::Gauge<u64>,
 }
 
@@ -173,7 +173,7 @@ static CONTROL_CHANNEL_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsD
         MetricsField {
             name: "capacity",
             unit: "{message}",
-            brief: "Configured maximum number of buffered messages.",
+            brief: "Configured maximum number of buffered control messages.",
             instrument: Instrument::Gauge,
             temporality: None,
             value_type: MetricValueType::U64,
@@ -181,7 +181,7 @@ static CONTROL_CHANNEL_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsD
         MetricsField {
             name: "messages",
             unit: "{message}",
-            brief: "Messages successfully dequeued from the channel.",
+            brief: "Control messages successfully dequeued from the channel.",
             instrument: Instrument::Counter,
             temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
             value_type: MetricValueType::U64,
@@ -189,7 +189,7 @@ static CONTROL_CHANNEL_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsD
         MetricsField {
             name: "queue.depth",
             unit: "{message}",
-            brief: "Current number of messages buffered in the channel.",
+            brief: "Current number of control messages buffered in the channel.",
             instrument: Instrument::Gauge,
             temporality: None,
             value_type: MetricValueType::U64,

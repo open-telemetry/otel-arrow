@@ -88,7 +88,7 @@ impl MetricSetHandler for AzureMonitorExporterHttpMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.latency.get()).is_zero() {
+        if !self.latency.is_empty() {
             return true;
         }
         if !MetricValue::from(self.responses.get()).is_zero() {

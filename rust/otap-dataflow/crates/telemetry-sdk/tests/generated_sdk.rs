@@ -130,6 +130,52 @@ fn generated_metric_set_registers_and_snapshots() {
     assert!(metrics.needs_flush());
 }
 
+/// Scenario: one wire duration is exported at three configured resolutions.
+/// Guarantees: each declaration preserves its histogram tier, descriptor, and brief override.
+#[test]
+fn receiver_duration_uses_the_declared_histogram_tier() {
+    use otel_arrow_dfe_telemetry::descriptor::Instrument;
+    use otel_arrow_dfe_telemetry::instrument::DistributionValue;
+    use otel_arrow_dfe_telemetry::metrics::MetricValue::Distribution;
+    use otel_arrow_dfe_telemetry_sdk::metrics::receiver_processing::*;
+
+    let basic = ReceiverProcessingBasicMetrics::default();
+    let mut normal = ReceiverProcessingNormalMetrics::default();
+    let detailed = ReceiverProcessingDetailedMetrics::default();
+    assert!(matches!(
+        basic.snapshot_values().as_slice(),
+        [Distribution(DistributionValue::Basic(_))]
+    ));
+    assert!(matches!(
+        normal.snapshot_values().as_slice(),
+        [Distribution(DistributionValue::Normal(_))]
+    ));
+    assert!(matches!(
+        detailed.snapshot_values().as_slice(),
+        [Distribution(DistributionValue::Detailed(_))]
+    ));
+    assert_eq!(basic.descriptor().metrics[0].instrument, Instrument::Mmsc);
+    for descriptor in [normal.descriptor(), detailed.descriptor()] {
+        assert_eq!(
+            descriptor.metrics[0].instrument,
+            Instrument::ExponentialHistogram
+        );
+        assert_eq!(
+            descriptor.metrics[0].name,
+            basic.descriptor().metrics[0].name
+        );
+    }
+    assert!(normal.descriptor().metrics[0].brief.contains("Ack/Nack"));
+    assert_eq!(
+        detailed.descriptor().metrics[0].brief,
+        basic.descriptor().metrics[0].brief
+    );
+    normal.duration.record(0.25);
+    assert!(normal.needs_flush());
+    normal.clear_values();
+    assert!(!normal.needs_flush());
+}
+
 /// Scenario: an engine-wide scope is used to emit telemetry from an identified resource.
 /// Guarantees: resource identity metadata is retained without duplicating the key on the scope.
 #[test]

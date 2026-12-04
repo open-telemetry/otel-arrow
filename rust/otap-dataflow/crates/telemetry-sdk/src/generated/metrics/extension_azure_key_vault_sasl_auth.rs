@@ -115,7 +115,7 @@ impl MetricSetHandler for AzureKeyVaultSaslAuthMetrics {
         if !MetricValue::from(self.acquisition_failures.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.acquisition_success_latency.get()).is_zero() {
+        if !self.acquisition_success_latency.is_empty() {
             return true;
         }
         if !MetricValue::from(self.acquisition_successes.get()).is_zero() {

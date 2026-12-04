@@ -159,7 +159,7 @@ impl MetricSetHandler for PrometheusReceiverMetrics {
         if !MetricValue::from(self.data_points_decoded.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.scrape_duration_ns.get()).is_zero() {
+        if !self.scrape_duration_ns.is_empty() {
             return true;
         }
         if !MetricValue::from(self.scrapes_completed.get()).is_zero() {

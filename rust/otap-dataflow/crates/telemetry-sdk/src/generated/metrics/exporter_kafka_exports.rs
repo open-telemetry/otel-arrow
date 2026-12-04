@@ -70,7 +70,7 @@ impl MetricSetHandler for KafkaExporterExportMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.bytes.get()).is_zero() {
+        if !self.bytes.is_empty() {
             return true;
         }
         false

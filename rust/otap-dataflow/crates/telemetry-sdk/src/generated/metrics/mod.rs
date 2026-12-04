@@ -98,6 +98,7 @@ pub mod receiver_etw_drops;
 pub mod receiver_etw_events;
 pub mod receiver_etw_session;
 pub mod receiver_host_metrics;
+pub mod receiver_host_metrics_errors;
 pub mod receiver_journald_acknowledgements;
 pub mod receiver_journald_checkpoints;
 pub mod receiver_journald_lifecycle;

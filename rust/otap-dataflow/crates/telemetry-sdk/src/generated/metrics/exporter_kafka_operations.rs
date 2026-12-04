@@ -70,7 +70,7 @@ impl MetricSetHandler for KafkaExporterOperationMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false

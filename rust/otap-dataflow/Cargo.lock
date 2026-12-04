@@ -8421,7 +8421,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-telemetry-sdk"
-version = "0.67.0"
+version = "0.68.0"
 dependencies = [
  "otel-arrow-dfe-telemetry",
 ]

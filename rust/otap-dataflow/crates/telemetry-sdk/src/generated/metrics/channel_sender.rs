@@ -130,7 +130,7 @@ impl MetricSetHandler for ChannelSenderMetrics {
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
 pub struct ControlChannelSenderFailureMetrics {
-    /// Failed or refused immediate send attempts.
+    /// Failed or refused immediate control-message send attempts.
     pub failures: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
 }
 
@@ -143,7 +143,7 @@ static CONTROL_CHANNEL_SENDER_FAILURE_METRICS_DESCRIPTOR: MetricsDescriptor = Me
     metrics: &[MetricsField {
         name: "failures",
         unit: "{message}",
-        brief: "Failed or refused immediate send attempts.",
+        brief: "Failed or refused immediate control-message send attempts.",
         instrument: Instrument::Counter,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::U64,
@@ -179,7 +179,7 @@ impl MetricSetHandler for ControlChannelSenderFailureMetrics {
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
 pub struct ControlChannelSenderMetrics {
-    /// Messages whose immediate channel send attempt terminated.
+    /// Control messages whose immediate channel send attempt terminated.
     pub messages: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
 }
 
@@ -191,7 +191,7 @@ static CONTROL_CHANNEL_SENDER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDes
     metrics: &[MetricsField {
         name: "messages",
         unit: "{message}",
-        brief: "Messages whose immediate channel send attempt terminated.",
+        brief: "Control messages whose immediate channel send attempt terminated.",
         instrument: Instrument::Counter,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::U64,

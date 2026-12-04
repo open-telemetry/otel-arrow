@@ -205,19 +205,19 @@ impl MetricSetHandler for TrafficGeneratorOtherMetrics {
         if !MetricValue::from(self.completion_drain_deadline_forced.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.smooth_batch_tick_lateness_duration_s.get()).is_zero() {
+        if !self.smooth_batch_tick_lateness_duration_s.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.smooth_late_remaining_batches.get()).is_zero() {
+        if !self.smooth_late_remaining_batches.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.smooth_late_remaining_items.get()).is_zero() {
+        if !self.smooth_late_remaining_items.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.smooth_payload_generate_duration_s.get()).is_zero() {
+        if !self.smooth_payload_generate_duration_s.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.smooth_payload_send_duration_s.get()).is_zero() {
+        if !self.smooth_payload_send_duration_s.is_empty() {
             return true;
         }
         if !MetricValue::from(self.smooth_runs_started.get()).is_zero() {

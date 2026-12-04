@@ -10,6 +10,9 @@ comment_formats:
     trim: true
 default_comment_format: rust
 
+jq_modules:
+  - metric-sets.jq
+
 templates:
 - template: generated/mod.rs.j2
   filter: "."
@@ -27,16 +30,6 @@ templates:
   application_mode: single
   file_name: metrics/mod.rs
 - template: metrics/metric_set.rs.j2
-  filter: >-
-    . as $schema
-    | $params.metric_sets
-    | map(. as $spec | {
-        "spec": $spec,
-        "metrics": [
-          $schema.registry.metrics[]
-          | select(.annotations.otap_dataflow.metric_set == $spec.id)
-        ],
-        "entities": $schema.registry.entities
-      })
+  filter: "metric_sets($params.metric_sets)"
   application_mode: each
   file_name: "metrics/{{ ctx.spec.id | snake_case }}.rs"

@@ -36,33 +36,28 @@ impl AssociatedEntity for entities::{{ entity.annotations.otap_dataflow.rust.typ
 {{ implement_association(candidate) }}
 {% endfor %}
 
-{% macro emit_metric_set(type_name, metric_names=none) %}
+{% macro emit_metric_set(type_name, metrics) %}
 /// Strongly typed values for the `{{ ctx.spec.id }}` metric set.
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
 pub struct {{ type_name }} {
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
 {{ (metric.brief or metric.name) | comment | indent(4) }}
     pub {{ sdk.metric_field_name(metric, ctx.spec.id) }}: {{ sdk.metric_instrument_type(metric) }},
-{% endif %}
 {% endfor %}
 }
 
 /// Per-field conditional availability in descriptor order.
 pub const {{ type_name | screaming_snake_case }}_METRIC_AVAILABILITY: &[Option<&str>] = &[
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
     {% if metric.annotations.otap_dataflow.availability is defined %}Some({{ sdk.rust_string(metric.annotations.otap_dataflow.availability) }}){% else %}AVAILABILITY{% endif %},
-{% endif %}
 {% endfor %}
 ];
 
 static {{ type_name | screaming_snake_case }}_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
     name: METRIC_SET,
     metrics: &[
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
         MetricsField {
             name: {{ sdk.rust_string(sdk.metric_short_name(metric, ctx.spec.id)) }},
             unit: {{ sdk.rust_string(metric.unit) }},
@@ -71,7 +66,6 @@ static {{ type_name | screaming_snake_case }}_DESCRIPTOR: MetricsDescriptor = Me
             temporality: {{ sdk.descriptor_temporality(metric) }},
             value_type: {{ sdk.descriptor_value_type(metric) }},
         },
-{% endif %}
 {% endfor %}
     ],
 };
@@ -85,42 +79,38 @@ impl MetricSetHandler for {{ type_name }} {
     #[inline]
     fn snapshot_values(&self) -> Vec<MetricValue> {
         vec![
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
             MetricValue::from(self.{{ sdk.metric_field_name(metric, ctx.spec.id) }}.get()),
-{% endif %}
 {% endfor %}
         ]
     }
 
     #[inline]
     fn clear_values(&mut self) {
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
 {% if metric.instrument == "histogram" or (metric.instrument == "counter" and metric.annotations.otap_dataflow.recording != "observed") %}
         self.{{ sdk.metric_field_name(metric, ctx.spec.id) }}.reset();
-{% endif %}
 {% endif %}
 {% endfor %}
     }
 
     #[inline]
     fn needs_flush(&self) -> bool {
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
-{% if metric.instrument == "counter" and metric.annotations.otap_dataflow.recording != "observed" or metric.instrument == "histogram" %}
+{% for metric in metrics %}
+{% if metric.instrument == "histogram" %}
+        if !self.{{ sdk.metric_field_name(metric, ctx.spec.id) }}.is_empty() {
+            return true;
+        }
+{% elif metric.instrument == "counter" and metric.annotations.otap_dataflow.recording != "observed" %}
         if !MetricValue::from(self.{{ sdk.metric_field_name(metric, ctx.spec.id) }}.get()).is_zero() {
             return true;
         }
 {% endif %}
-{% endif %}
 {% endfor %}
 {% set state = namespace(always_flush=false) %}
-{% for metric in ctx.metrics %}
-{% if metric_names is none or metric.name in metric_names %}
+{% for metric in metrics %}
 {% if metric.instrument == "gauge" or metric.instrument == "updowncounter" or (metric.instrument == "counter" and metric.annotations.otap_dataflow.recording == "observed") %}
 {% set state.always_flush = true %}
-{% endif %}
 {% endif %}
 {% endfor %}
         {{ state.always_flush }}
@@ -129,8 +119,8 @@ impl MetricSetHandler for {{ type_name }} {
 
 {# A plain runtime registration cannot carry per-datapoint attributes. #}
 {% set registration = namespace(plain=true) %}
-{% for metric in ctx.metrics %}
-{% if (metric_names is none or metric.name in metric_names) and metric.attributes %}
+{% for metric in metrics %}
+{% if metric.attributes %}
 {% set registration.plain = false %}
 {% endif %}
 {% endfor %}
@@ -151,10 +141,6 @@ impl {{ type_name }} {
 {% if ctx.spec.rust.measurement %}
 {% include "metrics/measurement.rs.j2" %}
 {% endif %}
-{% if ctx.spec.rust.type %}
-{{ emit_metric_set(ctx.spec.rust.type) }}
-{% else %}
-{% for rust_type in ctx.spec.rust.types %}
+{% for rust_type in ctx.declarations %}
 {{ emit_metric_set(rust_type.type, rust_type.metrics) }}
 {% endfor %}
-{% endif %}

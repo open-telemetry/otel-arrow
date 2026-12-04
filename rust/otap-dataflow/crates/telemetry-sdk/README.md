@@ -25,6 +25,11 @@ does not use a thread-local scratch vector, and does not extend lifetimes with
 unsafe code. Metric recording remains direct struct-field access without a
 hash-map or string lookup.
 
+When several Rust declarations share a wire metric, each keeps the instrument
+tier and description specified for it in the metric-set catalog. For example,
+the basic, normal, and detailed receiver-processing durations share one wire
+name but retain different histogram resolutions.
+
 Sets that require registration-time or per-measurement attributes expose their
 instruments and descriptors, but not a plain registration method: registering
 them without those attributes would emit incomplete telemetry. The smooth-send

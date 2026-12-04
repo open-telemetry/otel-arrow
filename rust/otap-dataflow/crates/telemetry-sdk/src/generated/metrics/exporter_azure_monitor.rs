@@ -101,10 +101,10 @@ impl MetricSetHandler for AzureMonitorExporterBatchMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.batch_size.get()).is_zero() {
+        if !self.batch_size.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.batch_uncompressed_size.get()).is_zero() {
+        if !self.batch_uncompressed_size.is_empty() {
             return true;
         }
         if !MetricValue::from(self.batches.get()).is_zero() {

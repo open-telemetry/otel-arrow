@@ -250,22 +250,22 @@ impl MetricSetHandler for BatchProcessorMetrics {
         if !MetricValue::from(self.dropped_conversion.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.flush_age_duration.get()).is_zero() {
+        if !self.flush_age_duration.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.flush_output_batches.get()).is_zero() {
+        if !self.flush_output_batches.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.flush_output_bytes.get()).is_zero() {
+        if !self.flush_output_bytes.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.flush_pending_bytes.get()).is_zero() {
+        if !self.flush_pending_bytes.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.flush_pending_requests.get()).is_zero() {
+        if !self.flush_pending_requests.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.flush_timer_lateness_duration.get()).is_zero() {
+        if !self.flush_timer_lateness_duration.is_empty() {
             return true;
         }
         if !MetricValue::from(self.flushes_size.get()).is_zero() {

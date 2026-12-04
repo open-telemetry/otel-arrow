@@ -31,42 +31,21 @@ impl AssociatedEntity for entities::NodeWithCustomAttributeSet {}
 /// Strongly typed values for the `receiver.host_metrics` metric set.
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
-pub struct HostMetricsReceiverMetrics {
+pub struct HostMetricsGeneralMetrics {
     /// Number of batches sent downstream.
     pub batches_sent: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
     /// Number of due metric families processed.
     pub families_scraped: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of source read errors skipped because other families succeeded.
-    pub partial_errors: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Wall-clock scrape duration.
-    pub scrape_duration_ns: otel_arrow_dfe_telemetry::instrument::Mmsc,
     /// Delay between scheduled and actual scrape start.
     pub scrape_lag_ns: otel_arrow_dfe_telemetry::instrument::Mmsc,
-    /// Number of scraper worker failures.
-    pub scraper_failures: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of scrape ticks that built and sent a metrics batch.
-    pub scrapes_completed: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of fatal scrape failures.
-    pub scrapes_failed: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of scrape ticks skipped or timed out before completion.
-    pub scrapes_overrun: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
+    /// Number of scheduled scrape ticks skipped because the worker was busy.
+    pub scrapes_skipped: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
     /// Number of scrape ticks started.
     pub scrapes_started: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of downstream send failures.
-    pub send_failures: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
-    /// Number of source read errors seen during scrapes.
-    pub source_read_errors: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
 }
 
 /// Per-field conditional availability in descriptor order.
-pub const HOST_METRICS_RECEIVER_METRICS_METRIC_AVAILABILITY: &[Option<&str>] = &[
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
-    Some("feature = \"host-metrics\""),
+pub const HOST_METRICS_GENERAL_METRICS_METRIC_AVAILABILITY: &[Option<&str>] = &[
     Some("feature = \"host-metrics\""),
     Some("feature = \"host-metrics\""),
     Some("feature = \"host-metrics\""),
@@ -74,7 +53,7 @@ pub const HOST_METRICS_RECEIVER_METRICS_METRIC_AVAILABILITY: &[Option<&str>] = &
     Some("feature = \"host-metrics\""),
 ];
 
-static HOST_METRICS_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
+static HOST_METRICS_GENERAL_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
     name: METRIC_SET,
     metrics: &[
         MetricsField {
@@ -94,22 +73,6 @@ static HOST_METRICS_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDesc
             value_type: MetricValueType::U64,
         },
         MetricsField {
-            name: "partial.errors",
-            unit: "{error}",
-            brief: "Number of source read errors skipped because other families succeeded.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
-        MetricsField {
-            name: "scrape.duration.ns",
-            unit: "ns",
-            brief: "Wall-clock scrape duration.",
-            instrument: Instrument::Mmsc,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::F64,
-        },
-        MetricsField {
             name: "scrape.lag.ns",
             unit: "ns",
             brief: "Delay between scheduled and actual scrape start.",
@@ -118,33 +81,9 @@ static HOST_METRICS_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDesc
             value_type: MetricValueType::F64,
         },
         MetricsField {
-            name: "scraper.failures",
-            unit: "{error}",
-            brief: "Number of scraper worker failures.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
-        MetricsField {
-            name: "scrapes.completed",
+            name: "scrapes.skipped",
             unit: "{scrape}",
-            brief: "Number of scrape ticks that built and sent a metrics batch.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
-        MetricsField {
-            name: "scrapes.failed",
-            unit: "{scrape}",
-            brief: "Number of fatal scrape failures.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
-        MetricsField {
-            name: "scrapes.overrun",
-            unit: "{scrape}",
-            brief: "Number of scrape ticks skipped or timed out before completion.",
+            brief: "Number of scheduled scrape ticks skipped because the worker was busy.",
             instrument: Instrument::Counter,
             temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
             value_type: MetricValueType::U64,
@@ -157,29 +96,13 @@ static HOST_METRICS_RECEIVER_METRICS_DESCRIPTOR: MetricsDescriptor = MetricsDesc
             temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
             value_type: MetricValueType::U64,
         },
-        MetricsField {
-            name: "send.failures",
-            unit: "{error}",
-            brief: "Number of downstream send failures.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
-        MetricsField {
-            name: "source.read.errors",
-            unit: "{error}",
-            brief: "Number of source read errors seen during scrapes.",
-            instrument: Instrument::Counter,
-            temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
-            value_type: MetricValueType::U64,
-        },
     ],
 };
 
-impl MetricSetHandler for HostMetricsReceiverMetrics {
+impl MetricSetHandler for HostMetricsGeneralMetrics {
     #[inline]
     fn descriptor(&self) -> &'static MetricsDescriptor {
-        &HOST_METRICS_RECEIVER_METRICS_DESCRIPTOR
+        &HOST_METRICS_GENERAL_METRICS_DESCRIPTOR
     }
 
     #[inline]
@@ -187,16 +110,9 @@ impl MetricSetHandler for HostMetricsReceiverMetrics {
         vec![
             MetricValue::from(self.batches_sent.get()),
             MetricValue::from(self.families_scraped.get()),
-            MetricValue::from(self.partial_errors.get()),
-            MetricValue::from(self.scrape_duration_ns.get()),
             MetricValue::from(self.scrape_lag_ns.get()),
-            MetricValue::from(self.scraper_failures.get()),
-            MetricValue::from(self.scrapes_completed.get()),
-            MetricValue::from(self.scrapes_failed.get()),
-            MetricValue::from(self.scrapes_overrun.get()),
+            MetricValue::from(self.scrapes_skipped.get()),
             MetricValue::from(self.scrapes_started.get()),
-            MetricValue::from(self.send_failures.get()),
-            MetricValue::from(self.source_read_errors.get()),
         ]
     }
 
@@ -204,16 +120,9 @@ impl MetricSetHandler for HostMetricsReceiverMetrics {
     fn clear_values(&mut self) {
         self.batches_sent.reset();
         self.families_scraped.reset();
-        self.partial_errors.reset();
-        self.scrape_duration_ns.reset();
         self.scrape_lag_ns.reset();
-        self.scraper_failures.reset();
-        self.scrapes_completed.reset();
-        self.scrapes_failed.reset();
-        self.scrapes_overrun.reset();
+        self.scrapes_skipped.reset();
         self.scrapes_started.reset();
-        self.send_failures.reset();
-        self.source_read_errors.reset();
     }
 
     #[inline]
@@ -224,41 +133,20 @@ impl MetricSetHandler for HostMetricsReceiverMetrics {
         if !MetricValue::from(self.families_scraped.get()).is_zero() {
             return true;
         }
-        if !MetricValue::from(self.partial_errors.get()).is_zero() {
+        if !self.scrape_lag_ns.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.scrape_duration_ns.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.scrape_lag_ns.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.scraper_failures.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.scrapes_completed.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.scrapes_failed.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.scrapes_overrun.get()).is_zero() {
+        if !MetricValue::from(self.scrapes_skipped.get()).is_zero() {
             return true;
         }
         if !MetricValue::from(self.scrapes_started.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.send_failures.get()).is_zero() {
-            return true;
-        }
-        if !MetricValue::from(self.source_read_errors.get()).is_zero() {
             return true;
         }
         false
     }
 }
 
-impl HostMetricsReceiverMetrics {
+impl HostMetricsGeneralMetrics {
     /// Registers this metric set against a semantically compatible entity.
     #[must_use]
     pub fn register<E>(

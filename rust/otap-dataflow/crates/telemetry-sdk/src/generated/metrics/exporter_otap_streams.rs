@@ -153,25 +153,25 @@ impl MetricSetHandler for OtapExporterStreamMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.correlation_depth.get()).is_zero() {
+        if !self.correlation_depth.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.correlation_enqueue_duration_seconds.get()).is_zero() {
+        if !self.correlation_enqueue_duration_seconds.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.encode_duration_seconds.get()).is_zero() {
+        if !self.encode_duration_seconds.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.enqueue_depth.get()).is_zero() {
+        if !self.enqueue_depth.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.enqueue_duration_seconds.get()).is_zero() {
+        if !self.enqueue_duration_seconds.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.response_active.get()).is_zero() {
+        if !self.response_active.is_empty() {
             return true;
         }
-        if !MetricValue::from(self.response_wait_duration_seconds.get()).is_zero() {
+        if !self.response_wait_duration_seconds.is_empty() {
             return true;
         }
         false

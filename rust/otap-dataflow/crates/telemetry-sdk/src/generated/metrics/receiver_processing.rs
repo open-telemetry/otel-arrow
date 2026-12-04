@@ -77,7 +77,7 @@ impl MetricSetHandler for ReceiverProcessingBasicMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -103,7 +103,7 @@ impl ReceiverProcessingBasicMetrics {
 #[repr(C, align(64))]
 pub struct ReceiverProcessingDetailedMetrics {
     /// Node-defined receiver-local processing time.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramDetailed,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -116,7 +116,7 @@ static RECEIVER_PROCESSING_DETAILED_METRICS_DESCRIPTOR: MetricsDescriptor = Metr
         name: "duration",
         unit: "s",
         brief: "Node-defined receiver-local processing time.",
-        instrument: Instrument::Mmsc,
+        instrument: Instrument::ExponentialHistogram,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::F64,
     }],
@@ -140,7 +140,7 @@ impl MetricSetHandler for ReceiverProcessingDetailedMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -165,8 +165,8 @@ impl ReceiverProcessingDetailedMetrics {
 #[derive(Debug, Default, Clone)]
 #[repr(C, align(64))]
 pub struct ReceiverProcessingNormalMetrics {
-    /// Node-defined receiver-local processing time.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    /// Node-defined receiver-local processing time. Each receiver documents its stable start and end boundary. Downstream processing, batching wait, handoff wait, and Ack/Nack completion are excluded.
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramNormal,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -177,8 +177,8 @@ static RECEIVER_PROCESSING_NORMAL_METRICS_DESCRIPTOR: MetricsDescriptor = Metric
     metrics: &[MetricsField {
         name: "duration",
         unit: "s",
-        brief: "Node-defined receiver-local processing time.",
-        instrument: Instrument::Mmsc,
+        brief: "Node-defined receiver-local processing time. Each receiver documents its stable start and end boundary. Downstream processing, batching wait, handoff wait, and Ack/Nack completion are excluded.",
+        instrument: Instrument::ExponentialHistogram,
         temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
         value_type: MetricValueType::F64,
     }],
@@ -202,7 +202,7 @@ impl MetricSetHandler for ReceiverProcessingNormalMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false

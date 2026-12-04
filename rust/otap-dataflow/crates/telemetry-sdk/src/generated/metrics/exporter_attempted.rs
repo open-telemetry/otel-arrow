@@ -75,7 +75,7 @@ impl MetricSetHandler for ExporterAttemptedDurationBasicMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -87,7 +87,7 @@ impl MetricSetHandler for ExporterAttemptedDurationBasicMetrics {
 #[repr(C, align(64))]
 pub struct ExporterAttemptedDurationDetailedMetrics {
     /// Time spent performing export attempts, including backend latency.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramDetailed,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -101,7 +101,7 @@ static EXPORTER_ATTEMPTED_DURATION_DETAILED_METRICS_DESCRIPTOR: MetricsDescripto
             name: "duration",
             unit: "s",
             brief: "Time spent performing export attempts, including backend latency.",
-            instrument: Instrument::Mmsc,
+            instrument: Instrument::ExponentialHistogram,
             temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
             value_type: MetricValueType::F64,
         }],
@@ -125,7 +125,7 @@ impl MetricSetHandler for ExporterAttemptedDurationDetailedMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
@@ -137,7 +137,7 @@ impl MetricSetHandler for ExporterAttemptedDurationDetailedMetrics {
 #[repr(C, align(64))]
 pub struct ExporterAttemptedDurationNormalMetrics {
     /// Time spent performing export attempts, including backend latency.
-    pub duration: otel_arrow_dfe_telemetry::instrument::Mmsc,
+    pub duration: otel_arrow_dfe_telemetry::instrument::HistogramNormal,
 }
 
 /// Per-field conditional availability in descriptor order.
@@ -151,7 +151,7 @@ static EXPORTER_ATTEMPTED_DURATION_NORMAL_METRICS_DESCRIPTOR: MetricsDescriptor 
             name: "duration",
             unit: "s",
             brief: "Time spent performing export attempts, including backend latency.",
-            instrument: Instrument::Mmsc,
+            instrument: Instrument::ExponentialHistogram,
             temporality: Some(otel_arrow_dfe_telemetry::descriptor::Temporality::Delta),
             value_type: MetricValueType::F64,
         }],
@@ -175,7 +175,7 @@ impl MetricSetHandler for ExporterAttemptedDurationNormalMetrics {
 
     #[inline]
     fn needs_flush(&self) -> bool {
-        if !MetricValue::from(self.duration.get()).is_zero() {
+        if !self.duration.is_empty() {
             return true;
         }
         false
