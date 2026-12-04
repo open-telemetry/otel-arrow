@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Scenario: Driver-constructed historical fixtures include calendar-disagreement leap days, without a live Oracle server.
+/// Scenario: Driver-constructed historical fixtures span the native fallback cutoff and calendar-disagreement leap days.
 /// Guarantees: Only mapped native event times gain fallback provenance; body, scalar/composite cursor text, and checkpoint bytes remain unchanged.
 #[test]
 fn mapped_native_historical_event_time_preserves_body_and_cursor_text() {
@@ -19,10 +19,12 @@ fn mapped_native_historical_event_time_preserves_body_and_cursor_text() {
         (1400, 2, 29, "1400-02-29", true),
         (1500, 2, 29, "1500-02-29", true),
         (-4712, 1, 2, "-4712-01-02", true),
-        (1, 1, 2, "0001-01-02", false),
-        (1200, 2, 29, "1200-02-29", false),
-        (1500, 2, 28, "1500-02-28", false),
-        (1504, 2, 29, "1504-02-29", false),
+        (1, 1, 2, "0001-01-02", true),
+        (1200, 2, 29, "1200-02-29", true),
+        (1500, 2, 28, "1500-02-28", true),
+        (1504, 2, 29, "1504-02-29", true),
+        (1581, 12, 31, "1581-12-31", true),
+        (1582, 1, 1, "1582-01-01", false),
         (1700, 2, 29, "1700-02-29", false),
         (1969, 12, 31, "1969-12-31", false),
         (2026, 1, 2, "2026-01-02", false),
@@ -130,6 +132,27 @@ fn mapped_native_historical_event_time_preserves_body_and_cursor_text() {
                     body.values[0].value.as_ref().and_then(|value| value.value.as_ref()),
                     Some(any_value::Value::StringValue(text)) if text == &expected
                 ));
+            }
+        }
+    }
+}
+
+/// Scenario: Mapped and unmapped native timestamps fall immediately before or in the cutoff year.
+/// Guarantees: Only mapped years below 1582 gain native fallback provenance, for both zoned and unzoned values.
+#[test]
+fn native_event_time_fallback_cutoff_is_exclusive() {
+    for (year, before_cutoff) in [(1581, true), (1582, false)] {
+        let timestamp = Timestamp::new(year, 1, 1, 0, 0, 0, 0)
+            .expect("driver-constructed fixture, not a live Oracle result")
+            .and_tz_offset(0)
+            .expect("native timezone");
+        for zoned in [false, true] {
+            for mapped in [false, true] {
+                let value = normalize_native_timestamp(timestamp, zoned, mapped);
+                assert_eq!(
+                    matches!(value, CellValue::NativeTimestampBeforeEpoch(_)),
+                    mapped && before_cutoff,
+                );
             }
         }
     }
