@@ -805,8 +805,19 @@ jobs:
       - name: Install stable wasm guest target
         run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
         working-directory: ./rust/otap-dataflow
-      - name: Run tests with coverage
-        run: cargo llvm-cov nextest --locked --profile ci --all-features --workspace --lcov --output-path lcov.info
+      - name: Run workspace tests and native conformance with coverage
+        # Share instrumentation with the Cargo builds and subprocesses launched by xtask.
+        run: |
+          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/otap-coverage.env"
+          source "$RUNNER_TEMP/otap-coverage.env"
+          cargo llvm-cov clean --workspace
+          cargo nextest run --locked --profile ci --all-features --workspace
+          cargo xtask conformance
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         working-directory: ./rust/otap-dataflow
       # NOTE: when adding or removing a codecov upload step anywhere in
       # the repo, update `codecov.notify.after_n_builds` in
