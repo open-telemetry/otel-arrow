@@ -40,7 +40,9 @@ rows to that ledger:
 - An edit replaces any existing values of the header it adds, instead
   of appending.
 - An edit re-forms the composites that read the header it adds.
-- A merge forms absent composites over the entries it keeps.
+- A merge forms the absent composites that `keep` lists or a
+  downstream node selects, over the entries it keeps, with new random
+  values when its inputs disagree.
 
 Each row lands as its own pull request, on the old compiler where it
 allows, so that the swap's equivalence review stays clean.
@@ -258,7 +260,7 @@ Topic dispatch selects `otherwise` for both `Missing` and `NoMatch`.
 | --- | --- | --- | --- |
 | Produce | Context arrival source | Receivers, traffic generator | Every selected composite |
 | Edit | 1:1 or 1:N projector source | Partition processor | Composites that read an added header |
-| Merge | N:1 or N:M projector source | Batch, temporal reaggregation | Absent selected composites over kept entries, without random members |
+| Merge | N:1 or N:M projector source | Batch, temporal reaggregation | Absent listed or selected composites over kept entries |
 <!-- markdownlint-enable MD013 -->
 
 ### Edited contexts
@@ -340,8 +342,10 @@ A merge node lists the entries it keeps under `context.keep`, using
 RFC 0006 selectors
 ([#4809](https://github.com/open-telemetry/otel-arrow/issues/4809)).
 Its output keeps the peer address and each listed entry that every
-contributing input holds equally, then forms the absent composites
-that a downstream node selects from the entries it kept. `keep` does
+contributing input holds equally. It then forms each composite that
+`keep` lists or a downstream node selects, if the composite is still
+absent and its presence gates hold over the kept entries, as a
+receiver forms the context of a new request. `keep` does
 not create batch partitions, as RFC 0004, amended in
 [#4421](https://github.com/open-telemetry/otel-arrow/pull/4421),
 requires, so a batch can mix tenants; to keep tenants apart, dispatch
@@ -370,7 +374,9 @@ pipelines:
 
 A batch of `acme` requests keeps `customer_id: acme`, and a batch of
 fragments of one request keeps its `request` ID. A batch that mixes
-customers or requests drops the entry on which they differ.
+customers drops `customer_id`. A batch that mixes requests is a new
+request, so it gets a new `request` ID: `request` has no presence
+gate, so the merge forms it again.
 
 - **Equal entries.** Inputs hold an entry equally when its values
   match as bytes, in the same order, with the same kind and original
@@ -378,13 +384,16 @@ customers or requests drops the entry on which they differ.
   from the same declaration, as RFC 0004 requires after a topic hop.
 - **Retention.** Each buffered input retains only its peer address and
   the entries `keep` lists, which the compiler fixes per merge node.
-- **Formation.** A formed composite reads only kept entries. A merge
-  generates no random values; only produced and edited contexts do. A
-  composite with a random member is therefore kept with its values or
-  absent, and every output that keeps it, including the pieces of one
-  split input, shares those values. A `required_out` entry on a merge
-  node is a configuration error unless the node can form it or `keep`
-  lists it.
+- **Formation.** A formed composite reads only kept entries. A
+  downstream node that selects a composite with a random member is a
+  configuration error unless `keep` lists the composite, so a merge
+  never gives the pieces of one request a new value. Inputs that agree
+  on such a composite, including the pieces of one split input and a
+  single input passed through, keep its values. When they disagree,
+  the merged output is a new request, and the composite gets new
+  random values once per output, as a receiver generates them. A
+  `required_out` entry on a merge node is a configuration error unless
+  the node can form it or `keep` lists it.
 - **Pass-through.** Every output of a merge node is formed by the
   merge, including inputs it passes through. A single input agrees
   with itself, so a pass-through keeps every listed entry, and its
@@ -403,10 +412,12 @@ question of warning when a merge removes a dispatch key:
 - A field that no path can supply is a configuration error, as the
   #4541 ledger makes other reads that can never be satisfied.
   Receivers supply a field, as do upstream edits that add it and
-  merges that keep it.
+  merges that keep or form it.
 - A field that some paths cannot supply logs a warning. So does a
-  field that a merge keeps on a path with no later edit that adds it,
-  because merged requests whose inputs disagree lose it.
+  field that a merge keeps but cannot always form, on a path with no
+  later edit that adds it, because merged requests whose inputs
+  disagree lose it. A composite with only random members is always
+  formed, so it never warns.
 - When the topic has no `otherwise`, that warning is a configuration
   error instead: a merged request that matches no condition is
   permanently Nacked.
@@ -416,9 +427,12 @@ question of warning when a merge removes a dispatch key:
   drops an earlier source would otherwise expose the later one,
   changing the field's value instead of making it absent.
 
-A merged output keeps a value only when every input holds it, and a
-field never falls back to a later source after a merge, so every
-input also satisfies the condition the merged request matches. A merge
+Apart from new random values, a merged output keeps a value only when
+every input holds it, and a composite it forms is present only when
+its presence gates hold over those values. No configured row can
+name a value the merge has just generated, and a field never falls
+back to a later source after a merge, so every input also satisfies
+the condition the merged request matches. A merge
 can move a request to a later condition or to `otherwise`, but never
 to a port whose condition one of its inputs fails, so it never routes
 one tenant's data to another tenant's dedicated port.
@@ -429,8 +443,10 @@ one tenant's data to another tenant's dedicated port.
   `keep` lists, where today the batch processor and some temporal
   reaggregation metrics pass-throughs keep the whole context.
   Migration: list the entries that downstream nodes read under `keep`.
-- A batch drops a correlation ID unless `keep` lists it, although RFC
-  0006 expects split outputs to share it.
+- A batch keeps a correlation ID only when `keep` lists it and all
+  inputs agree. A batch that mixes requests gets a new ID that links
+  to none of its inputs, and the outputs of one mixed flush get
+  different IDs.
 - Buffered inputs retain their kept entries until flush, and the batch
   `sizer` does not count them.
 - Whether a merged output keeps an entry depends on which inputs a
@@ -461,10 +477,10 @@ one tenant's data to another tenant's dedicated port.
 - **Keep every agreed entry by default.** No configuration would be
   needed, but each buffered input would retain its whole context, and
   #4809 asks for the kept entries to be configured.
-- **New random values at a merge.** A merge could generate values
-  for the composites it forms, but that replaces a correlation ID the
-  inputs disagree on instead of dropping it, and gives the pieces of
-  one split input different IDs.
+- **No random values at a merge.** A merge could drop a random value
+  the inputs disagree on, leaving the merged request without a
+  correlation ID. RFC 0004 gives every context its random values, and
+  a merged request is a new request.
 - **Random values made at the receiver for later edits.** The receiver
   could generate the values of composites that a downstream edit may
   complete, at a cost to every request.
