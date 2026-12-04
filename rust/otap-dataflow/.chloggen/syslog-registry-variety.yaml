@@ -18,4 +18,4 @@ issues: []
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: The shared registry now cycles four events per batch. Use at least four logs per batch to include every event. Encoder benchmark workloads also change.
+subtext: The registry keeps its three-event rotation. Long audit messages are limited to plain RFC 5424; RFC 3164 examples, including wrapped CEF, fit within 1,024 bytes. Encoder benchmark workloads also change.

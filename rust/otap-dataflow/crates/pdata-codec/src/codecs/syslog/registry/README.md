@@ -9,14 +9,13 @@ events.yaml -> trafficgen -> structured logs -> output codec -> syslog / CEF
 | ID | Data shape |
 | --- | --- |
 | `syslog.common` | Shared syslog and required CEF headers |
-| `syslog.application` | Application messages |
+| `syslog.application` | Application messages and key-value text |
 | `syslog.firewall` | Network addresses, ports, and actions |
 | `syslog.vendor_firewall` | Rich firewall, threat, NAT, file, request, and vendor extensions |
-| `syslog.generic` | Short status lines through verbose key-value audit messages |
 
 From `rust/otap-dataflow`, set
 `registry_path: ./crates/pdata-codec/src/codecs/syslog/registry`.
-Trafficgen cycles the four events per batch; use at least four logs to include
+Trafficgen cycles the three events per batch; use at least three logs to include
 each. Message examples use parser-style attributes: `syslog.content` (RFC 3164),
 `syslog.message` (RFC 5424), and `msg` (CEF). Custom CEF fields use
 the bare wire names, such as `cs1` and `vendorZone`, exactly as the receiver does.
@@ -26,18 +25,18 @@ The encoder escapes their values without renaming their keys.
 
 | Dimension | Examples |
 | --- | --- |
-| Headers | Eight hosts, applications, process IDs, and message IDs; ten facilities and all eight syslog severities |
-| Network fields | Eight source/destination addresses and ports, multiple protocols, users, actions, and device IDs |
-| Rich CEF | Session counters, NAT, interfaces, domains, file hashes/paths, HTTP requests, and vendor fields |
-| Generic payloads | Short status lines, medium request records, and audit messages over 1 KiB |
-| Escaping | Pipes, backslashes, equals signs, quoted text, paths, and empty CEF extension values |
+| Headers | Hosts, applications, IDs, facilities, and severities |
+| Network fields | Addresses, ports, protocols, users, actions, and device IDs |
+| Rich CEF | Sessions, NAT, interfaces, files, HTTP requests, and vendor fields |
+| Message text | Short status lines, request records, and long RFC 5424 audit text |
+| Escaping | Pipes, backslashes, equals signs, quotes, and empty CEF values |
 
-Trafficgen independently samples each attribute's examples for every fresh log.
-For example, two `syslog.vendor_firewall` records can share an event shape while
-using different addresses, ports, users, session IDs, and file hashes. CEF emits
-these as extensions; plain syslog emits the selected message text and headers.
-The generic event puts its key-value context in the message itself, so plain
-syslog also exercises longer payloads.
+Live trafficgen independently samples each attribute's examples. Key-value
+message text remains unparsed; CEF fields are emitted as extensions.
+
+The 1,226-byte audit text is plain RFC 5424-only. RFC 3164 examples, including
+wrapped CEF, fit the [1,024-byte limit](https://www.rfc-editor.org/rfc/rfc3164#section-4.1)
+with headers and escaping.
 
 ## Encoding
 
@@ -62,8 +61,7 @@ Registry files require a local path and are not embedded in the binary.
 
 ## Encoder benchmark
 
-`cargo bench -p benchmarks --bench codec_encoders` uses this registry through
-trafficgen's Weaver loader and log generator. Registry resolution and generation
-run once before timing; fixed timestamps and deterministic example selection
-give every codec the same inputs. Changing the registry changes the benchmark
-workload, so earlier fixture results are not directly comparable.
+`cargo bench -p benchmarks --bench codec_encoders` builds fixtures before timing,
+using fixed timestamps and one deterministic example per event. It does not
+measure the live trafficgen size mix. Registry changes alter benchmark inputs,
+so earlier results are not directly comparable.

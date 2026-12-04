@@ -40,10 +40,50 @@ groups:
           - 'Backend timeout upstream=198.51.100.27:8443 retries=3 elapsed_ms=30000 action=failover'
           - 'Object uploaded bucket=audit-exports key=2026/12/04/batch-93ac71.parquet bytes=9382715 checksum=8a91b3c70d5e246f'
           - 'Policy audit rule=default path=C:\logs\security.log result=deny reason="source zone mismatch"'
+          - 'NOTCEF: source=loadgen action=test status=success'
+          - &generic_request >-
+            NOTCEF: source=loadgen action=request severity=info category=benchmark
+            host=worker-06 process=request-router pid=28467 user=user7281
+            session=5f8c31a29b70 status=success duration=417 bytes_in=827361
+            bytes_out=17392 packets=283 protocol=tcp src_ip=192.0.2.83
+            dst_ip=198.51.100.27 src_port=52719 dst_port=443
+            message=Performance test log entry for throughput measurement
       - id: syslog.message
         type: string
         brief: RFC 5424 message text as emitted by the parser.
-        examples: *application_messages
+        examples:
+          - Request completed
+          - Worker started
+          - Scheduled task finished
+          - 'Authentication failed for user=user7281 src=192.0.2.83 reason=invalid_credentials'
+          - 'GET /api/v2/orders?limit=100 status=200 duration_ms=417 bytes_out=29371 request_id=5f8c31a29b7046de'
+          - 'Backend timeout upstream=198.51.100.27:8443 retries=3 elapsed_ms=30000 action=failover'
+          - 'Object uploaded bucket=audit-exports key=2026/12/04/batch-93ac71.parquet bytes=9382715 checksum=8a91b3c70d5e246f'
+          - 'Policy audit rule=default path=C:\logs\security.log result=deny reason="source zone mismatch"'
+          - 'NOTCEF: source=loadgen action=test status=success'
+          - *generic_request
+          - >-
+            NOTCEF: source=loadgen action=audit severity=warning category=security
+            host=gateway-03 process=audit-agent pid=39103 user=user2841
+            session=38b7e1420ca9 status=denied duration=1937 bytes_in=291837
+            bytes_out=8271 packets=4913 protocol=tcp src_ip=192.0.2.142
+            dst_ip=198.51.100.219 src_port=60137 dst_port=8443
+            request_id=8a91b3c70d5e246f193a6b80c427de51
+            parent_id=37f2a981c6d04b7e825193af60ce4d12
+            policy=deny-untrusted rule_id=942100 source_zone=external
+            destination_zone=production device=fw-cluster-02 interface=ethernet1/3
+            request_method=POST request_path=/api/v2/admin/export
+            response_status=403 retry_count=3 tls_version=TLS1.3
+            cipher=TLS_AES_256_GCM_SHA384 certificate_fingerprint=c4917e2a8b630f5d
+            file_hash=5d281b9f73e04a6c8192d370b4af65e8
+            object_key=exports/2026/12/04/audit-93ac71.parquet
+            labels=security,production,restricted
+            trace_token=6b3819e24d7f0a53a182ce904b7d6f21
+            deployment=prod-west-03 tenant=tenant-7281
+            policy_revision=2026.12.04.7 signature_version=AppThreat-11274-5281
+            remediation=Verify source identity and review the matched access-control rule
+            reason=Access denied by network policy after repeated authentication failures
+            message=Verbose audit record retaining request context for security investigation
       - id: msg
         type: string
         brief: CEF message extension as emitted by the parser.
@@ -78,7 +118,7 @@ groups:
     name: syslog.application
     extends: syslog.common
     stability: development
-    brief: Application lifecycle and request messages without network or vendor extensions.
+    brief: Application lifecycle, request, and generic audit messages without network or vendor extensions.
 
   - id: syslog.firewall
     type: event
@@ -197,22 +237,6 @@ groups:
         type: string
         brief: Detected application.
         examples: [ssh, https, dns, smtp]
-      - id: cat
-        type: string
-        brief: Event category.
-        examples: [authentication, vulnerability, malware, network]
-      - id: cs2
-        type: string
-        brief: Threat classification.
-        examples: [brute-force, command-and-control, attempted-recon, policy-violation]
-      - id: cs3
-        type: string
-        brief: Matched policy.
-        examples: [Tap_Allow, Deny_External, Inspect_TLS, Quarantine]
-      - id: cs5
-        type: string
-        brief: Optional custom value, including an empty extension.
-        examples: ["", production, staging, audit]
       - id: destinationTranslatedAddress
         type: string
         brief: Documentation-range translated destination address.
@@ -237,18 +261,6 @@ groups:
         type: string
         brief: Egress interface.
         examples: [ethernet1/2, ethernet1/4, bond0.200, tunnel.9]
-      - id: dntdom
-        type: string
-        brief: Destination domain.
-        examples: [production, staging, dmz, management]
-      - id: duser
-        type: string
-        brief: Destination user.
-        examples: ["", service-api, deploy-agent, admin]
-      - id: dvchost
-        type: string
-        brief: Device hostname.
-        examples: [fw-cluster-01, fw-cluster-02, gateway-03, sensor-04]
       - id: dvcpid
         type: int
         brief: Device process identifier.
@@ -257,26 +269,14 @@ groups:
         type: string
         brief: Synthetic 32-character file digest.
         examples: [8a91b3c70d5e246f193a6b80c427de51, 37f2a981c6d04b7e825193af60ce4d12, c4917e2a8b630f5d1479a0ec2863bd51, 5d281b9f73e04a6c8192d370b4af65e8]
-      - id: fileId
-        type: string
-        brief: Synthetic file identifier.
-        examples: ["0", obj-83ac7192, obj-27bf105e, obj-91de6384]
       - id: filePath
         type: string
         brief: File path with platform-specific separators.
         examples: ["", /tmp/quarantine/payload.bin, /var/log/audit/security.log, 'C:\Program Files\Agent\events.log']
-      - id: fileType
-        type: string
-        brief: Detected file type.
-        examples: ["", executable, script, archive]
       - id: fname
         type: string
         brief: File name.
         examples: ["", payload_93ac71.bin, export_27bf10.parquet, agent_91de63.exe]
-      - id: outcome
-        type: string
-        brief: Session outcome.
-        examples: [client-to-server, server-to-client, blocked, quarantined]
       - id: request
         type: string
         brief: Request URL with query delimiters.
@@ -285,30 +285,14 @@ groups:
         type: string
         brief: HTTP method when applicable.
         examples: ["", GET, POST, PUT]
-      - id: requestClientApplication
-        type: string
-        brief: Request client.
-        examples: ["", "agent/6.42", "curl/8.9.1", "scheduler/2.7.3"]
       - id: suid
         type: string
         brief: Synthetic eight-character source user identifier.
         examples: [a7B3c9D1, e2F8g4H6, j9K1m7N3, p4Q6r2S8]
-      - id: sntdom
-        type: string
-        brief: Source domain.
-        examples: [production, staging, external, management]
-      - id: actionflags
-        type: string
-        brief: Synthetic action flags.
-        examples: ["0x2000000000000000", "0x80002000", "0x00001000", "0x00000000"]
       - id: vendorThreatCategory
         type: string
         brief: Vendor-specific threat category.
         examples: [brute-force, malware, data-exfiltration, command-and-control]
-      - id: vendorContentVersion
-        type: string
-        brief: Vendor-specific signature database version.
-        examples: [AppThreat-8348-6427, AppThreat-9172-3819, AppThreat-10283-7193, AppThreat-11274-5281]
       - id: vendorTunnelId
         type: int
         brief: Vendor-specific tunnel identifier.
@@ -317,55 +301,3 @@ groups:
         type: string
         brief: Vendor-specific tunnel type.
         examples: [N/A, ipsec, gre, wireguard]
-
-  - id: syslog.generic
-    type: event
-    name: syslog.generic
-    extends: syslog.common
-    stability: development
-    brief: Generic key-value syslog payloads ranging from short status lines to verbose audit records.
-    attributes:
-      - ref: syslog.app_name
-        examples: [loadgen, audit, batch-worker, request-router]
-      - ref: syslog.content
-        examples: &generic_messages
-          - 'NOTCEF: source=loadgen action=test status=success'
-          - >-
-            NOTCEF: source=loadgen action=request severity=info category=benchmark
-            host=worker-06 process=request-router pid=28467 user=user7281
-            session=5f8c31a29b70 status=success duration=417 bytes_in=827361
-            bytes_out=17392 packets=283 protocol=tcp src_ip=192.0.2.83
-            dst_ip=198.51.100.27 src_port=52719 dst_port=443
-            message=Performance test log entry for throughput measurement
-          - >-
-            NOTCEF: source=loadgen action=audit severity=warning category=security
-            host=gateway-03 process=audit-agent pid=39103 user=user2841
-            session=38b7e1420ca9 status=denied duration=1937 bytes_in=291837
-            bytes_out=8271 packets=4913 protocol=tcp src_ip=192.0.2.142
-            dst_ip=198.51.100.219 src_port=60137 dst_port=8443
-            request_id=8a91b3c70d5e246f193a6b80c427de51
-            parent_id=37f2a981c6d04b7e825193af60ce4d12
-            policy=deny-untrusted rule_id=942100 source_zone=external
-            destination_zone=production device=fw-cluster-02 interface=ethernet1/3
-            request_method=POST request_path=/api/v2/admin/export
-            response_status=403 retry_count=3 tls_version=TLS1.3
-            cipher=TLS_AES_256_GCM_SHA384 certificate_fingerprint=c4917e2a8b630f5d
-            file_hash=5d281b9f73e04a6c8192d370b4af65e8
-            object_key=exports/2026/12/04/audit-93ac71.parquet
-            labels=security,production,restricted
-            trace_token=6b3819e24d7f0a53a182ce904b7d6f21
-            deployment=prod-west-03 tenant=tenant-7281
-            policy_revision=2026.12.04.7 signature_version=AppThreat-11274-5281
-            remediation=Verify source identity and review the matched access-control rule
-            reason=Access denied by network policy after repeated authentication failures
-            message=Verbose audit record retaining request context for security investigation
-      - ref: syslog.message
-        examples: *generic_messages
-      - ref: msg
-        examples: *generic_messages
-      - ref: cef.device_product
-        examples: [generic-loadgen, audit-agent, request-router, batch-worker]
-      - ref: cef.device_event_class_id
-        examples: ["400", "403", "417", "503"]
-      - ref: cef.name
-        examples: [Generic activity, Request audit, Security audit, Batch completed]
