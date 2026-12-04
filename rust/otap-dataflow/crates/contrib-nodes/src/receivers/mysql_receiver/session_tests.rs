@@ -1,0 +1,1016 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::super::worker::tests::Owned as OwnedWorker;
+use super::*;
+use async_trait::async_trait;
+use futures::poll;
+use otel_arrow_dfe_engine::capability::{
+    CapabilityError, auth::basic_auth_provider::BasicAuthCredentialStream,
+};
+use otel_arrow_dfe_test_tls_certs::generate_ca;
+use std::{
+    cell::Cell,
+    ops::{Deref, DerefMut},
+    rc::Rc,
+    time::Duration,
+};
+
+pub(super) const LIMIT: Duration = Duration::from_secs(30);
+
+pub(super) fn operation() -> MySqlOperation {
+    MySqlOperation::new(LIMIT).expect("valid operation")
+}
+
+pub(super) fn config(tls: serde_json::Value) -> MySqlConnectionConfig {
+    serde_json::from_value(serde_json::json!({
+        "host": "127.0.0.1", "database": "fixture", "tls": tls
+    }))
+    .expect("fixture configuration")
+}
+
+pub(in super::super) struct Credentials {
+    pub(in super::super) credential: BasicAuthCredential,
+    pub(in super::super) calls: Rc<Cell<usize>>,
+    pub(in super::super) pending: bool,
+    thread: std::thread::ThreadId,
+}
+
+impl Credentials {
+    pub(in super::super) fn new(credential: BasicAuthCredential) -> Self {
+        Self {
+            credential,
+            calls: Rc::default(),
+            pending: false,
+            thread: std::thread::current().id(),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl BasicAuthProvider for Credentials {
+    async fn get_credential(&self) -> Result<BasicAuthCredential, CapabilityError> {
+        assert_eq!(
+            self.thread,
+            std::thread::current().id(),
+            "provider stays local"
+        );
+        self.calls.set(self.calls.get() + 1);
+        if self.pending {
+            std::future::pending::<()>().await;
+        }
+        Ok(self.credential.clone())
+    }
+
+    fn credential_stream(&self) -> BasicAuthCredentialStream {
+        Box::pin(futures::stream::empty())
+    }
+}
+
+pub(in super::super) fn credential() -> BasicAuthCredential {
+    BasicAuthCredential::new("fixture-user", "fixture-password").expect("test credential")
+}
+
+// Assertion failures must also join. Normal paths explicitly await shutdown;
+// this test-only fallback moves cleanup to a fresh runtime outside the test one.
+pub(in super::super) struct Owned(Option<MySqlSession>);
+
+impl Owned {
+    pub(in super::super) fn new(timeout: Duration) -> Self {
+        Self(Some(MySqlSession::new(timeout).expect("session owner")))
+    }
+}
+
+impl Deref for Owned {
+    type Target = MySqlSession;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("owned session")
+    }
+}
+
+impl DerefMut for Owned {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("owned session")
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut session = self.0.take().expect("owned session");
+        let cleanup = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cleanup runtime")
+                .block_on(session.shutdown())
+        })
+        .join();
+        if !std::thread::panicking() {
+            assert_eq!(cleanup.expect("cleanup thread"), Ok(()));
+        }
+    }
+}
+
+/// Scenario: Server values distinguish supported Oracle releases from compatible products and versions.
+/// Guarantees: Only recognized 8.4 Community/Enterprise identities pass, never a handshake-only version.
+#[test]
+fn identity_is_narrow_and_versioned() {
+    for version in ["8.4.0", "8.4.13", "8.4.999"] {
+        assert!(supported_identity(
+            version,
+            "MySQL Community Server - GPL",
+            "GPL"
+        ));
+    }
+    assert!(supported_identity(
+        "8.4.13-commercial",
+        "MySQL Enterprise Server - Commercial",
+        "Commercial"
+    ));
+    for (version, comment, license) in [
+        ("8.0.40", "MySQL Community Server - GPL", "GPL"),
+        ("9.0.0", "MySQL Community Server - GPL", "GPL"),
+        ("8.4", "MySQL Community Server - GPL", "GPL"),
+        ("8.4.1-rc", "MySQL Community Server - GPL", "GPL"),
+        ("8.4.1-percona", "MySQL Community Server - GPL", "GPL"),
+        ("8.4.1", "Percona Server (GPL)", "GPL"),
+        ("8.4.1", "MariaDB Server", "GPL"),
+        ("8.4.1", "Source distribution", "GPL"),
+        ("8.4.1", "MySQL Community Server - GPL", "unknown"),
+        ("8.4.+1", "MySQL Community Server - GPL", "GPL"),
+    ] {
+        assert!(!supported_identity(version, comment, license));
+    }
+}
+
+/// Scenario: A local non-Send provider is slow, pre-cancelled, refreshed, or returns a near-expiry snapshot.
+/// Guarantees: One total deadline applies before submission, expiry is deterministic, and every acquisition is fresh.
+#[tokio::test(start_paused = true)]
+async fn credentials_use_local_scope_and_shared_margin() {
+    let mut provider = Credentials::new(credential());
+    provider.pending = true;
+    let scope = operation();
+    let mut wait = Box::pin(acquire_mysql_credential(&scope, &provider));
+    assert!(poll!(wait.as_mut()).is_pending());
+    tokio::time::advance(LIMIT).await;
+    assert!(matches!(
+        wait.await,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Deadline))
+    ));
+    assert_eq!(provider.calls.get(), 1);
+    let scope = operation();
+    scope.cancel();
+    assert!(matches!(
+        acquire_mysql_credential(&scope, &provider).await,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Cancelled))
+    ));
+    assert_eq!(provider.calls.get(), 1);
+    provider.pending = false;
+    for _ in 0..2 {
+        let _ = acquire_mysql_credential(&operation(), &provider)
+            .await
+            .expect("fresh credential");
+    }
+    assert_eq!(provider.calls.get(), 3);
+    let now = std::time::Instant::now();
+    let short = credential().with_expiry(now + BASIC_AUTH_CREDENTIAL_USABLE_MARGIN + LIMIT);
+    assert_eq!(usable_credential(&short, now), Ok(()));
+    assert_eq!(
+        usable_credential(&short, now + LIMIT),
+        Err(MySqlSessionError::Credential)
+    );
+    for expiry in [now, now + BASIC_AUTH_CREDENTIAL_USABLE_MARGIN] {
+        assert_eq!(
+            usable_credential(&credential().with_expiry(expiry), now),
+            Err(MySqlSessionError::Credential)
+        );
+    }
+    assert_eq!(
+        usable_credential(
+            &credential()
+                .with_expiry(now + BASIC_AUTH_CREDENTIAL_USABLE_MARGIN + Duration::from_nanos(1)),
+            now
+        ),
+        Ok(())
+    );
+    let large =
+        BasicAuthCredential::new("user", "x".repeat(64 * 1024 + 1)).expect("opaque password");
+    assert_eq!(
+        usable_credential(&large, now),
+        Err(MySqlSessionError::Credential)
+    );
+}
+
+/// Scenario: CA input is valid, missing, malformed, empty, or exceeds the shared file limit.
+/// Guarantees: Worker-local options enforce bounded roots, credential usability, and certificate/name verification without connecting.
+#[tokio::test]
+async fn roots_and_connection_options_are_verified() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let mut worker = OwnedWorker::new();
+    let scope = operation();
+    let work = scope.clone();
+    worker
+        .run::<(), MySqlSessionError>(&scope, move |slot| {
+            Box::pin(async move {
+                let dir = tempfile::tempdir().expect("isolated directory");
+                let path = dir.path().join("ca.pem");
+                let connection = config(serde_json::json!({
+                    "ca_file": path, "server_name_override": "localhost"
+                }));
+                let snapshot = credential();
+                assert!(matches!(
+                    prepare_mysql_connection_options(&work, &connection, &snapshot).await,
+                    Err(MySqlSessionError::TlsRoots)
+                ));
+                for bytes in [
+                    b"".as_slice(),
+                    b"not a certificate",
+                    b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+                ] {
+                    std::fs::write(&path, bytes).expect("invalid CA fixture");
+                    assert!(matches!(
+                        prepare_mysql_connection_options(&work, &connection, &snapshot).await,
+                        Err(MySqlSessionError::TlsRoots)
+                    ));
+                }
+                std::fs::File::create(&path)
+                    .expect("CA file")
+                    .set_len(4 * 1024 * 1024 + 1)
+                    .expect("oversized CA");
+                assert!(matches!(
+                    prepare_mysql_connection_options(&work, &connection, &snapshot).await,
+                    Err(MySqlSessionError::TlsRoots)
+                ));
+                std::fs::write(&path, generate_ca("preparation test CA").cert_pem)
+                    .expect("CA fixture");
+                let expired = snapshot.clone().with_expiry(std::time::Instant::now());
+                assert!(matches!(
+                    prepare_mysql_connection_options(&work, &connection, &expired).await,
+                    Err(MySqlSessionError::Credential)
+                ));
+                let opts = prepare_mysql_connection_options(&work, &connection, &snapshot)
+                    .await
+                    .expect("bounded options");
+                let ssl = opts.ssl_opts().expect("mandatory TLS");
+                assert!(ssl.disable_built_in_roots());
+                assert!(!ssl.accept_invalid_certs());
+                assert!(!ssl.skip_domain_validation());
+                assert_eq!(ssl.tls_hostname_override(), Some("localhost"));
+                assert_eq!(opts.max_allowed_packet(), Some(PACKET_BYTES));
+                assert_eq!(opts.max_metadata_count(), Some(METADATA_COUNT));
+                assert_eq!(opts.max_metadata_bytes(), Some(METADATA_BYTES));
+                assert_eq!(opts.stmt_cache_size(), 1);
+                assert!(opts.wait_timeout().is_some());
+                assert!(!opts.prefer_socket());
+                assert!(opts.socket().is_none() && opts.compression().is_none());
+                assert!(opts.local_infile_handler().is_none());
+                assert!(
+                    opts.init().is_empty()
+                        && opts.setup().is_empty()
+                        && opts.after_connect().is_none()
+                );
+                assert!(opts.secure_auth() && !opts.enable_cleartext_plugin());
+                assert!(slot.is_none(), "preparation never connects");
+                Ok(())
+            })
+        })
+        .await
+        .expect("worker preparation");
+    worker.shutdown().await.expect("preparation worker joined");
+}
+
+/// Scenario: Platform trust is requested without an explicit CA bundle.
+/// Guarantees: The adapter uses the shared native DER snapshot, never the driver's static WebPKI roots.
+#[tokio::test]
+async fn platform_trust_uses_native_der() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let mut worker = OwnedWorker::new();
+    let scope = operation();
+    let work = scope.clone();
+    worker
+        .run::<(), MySqlSessionError>(&scope, move |_| {
+            Box::pin(async move {
+                let native = load_system_certificates_der().await.expect("native load");
+                let mut store = rustls::RootCertStore::empty();
+                let (valid, _) = store.add_parsable_certificates(native.iter().cloned());
+                let opts = prepare_mysql_connection_options(
+                    &work,
+                    &config(serde_json::json!({})),
+                    &credential(),
+                )
+                .await;
+                if valid == 0 || native.iter().map(|c| c.len()).sum::<usize>() > ROOT_BYTES {
+                    assert!(matches!(opts, Err(MySqlSessionError::TlsRoots)));
+                } else {
+                    let opts = opts.expect("native roots");
+                    let ssl = opts.ssl_opts().expect("mandatory TLS");
+                    assert!(ssl.disable_built_in_roots());
+                    assert_eq!(ssl.root_certs().len(), valid);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .expect("worker native roots");
+    worker.shutdown().await.expect("native-root worker joined");
+}
+
+/// Scenario: Native errors contain secrets, SQL, endpoints, or TLS errors wrapped as ordinary I/O.
+/// Guarantees: Classification retains no raw text; only transient availability can be retried after cleanup.
+#[test]
+fn native_errors_are_redacted_and_classified() {
+    for (code, expected) in [
+        (1045, MySqlSessionError::Authentication),
+        (1049, MySqlSessionError::Configuration),
+        (1040, MySqlSessionError::Unavailable),
+        (3032, MySqlSessionError::Unavailable),
+        (4031, MySqlSessionError::Unavailable),
+        (1153, MySqlSessionError::Limit),
+        (3024, MySqlSessionError::StatementDeadline),
+        (1064, MySqlSessionError::Statement),
+    ] {
+        let error = MySqlSessionError::from(mysql_async::Error::Server(mysql_async::ServerError {
+            code,
+            message: "secret-query-password-host".into(),
+            state: "secret-state".into(),
+        }));
+        assert_eq!(error, expected);
+        assert!(!format!("{error:?} {error}").contains("secret"));
+        assert_eq!(
+            error.is_transient_availability(),
+            matches!(code, 1040 | 3032 | 4031)
+        );
+    }
+    let tls = std::io::Error::new(
+        ErrorKind::InvalidData,
+        rustls::Error::General("secret".into()),
+    );
+    assert_eq!(
+        MySqlSessionError::from(mysql_async::Error::from(tls)),
+        MySqlSessionError::Tls
+    );
+    assert_eq!(
+        MySqlSessionError::from(mysql_async::Error::from(
+            DriverError::NoClientSslFlagFromServer
+        )),
+        MySqlSessionError::Tls
+    );
+    assert_eq!(
+        MySqlSessionError::from(mysql_async::Error::from(DriverError::PacketTooLarge)),
+        MySqlSessionError::Limit
+    );
+    assert_eq!(
+        MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
+            ErrorKind::InvalidData,
+            PacketCodecError::PacketTooLarge,
+        ))),
+        MySqlSessionError::Limit
+    );
+    assert_eq!(
+        MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
+            ErrorKind::ConnectionReset,
+            "secret"
+        ))),
+        MySqlSessionError::Unavailable
+    );
+    for kind in [ErrorKind::NetworkDown, ErrorKind::TimedOut] {
+        assert_eq!(
+            MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
+                kind, "private"
+            ))),
+            MySqlSessionError::Unavailable,
+        );
+    }
+    let sequence_error = || {
+        mysql_async::Error::from(std::io::Error::new(
+            ErrorKind::InvalidData,
+            PacketCodecError::PacketsOutOfSync,
+        ))
+    };
+    assert_eq!(
+        MySqlSessionError::from(sequence_error()),
+        MySqlSessionError::Protocol
+    );
+    assert_eq!(
+        probe_error(sequence_error()),
+        MySqlSessionError::Unavailable
+    );
+}
+
+/// Scenario: An idle connection returns an offline/idle ERR with sequence zero or an ordinary reply sequence.
+/// Guarantees: Only the pre-query probe treats stale sequence failures as availability; the callback is not run and the owner must join.
+#[tokio::test]
+async fn idle_probe_disconnects_are_availability() {
+    use super::super::worker::tests::{Fixture, closed, command, listen, packet};
+    tokio::time::timeout(LIMIT, async {
+        for code in [1053_u16, 3032, 4031] {
+            for sequence in [0, 1] {
+                let fixture = Fixture::new("localhost");
+                let (listener, port) = listen().await;
+                let options = fixture.options(port);
+                let mut session = Owned::new(LIMIT);
+                let server = async {
+                    let mut stream = fixture.authenticated(&listener).await;
+                    assert!(
+                        command(&mut stream, 3).await[1..]
+                            .starts_with(b"SET SESSION max_execution_time")
+                    );
+                    let mut bytes = vec![0xff];
+                    bytes.extend_from_slice(&code.to_le_bytes());
+                    bytes.extend_from_slice(b"#HY000private");
+                    packet(&mut stream, sequence, &bytes).await;
+                    closed(stream.get_mut().0).await;
+                };
+                let client = async {
+                    session
+                        .worker
+                        .run::<_, MySqlSessionError>(&operation(), move |slot| {
+                            Box::pin(async move {
+                                *slot = Some(Conn::new(options).await?);
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .unwrap();
+                    let result = session
+                        .run::<(), MySqlSessionError>(&operation(), |_| {
+                            Box::pin(async { panic!("failed probe must not execute the query") })
+                        })
+                        .await;
+                    assert_eq!(result, Err(MySqlSessionError::Unavailable));
+                    session.shutdown().await.expect("failed idle owner joined");
+                };
+                tokio::join!(server, client);
+            }
+        }
+    })
+    .await
+    .expect("bounded idle probe scenarios");
+}
+
+/// Scenario: A real TCP connection stalls before its greeting until the configured connection ceiling expires.
+/// Guarantees: Only connection establishment reports retryable availability, cancellation stays explicit, and the retired owner joins before replacement.
+#[tokio::test]
+async fn connection_deadlines_are_availability() {
+    use super::super::worker::tests::listen;
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let directory = tempfile::tempdir().unwrap();
+    let ca = generate_ca("connection deadline");
+    let ca_path = directory.path().join("ca.pem");
+    std::fs::write(&ca_path, ca.cert_pem).unwrap();
+    for cancel in [false, true] {
+        let (listener, port) = listen().await;
+        let config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1", "port": port, "database": "fixture",
+            "connect_timeout": "1s", "tls": {"ca_file": ca_path}
+        }))
+        .unwrap();
+        let mut session = Owned::new(LIMIT);
+        let scope = operation();
+        let provider = Credentials::new(credential());
+        let mut connect = Box::pin(session.connect(&scope, &config, &provider));
+        let socket = tokio::select! {
+            socket = listener.accept() => socket.unwrap().0,
+            result = connect.as_mut() => panic!("connect finished before greeting: {result:?}"),
+        };
+        if cancel {
+            scope.cancel();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        let result = poll!(connect.as_mut());
+        if !cancel {
+            tokio::time::resume();
+        }
+        let result = match result {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => connect.as_mut().await,
+        };
+        assert_eq!(
+            result,
+            Err(if cancel {
+                MySqlSessionError::Worker(MySqlWorkerError::Cancelled)
+            } else {
+                MySqlSessionError::Unavailable
+            })
+        );
+        drop(connect);
+        drop(socket);
+        session
+            .shutdown()
+            .await
+            .expect("timed-out connect owner joined");
+    }
+}
+
+/// Scenario: No crypto provider has been installed in an isolated process.
+/// Guarantees: Worker-local preparation fails explicitly rather than choosing a driver-default TLS backend.
+#[tokio::test]
+async fn installed_provider_is_required() {
+    const CHILD: &str = "MYSQL_PREPARATION_PROVIDER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+        assert!(matches!(
+            MySqlSession::new(LIMIT),
+            Err(MySqlSessionError::TlsProvider)
+        ));
+        let mut worker = OwnedWorker::new();
+        let scope = operation();
+        let work = scope.clone();
+        let result = worker
+            .run::<(), MySqlSessionError>(&scope, move |_| {
+                Box::pin(async move {
+                    let _ = prepare_mysql_connection_options(
+                        &work,
+                        &config(serde_json::json!({})),
+                        &credential(),
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await;
+        assert_eq!(result, Err(MySqlSessionError::TlsProvider));
+        worker
+            .shutdown()
+            .await
+            .expect("provider-failure worker joined");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "receivers::mysql_receiver::session::tests::installed_provider_is_required",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("isolated provider test");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"));
+    assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
+}
+
+/// Scenario: A session operation is submitted before connect, then submitted again after failure.
+/// Guarantees: No callback runs without verification; the error retires admission until confirmed shutdown.
+#[tokio::test]
+async fn uninitialized_session_is_not_usable() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let mut session = Owned::new(LIMIT);
+    let outcome = session
+        .run::<(), MySqlSessionError>(&operation(), |_| {
+            Box::pin(async { panic!("unverified callback") })
+        })
+        .await;
+    assert_eq!(outcome, Err(MySqlSessionError::Protocol));
+    let outcome = session
+        .run::<(), MySqlSessionError>(&operation(), |_| {
+            Box::pin(async { panic!("retired callback") })
+        })
+        .await;
+    assert_eq!(
+        outcome,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+    );
+    session.shutdown().await.expect("retirement");
+}
+
+/// Scenario: A polled connect is abandoned during local acquisition, or run is cancelled before submission.
+/// Guarantees: Neither path leaves an owner eligible for reuse; both require positive shutdown.
+#[tokio::test]
+async fn local_abandonment_and_cancellation_retire() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    for during_acquisition in [true, false] {
+        let mut session = Owned::new(LIMIT);
+        let scope = operation();
+        if during_acquisition {
+            let mut provider = Credentials::new(credential());
+            provider.pending = true;
+            let config = config(serde_json::json!({}));
+            let mut wait = Box::pin(session.connect(&scope, &config, &provider));
+            assert!(poll!(wait.as_mut()).is_pending());
+            assert_eq!(provider.calls.get(), 1);
+            drop(wait);
+        } else {
+            scope.cancel();
+            assert_eq!(
+                session
+                    .run::<(), MySqlSessionError>(&scope, |_| {
+                        Box::pin(async { panic!("pre-cancelled callback") })
+                    })
+                    .await,
+                Err(MySqlSessionError::Worker(MySqlWorkerError::Cancelled))
+            );
+        }
+        assert_eq!(
+            session
+                .run::<(), MySqlSessionError>(&operation(), |_| {
+                    Box::pin(async { panic!("retired callback") })
+                })
+                .await,
+            Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+        );
+        session.shutdown().await.expect("local retirement joined");
+    }
+}
+
+/// Scenario: Native deadline conversion receives sub-millisecond and maximum supported budgets.
+/// Guarantees: The timer never becomes zero/unlimited and never exceeds the configured five-minute ceiling.
+#[test]
+fn native_deadline_is_nonzero_and_capped() {
+    assert_eq!(native_millis(Duration::from_nanos(1)), 1);
+    assert_eq!(native_millis(Duration::from_micros(1500)), 1);
+    assert_eq!(native_millis(Duration::from_secs(300)), 300_000);
+}
+
+fn profile(values: [Option<&str>; 3]) -> Result<BufferProfile, MySqlSessionError> {
+    parse_buffer_profile(values.map(|value| value.map(OsStr::new)))
+}
+
+/// Scenario: Buffer settings are missing, explicitly decimal, or at supported boundary values.
+/// Guarantees: Defaults remain 128/4194304/0; low retention, maximum initialization, and numeric equality are supported.
+#[test]
+fn buffer_profile_defaults_and_presets() {
+    for (values, expected) in [
+        ([None; 3], DEFAULT_BUFFER_PROFILE),
+        (
+            [Some("000128"), Some("04194304"), Some("000")],
+            DEFAULT_BUFFER_PROFILE,
+        ),
+        (
+            [Some("1"), Some("0"), Some("0")],
+            BufferProfile {
+                pool_cap: 1,
+                size_cap: 0,
+                init_cap: 0,
+            },
+        ),
+        (
+            [None, Some("0"), None],
+            BufferProfile {
+                size_cap: 0,
+                ..DEFAULT_BUFFER_PROFILE
+            },
+        ),
+        (
+            [Some("127"), Some("1"), Some("1")],
+            BufferProfile {
+                pool_cap: 127,
+                size_cap: 1,
+                init_cap: 1,
+            },
+        ),
+        (
+            [None, None, Some("4194304")],
+            BufferProfile {
+                init_cap: 4_194_304,
+                ..DEFAULT_BUFFER_PROFILE
+            },
+        ),
+    ] {
+        assert_eq!(profile(values), Ok(expected));
+    }
+}
+
+/// Scenario: Any explicit buffer setting is malformed, overflows, or violates the bounded domain.
+/// Guarantees: No driver-style fallback accepts signs, whitespace, units, non-ASCII digits, cap zero, or oversized initialization.
+#[test]
+fn buffer_profile_rejects_invalid_values() {
+    for invalid in [
+        "",
+        " ",
+        "+1",
+        "-1",
+        "1 ",
+        " 1",
+        "1\n",
+        "\t1",
+        "1\0",
+        "1.0",
+        "1e2",
+        "0x80",
+        "1_000",
+        "4MiB",
+        "\u{ff11}",
+        "18446744073709551616",
+    ] {
+        for index in 0..3 {
+            let mut values = [None; 3];
+            values[index] = Some(invalid);
+            assert_eq!(
+                profile(values),
+                Err(MySqlSessionError::ProcessConfiguration)
+            );
+        }
+    }
+    for values in [
+        [Some("0"), None, None],
+        [Some("129"), None, None],
+        [None, Some("4194305"), None],
+        [None, None, Some("4194305")],
+        [None, Some("0"), Some("1")],
+        [None, Some("1"), Some("2")],
+    ] {
+        assert_eq!(
+            profile(values),
+            Err(MySqlSessionError::ProcessConfiguration)
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn non_unicode_profile_value() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    }
+}
+
+/// Scenario: An explicit setting cannot be represented as Unicode on the host platform.
+/// Guarantees: Each setting rejects it rather than treating it as missing or using lossy conversion.
+#[cfg(any(unix, windows))]
+#[test]
+fn buffer_profile_rejects_non_unicode() {
+    let invalid = non_unicode_profile_value();
+    for index in 0..3 {
+        let mut values = [None; 3];
+        values[index] = Some(invalid.as_os_str());
+        assert_eq!(
+            parse_buffer_profile(values),
+            Err(MySqlSessionError::ProcessConfiguration)
+        );
+    }
+}
+
+async fn assert_profile_rejects_preparation() {
+    let expected = MySqlSessionError::ProcessConfiguration;
+    assert_eq!(validate_mysql_process_configuration(), Err(expected));
+    assert_eq!(
+        expected.to_string(),
+        "mysql: invalid or changed process buffer configuration"
+    );
+    assert_eq!(format!("{expected:?}"), "ProcessConfiguration");
+    assert!(std::error::Error::source(&expected).is_none());
+    assert!(!expected.is_transient_availability());
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    assert!(matches!(
+        MySqlSession::new(LIMIT),
+        Err(MySqlSessionError::ProcessConfiguration)
+    ));
+    let provider = Credentials::new(credential());
+    assert!(matches!(
+        acquire_mysql_credential(&operation(), &provider).await,
+        Err(MySqlSessionError::ProcessConfiguration)
+    ));
+    assert_eq!(provider.calls.get(), 0);
+
+    let mut worker = OwnedWorker::new();
+    let scope = operation();
+    let work = scope.clone();
+    let outcome = worker
+        .run::<(), MySqlSessionError>(&scope, move |slot| {
+            Box::pin(async move {
+                let result = prepare_mysql_connection_options(
+                    &work,
+                    &config(serde_json::json!({})),
+                    &credential(),
+                )
+                .await;
+                assert!(slot.is_none(), "profile rejection precedes native login");
+                result.map(|_| ())
+            })
+        })
+        .await;
+    assert_eq!(outcome, Err(expected));
+    worker.shutdown().await.expect("profile rejection joined");
+
+    // A raw empty owner is a test seam, not supported construction. Exercise
+    // connect's pre-submission rejection and retirement with an invalid profile.
+    let mut session = Owned(Some(MySqlSession {
+        worker: MySqlWorker::new().expect("empty test worker"),
+        statement_timeout: LIMIT,
+    }));
+    assert_eq!(
+        session
+            .connect(&operation(), &config(serde_json::json!({})), &provider)
+            .await,
+        Err(expected)
+    );
+    assert_eq!(provider.calls.get(), 0);
+    assert_eq!(
+        session
+            .run::<(), MySqlSessionError>(&operation(), |_| {
+                Box::pin(async { panic!("rejected profile callback") })
+            })
+            .await,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+    );
+    session
+        .shutdown()
+        .await
+        .expect("profile connect rejection joined");
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+}
+
+fn profile_child(case: &str, values: [Option<&OsStr>; 3]) {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    let _ = command
+        .args([
+            "--exact",
+            "receivers::mysql_receiver::session::tests::process_buffer_profile_isolated",
+        ])
+        .env("MYSQL_BUFFER_PROFILE_TEST_CHILD", case);
+    for (name, value) in BUFFER_PROFILE_VARIABLES.into_iter().zip(values) {
+        let _ = command.env_remove(name);
+        if let Some(value) = value {
+            let _ = command.env(name, value);
+        }
+    }
+    let output = command.output().expect("isolated profile process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("running 1 test"));
+    assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
+}
+
+/// Scenario: Independent child processes read actual settings, check subsequent profiles, and race first valid checks.
+/// Guarantees: Only the first valid tuple sticks; unsafe/changed profiles fail before native admission without global environment mutation.
+#[tokio::test]
+async fn process_buffer_profile_isolated() {
+    if let Some(case) = std::env::var_os("MYSQL_BUFFER_PROFILE_TEST_CHILD") {
+        assert!(CHECKED_BUFFER_PROFILE.get().is_none());
+        match case.to_str().expect("child scenario") {
+            "default" | "preset" | "max_init" => {
+                let expected = match case.to_str().expect("child scenario") {
+                    "preset" => BufferProfile {
+                        pool_cap: 1,
+                        size_cap: 0,
+                        init_cap: 0,
+                    },
+                    "max_init" => BufferProfile {
+                        init_cap: 4_194_304,
+                        ..DEFAULT_BUFFER_PROFILE
+                    },
+                    _ => DEFAULT_BUFFER_PROFILE,
+                };
+                assert_eq!(validate_mysql_process_configuration(), Ok(()));
+                assert_eq!(validate_mysql_process_configuration(), Ok(()));
+                assert_eq!(CHECKED_BUFFER_PROFILE.get(), Some(&expected));
+                assert_eq!(record_buffer_profile(expected), Ok(()));
+                assert!(matches!(
+                    MySqlSession::new(LIMIT),
+                    Err(MySqlSessionError::TlsProvider)
+                ));
+                assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+            }
+            "invalid" | "changed" => {
+                let changed = case == "changed";
+                if changed {
+                    assert_eq!(record_buffer_profile(DEFAULT_BUFFER_PROFILE), Ok(()));
+                }
+                assert_profile_rejects_preparation().await;
+                assert_eq!(
+                    CHECKED_BUFFER_PROFILE.get(),
+                    changed.then_some(&DEFAULT_BUFFER_PROFILE)
+                );
+                assert_eq!(record_buffer_profile(DEFAULT_BUFFER_PROFILE), Ok(()));
+                assert_eq!(CHECKED_BUFFER_PROFILE.get(), Some(&DEFAULT_BUFFER_PROFILE));
+            }
+            "race" => {
+                let profiles = [
+                    DEFAULT_BUFFER_PROFILE,
+                    profile([Some("1"), Some("0"), Some("0")]).expect("valid preset"),
+                ];
+                // Simultaneous contenders share only the production OnceLock.
+                let barrier = std::sync::Barrier::new(2);
+                let results = std::thread::scope(|scope| {
+                    let first = scope.spawn(|| {
+                        let _ = barrier.wait();
+                        record_buffer_profile(profiles[0])
+                    });
+                    let second = scope.spawn(|| {
+                        let _ = barrier.wait();
+                        record_buffer_profile(profiles[1])
+                    });
+                    [
+                        first.join().expect("first check"),
+                        second.join().expect("second check"),
+                    ]
+                });
+                assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+                for (profile, result) in profiles.into_iter().zip(results) {
+                    assert_eq!(
+                        CHECKED_BUFFER_PROFILE.get() == Some(&profile),
+                        result.is_ok()
+                    );
+                    assert_eq!(record_buffer_profile(profile), result);
+                }
+            }
+            _ => panic!("unknown profile child scenario"),
+        }
+        return;
+    }
+
+    for (case, values) in [
+        ("default", [None; 3]),
+        ("default", [Some("000128"), Some("04194304"), Some("000")]),
+        ("preset", [Some("1"), Some("0"), Some("0")]),
+        ("max_init", [None, None, Some("4194304")]),
+        ("invalid", [Some("0"), None, None]),
+        ("invalid", [Some("129"), None, None]),
+        ("invalid", [None, Some("4194305"), None]),
+        ("invalid", [None, None, Some("18446744073709551615")]),
+        ("invalid", [None, Some("0"), Some("1")]),
+        ("changed", [Some("127"), None, None]),
+        ("changed", [None, Some("4194303"), None]),
+        ("changed", [None, None, Some("1")]),
+        ("race", [None; 3]),
+    ] {
+        profile_child(case, values.map(|value| value.map(OsStr::new)));
+    }
+    for index in 0..3 {
+        let mut values = [None; 3];
+        values[index] = Some(OsStr::new("malformed-profile-sentinel"));
+        profile_child("invalid", values);
+        #[cfg(any(unix, windows))]
+        {
+            let invalid = non_unicode_profile_value();
+            values[index] = Some(invalid.as_os_str());
+            profile_child("invalid", values);
+        }
+    }
+}
+
+/// Scenario: Inherited or read-back mode text reaches the byte boundary or has malformed separators/names.
+/// Guarantees: The limit is checked before splitting/copying; malformed text fails redacted, and output never expands past it.
+#[test]
+fn sql_mode_input_is_bounded_and_canonical() {
+    for valid in [
+        "X".repeat(SQL_MODE_BYTES),
+        format!("{}A", "A,".repeat(SQL_MODE_BYTES / 2 - 1)),
+    ] {
+        assert_eq!(compatible_sql_modes(&valid), Ok(valid));
+    }
+    for oversized in [
+        "X".repeat(SQL_MODE_BYTES + 1),
+        "\0".repeat(SQL_MODE_BYTES + 1),
+    ] {
+        assert_eq!(
+            compatible_sql_modes(&oversized),
+            Err(MySqlSessionError::Limit)
+        );
+        assert!(matches!(
+            checked_sql_modes(&oversized),
+            Err(MySqlSessionError::Limit)
+        ));
+    }
+    for malformed in [
+        ",",
+        ",ANSI",
+        "ANSI,",
+        "ANSI,,STRICT_ALL_TABLES",
+        "ansi",
+        "ANSI_QUOTES ",
+        "NO ZERO DATE",
+        "ANSI\n",
+        "X'Y",
+        "\u{ff21}",
+        "\0",
+    ] {
+        assert_eq!(
+            compatible_sql_modes(malformed),
+            Err(MySqlSessionError::Protocol)
+        );
+        assert!(matches!(
+            checked_sql_modes(malformed),
+            Err(MySqlSessionError::Protocol)
+        ));
+    }
+}
+
+/// Scenario: MySQL 8.4 supplies empty modes or supported inherited modes mixed with incompatible aliases.
+/// Guarantees: The same five removals apply; other modes and their order survive unchanged.
+#[test]
+fn sql_mode_preserves_compatible_inheritance() {
+    assert_eq!(compatible_sql_modes(""), Ok(String::new()));
+    assert_eq!(
+        compatible_sql_modes(&INCOMPATIBLE_MODES.join(",")),
+        Ok(String::new())
+    );
+    assert_eq!(
+        compatible_sql_modes("STRICT_TRANS_TABLES,ANSI_QUOTES,ONLY_FULL_GROUP_BY,ANSI,NO_ZERO_IN_DATE,NO_BACKSLASH_ESCAPES,ERROR_FOR_DIVISION_BY_ZERO,PIPES_AS_CONCAT,NO_ENGINE_SUBSTITUTION,HIGH_NOT_PRECEDENCE"),
+        Ok("STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION".into())
+    );
+}
