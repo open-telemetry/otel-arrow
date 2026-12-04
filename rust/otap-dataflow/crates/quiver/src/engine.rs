@@ -756,7 +756,9 @@ impl QuiverEngine {
         // This is a best-effort gate -- see "Budget gating" in the doc comment.
         // If usage exceeds the soft cap, attempt cleanup before rejecting.
         if self.budget.is_over_soft_cap() {
-            // Try cleaning up fully-consumed segments first (no data loss)
+            // A failed checkpoint is logged and marked for retry by the registry.
+            // Cleanup can still reclaim segments covered by earlier checkpoints.
+            let _ = self.flush_progress().await;
             let _ = self.cleanup_completed_segments();
 
             if self.budget.is_over_soft_cap() {
@@ -1547,8 +1549,8 @@ impl QuiverEngine {
 
     /// Deletes segment files that have been fully processed by all subscribers.
     ///
-    /// Finds the minimum incomplete segment across all active subscribers
-    /// and deletes all segments before that threshold.
+    /// Deletes only segments covered by the saved progress of every
+    /// subscriber that tracks them.
     ///
     /// Returns the number of segments deleted.
     ///
@@ -1573,6 +1575,14 @@ impl QuiverEngine {
                     None => return Ok(0), // No active subscribers tracking segments
                 }
             }
+        };
+
+        // Never delete past persisted progress: a crash after deleting a
+        // segment whose completing acks were only in memory would restore
+        // progress that points at a missing segment.
+        let delete_boundary = match self.registry.durable_deletion_cap() {
+            Some(cap) => delete_boundary.min(cap),
+            None => delete_boundary,
         };
 
         // Delete segment files before the boundary
@@ -4535,6 +4545,113 @@ mod tests {
             "should have flushed at least one subscriber"
         );
         // deleted can be any non-negative number (usize)
+    }
+
+    /// Scenario: Only the first of two acknowledgments has reached the subscriber checkpoint.
+    /// Guarantees: Ordinary cleanup keeps the segment while the checkpoint still needs it.
+    #[tokio::test]
+    async fn cleanup_waits_for_durable_progress() {
+        let dir = tempdir().expect("tempdir");
+        let engine = setup_engine_with_data(dir.path(), 2).await;
+
+        let sub_id = SubscriberId::new("durable-cleanup").expect("valid id");
+        engine
+            .register_subscriber(sub_id.clone())
+            .expect("register");
+        engine.activate_subscriber(&sub_id).expect("activate");
+
+        engine
+            .poll_next_bundle(&sub_id)
+            .expect("poll")
+            .expect("first bundle")
+            .ack();
+        assert_eq!(engine.flush_progress().await.expect("flush progress"), 1);
+
+        engine
+            .poll_next_bundle(&sub_id)
+            .expect("poll")
+            .expect("second bundle")
+            .ack();
+
+        let deleted = engine.cleanup_completed_segments().expect("cleanup");
+        assert_eq!(deleted, 0, "completion is not durable yet");
+    }
+
+    /// Scenario: The engine restarts after cleanup kept a segment whose second acknowledgment was not saved.
+    /// Guarantees: The second bundle is redelivered, and the segment is reclaimed once its acknowledgment is saved.
+    #[tokio::test]
+    async fn restart_redelivers_unsaved_acknowledgment() {
+        let dir = tempdir().expect("tempdir");
+        let sub_id = SubscriberId::new("durable-cleanup").expect("valid id");
+        {
+            let engine = setup_engine_with_data(dir.path(), 2).await;
+            engine
+                .register_subscriber(sub_id.clone())
+                .expect("register");
+            engine.activate_subscriber(&sub_id).expect("activate");
+            engine
+                .poll_next_bundle(&sub_id)
+                .expect("poll")
+                .expect("first bundle")
+                .ack();
+            assert_eq!(engine.flush_progress().await.expect("flush progress"), 1);
+            engine
+                .poll_next_bundle(&sub_id)
+                .expect("poll")
+                .expect("second bundle")
+                .ack();
+            assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 0);
+        }
+
+        let engine = setup_engine_with_data(dir.path(), 0).await;
+        engine
+            .register_subscriber(sub_id.clone())
+            .expect("register");
+        engine.activate_subscriber(&sub_id).expect("activate");
+
+        let replay = engine
+            .poll_next_bundle(&sub_id)
+            .expect("poll")
+            .expect("replayed bundle");
+        assert_eq!(replay.bundle_ref().bundle_index.raw(), 1);
+        replay.ack();
+        let remaining = engine.poll_next_bundle(&sub_id).expect("poll");
+        assert!(remaining.is_none());
+
+        assert_eq!(engine.flush_progress().await.expect("flush progress"), 1);
+        assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 1);
+        assert_eq!(engine.segment_store().segment_count(), 0);
+    }
+
+    /// Scenario: Two subscribers finish a segment, but one checkpoint cannot be replaced.
+    /// Guarantees: The error is reported and cleanup waits until that subscriber's retry succeeds.
+    #[tokio::test]
+    async fn cleanup_waits_for_every_checkpoint() {
+        let dir = tempdir().expect("tempdir");
+        let engine = setup_engine_with_data(dir.path(), 1).await;
+
+        let fast = SubscriberId::new("fast").expect("valid id");
+        let slow = SubscriberId::new("slow").expect("valid id");
+        for id in [&fast, &slow] {
+            engine.register_subscriber(id.clone()).expect("register");
+            engine.activate_subscriber(id).expect("activate");
+            engine
+                .poll_next_bundle(id)
+                .expect("poll")
+                .expect("bundle available")
+                .ack();
+        }
+
+        // A directory at the destination makes only this subscriber's rename fail.
+        let path = crate::subscriber::progress_file_path(dir.path(), &slow);
+        fs::create_dir(&path).expect("block slow checkpoint");
+        assert!(engine.flush_progress().await.is_err());
+        assert!(crate::subscriber::progress_file_path(dir.path(), &fast).is_file());
+        assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 0);
+
+        fs::remove_dir(path).expect("unblock slow checkpoint");
+        assert_eq!(engine.flush_progress().await.expect("flush progress"), 1);
+        assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 1);
     }
 
     #[tokio::test]
