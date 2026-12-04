@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796402150936,
+  "lastUpdate": 1796410832879,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -104581,6 +104581,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "89881035+bhalar@users.noreply.github.com",
+            "name": "Bhala Ranganathan",
+            "username": "bhalar"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c59d26c246c3ab611be9e8e8d67bd1958f08dec7",
+          "message": "[Bug fix] Fix RFC 5424 structured-data boundaries in the parser and encoder (#4903)\n\n# Change summary\nFixed how the syslog codec finds the end of RFC 5424 structured data.\nRFC 5424 allows `[` in an element ID or parameter name. The decoder now\ntreats `[` in a name as an ordinary character, so the message stays\nseparate from the structured data. The encoder accepts these names and\nwrites the structured-data bytes unchanged. For malformed elements, the\nparser still counts brackets outside quoted values.\n\n## Related issue\n\n* Closes #4773 #4994 #4995\n\n## Validation\nI tested decoding and encoding separately using the example from #4773\n`<14>1 - host app - - [meta[app@32473 k=\"v\"] hello`\n\nBefore the fix, the decode test failed because hello was included in\n`syslog.structured_data` and `syslog.message` was missing, and the\nencode test failed because the encoder returned an error:\n```\nthread 'codecs::syslog::encoder::tests::syslog_rfc5424_structured_data_name_encode' (7136) panicked at crates\\pdata-codec\\src\\codecs\\syslog\\encoder\\tests\\mod.rs:1535:66:\ncalled `Result::unwrap()` on an `Err` value: Operation { encoding: PdataEncoding(\"syslog-batch\"), operation: Encode, source: SyslogFramingError { reason: Text(\"RFC 5424 structured data and message cannot be encoded without changing their meaning\") } }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest codecs::syslog::encoder::tests::syslog_rfc5424_structured_data_name_encode ... FAILED\n```\n\nAfter the fix, the decode test confirmed that `syslog.message` is hello,\nand the encode test confirmed that the output matches the original\nsyslog line byte for byte.\n```\ntest codecs::syslog::encoder::tests::syslog_rfc5424_structured_data_name_encode ... ok\n```\n\nThe two regression tests `syslog_rfc5424_structured_data_name_decode`\nand `syslog_rfc5424_structured_data_name_encode` failed before the fix\nand passed afterward.\n\nFurther ran the below commands and all passed\n```\ncargo check -p otel-arrow-dfe-pdata-codec\ncargo test -p otel-arrow-dfe-pdata-codec --all-features rfc5424\ncargo test -p otel-arrow-dfe-pdata-codec --all-features\n```\n\n## User-facing changes\nRFC 5424 syslog decoding and encoding now keep the message separate from\nstructured data when an element ID or parameter name contains `[`.",
+          "timestamp": "2026-12-04T18:17:10Z",
+          "tree_id": "77481d936b8d8de6e81f6bf558064522ffa7dd24",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/c59d26c246c3ab611be9e8e8d67bd1958f08dec7"
+        },
+        "date": 1796410815646,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.8,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
             "unit": "MB"
           }
         ]
