@@ -74,6 +74,8 @@ regex = { workspace = true, optional = true }
 ahash = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 ryu = { workspace = true, optional = true }
@@ -212,6 +214,10 @@ microsoft-json = ["dep:humantime-serde", "dep:serde_yaml"]
 # Windows Event Forwarding receiver. Gates the shared bounded XML parser; the
 # receiver's remaining optional dependencies land with the receiver itself.
 windows-event-forwarding = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "hyper-util/tokio",
+    "dep:http-body-util",
     "dep:quick-xml",
     "dep:chrono",
     "dep:serde_cbor",
