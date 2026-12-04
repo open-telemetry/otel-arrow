@@ -9441,6 +9441,10 @@ impl KafkaRebalancePartitionsRevoked {
 /// Emitted by OTAP Dataflow as `kafka.rebalance.resume.fail`.
 #[derive(Debug, Clone)]
 pub struct KafkaRebalanceResumeFail {
+    /// The exception message.
+    pub exception_message: String,
+    /// The type of the exception (its fully-qualified class name, if applicable). The dynamic type of the exception should be preferred over the static type in languages that support it.
+    pub exception_type: String,
     /// The phase value recorded by OTAP Dataflow internal telemetry.
     pub phase: String,
 }
@@ -9464,13 +9468,29 @@ static KAFKA_REBALANCE_RESUME_FAIL_DESCRIPTOR: EventDescriptor = EventDescriptor
     availability: &["feature = \"kafka\""],
     entity_associations: &["otap.engine"],
     scope_entities: &["otap.node", "otap.node.custom"],
-    attributes: &[EventAttributeDescriptor {
-        key: "phase",
-        wire_key: "phase",
-        brief: "The phase value recorded by OTAP Dataflow internal telemetry.",
-        value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-        requirement_level: EventRequirementLevel::Required,
-    }],
+    attributes: &[
+        EventAttributeDescriptor {
+            key: "exception.message",
+            wire_key: "exception.message",
+            brief: "The exception message.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "exception.type",
+            wire_key: "exception.type",
+            brief: "The type of the exception (its fully-qualified class name, if applicable). The dynamic type of the exception should be preferred over the static type in languages that support it.\n",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "phase",
+            wire_key: "phase",
+            brief: "The phase value recorded by OTAP Dataflow internal telemetry.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+    ],
 };
 
 impl EventAttributes for KafkaRebalanceResumeFail {
@@ -9481,6 +9501,14 @@ impl EventAttributes for KafkaRebalanceResumeFail {
     ) {
         visitor(
             &KAFKA_REBALANCE_RESUME_FAIL_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::String(self.exception_message.as_str()),
+        );
+        visitor(
+            &KAFKA_REBALANCE_RESUME_FAIL_DESCRIPTOR.attributes[1],
+            EventAttributeValueRef::String(self.exception_type.as_str()),
+        );
+        visitor(
+            &KAFKA_REBALANCE_RESUME_FAIL_DESCRIPTOR.attributes[2],
             EventAttributeValueRef::String(self.phase.as_str()),
         );
     }
@@ -9722,6 +9750,10 @@ impl KafkaReceiverDrainIngress {
 /// Emitted by OTAP Dataflow as `kafka.retry.fail`.
 #[derive(Debug, Clone)]
 pub struct KafkaRetryFail {
+    /// The exception message.
+    pub exception_message: String,
+    /// The type of the exception (its fully-qualified class name, if applicable). The dynamic type of the exception should be preferred over the static type in languages that support it.
+    pub exception_type: String,
     /// The offset value recorded by OTAP Dataflow internal telemetry.
     pub offset: i64,
     /// Timed exporter phase.
@@ -9752,6 +9784,20 @@ static KAFKA_RETRY_FAIL_DESCRIPTOR: EventDescriptor = EventDescriptor {
     entity_associations: &["otap.engine"],
     scope_entities: &["otap.node", "otap.node.custom"],
     attributes: &[
+        EventAttributeDescriptor {
+            key: "exception.message",
+            wire_key: "exception.message",
+            brief: "The exception message.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "exception.type",
+            wire_key: "exception.type",
+            brief: "The type of the exception (its fully-qualified class name, if applicable). The dynamic type of the exception should be preferred over the static type in languages that support it.\n",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
         EventAttributeDescriptor {
             key: "offset",
             wire_key: "offset",
@@ -9791,18 +9837,26 @@ impl EventAttributes for KafkaRetryFail {
     ) {
         visitor(
             &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[0],
-            EventAttributeValueRef::Int(self.offset),
+            EventAttributeValueRef::String(self.exception_message.as_str()),
         );
         visitor(
             &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[1],
-            EventAttributeValueRef::String(self.operation.as_str()),
+            EventAttributeValueRef::String(self.exception_type.as_str()),
         );
         visitor(
             &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[2],
-            EventAttributeValueRef::Int(self.partition),
+            EventAttributeValueRef::Int(self.offset),
         );
         visitor(
             &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[3],
+            EventAttributeValueRef::String(self.operation.as_str()),
+        );
+        visitor(
+            &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[4],
+            EventAttributeValueRef::Int(self.partition),
+        );
+        visitor(
+            &KAFKA_RETRY_FAIL_DESCRIPTOR.attributes[5],
             EventAttributeValueRef::String(self.topic.as_str()),
         );
     }
@@ -11206,6 +11260,72 @@ impl UserEventsReceiverTracepointPending {
         E: UserEventsReceiverTracepointPendingAssociatedEntity,
     {
         client.emit(entity, self, EventLevel::Warn);
+    }
+}
+
+/// The Windows Event Forwarding receiver could not finish bookmark cleanup for a negatively acknowledged delivery.
+#[derive(Debug, Clone)]
+pub struct WefDeliveryCleanupFailed {
+    /// The error value recorded by OTAP Dataflow internal telemetry.
+    pub error: String,
+}
+
+/// Marker implemented only by entity types allowed by `wef.delivery.cleanup.failed`.
+pub trait WefDeliveryCleanupFailedAssociatedEntity: entities::SemanticEntity {}
+
+impl WefDeliveryCleanupFailedAssociatedEntity for entities::NodeAttributeSet {}
+
+impl WefDeliveryCleanupFailedAssociatedEntity for entities::NodeWithCustomAttributeSet {}
+
+static WEF_DELIVERY_CLEANUP_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
+    name: "wef.delivery.cleanup.failed",
+    wire_name: "wef.delivery.cleanup.failed",
+    brief: "The Windows Event Forwarding receiver could not finish bookmark cleanup for a negatively acknowledged delivery.",
+    stability: "development",
+    requirement_level: EventRequirementLevel::Recommended,
+    scope_names: &["otel-arrow-dfe-contrib-nodes"],
+    severity_levels: &[EventSeverity::Error],
+    sources: &["crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/delivery.rs"],
+    availability: &["feature = \"windows-event-forwarding\""],
+    entity_associations: &["otap.engine"],
+    scope_entities: &["otap.node", "otap.node.custom"],
+    attributes: &[EventAttributeDescriptor {
+        key: "error",
+        wire_key: "error",
+        brief: "The error value recorded by OTAP Dataflow internal telemetry.",
+        value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+        requirement_level: EventRequirementLevel::Required,
+    }],
+};
+
+impl EventAttributes for WefDeliveryCleanupFailed {
+    #[inline]
+    fn visit_attributes(
+        &self,
+        visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
+    ) {
+        visitor(
+            &WEF_DELIVERY_CLEANUP_FAILED_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::String(self.error.as_str()),
+        );
+    }
+}
+
+impl SemanticEvent for WefDeliveryCleanupFailed {
+    const DESCRIPTOR: &'static EventDescriptor = &WEF_DELIVERY_CLEANUP_FAILED_DESCRIPTOR;
+}
+
+impl WefDeliveryCleanupFailed {
+    /// Static semantic-convention descriptor for this event.
+    pub const DESCRIPTOR: &'static EventDescriptor = &WEF_DELIVERY_CLEANUP_FAILED_DESCRIPTOR;
+
+    /// Sends this payload at the `error` level with a compatible entity.
+    pub fn emit_error<S, E>(&self, client: &mut EventClient<S>, entity: &E)
+    where
+        S: EventSink,
+        E: WefDeliveryCleanupFailedAssociatedEntity,
+    {
+        client.emit(entity, self, EventLevel::Error);
     }
 }
 

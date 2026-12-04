@@ -157,7 +157,7 @@ pub trait ControllerExtensionFactoryDuplicateRegistrationAssociatedEntity:
 }
 
 impl ControllerExtensionFactoryDuplicateRegistrationAssociatedEntity
-    for entities::ExtensionAttributeSet
+    for entities::EngineEntityAttributeSet
 {
 }
 
@@ -173,7 +173,7 @@ static CONTROLLER_EXTENSION_FACTORY_DUPLICATE_REGISTRATION_DESCRIPTOR: EventDesc
         sources: &["crates/controller/src/lib.rs"],
         availability: &[],
         entity_associations: &["otap.engine"],
-        scope_entities: &["otap.extension"],
+        scope_entities: &["otap.engine"],
         attributes: &[EventAttributeDescriptor {
             key: "extension_type",
             wire_key: "extension_type",
@@ -228,7 +228,7 @@ pub struct ControllerExtensionRuntimeFailed {
 /// Marker implemented only by entity types allowed by `controller.extension_runtime_failed`.
 pub trait ControllerExtensionRuntimeFailedAssociatedEntity: entities::SemanticEntity {}
 
-impl ControllerExtensionRuntimeFailedAssociatedEntity for entities::ExtensionAttributeSet {}
+impl ControllerExtensionRuntimeFailedAssociatedEntity for entities::EngineEntityAttributeSet {}
 
 static CONTROLLER_EXTENSION_RUNTIME_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
     name: "controller.extension_runtime_failed",
@@ -241,7 +241,7 @@ static CONTROLLER_EXTENSION_RUNTIME_FAILED_DESCRIPTOR: EventDescriptor = EventDe
     sources: &["crates/controller/src/lib.rs"],
     availability: &[],
     entity_associations: &["otap.engine"],
-    scope_entities: &["otap.extension"],
+    scope_entities: &["otap.engine"],
     attributes: &[
         EventAttributeDescriptor {
             key: "error",
@@ -311,7 +311,10 @@ pub trait ControllerExtensionRuntimeShutdownFailedAssociatedEntity:
 {
 }
 
-impl ControllerExtensionRuntimeShutdownFailedAssociatedEntity for entities::ExtensionAttributeSet {}
+impl ControllerExtensionRuntimeShutdownFailedAssociatedEntity
+    for entities::EngineEntityAttributeSet
+{
+}
 
 static CONTROLLER_EXTENSION_RUNTIME_SHUTDOWN_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
     name: "controller.extension_runtime_shutdown_failed",
@@ -324,7 +327,7 @@ static CONTROLLER_EXTENSION_RUNTIME_SHUTDOWN_FAILED_DESCRIPTOR: EventDescriptor 
     sources: &["crates/controller/src/lib.rs"],
     availability: &[],
     entity_associations: &["otap.engine"],
-    scope_entities: &["otap.extension"],
+    scope_entities: &["otap.engine"],
     attributes: &[
         EventAttributeDescriptor {
             key: "error",
@@ -394,7 +397,7 @@ pub trait ControllerExtensionStartupEngineMetricsShutdownFailedAssociatedEntity:
 }
 
 impl ControllerExtensionStartupEngineMetricsShutdownFailedAssociatedEntity
-    for entities::ExtensionAttributeSet
+    for entities::EngineEntityAttributeSet
 {
 }
 
@@ -410,7 +413,7 @@ static CONTROLLER_EXTENSION_STARTUP_ENGINE_METRICS_SHUTDOWN_FAILED_DESCRIPTOR: E
         sources: &["crates/controller/src/lib.rs"],
         availability: &[],
         entity_associations: &["otap.engine"],
-        scope_entities: &["otap.extension"],
+        scope_entities: &["otap.engine"],
         attributes: &[EventAttributeDescriptor {
             key: "error",
             wire_key: "error",
@@ -467,7 +470,7 @@ pub trait ControllerExtensionStartupMemoryLimiterShutdownFailedAssociatedEntity:
 }
 
 impl ControllerExtensionStartupMemoryLimiterShutdownFailedAssociatedEntity
-    for entities::ExtensionAttributeSet
+    for entities::EngineEntityAttributeSet
 {
 }
 
@@ -483,7 +486,7 @@ static CONTROLLER_EXTENSION_STARTUP_MEMORY_LIMITER_SHUTDOWN_FAILED_DESCRIPTOR: E
         sources: &["crates/controller/src/lib.rs"],
         availability: &[],
         entity_associations: &["otap.engine"],
-        scope_entities: &["otap.extension"],
+        scope_entities: &["otap.engine"],
         attributes: &[EventAttributeDescriptor {
             key: "error",
             wire_key: "error",
@@ -537,7 +540,7 @@ pub trait ControllerExtensionStartupPipelineShutdownTimeoutAssociatedEntity:
 }
 
 impl ControllerExtensionStartupPipelineShutdownTimeoutAssociatedEntity
-    for entities::ExtensionAttributeSet
+    for entities::EngineEntityAttributeSet
 {
 }
 
@@ -553,7 +556,7 @@ static CONTROLLER_EXTENSION_STARTUP_PIPELINE_SHUTDOWN_TIMEOUT_DESCRIPTOR: EventD
         sources: &["crates/controller/src/lib.rs"],
         availability: &[],
         entity_associations: &["otap.engine"],
-        scope_entities: &["otap.extension"],
+        scope_entities: &["otap.engine"],
         attributes: &[],
     };
 
@@ -599,7 +602,10 @@ pub trait ControllerExtensionStartupShutdownFailedAssociatedEntity:
 {
 }
 
-impl ControllerExtensionStartupShutdownFailedAssociatedEntity for entities::ExtensionAttributeSet {}
+impl ControllerExtensionStartupShutdownFailedAssociatedEntity
+    for entities::EngineEntityAttributeSet
+{
+}
 
 static CONTROLLER_EXTENSION_STARTUP_SHUTDOWN_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
     name: "controller.extension_startup_shutdown_failed",
@@ -612,7 +618,7 @@ static CONTROLLER_EXTENSION_STARTUP_SHUTDOWN_FAILED_DESCRIPTOR: EventDescriptor 
     sources: &["crates/controller/src/lib.rs"],
     availability: &[],
     entity_associations: &["otap.engine"],
-    scope_entities: &["otap.extension"],
+    scope_entities: &["otap.engine"],
     attributes: &[EventAttributeDescriptor {
         key: "error",
         wire_key: "error",

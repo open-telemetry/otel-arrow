@@ -283,6 +283,8 @@ impl GrpcClientStaticHeaderSkip {
 /// Emitted by OTAP Dataflow as `otap.batch.context_failed`.
 #[derive(Debug, Clone)]
 pub struct OtapBatchContextFailed {
+    /// The batch_id value recorded by OTAP Dataflow internal telemetry.
+    pub batch_id: i64,
     /// The error value recorded by OTAP Dataflow internal telemetry.
     pub error: String,
 }
@@ -306,13 +308,22 @@ static OTAP_BATCH_CONTEXT_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
     availability: &[],
     entity_associations: &["otap.engine"],
     scope_entities: &["otap.node", "otap.node.custom"],
-    attributes: &[EventAttributeDescriptor {
-        key: "error",
-        wire_key: "error",
-        brief: "The error value recorded by OTAP Dataflow internal telemetry.",
-        value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
-        requirement_level: EventRequirementLevel::Required,
-    }],
+    attributes: &[
+        EventAttributeDescriptor {
+            key: "batch_id",
+            wire_key: "batch_id",
+            brief: "The batch_id value recorded by OTAP Dataflow internal telemetry.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "error",
+            wire_key: "error",
+            brief: "The error value recorded by OTAP Dataflow internal telemetry.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+    ],
 };
 
 impl EventAttributes for OtapBatchContextFailed {
@@ -323,6 +334,10 @@ impl EventAttributes for OtapBatchContextFailed {
     ) {
         visitor(
             &OTAP_BATCH_CONTEXT_FAILED_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::Int(self.batch_id),
+        );
+        visitor(
+            &OTAP_BATCH_CONTEXT_FAILED_DESCRIPTOR.attributes[1],
             EventAttributeValueRef::String(self.error.as_str()),
         );
     }

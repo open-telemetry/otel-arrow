@@ -4153,6 +4153,255 @@ impl DurableBufferTimerStarted {
     }
 }
 
+/// The filelog receiver requires more than 80 percent of the process soft limit for open file descriptors.
+#[derive(Debug, Clone)]
+pub struct FilelogReceiverDescriptorBudget {
+    /// Number of file descriptors the filelog receiver budgets for its configured workload.
+    pub budget: i64,
+    /// Process soft limit on the number of open file descriptors.
+    pub soft_limit: i64,
+}
+
+/// Marker implemented only by entity types allowed by `filelog_receiver.descriptor_budget`.
+pub trait FilelogReceiverDescriptorBudgetAssociatedEntity: entities::SemanticEntity {}
+
+impl FilelogReceiverDescriptorBudgetAssociatedEntity for entities::NodeAttributeSet {}
+
+impl FilelogReceiverDescriptorBudgetAssociatedEntity for entities::NodeWithCustomAttributeSet {}
+
+static FILELOG_RECEIVER_DESCRIPTOR_BUDGET_DESCRIPTOR: EventDescriptor = EventDescriptor {
+    name: "filelog_receiver.descriptor_budget",
+    wire_name: "filelog_receiver.descriptor_budget",
+    brief: "The filelog receiver requires more than 80 percent of the process soft limit for open file descriptors.",
+    stability: "development",
+    requirement_level: EventRequirementLevel::Recommended,
+    scope_names: &["otel.receiver.filelog"],
+    severity_levels: &[EventSeverity::Warn],
+    sources: &["crates/core-nodes/src/receivers/filelog_receiver/startup.rs"],
+    availability: &["target_os = \"linux\""],
+    entity_associations: &["otap.engine"],
+    scope_entities: &["otap.node", "otap.node.custom"],
+    attributes: &[
+        EventAttributeDescriptor {
+            key: "budget",
+            wire_key: "budget",
+            brief: "Number of file descriptors the filelog receiver budgets for its configured workload.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "soft_limit",
+            wire_key: "soft_limit",
+            brief: "Process soft limit on the number of open file descriptors.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
+            requirement_level: EventRequirementLevel::Required,
+        },
+    ],
+};
+
+impl EventAttributes for FilelogReceiverDescriptorBudget {
+    #[inline]
+    fn visit_attributes(
+        &self,
+        visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
+    ) {
+        visitor(
+            &FILELOG_RECEIVER_DESCRIPTOR_BUDGET_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::Int(self.budget),
+        );
+        visitor(
+            &FILELOG_RECEIVER_DESCRIPTOR_BUDGET_DESCRIPTOR.attributes[1],
+            EventAttributeValueRef::Int(self.soft_limit),
+        );
+    }
+}
+
+impl SemanticEvent for FilelogReceiverDescriptorBudget {
+    const DESCRIPTOR: &'static EventDescriptor = &FILELOG_RECEIVER_DESCRIPTOR_BUDGET_DESCRIPTOR;
+}
+
+impl FilelogReceiverDescriptorBudget {
+    /// Static semantic-convention descriptor for this event.
+    pub const DESCRIPTOR: &'static EventDescriptor = &FILELOG_RECEIVER_DESCRIPTOR_BUDGET_DESCRIPTOR;
+
+    /// Sends this payload at the `warn` level with a compatible entity.
+    pub fn emit_warn<S, E>(&self, client: &mut EventClient<S>, entity: &E)
+    where
+        S: EventSink,
+        E: FilelogReceiverDescriptorBudgetAssociatedEntity,
+    {
+        client.emit(entity, self, EventLevel::Warn);
+    }
+}
+
+/// The filelog receiver could not verify or read its configured source.
+#[derive(Debug, Clone)]
+pub struct FilelogReceiverDiscoveryFailed {
+    /// Operating system error number reported by file discovery, or zero if none was available.
+    pub errno: i64,
+    /// The generation value recorded by OTAP Dataflow internal telemetry.
+    pub generation: i64,
+    /// The reason value recorded by OTAP Dataflow internal telemetry.
+    pub reason: String,
+}
+
+/// Marker implemented only by entity types allowed by `filelog_receiver.discovery_failed`.
+pub trait FilelogReceiverDiscoveryFailedAssociatedEntity: entities::SemanticEntity {}
+
+impl FilelogReceiverDiscoveryFailedAssociatedEntity for entities::NodeAttributeSet {}
+
+impl FilelogReceiverDiscoveryFailedAssociatedEntity for entities::NodeWithCustomAttributeSet {}
+
+static FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR: EventDescriptor = EventDescriptor {
+    name: "filelog_receiver.discovery_failed",
+    wire_name: "filelog_receiver.discovery_failed",
+    brief: "The filelog receiver could not verify or read its configured source.",
+    stability: "development",
+    requirement_level: EventRequirementLevel::Recommended,
+    scope_names: &["otel.receiver.filelog"],
+    severity_levels: &[EventSeverity::Warn],
+    sources: &["crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs"],
+    availability: &["all (target_os = \"linux\" , feature = \"experimental-filelog\")"],
+    entity_associations: &["otap.engine"],
+    scope_entities: &["otap.node", "otap.node.custom"],
+    attributes: &[
+        EventAttributeDescriptor {
+            key: "errno",
+            wire_key: "errno",
+            brief: "Operating system error number reported by file discovery, or zero if none was available.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "generation",
+            wire_key: "generation",
+            brief: "The generation value recorded by OTAP Dataflow internal telemetry.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::Int,
+            requirement_level: EventRequirementLevel::Required,
+        },
+        EventAttributeDescriptor {
+            key: "reason",
+            wire_key: "reason",
+            brief: "The reason value recorded by OTAP Dataflow internal telemetry.",
+            value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+            requirement_level: EventRequirementLevel::Required,
+        },
+    ],
+};
+
+impl EventAttributes for FilelogReceiverDiscoveryFailed {
+    #[inline]
+    fn visit_attributes(
+        &self,
+        visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
+    ) {
+        visitor(
+            &FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::Int(self.errno),
+        );
+        visitor(
+            &FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR.attributes[1],
+            EventAttributeValueRef::Int(self.generation),
+        );
+        visitor(
+            &FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR.attributes[2],
+            EventAttributeValueRef::String(self.reason.as_str()),
+        );
+    }
+}
+
+impl SemanticEvent for FilelogReceiverDiscoveryFailed {
+    const DESCRIPTOR: &'static EventDescriptor = &FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR;
+}
+
+impl FilelogReceiverDiscoveryFailed {
+    /// Static semantic-convention descriptor for this event.
+    pub const DESCRIPTOR: &'static EventDescriptor = &FILELOG_RECEIVER_DISCOVERY_FAILED_DESCRIPTOR;
+
+    /// Sends this payload at the `warn` level with a compatible entity.
+    pub fn emit_warn<S, E>(&self, client: &mut EventClient<S>, entity: &E)
+    where
+        S: EventSink,
+        E: FilelogReceiverDiscoveryFailedAssociatedEntity,
+    {
+        client.emit(entity, self, EventLevel::Warn);
+    }
+}
+
+/// The filelog discovery worker could not hand off a verified observation.
+#[derive(Debug, Clone)]
+pub struct FilelogReceiverObservationChannelClosed {
+    /// The error value recorded by OTAP Dataflow internal telemetry.
+    pub error: String,
+}
+
+/// Marker implemented only by entity types allowed by `filelog_receiver.observation_channel_closed`.
+pub trait FilelogReceiverObservationChannelClosedAssociatedEntity:
+    entities::SemanticEntity
+{
+}
+
+impl FilelogReceiverObservationChannelClosedAssociatedEntity for entities::NodeAttributeSet {}
+
+impl FilelogReceiverObservationChannelClosedAssociatedEntity
+    for entities::NodeWithCustomAttributeSet
+{
+}
+
+static FILELOG_RECEIVER_OBSERVATION_CHANNEL_CLOSED_DESCRIPTOR: EventDescriptor = EventDescriptor {
+    name: "filelog_receiver.observation_channel_closed",
+    wire_name: "filelog_receiver.observation_channel_closed",
+    brief: "The filelog discovery worker could not hand off a verified observation.",
+    stability: "development",
+    requirement_level: EventRequirementLevel::Recommended,
+    scope_names: &["otel.receiver.filelog"],
+    severity_levels: &[EventSeverity::Warn],
+    sources: &["crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs"],
+    availability: &["all (target_os = \"linux\" , feature = \"experimental-filelog\")"],
+    entity_associations: &["otap.engine"],
+    scope_entities: &["otap.node", "otap.node.custom"],
+    attributes: &[EventAttributeDescriptor {
+        key: "error",
+        wire_key: "error",
+        brief: "The error value recorded by OTAP Dataflow internal telemetry.",
+        value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+        requirement_level: EventRequirementLevel::Required,
+    }],
+};
+
+impl EventAttributes for FilelogReceiverObservationChannelClosed {
+    #[inline]
+    fn visit_attributes(
+        &self,
+        visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
+    ) {
+        visitor(
+            &FILELOG_RECEIVER_OBSERVATION_CHANNEL_CLOSED_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::String(self.error.as_str()),
+        );
+    }
+}
+
+impl SemanticEvent for FilelogReceiverObservationChannelClosed {
+    const DESCRIPTOR: &'static EventDescriptor =
+        &FILELOG_RECEIVER_OBSERVATION_CHANNEL_CLOSED_DESCRIPTOR;
+}
+
+impl FilelogReceiverObservationChannelClosed {
+    /// Static semantic-convention descriptor for this event.
+    pub const DESCRIPTOR: &'static EventDescriptor =
+        &FILELOG_RECEIVER_OBSERVATION_CHANNEL_CLOSED_DESCRIPTOR;
+
+    /// Sends this payload at the `warn` level with a compatible entity.
+    pub fn emit_warn<S, E>(&self, client: &mut EventClient<S>, entity: &E)
+    where
+        S: EventSink,
+        E: FilelogReceiverObservationChannelClosedAssociatedEntity,
+    {
+        client.emit(entity, self, EventLevel::Warn);
+    }
+}
+
 /// The host_metrics.dropped_backpressure internal telemetry event occurred.
 #[derive(Debug, Clone)]
 pub struct HostMetricsDroppedBackpressure;
@@ -4535,6 +4784,77 @@ impl HostMetricsReceiverShutdown {
         E: HostMetricsReceiverShutdownAssociatedEntity,
     {
         client.emit(entity, self, EventLevel::Info);
+    }
+}
+
+/// The host metrics receiver could not report its final metrics after a failure.
+#[derive(Debug, Clone)]
+pub struct HostMetricsReceiverTerminalMetricsFail {
+    /// The error value recorded by OTAP Dataflow internal telemetry.
+    pub error: String,
+}
+
+/// Marker implemented only by entity types allowed by `host_metrics_receiver.terminal_metrics.fail`.
+pub trait HostMetricsReceiverTerminalMetricsFailAssociatedEntity: entities::SemanticEntity {}
+
+impl HostMetricsReceiverTerminalMetricsFailAssociatedEntity for entities::NodeAttributeSet {}
+
+impl HostMetricsReceiverTerminalMetricsFailAssociatedEntity
+    for entities::NodeWithCustomAttributeSet
+{
+}
+
+static HOST_METRICS_RECEIVER_TERMINAL_METRICS_FAIL_DESCRIPTOR: EventDescriptor = EventDescriptor {
+    name: "host_metrics_receiver.terminal_metrics.fail",
+    wire_name: "host_metrics_receiver.terminal_metrics.fail",
+    brief: "The host metrics receiver could not report its final metrics after a failure.",
+    stability: "development",
+    requirement_level: EventRequirementLevel::Recommended,
+    scope_names: &["otel.receiver.host_metrics"],
+    severity_levels: &[EventSeverity::Warn],
+    sources: &["crates/core-nodes/src/receivers/host_metrics_receiver/mod.rs"],
+    availability: &["feature = \"host-metrics\" && target_os = \"linux\""],
+    entity_associations: &["otap.engine"],
+    scope_entities: &["otap.node", "otap.node.custom"],
+    attributes: &[EventAttributeDescriptor {
+        key: "error",
+        wire_key: "error",
+        brief: "The error value recorded by OTAP Dataflow internal telemetry.",
+        value_type: otel_arrow_dfe_telemetry::descriptor::AttributeValueType::String,
+        requirement_level: EventRequirementLevel::Required,
+    }],
+};
+
+impl EventAttributes for HostMetricsReceiverTerminalMetricsFail {
+    #[inline]
+    fn visit_attributes(
+        &self,
+        visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
+    ) {
+        visitor(
+            &HOST_METRICS_RECEIVER_TERMINAL_METRICS_FAIL_DESCRIPTOR.attributes[0],
+            EventAttributeValueRef::String(self.error.as_str()),
+        );
+    }
+}
+
+impl SemanticEvent for HostMetricsReceiverTerminalMetricsFail {
+    const DESCRIPTOR: &'static EventDescriptor =
+        &HOST_METRICS_RECEIVER_TERMINAL_METRICS_FAIL_DESCRIPTOR;
+}
+
+impl HostMetricsReceiverTerminalMetricsFail {
+    /// Static semantic-convention descriptor for this event.
+    pub const DESCRIPTOR: &'static EventDescriptor =
+        &HOST_METRICS_RECEIVER_TERMINAL_METRICS_FAIL_DESCRIPTOR;
+
+    /// Sends this payload at the `warn` level with a compatible entity.
+    pub fn emit_warn<S, E>(&self, client: &mut EventClient<S>, entity: &E)
+    where
+        S: EventSink,
+        E: HostMetricsReceiverTerminalMetricsFailAssociatedEntity,
+    {
+        client.emit(entity, self, EventLevel::Warn);
     }
 }
 
@@ -5859,67 +6179,6 @@ impl OtapExporterStaticHeaders {
         E: OtapExporterStaticHeadersAssociatedEntity,
     {
         client.emit(entity, self, EventLevel::Debug);
-    }
-}
-
-/// Emitted by OTAP Dataflow as `otap_receiver.deprecated_compression_method`.
-#[derive(Debug, Clone)]
-pub struct OtapReceiverDeprecatedCompressionMethod;
-
-/// Marker implemented only by entity types allowed by `otap_receiver.deprecated_compression_method`.
-pub trait OtapReceiverDeprecatedCompressionMethodAssociatedEntity:
-    entities::SemanticEntity
-{
-}
-
-impl OtapReceiverDeprecatedCompressionMethodAssociatedEntity for entities::NodeAttributeSet {}
-
-impl OtapReceiverDeprecatedCompressionMethodAssociatedEntity
-    for entities::NodeWithCustomAttributeSet
-{
-}
-
-static OTAP_RECEIVER_DEPRECATED_COMPRESSION_METHOD_DESCRIPTOR: EventDescriptor = EventDescriptor {
-    name: "otap_receiver.deprecated_compression_method",
-    wire_name: "otap_receiver.deprecated_compression_method",
-    brief: "Emitted by OTAP Dataflow as `otap_receiver.deprecated_compression_method`.",
-    stability: "development",
-    requirement_level: EventRequirementLevel::Recommended,
-    scope_names: &["otel.receiver.otap"],
-    severity_levels: &[EventSeverity::Warn],
-    sources: &["crates/core-nodes/src/receivers/otap_receiver/mod.rs"],
-    availability: &["feature = \"otap\""],
-    entity_associations: &["otap.engine"],
-    scope_entities: &["otap.node", "otap.node.custom"],
-    attributes: &[],
-};
-
-impl EventAttributes for OtapReceiverDeprecatedCompressionMethod {
-    #[inline]
-    fn visit_attributes(
-        &self,
-        _visitor: &mut dyn FnMut(&'static EventAttributeDescriptor, EventAttributeValueRef<'_>),
-    ) {
-    }
-}
-
-impl SemanticEvent for OtapReceiverDeprecatedCompressionMethod {
-    const DESCRIPTOR: &'static EventDescriptor =
-        &OTAP_RECEIVER_DEPRECATED_COMPRESSION_METHOD_DESCRIPTOR;
-}
-
-impl OtapReceiverDeprecatedCompressionMethod {
-    /// Static semantic-convention descriptor for this event.
-    pub const DESCRIPTOR: &'static EventDescriptor =
-        &OTAP_RECEIVER_DEPRECATED_COMPRESSION_METHOD_DESCRIPTOR;
-
-    /// Sends this payload at the `warn` level with a compatible entity.
-    pub fn emit_warn<S, E>(&self, client: &mut EventClient<S>, entity: &E)
-    where
-        S: EventSink,
-        E: OtapReceiverDeprecatedCompressionMethodAssociatedEntity,
-    {
-        client.emit(entity, self, EventLevel::Warn);
     }
 }
 
