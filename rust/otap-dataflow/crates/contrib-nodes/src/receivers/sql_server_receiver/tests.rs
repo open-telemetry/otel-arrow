@@ -91,6 +91,135 @@ fn driver_sql(config: &SqlServerReceiverConfig) -> String {
         .unwrap()
 }
 
+/// Scenario: SQL Server labels, state paths, host case, or initial positions change.
+/// Guarantees: Logical identity ignores deployment details and overlapping start positions while retaining endpoint and canonical SQL semantics.
+#[test]
+fn logical_identity_is_path_independent() {
+    let original = parse(composite());
+    let mut changed = composite();
+    changed["source_id"] = "another-label".into();
+    changed["checkpoint"]["directory"] = "another-state-dir".into();
+    changed["connection"]["host"] = "SQL.EXAMPLE.TEST".into();
+    changed["watermark"]["tie_breaker"]["initial"] = 100.into();
+    assert_eq!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+    let mut changed = composite();
+    changed["connection"]["database"] = "another-database".into();
+    assert_ne!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+    let mut changed = composite();
+    changed["query"]["statement"] =
+        format!("  {} ; ", changed["query"]["statement"].as_str().unwrap()).into();
+    assert_eq!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+}
+
+/// Scenario: SQL Server principal, default schema, or visibility revision is explicitly declared.
+/// Guarantees: Context introduction and changes invalidate saved-progress compatibility for every watermark mode.
+#[test]
+fn source_context_invalidates_progress() {
+    for mut raw in [
+        composite(),
+        scalar(json!({"type":"int64","value":0})),
+        snapshot("SELECT PAYLOAD FROM dbo.EVENTS"),
+    ] {
+        let legacy = parse(raw.clone());
+        raw["source_context"] = json!({"principal":"reader","schema":"dbo"});
+        let contextual = parse(raw.clone());
+        assert_ne!(legacy.config_fingerprint(), contextual.config_fingerprint());
+        assert_ne!(legacy.logical_source_id(), contextual.logical_source_id());
+        for field in ["principal", "schema", "revision"] {
+            let mut changed = raw.clone();
+            changed["source_context"][field] = "changed".into();
+            let changed = parse(changed);
+            assert_ne!(
+                contextual.config_fingerprint(),
+                changed.config_fingerprint()
+            );
+            assert_ne!(contextual.logical_source_id(), changed.logical_source_id());
+        }
+    }
+}
+
+/// Scenario: A SQL Server integer cursor query projects an independent event timestamp.
+/// Guarantees: Event-time configuration preserves checkpoint identity and rejects blank names.
+#[test]
+fn scalar_event_time_column_is_independent_of_sql_server_cursor() {
+    let mut raw = scalar(json!({"type": "int64", "value": 0}));
+    raw["query"]["statement"] = json!(
+        "SELECT EVENT_ID, EVENT_TS FROM dbo.EVENTS WHERE EVENT_ID > @last_key ORDER BY EVENT_ID"
+    );
+    let original = parse(raw.clone());
+    raw["query"]["event_time_column"] = json!("EVENT_TS");
+    let config = parse(raw.clone());
+    assert_eq!(
+        config.query().output().timestamp_column.as_deref(),
+        Some("EVENT_TS")
+    );
+    assert_eq!(config.query().output().validation_columns, ["EVENT_ID"]);
+    assert_eq!(config.config_fingerprint(), original.config_fingerprint());
+    raw["query"]["event_time_column"] = json!(" ");
+    rejects(raw.clone());
+    raw["query"]["event_time_column"] = json!(null);
+    rejects(raw.clone());
+    raw["query"]["event_time_column"] = json!("event_id");
+    rejects(raw);
+}
+
+/// Scenario: A SQL Server snapshot projects a timestamp alias without defining a cursor.
+/// Guarantees: The alias becomes the event-time column without changing snapshot checkpoint identity.
+#[test]
+fn snapshot_event_time_column_preserves_sql_server_checkpoint_identity() {
+    let mut raw = snapshot("SELECT CREATED_AT AS EVENT_TS FROM dbo.EVENTS");
+    let original = parse(raw.clone());
+    raw["query"]["event_time_column"] = json!("EVENT_TS");
+    let config = parse(raw.clone());
+    assert_eq!(
+        config.query().output().timestamp_column.as_deref(),
+        Some("EVENT_TS")
+    );
+    assert!(matches!(
+        config.query().watermark(),
+        CompiledWatermark::Snapshot
+    ));
+    assert_eq!(config.config_fingerprint(), original.config_fingerprint());
+}
+
+/// Scenario: A composite cursor pages by update time while logs use creation time.
+/// Guarantees: An explicit result alias overrides the event timestamp without changing
+/// the cursor or checkpoint identity; the integer tie-breaker cannot supply event time.
+#[test]
+fn composite_event_time_column_preserves_sql_server_checkpoint_identity() {
+    let mut raw = composite();
+    raw["query"]["statement"] = json!(
+        raw["query"]["statement"]
+            .as_str()
+            .unwrap()
+            .replace("PAYLOAD", "CREATED_AT AS EVENT_TIME")
+    );
+    let original = parse(raw.clone());
+    raw["query"]["event_time_column"] = json!("EVENT_TIME");
+    let config = parse(raw.clone());
+    assert_eq!(
+        config.query().output().timestamp_column.as_deref(),
+        Some("EVENT_TIME")
+    );
+    assert_eq!(
+        config.query().watermark().initial(),
+        original.query().watermark().initial()
+    );
+    assert_eq!(driver_sql(&config), driver_sql(&original));
+    assert_eq!(config.config_fingerprint(), original.config_fingerprint());
+    raw["query"]["event_time_column"] = json!("event_id");
+    rejects(raw);
+}
+
 /// Scenario: The documented composite query omits optional operating settings.
 /// Guarantees: Shared defaults survive and typed cursor slots precede a bound TOP limit.
 #[test]

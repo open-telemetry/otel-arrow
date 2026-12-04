@@ -1,7 +1,6 @@
 name: Task
 description: Track internal work items for OTel-Arrow
 type: Task
-labels: ["triage:deciding"]
 body:
   - type: markdown
     attributes:

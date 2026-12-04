@@ -15,6 +15,8 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 #[cfg(target_os = "linux")]
 use async_trait::async_trait;
 use linkme::distributed_slice;
+#[cfg(target_os = "linux")]
+use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 #[cfg(target_os = "linux")]
 use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension;
@@ -33,13 +35,12 @@ use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
 #[cfg(target_os = "linux")]
+use otel_arrow_dfe_otap::metrics::ReceiverPullAttempt;
+#[cfg(target_os = "linux")]
 use otel_arrow_dfe_otap::pdata::Context;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
-use otel_arrow_dfe_telemetry::metrics::MetricSet;
 #[cfg(target_os = "linux")]
 use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
-use otel_arrow_dfe_telemetry_macros::metric_set;
 #[cfg(target_os = "linux")]
 use serde_json::Value;
 use std::collections::HashSet;
@@ -58,6 +59,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, Timeout, sleep_until, timeout};
 
 mod config;
+pub mod metrics;
 #[cfg(target_os = "linux")]
 mod otap_builder;
 #[cfg(target_os = "linux")]
@@ -66,7 +68,10 @@ mod procfs;
 mod semconv;
 
 #[cfg(target_os = "linux")]
-use procfs::{HostSnapshot, ProcfsConfig, ProcfsFamilies, ProcfsScrapeWorker, StartScrapeError};
+use procfs::{
+    HostScrape, HostSnapshot, ProcfsConfig, ProcfsFamilies, ProcfsScrapeWorker, ReservedScrape,
+    StartScrapeError,
+};
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use config::CompiledFilter;
@@ -86,55 +91,13 @@ use config::{RuntimeFamily, effective_root_path, normalized_root_path};
 /// The URN for the host metrics receiver.
 pub const HOST_METRICS_RECEIVER_URN: &str = "urn:otel:receiver:host_metrics";
 
-/// Telemetry metrics for the host metrics receiver.
-#[metric_set(name = "receiver.host_metrics")]
-#[derive(Debug, Default, Clone)]
-pub struct HostMetricsReceiverMetrics {
-    /// Number of scrape ticks started.
-    #[metric(unit = "{scrape}")]
-    pub scrapes_started: Counter<u64>,
-    /// Number of scrape ticks that built and sent a metrics batch.
-    #[metric(unit = "{scrape}")]
-    pub scrapes_completed: Counter<u64>,
-    /// Number of fatal scrape failures.
-    #[metric(unit = "{scrape}")]
-    pub scrapes_failed: Counter<u64>,
-    /// Number of scrape ticks skipped or timed out before completion.
-    #[metric(unit = "{scrape}")]
-    pub scrapes_overrun: Counter<u64>,
-    /// Number of scraper worker failures.
-    #[metric(unit = "{error}")]
-    pub scraper_failures: Counter<u64>,
-    // TODO: Decide whether fixed per-family error counters are needed here.
-    // Metric-level attributes are not supported by the internal telemetry API today.
-    /// Number of source read errors skipped because other families succeeded.
-    #[metric(unit = "{error}")]
-    pub partial_errors: Counter<u64>,
-    /// Number of source read errors seen during scrapes.
-    #[metric(unit = "{error}")]
-    pub source_read_errors: Counter<u64>,
-    /// Number of due metric families processed.
-    #[metric(unit = "{family}")]
-    pub families_scraped: Counter<u64>,
-    /// Wall-clock scrape duration.
-    #[metric(unit = "ns")]
-    pub scrape_duration_ns: Mmsc,
-    /// Delay between scheduled and actual scrape start.
-    #[metric(unit = "ns")]
-    pub scrape_lag_ns: Mmsc,
-    /// Number of batches sent downstream.
-    #[metric(unit = "{batch}")]
-    pub batches_sent: Counter<u64>,
-    /// Number of downstream send failures.
-    #[metric(unit = "{error}")]
-    pub send_failures: Counter<u64>,
-}
+pub use metrics::HostMetricsReceiverMetrics;
 
 /// Host metrics receiver.
 pub struct HostMetricsReceiver {
     config: RuntimeConfig,
     _lease: HostMetricsLease,
-    metrics: Option<MetricSet<HostMetricsReceiverMetrics>>,
+    metrics: Option<HostMetricsReceiverMetrics>,
 }
 
 #[allow(unsafe_code)]
@@ -244,17 +207,12 @@ fn duration_nanos(duration: Duration) -> f64 {
 }
 
 #[cfg(target_os = "linux")]
-fn elapsed_nanos(start: StdInstant) -> f64 {
-    duration_nanos(start.elapsed())
-}
-
-#[cfg(target_os = "linux")]
 fn terminal_state(
     deadline: StdInstant,
-    metrics: &Option<MetricSet<HostMetricsReceiverMetrics>>,
+    metrics: &mut Option<HostMetricsReceiverMetrics>,
 ) -> TerminalState {
     if let Some(metrics) = metrics {
-        TerminalState::new(deadline, [metrics.snapshot()])
+        TerminalState::new(deadline, metrics.terminal_snapshots())
     } else {
         TerminalState::new::<[MetricSetSnapshot; 0]>(deadline, [])
     }
@@ -274,13 +232,12 @@ fn due_family_count(due: ProcfsFamilies) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-type PendingScrapeFuture =
-    Pin<Box<Timeout<oneshot::Receiver<std::io::Result<procfs::HostScrape>>>>>;
+type PendingScrapeFuture = Pin<Box<Timeout<oneshot::Receiver<std::io::Result<HostScrape>>>>>;
 
 #[cfg(target_os = "linux")]
 struct InFlightScrape {
     result: PendingScrapeFuture,
-    started: StdInstant,
+    attempt: Option<ReceiverPullAttempt>,
 }
 
 #[cfg(target_os = "linux")]
@@ -502,6 +459,305 @@ impl Drop for HostMetricsLease {
 }
 
 #[cfg(target_os = "linux")]
+const TERMINAL_METRICS_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+trait ScrapeBackend {
+    type Slot<'a>
+    where
+        Self: 'a;
+
+    fn try_reserve_scrape(&self) -> Result<Self::Slot<'_>, StartScrapeError>;
+
+    fn dispatch<'a>(
+        &self,
+        slot: Self::Slot<'a>,
+        due: ProcfsFamilies,
+    ) -> Result<oneshot::Receiver<std::io::Result<HostScrape>>, StartScrapeError>
+    where
+        Self: 'a;
+}
+
+#[cfg(target_os = "linux")]
+impl ScrapeBackend for ProcfsScrapeWorker {
+    type Slot<'a> = ReservedScrape<'a>;
+
+    fn try_reserve_scrape(&self) -> Result<Self::Slot<'_>, StartScrapeError> {
+        ProcfsScrapeWorker::try_reserve_scrape(self)
+    }
+
+    fn dispatch<'a>(
+        &self,
+        slot: Self::Slot<'a>,
+        due: ProcfsFamilies,
+    ) -> Result<oneshot::Receiver<std::io::Result<HostScrape>>, StartScrapeError>
+    where
+        Self: 'a,
+    {
+        slot.dispatch(due)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_start_in_flight_scrape<W: ScrapeBackend>(
+    scrape_worker: &W,
+    due: ProcfsFamilies,
+    scrape_timeout: Duration,
+    metrics: &mut Option<HostMetricsReceiverMetrics>,
+) -> Result<InFlightScrape, StartScrapeError> {
+    let slot = scrape_worker.try_reserve_scrape()?;
+    // Start pull boundary timing as soon as the worker slot is reserved, before dispatch.
+    let attempt = metrics.as_ref().map(|m| m.boundary.processing());
+    let scrape = scrape_worker.dispatch(slot, due)?;
+    Ok(InFlightScrape {
+        result: Box::pin(timeout(scrape_timeout, scrape)),
+        attempt,
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn run_with_backend<W, F>(
+    config: &RuntimeConfig,
+    metrics: &mut Option<HostMetricsReceiverMetrics>,
+    scrape_worker: &W,
+    encode: F,
+    ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
+    effect_handler: &local::EffectHandler<OtapPdata>,
+) -> Result<TerminalState, Error>
+where
+    W: ScrapeBackend,
+    F: FnMut(HostSnapshot) -> Result<OtapPdata, arrow::error::ArrowError>,
+{
+    let result = run_scrape_loop(
+        config,
+        metrics,
+        scrape_worker,
+        encode,
+        ctrl_msg_recv,
+        effect_handler,
+    )
+    .await;
+    let completion = match result {
+        Ok((deadline, true)) => effect_handler
+            .notify_receiver_drained()
+            .await
+            .map(|()| deadline),
+        Ok((deadline, false)) => Ok(deadline),
+        Err(err) => Err(err),
+    };
+    match completion {
+        Ok(deadline) => Ok(terminal_state(deadline, metrics)),
+        Err(err) => {
+            let terminal =
+                terminal_state(StdInstant::now() + TERMINAL_METRICS_REPORT_TIMEOUT, metrics);
+            if let Err(report_err) = effect_handler.report_terminal_metrics(terminal).await {
+                otel_warn!(
+                    "host_metrics_receiver.terminal_metrics.fail",
+                    error = %report_err
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_scrape_loop<W, F>(
+    config: &RuntimeConfig,
+    metrics: &mut Option<HostMetricsReceiverMetrics>,
+    scrape_worker: &W,
+    mut encode: F,
+    ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
+    effect_handler: &local::EffectHandler<OtapPdata>,
+) -> Result<(StdInstant, bool), Error>
+where
+    W: ScrapeBackend,
+    F: FnMut(HostSnapshot) -> Result<OtapPdata, arrow::error::ArrowError>,
+{
+    let mut scheduler = FamilyScheduler::new(config, Instant::now());
+    let mut in_flight: Option<InFlightScrape> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            msg = ctrl_msg_recv.recv() => {
+                match msg {
+                    Ok(NodeControlMsg::CollectTelemetry { mut metrics_reporter }) => {
+                        if let Some(metrics) = metrics.as_mut() {
+                            let _ = metrics.report(&mut metrics_reporter);
+                        }
+                    }
+                    Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
+                        otel_info!("host_metrics_receiver.drain_ingress");
+                        drop(in_flight.take());
+                        return Ok((deadline, true));
+                    }
+                    Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
+                        otel_info!("host_metrics_receiver.shutdown");
+                        drop(in_flight.take());
+                        return Ok((deadline, false));
+                    }
+                    Err(e) => return Err(Error::ChannelRecvError(e)),
+                    _ => {}
+                }
+            }
+
+            _ = sleep_until(scheduler.next_due(Instant::now())), if in_flight.is_none() => {
+                let scheduled_due = scheduler.next_due(Instant::now());
+                let now = Instant::now();
+                let due = scheduler.due_at(now);
+                let scrape_timeout = scheduler.timeout_for(due);
+                if let Some(metrics) = metrics.as_mut() {
+                    metrics
+                        .general
+                        .scrape_lag_ns
+                        .record(duration_nanos(now.saturating_duration_since(scheduled_due)));
+                }
+                match try_start_in_flight_scrape(scrape_worker, due, scrape_timeout, metrics) {
+                    Ok(started) => {
+                        scheduler.advance_due(now);
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.general.scrapes_started.add(1);
+                            metrics.general.families_scraped.add(due_family_count(due));
+                        }
+                        in_flight = Some(started);
+                    }
+                    Err(StartScrapeError::Busy) => {
+                        // Busy here means the worker is still processing an accepted scrape
+                        // after the receiver-side future was cleared, typically after timeout.
+                        // Treat this due tick as skipped so the scheduler does not spin.
+                        scheduler.advance_due(now);
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.general.scrapes_skipped.add(1);
+                        }
+                        otel_warn!(
+                            "host_metrics.scraper_busy",
+                            message = "host metrics scraper worker is still busy"
+                        );
+                    }
+                    Err(StartScrapeError::Stopped) => {
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.record_error(metrics::HostMetricsErrorType::ScraperFailure);
+                        }
+                        return Err(Error::ReceiverError {
+                            receiver: effect_handler.receiver_id(),
+                            kind: ReceiverErrorKind::Other,
+                            error: "host metrics scraper worker stopped".to_owned(),
+                            source_detail: String::new(),
+                        });
+                    }
+                }
+            }
+
+            scrape_result = async {
+                match in_flight.as_mut() {
+                    Some(scrape) => Some(scrape.result.as_mut().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(mut in_flight_scrape) = in_flight.take() else {
+                    continue;
+                };
+                match scrape_result.expect("pending scrape result should be present") {
+                    Ok(Ok(Ok(scrape))) => {
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.record_error_count(
+                                metrics::HostMetricsErrorType::PartialError,
+                                scrape.partial_errors,
+                            );
+                        }
+                        tokio::task::consume_budget().await;
+                        let pdata = match encode(scrape.snapshot) {
+                            Ok(pdata) => {
+                                // Finish attempt accounting as soon as encoding succeeds,
+                                // before yielding or handing off downstream.
+                                if let Some(attempt) = in_flight_scrape.attempt.take() {
+                                    attempt.success();
+                                }
+                                pdata
+                            }
+                            Err(err) => {
+                                // Drop the unfinished attempt so ReceiverPullAttempt::drop
+                                // records Outcome::Failure before terminal snapshots are taken.
+                                drop(in_flight_scrape);
+                                return Err(Error::ReceiverError {
+                                    receiver: effect_handler.receiver_id(),
+                                    kind: ReceiverErrorKind::Other,
+                                    error: format!("failed to encode host metrics: {err}"),
+                                    source_detail: String::new(),
+                                });
+                            }
+                        };
+                        tokio::task::consume_budget().await;
+                        match effect_handler.try_send_message_with_source_node(pdata) {
+                            Ok(()) => {
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.general.batches_sent.add(1);
+                                }
+                            }
+                            Err(TypedError::ChannelSendError(SendError::Full(_))) => {
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.record_error(metrics::HostMetricsErrorType::SendFailure);
+                                }
+                                otel_warn!(
+                                    "host_metrics.dropped_backpressure",
+                                    message = "host metrics dropped due to downstream backpressure"
+                                );
+                            }
+                            Err(other) => {
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.record_error(metrics::HostMetricsErrorType::SendFailure);
+                                }
+                                return Err(Error::ReceiverError {
+                                    receiver: effect_handler.receiver_id(),
+                                    kind: ReceiverErrorKind::Other,
+                                    error: format!("failed to send host metrics: {other}"),
+                                    source_detail: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(Ok(Err(err))) => {
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.record_error(metrics::HostMetricsErrorType::SourceReadError);
+                        }
+                        otel_warn!(
+                            "host_metrics.scrape_failed",
+                            message = "host metrics scrape failed; receiver will retry",
+                            error = err.to_string()
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        drop(in_flight_scrape);
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.record_error(metrics::HostMetricsErrorType::ScraperFailure);
+                        }
+                        otel_warn!(
+                            "host_metrics.scraper_stopped",
+                            message = "host metrics scraper worker stopped before returning a result"
+                        );
+                        return Err(Error::ReceiverError {
+                            receiver: effect_handler.receiver_id(),
+                            kind: ReceiverErrorKind::Other,
+                            error: "host metrics scraper worker stopped before returning a result"
+                                .to_owned(),
+                            source_detail: String::new(),
+                        });
+                    }
+                    Err(_) => {
+                        otel_warn!(
+                            "host_metrics.scrape_timeout",
+                            message = "host metrics scrape timed out; receiver will retry"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[async_trait(?Send)]
 impl local::Receiver<OtapPdata> for HostMetricsReceiver {
     async fn start(
@@ -567,193 +823,16 @@ impl local::Receiver<OtapPdata> for HostMetricsReceiver {
             error: format!("failed to start host metrics scraper worker: {err}"),
             source_detail: String::new(),
         })?;
-        let mut scheduler = FamilyScheduler::new(&config, Instant::now());
-        let mut in_flight: Option<InFlightScrape> = None;
 
-        loop {
-            tokio::select! {
-                biased;
-
-                msg = ctrl_msg_recv.recv() => {
-                    match msg {
-                        Ok(NodeControlMsg::CollectTelemetry { mut metrics_reporter }) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                let _ = metrics_reporter.report(metrics);
-                            }
-                        }
-                        Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
-                            otel_info!("host_metrics_receiver.drain_ingress");
-                            effect_handler.notify_receiver_drained().await?;
-                            return Ok(terminal_state(deadline, &metrics));
-                        }
-                        Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
-                            otel_info!("host_metrics_receiver.shutdown");
-                            return Ok(terminal_state(deadline, &metrics));
-                        }
-                        Err(e) => return Err(Error::ChannelRecvError(e)),
-                        _ => {}
-                    }
-                }
-
-                _ = sleep_until(scheduler.next_due(Instant::now())), if in_flight.is_none() => {
-                    let scheduled_due = scheduler.next_due(Instant::now());
-                    let now = Instant::now();
-                    let due = scheduler.due_at(now);
-                    let scrape_start = StdInstant::now();
-                    if let Some(metrics) = metrics.as_mut() {
-                        metrics.scrape_lag_ns.record(duration_nanos(now.saturating_duration_since(scheduled_due)));
-                    }
-                    match scrape_worker.try_start_scrape(due) {
-                        Ok(scrape) => {
-                            let scrape_timeout = scheduler.timeout_for(due);
-                            scheduler.advance_due(now);
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scrapes_started.add(1);
-                                metrics.families_scraped.add(due_family_count(due));
-                            }
-                            in_flight = Some(InFlightScrape {
-                                result: Box::pin(timeout(scrape_timeout, scrape)),
-                                started: scrape_start,
-                            });
-                        }
-                        Err(StartScrapeError::Busy) => {
-                            // Busy here means the worker is still processing an accepted scrape
-                            // after the receiver-side future was cleared, typically after timeout.
-                            // Treat this due tick as skipped so the scheduler does not spin.
-                            scheduler.advance_due(now);
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scrapes_overrun.add(1);
-                            }
-                            otel_warn!(
-                                "host_metrics.scraper_busy",
-                                message = "host metrics scraper worker is still busy"
-                            );
-                        }
-                        Err(StartScrapeError::Stopped) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scraper_failures.add(1);
-                                metrics.scrapes_failed.add(1);
-                            }
-                            return Err(Error::ReceiverError {
-                                receiver: effect_handler.receiver_id(),
-                                kind: ReceiverErrorKind::Other,
-                                error: "host metrics scraper worker stopped".to_owned(),
-                                source_detail: String::new(),
-                            });
-                        }
-                    }
-                }
-
-                scrape_result = async {
-                    match in_flight.as_mut() {
-                        Some(scrape) => Some(scrape.result.as_mut().await),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(InFlightScrape { started, .. }) = in_flight.take() else {
-                        continue;
-                    };
-                    match scrape_result.expect("pending scrape result should be present") {
-                        Ok(Ok(Ok(scrape))) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.partial_errors.add(scrape.partial_errors);
-                                metrics.source_read_errors.add(scrape.partial_errors);
-                            }
-                            tokio::task::consume_budget().await;
-                            let pdata = match encode_snapshot(scrape.snapshot) {
-                                Ok(pdata) => pdata,
-                                Err(err) => {
-                                    if let Some(metrics) = metrics.as_mut() {
-                                        metrics.scrapes_failed.add(1);
-                                        metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                                    }
-                                    return Err(Error::ReceiverError {
-                                        receiver: effect_handler.receiver_id(),
-                                        kind: ReceiverErrorKind::Other,
-                                        error: format!("failed to encode host metrics: {err}"),
-                                        source_detail: String::new(),
-                                    });
-                                }
-                            };
-                            tokio::task::consume_budget().await;
-                            match effect_handler.try_send_message_with_source_node(pdata) {
-                                Ok(()) => {
-                                    if let Some(metrics) = metrics.as_mut() {
-                                        metrics.batches_sent.add(1);
-                                        metrics.scrapes_completed.add(1);
-                                        metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                                    }
-                                }
-                                Err(TypedError::ChannelSendError(_)) => {
-                                    if let Some(metrics) = metrics.as_mut() {
-                                        metrics.send_failures.add(1);
-                                        metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                                    }
-                                    otel_warn!(
-                                        "host_metrics.dropped_backpressure",
-                                        message = "host metrics dropped due to downstream backpressure"
-                                    );
-                                }
-                                Err(other) => {
-                                    if let Some(metrics) = metrics.as_mut() {
-                                        metrics.send_failures.add(1);
-                                        metrics.scrapes_failed.add(1);
-                                        metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                                    }
-                                    return Err(Error::ReceiverError {
-                                        receiver: effect_handler.receiver_id(),
-                                        kind: ReceiverErrorKind::Other,
-                                        error: format!("failed to send host metrics: {other}"),
-                                        source_detail: String::new(),
-                                    });
-                                }
-                            }
-                        }
-                        Ok(Ok(Err(err))) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scrapes_failed.add(1);
-                                metrics.source_read_errors.add(1);
-                                metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                            }
-                            otel_warn!(
-                                "host_metrics.scrape_failed",
-                                message = "host metrics scrape failed; receiver will retry",
-                                error = err.to_string()
-                            );
-                        }
-                        Ok(Err(_)) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scraper_failures.add(1);
-                                metrics.scrapes_failed.add(1);
-                                metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                            }
-                            otel_warn!(
-                                "host_metrics.scraper_stopped",
-                                message = "host metrics scraper worker stopped before returning a result"
-                            );
-                            return Err(Error::ReceiverError {
-                                receiver: effect_handler.receiver_id(),
-                                kind: ReceiverErrorKind::Other,
-                                error: "host metrics scraper worker stopped before returning a result"
-                                    .to_owned(),
-                                source_detail: String::new(),
-                            });
-                        }
-                        Err(_) => {
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.scrapes_failed.add(1);
-                                metrics.scrapes_overrun.add(1);
-                                metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                            }
-                            otel_warn!(
-                                "host_metrics.scrape_timeout",
-                                message = "host metrics scrape timed out; receiver will retry"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        run_with_backend(
+            &config,
+            &mut metrics,
+            &scrape_worker,
+            encode_snapshot,
+            &mut ctrl_msg_recv,
+            &effect_handler,
+        )
+        .await
     }
 }
 
@@ -1300,5 +1379,358 @@ mod tests {
             (HOST_METRICS_RECEIVER.validate_config)(&config),
             Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ScriptedScrapeBackend<R, D> {
+        on_reserve: R,
+        on_dispatch: D,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl<R, D> ScrapeBackend for ScriptedScrapeBackend<R, D>
+    where
+        R: Fn() -> Result<(), StartScrapeError>,
+        D: Fn(
+            ProcfsFamilies,
+        ) -> Result<oneshot::Receiver<std::io::Result<HostScrape>>, StartScrapeError>,
+    {
+        type Slot<'a>
+            = ()
+        where
+            Self: 'a;
+
+        fn try_reserve_scrape(&self) -> Result<Self::Slot<'_>, StartScrapeError> {
+            (self.on_reserve)()
+        }
+
+        fn dispatch<'a>(
+            &self,
+            _slot: Self::Slot<'a>,
+            due: ProcfsFamilies,
+        ) -> Result<oneshot::Receiver<std::io::Result<HostScrape>>, StartScrapeError>
+        where
+            Self: 'a,
+        {
+            (self.on_dispatch)(due)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_receiver_harness(
+        output_capacity: usize,
+        metrics_reporter: otel_arrow_dfe_telemetry::reporter::MetricsReporter,
+    ) -> (
+        HostMetricsReceiverMetrics,
+        otel_arrow_dfe_channel::mpsc::Sender<NodeControlMsg<OtapPdata>>,
+        local::ControlChannel<OtapPdata>,
+        local::EffectHandler<OtapPdata>,
+        otel_arrow_dfe_channel::mpsc::Sender<OtapPdata>,
+        otel_arrow_dfe_channel::mpsc::Receiver<OtapPdata>,
+    ) {
+        use otel_arrow_dfe_channel::mpsc::Channel;
+        use otel_arrow_dfe_engine::Interests;
+        use otel_arrow_dfe_engine::control::runtime_ctrl_msg_channel;
+        use otel_arrow_dfe_engine::local::message::{LocalReceiver, LocalSender};
+        use otel_arrow_dfe_engine::message::{Receiver, Sender};
+        use otel_arrow_dfe_engine::testing::{
+            test_node, test_pipeline_ctx_with_interests, test_pipeline_runtime_services,
+        };
+        use std::collections::HashMap;
+
+        let (pipeline_ctx, _registry) = test_pipeline_ctx_with_interests(
+            Interests::NODE_OUTPUT_METRICS | Interests::NODE_LOCAL_DURATION,
+        );
+        let metrics = HostMetricsReceiverMetrics::register(&pipeline_ctx);
+        let (output_tx, output_rx) = Channel::new(output_capacity);
+        let output_tx_clone = output_tx.clone();
+        let mut outputs = HashMap::new();
+        let _ = outputs.insert("".into(), Sender::Local(LocalSender::mpsc(output_tx)));
+        let (runtime_tx, _) = runtime_ctrl_msg_channel(4);
+        let effect_handler = local::EffectHandler::new(
+            test_node("host-metrics"),
+            outputs,
+            None,
+            runtime_tx,
+            metrics_reporter,
+            test_pipeline_runtime_services(),
+        );
+        let (control_tx, control_rx) = Channel::new(4);
+        let control = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(control_rx)));
+        (
+            metrics,
+            control_tx,
+            control,
+            effect_handler,
+            output_tx_clone,
+            output_rx,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_metric_value(
+        snapshots: &[MetricSetSnapshot],
+        scope: &str,
+        instrument: &str,
+        attr: Option<(&str, &str)>,
+    ) -> Option<u64> {
+        snapshots.iter().find_map(|snap| {
+            if snap.descriptor().name != scope {
+                return None;
+            }
+            if let Some((k, v)) = attr
+                && snap.measurement_attribute_value(k) != Some(v)
+            {
+                return None;
+            }
+            let idx = snap
+                .descriptor()
+                .metrics
+                .iter()
+                .position(|m| m.name == instrument)?;
+            Some(snap.get_metrics()[idx].to_u64_lossy())
+        })
+    }
+
+    /// Scenario: A scrape completes, then encoding fails fatally.
+    /// Guarantees: The unfinished attempt is dropped before terminal snapshots are
+    /// captured and handed off via `report_terminal_metrics`, so the collector
+    /// receives `receiver.pulled` (`outcome=failure`) before the receiver exits.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "local")]
+    async fn fatal_encode_error_reports_terminal_failure_outcome_to_collector() {
+        use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+
+        let config = RuntimeConfig::try_from(Config {
+            initial_delay: Duration::ZERO,
+            ..Config::default()
+        })
+        .expect("valid config");
+        let (reports, metrics_reporter) = MetricsReporter::create_new_and_receiver(32);
+        let (metrics, _ctrl_tx, mut control, effect_handler, _out_tx, _out_rx) =
+            test_receiver_harness(4, metrics_reporter);
+        let mut metrics = Some(metrics);
+        let backend = ScriptedScrapeBackend {
+            on_reserve: || Ok(()),
+            on_dispatch: |_| {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Ok(HostScrape {
+                    snapshot: HostSnapshot::default(),
+                    partial_errors: 0,
+                }));
+                Ok(rx)
+            },
+        };
+
+        let result = run_with_backend(
+            &config,
+            &mut metrics,
+            &backend,
+            |_| {
+                Err(arrow::error::ArrowError::InvalidArgumentError(
+                    "forced encode error".into(),
+                ))
+            },
+            &mut control,
+            &effect_handler,
+        )
+        .await;
+
+        assert!(result.is_err(), "encode failure must exit with an error");
+        let snapshots: Vec<_> = reports.try_iter().collect();
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.pulled",
+                "attempts",
+                Some(("outcome", "failure"))
+            ),
+            Some(1),
+            "collector must receive outcome=failure before fatal exit"
+        );
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.pulled",
+                "attempts",
+                Some(("outcome", "success"))
+            ),
+            None
+        );
+        assert_eq!(
+            find_metric_value(&snapshots, "receiver.host_metrics", "scrapes.started", None),
+            Some(1)
+        );
+        assert!(
+            snapshots
+                .iter()
+                .any(|s| s.descriptor().name == "receiver.processing"),
+            "collector must receive duration snapshot for the failed attempt"
+        );
+    }
+
+    /// Scenario: The scrape worker stops mid-scrape before returning a result.
+    /// Guarantees: Both `outcome=failure` and `error.type=scraper_failure` are
+    /// reported to the collector before the receiver exits with an error.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "local")]
+    async fn worker_stopped_mid_scrape_reports_terminal_failure_and_scraper_error() {
+        use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+
+        let config = RuntimeConfig::try_from(Config {
+            initial_delay: Duration::ZERO,
+            ..Config::default()
+        })
+        .expect("valid config");
+        let (reports, metrics_reporter) = MetricsReporter::create_new_and_receiver(32);
+        let (metrics, _ctrl_tx, mut control, effect_handler, _out_tx, _out_rx) =
+            test_receiver_harness(4, metrics_reporter);
+        let mut metrics = Some(metrics);
+        let backend = ScriptedScrapeBackend {
+            on_reserve: || Ok(()),
+            on_dispatch: |_| {
+                let (tx, rx) = oneshot::channel();
+                drop(tx);
+                Ok(rx)
+            },
+        };
+
+        let result = run_with_backend(
+            &config,
+            &mut metrics,
+            &backend,
+            encode_snapshot,
+            &mut control,
+            &effect_handler,
+        )
+        .await;
+
+        assert!(result.is_err(), "worker stop must exit with an error");
+        let snapshots: Vec<_> = reports.try_iter().collect();
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.pulled",
+                "attempts",
+                Some(("outcome", "failure"))
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.host_metrics.errors",
+                "errors",
+                Some(("error.type", "scraper_failure"))
+            ),
+            Some(1)
+        );
+    }
+
+    /// Scenario: Slot reservation precedes dispatch, encoding succeeds, and the
+    /// downstream channel is already full.
+    /// Guarantees: Reservation runs before dispatch, `attempt.success()` completes
+    /// right after encoding even when downstream drops the batch with `SendFailure`,
+    /// and `batches.sent` remains 0.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "local")]
+    async fn timer_starts_on_reservation_and_succeeds_before_backpressure_drop() {
+        use otel_arrow_dfe_telemetry::metrics::MetricValue;
+        use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+        use std::cell::RefCell;
+
+        let config = RuntimeConfig::try_from(Config {
+            initial_delay: Duration::ZERO,
+            collection_interval: Duration::from_secs(60),
+            ..Config::default()
+        })
+        .expect("valid config");
+        let (_reports, metrics_reporter) = MetricsReporter::create_new_and_receiver(32);
+        let (metrics, ctrl_tx, mut control, effect_handler, out_tx, _out_rx) =
+            test_receiver_harness(1, metrics_reporter);
+        out_tx
+            .send(encode_snapshot(HostSnapshot::default()).expect("valid pdata"))
+            .expect("fill downstream channel");
+
+        let mut metrics = Some(metrics);
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let shutdown_tx = ctrl_tx.clone();
+        let backend = ScriptedScrapeBackend {
+            on_reserve: || {
+                events.borrow_mut().push("reserve");
+                Ok(())
+            },
+            on_dispatch: |_| {
+                events.borrow_mut().push("dispatch");
+                let (tx, rx) = oneshot::channel();
+                // Sleep slightly before sending so measured duration is non-zero.
+                drop(tokio::task::spawn_local(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = tx.send(Ok(HostScrape {
+                        snapshot: HostSnapshot::default(),
+                        partial_errors: 0,
+                    }));
+                }));
+                Ok(rx)
+            },
+        };
+
+        let shutdown_task = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = shutdown_tx
+                .send_async(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(1),
+                    reason: "test complete".to_owned(),
+                })
+                .await;
+        });
+
+        let terminal = run_with_backend(
+            &config,
+            &mut metrics,
+            &backend,
+            encode_snapshot,
+            &mut control,
+            &effect_handler,
+        )
+        .await
+        .expect("shutdown should return terminal state");
+        shutdown_task.await.expect("shutdown task finishes");
+
+        assert_eq!(*events.borrow(), vec!["reserve", "dispatch"]);
+        let snapshots = terminal.into_metrics();
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.pulled",
+                "attempts",
+                Some(("outcome", "success"))
+            ),
+            Some(1),
+            "encoding completion must record outcome=success even on downstream backpressure"
+        );
+        assert_eq!(
+            find_metric_value(
+                &snapshots,
+                "receiver.host_metrics.errors",
+                "errors",
+                Some(("error.type", "send_failure"))
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            find_metric_value(&snapshots, "receiver.host_metrics", "batches.sent", None),
+            Some(0)
+        );
+        let duration_count = snapshots.iter().find_map(|snap| {
+            if snap.descriptor().name != "receiver.processing" {
+                return None;
+            }
+            match &snap.get_metrics()[0] {
+                MetricValue::Distribution(dist) => Some(dist.summary().0),
+                _ => None,
+            }
+        });
+        assert_eq!(duration_count, Some(1));
     }
 }
