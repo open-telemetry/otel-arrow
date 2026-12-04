@@ -4,10 +4,11 @@
 //! Shared value-spec vocabulary for the traffic generator.
 //!
 //! These types describe a parsed `traffic-generator` annotation value. They are
-//! the common vocabulary between the annotation parser ([`super::annotation`],
-//! which produces them) and the samplers ([`super::sampler`], which consume
-//! them). Keeping them in this leaf module -- which depends on neither -- lets
-//! the parser call into the samplers for validation without a module cycle.
+//! the common vocabulary between the annotation parser
+//! ([`crate::receivers::traffic_generator::annotation`], which produces them)
+//! and the samplers ([`crate::receivers::traffic_generator::sampler`], which
+//! consume them). Keeping them in this leaf module -- which depends on neither --
+//! lets the parser call into the samplers for validation without a module cycle.
 
 /// The kind of scalar a value spec produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

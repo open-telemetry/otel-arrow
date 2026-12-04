@@ -10,16 +10,11 @@
 //! and no clamping spike at the bounds. When the range lies in the right tail
 //! the survival function `1 - F` is used instead so the tail keeps precision.
 //!
-//! The standard normal functions ([`normal_cdf`], [`normal_sf`],
-//! [`normal_quantile`], [`normal_inverse_sf`]) are written on top of
+//! The standard normal functions (`normal_cdf`, `normal_sf`,
+//! `normal_quantile`, `normal_inverse_sf`) are written on top of
 //! `libm::erfc`, with Acklam's rational approximation for the quantile refined
 //! by one Halley step. Lognormal sampling is derived from them; exponential
 //! sampling uses closed forms.
-//!
-//! [`normal_cdf`]: crate::receivers::traffic_generator::sampler::normal_cdf
-//! [`normal_sf`]: crate::receivers::traffic_generator::sampler::normal_sf
-//! [`normal_quantile`]: crate::receivers::traffic_generator::sampler::normal_quantile
-//! [`normal_inverse_sf`]: crate::receivers::traffic_generator::sampler::normal_inverse_sf
 
 use rand::{Rng, RngExt};
 use rand_distr::Distribution as _;

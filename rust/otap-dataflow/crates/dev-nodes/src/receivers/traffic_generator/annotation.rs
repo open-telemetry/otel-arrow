@@ -337,7 +337,7 @@ fn scalar_or_array(
 ///
 /// `examples` are the attribute's registry examples. On scalar and enum
 /// attributes, an annotation with `weights` but no `values` (and no `range`)
-/// uses them as its `values`; see [`with_example_values`].
+/// uses them as its `values`; see `with_example_values`.
 pub fn parse_attribute_spec(
     map: &Mapping,
     ty: &AttributeType,
