@@ -1181,6 +1181,10 @@ attributes:
   type: string
   stability: development
   brief: The host value recorded by OTAP Dataflow internal telemetry.
+- key: http_admin_enabled
+  type: boolean
+  stability: development
+  brief: The http_admin_enabled value recorded by OTAP Dataflow internal telemetry.
 - key: ignored
   type: int
   stability: development

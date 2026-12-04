@@ -418,6 +418,8 @@ events:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: http_admin_enabled
+    requirement_level: required
   - ref: num_pipeline_groups
     requirement_level: required
   - ref: num_pipelines
