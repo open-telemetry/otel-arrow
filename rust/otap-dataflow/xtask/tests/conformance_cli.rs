@@ -78,6 +78,13 @@ fn base_comparison_reports_lost_coverage_from_the_working_tree() {
     let fixtures = workspace.join("crates/conformance/fixtures");
     let docs = workspace.join("docs/conformance");
     fs::create_dir_all(&fixtures).unwrap();
+    let release = fixtures.join("releases/v0.60.0");
+    fs::create_dir_all(&release).unwrap();
+    fs::write(
+        release.join("syslog-console.yaml"),
+        include_bytes!("../../crates/conformance/fixtures/releases/v0.60.0/syslog-console.yaml"),
+    )
+    .unwrap();
     fs::create_dir_all(&docs).unwrap();
     const URN: &str = "urn:otel:processor:attribute";
     fs::write(workspace.join("component-inventory.toml"), "skip_dirs = []").unwrap();
