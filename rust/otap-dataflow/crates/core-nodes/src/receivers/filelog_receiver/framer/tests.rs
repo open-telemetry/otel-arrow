@@ -1012,7 +1012,7 @@ fn payload_peak_estimate() {
 }
 
 /// Scenario: UTF-8 input mixes BOM, empty, CRLF, multibyte, malformed, oversized and unterminated lines.
-/// Guarantees: Changing buffer boundaries preserves scalar frames, including raw shadows, ranges and EOF completion.
+/// Guarantees: Only complete standalone ASCII steps may omit the scalar shadow; fallback and EOF frames match exactly.
 #[test]
 fn short_ascii_matches_scalar_frames() {
     let mut data = b"\xef\xbb\xbfhello\n\nplain\nhello\r\nnonascii\xc3\xa9\nbad\xff\n".to_vec();
@@ -1028,19 +1028,34 @@ fn short_ascii_matches_scalar_frames() {
                     oversize,
                     ..config(Encoding::Utf8, policy, limit)
                 };
-                let mut scalar = new(cfg);
-                let mut expected = Vec::new();
-                feed(&mut scalar, &data, &mut expected).unwrap();
-                expected.extend(finish(&mut scalar, PartialCompletion::PermanentEof).unwrap());
-
                 for chunk in [1, 7, 127, 512, data.len()] {
+                    let mut scalar = new(cfg);
+                    let mut expected = Vec::new();
+                    feed(&mut scalar, &data, &mut expected).unwrap();
+                    expected.extend(finish(&mut scalar, PartialCompletion::PermanentEof).unwrap());
                     let mut fast = new(cfg);
                     let mut actual = Vec::new();
                     for mut input in data.chunks(chunk) {
                         loop {
+                            let start = fast.next_expected_input_offset();
                             let step = fast.scheduler_step(input).unwrap();
+                            if let Some(frame) = step.frame {
+                                // A whole ASCII line was present and consumed by this single call.
+                                // Leave the full scalar expectation intact for every fallback.
+                                let consumed = &input[..step.consumed];
+                                if policy == OnDecodeError::PreserveRaw
+                                    && frame.frame_range.start == start
+                                    && consumed.len() <= 512
+                                    && consumed.is_ascii()
+                                    && let Some(body) = consumed.strip_suffix(b"\n")
+                                    && body.len() <= limit
+                                {
+                                    let reference: &mut LineFrame = &mut expected[actual.len()];
+                                    assert_eq!(reference.source_body.take().as_deref(), Some(body));
+                                }
+                                actual.push(frame);
+                            }
                             input = &input[step.consumed..];
-                            actual.extend(step.frame);
                             if !step.advanced {
                                 assert!(input.is_empty());
                                 break;
@@ -1125,4 +1140,52 @@ fn short_ascii_line_then_sticky_decode_failure() {
             error: failure.error
         }
     );
+}
+
+/// Scenario: A complete clean line is followed by an incomplete ASCII prefix and an invalid byte in the next read.
+/// Guarantees: Only the clean standalone frame omits its shadow; fallback preserves exact bytes and both frames remain owned.
+#[test]
+fn short_ascii_no_shadow_then_malformed_prefix() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 32);
+    let start = LineStart::ResumeAt(17);
+    let mut scalar = LineFramer::new(cfg, start).unwrap();
+    let mut fast = LineFramer::new(cfg, start).unwrap();
+    let first_read = b"clean\ngood";
+    let clean = fast.scheduler_step(first_read).unwrap();
+    assert_eq!(clean.consumed, 6);
+    let held = clean.frame.unwrap();
+    assert_eq!(held.body, text("clean"));
+    assert_eq!(held.source_body, None);
+
+    let mut expected = Vec::new();
+    feed(&mut scalar, first_read, &mut expected).unwrap();
+    let mut scalar_clean = expected.pop().unwrap();
+    assert_eq!(
+        scalar_clean.source_body.take().as_deref(),
+        Some(&b"clean"[..])
+    );
+    assert_eq!(held, scalar_clean);
+
+    let mut prefix = &first_read[clean.consumed..];
+    while !prefix.is_empty() {
+        let step = fast.scheduler_step(prefix).unwrap();
+        assert!(step.consumed > 0 && step.frame.is_none());
+        prefix = &prefix[step.consumed..];
+    }
+
+    let second_read = b"\xff\n";
+    feed(&mut scalar, second_read, &mut expected).unwrap();
+    let invalid = fast.scheduler_step(second_read).unwrap();
+    assert_eq!(invalid.consumed, 1);
+    assert!(invalid.frame.is_none());
+    let lf = fast
+        .scheduler_step(&second_read[invalid.consumed..])
+        .unwrap();
+    assert_eq!(lf.consumed, 1);
+    let frame = lf.frame.unwrap();
+    assert_eq!(frame.body, bytes(b"good\xff"));
+    assert_eq!(frame.body_range, range(23, 28));
+    assert_eq!(frame.frame_range, range(23, 29));
+    assert_eq!(expected, [frame]);
+    assert_eq!(held, scalar_clean);
 }
