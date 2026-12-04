@@ -241,12 +241,12 @@ text { fill: var(--ink); }
 <path class="entity-edge scope-variant" data-from="otap.node" data-to="otap.node.protocol" marker-end="url(#arrow)" d="M676 539 V542 Q676 551 685 551 H1119 Q1128 551 1128 560 V576"/>
 <path class="entity-edge scope-variant" data-from="otap.node" data-to="otap.node.topic" marker-end="url(#arrow)" d="M640 539 V576"/>
 <path class="entity-edge parent-scope" data-from="otap.controller" data-to="otap.pipeline" marker-end="url(#arrow)" d="M518 333 V370"/>
-<g id="entity-otap-engine" class="entity-node core" transform="translate(524 166)" data-entity="otap.engine" role="button" tabindex="0" aria-label="otap.engine, 81 events, 13 metrics" aria-expanded="false" aria-controls="inspector">
-  <title>otap.engine: 81 events, 13 metrics</title>
+<g id="entity-otap-engine" class="entity-node core" transform="translate(524 166)" data-entity="otap.engine" role="button" tabindex="0" aria-label="otap.engine, 88 events, 13 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.engine: 88 events, 13 metrics</title>
   <rect class="card" width="232" height="64" rx="10"/>
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">engine</text>
-  <text class="counts" x="15" y="48">81 events  &#183;  13 metrics</text>
+  <text class="counts" x="15" y="48">88 events  &#183;  13 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-controller" class="entity-node core" transform="translate(402 269)" data-entity="otap.controller" role="button" tabindex="0" aria-label="otap.controller, 0 events, 0 metrics" aria-expanded="false" aria-controls="inspector">
@@ -297,12 +297,12 @@ text { fill: var(--ink); }
   <text class="counts" x="15" y="48">0 events  &#183;  8 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
-<g id="entity-otap-extension" class="entity-node extension" transform="translate(36 578)" data-entity="otap.extension" role="button" tabindex="0" aria-label="otap.extension, 73 events, 40 metrics" aria-expanded="false" aria-controls="inspector">
-  <title>otap.extension: 73 events, 40 metrics</title>
+<g id="entity-otap-extension" class="entity-node extension" transform="translate(36 578)" data-entity="otap.extension" role="button" tabindex="0" aria-label="otap.extension, 66 events, 40 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.extension: 66 events, 40 metrics</title>
   <rect class="card" width="232" height="64" rx="10"/>
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">extension</text>
-  <text class="counts" x="15" y="48">73 events  &#183;  40 metrics</text>
+  <text class="counts" x="15" y="48">66 events  &#183;  40 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-node-custom" class="entity-node node" transform="translate(280 578)" data-entity="otap.node.custom" role="button" tabindex="0" aria-label="otap.node.custom, 467 events, 266 metrics" aria-expanded="false" aria-controls="inspector">
@@ -416,7 +416,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-engine" data-context="Engine resource scope" hidden="hidden">
-<div class="columns"><section><h2>Events <small>81</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>88</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>config.fetch.retry</code></li>
@@ -424,6 +424,13 @@ text { fill: var(--ink); }
 <li><code>context.propagation.materialized_mismatch</code></li>
 <li><code>controller.console_output_drain_timeout</code></li>
 <li><code>controller.console_output_writer_failed</code></li>
+<li><code>controller.extension_factory.duplicate_registration</code></li>
+<li><code>controller.extension_runtime_failed</code></li>
+<li><code>controller.extension_runtime_shutdown_failed</code></li>
+<li><code>controller.extension_startup_engine_metrics_shutdown_failed</code></li>
+<li><code>controller.extension_startup_memory_limiter_shutdown_failed</code></li>
+<li><code>controller.extension_startup_pipeline_shutdown_timeout</code></li>
+<li><code>controller.extension_startup_shutdown_failed</code></li>
 <li><code>controller.global_shutdown.async_phase_failed</code></li>
 <li><code>controller.global_shutdown.controller_telemetry_timeout</code></li>
 <li><code>controller.listener_group.addr_skipped</code></li>
@@ -520,16 +527,9 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-extension" data-context="Parent scope: otap.extension.scope" hidden="hidden">
-<div class="columns"><section><h2>Events <small>73</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>66</small></h2><ul class="events">
 <li><code>azure_identity_auth.token_refresh_failed</code></li>
 <li><code>azure_key_vault.acquisition_failed</code></li>
-<li><code>controller.extension_factory.duplicate_registration</code></li>
-<li><code>controller.extension_runtime_failed</code></li>
-<li><code>controller.extension_runtime_shutdown_failed</code></li>
-<li><code>controller.extension_startup_engine_metrics_shutdown_failed</code></li>
-<li><code>controller.extension_startup_memory_limiter_shutdown_failed</code></li>
-<li><code>controller.extension_startup_pipeline_shutdown_timeout</code></li>
-<li><code>controller.extension_startup_shutdown_failed</code></li>
 <li><code>extension.builder.build</code></li>
 <li><code>extension.collect_telemetry.try_send_failed</code></li>
 <li><code>extension.lifecycle.metrics.final_reporting.fail</code></li>

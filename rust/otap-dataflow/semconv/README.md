@@ -85,9 +85,9 @@ consumers, defaults, and validation limits.
 
 ## Validation
 
-The [entity type map](entity-signal-graph.svg) shows registry types, not a
-running topology. Solid arrows connect parent and enclosed scopes; dashed
-arrows connect base scopes and variants.
+The [entity type map](entity-signal-graph.svg) shows registry types.
+Solid arrows connect parent and enclosed scopes; dashed arrows connect base
+scopes and variants.
 
 The [Self-observability guide](../docs/self-observability.md#entity-map-and-signal-catalog)
 links to the interactive map published from `main`. GitHub's image preview is
