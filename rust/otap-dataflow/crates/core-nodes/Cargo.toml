@@ -154,6 +154,8 @@ bench = []
 dev-tools = []
 
 [dev-dependencies]
+rustls.workspace = true
+tokio-rustls.workspace = true
 otel-arrow-dfe-filelog-checkpoint = { workspace = true, features = ["test-utils"] }
 libtest-mimic.workspace = true
 serde_yaml.workspace = true

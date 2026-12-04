@@ -69,6 +69,50 @@ Shared HTTP client fields include concurrency limit, connect timeout, request
 timeout, TCP keepalive, TLS, request-body compression, and static request
 `headers`.
 
+### Client TLS rotation
+
+File-backed TLS is loaded at startup or pipeline reconfiguration by default.
+To opt into automatic CA and client certificate/key rotation, configure:
+
+```yaml
+type: exporter:otlp_http
+config:
+  endpoint: "https://collector.example.test:4318"
+  client_pool_size: 2
+  http:
+    tls:
+      ca_file: /etc/otel/tls/ca.crt
+      cert_file: /etc/otel/tls/client.crt
+      key_file: /etc/otel/tls/client.key
+      reload:
+        mode: poll
+        interval: 5m
+```
+
+All effective targets, including signal-specific overrides, must use HTTPS
+when polling is enabled. The URL scheme still controls transport security;
+the presence of a TLS block never upgrades an HTTP endpoint to HTTPS.
+
+Omitted `reload` or `reload: {mode: disabled}` retains startup-only loading.
+Legacy `reload_interval` values, including zero and null, remain accepted
+without enabling polling. An explicit policy cannot be combined with explicit
+`reload_interval` or `watch_client_ca`. Polling intervals must be positive;
+the default is five minutes. Inline-only material does not start a poller.
+
+Each update validates one captured material snapshot and builds an entire new
+client pool before installing it. Invalid files retain last-known-good material
+and are retried on later polls. Failed client builds retain the active pool and
+retry after 5, 10, 20, 40, then at most 60 seconds; newer material supersedes an
+older candidate. In-flight exports finish on their original clients. Backend
+TLS rejection follows normal export failure handling and does not roll back
+an installed pool.
+
+Related standalone files are not a single atomic update; publish them together
+when possible. Kubernetes projected-Secret updates are pinned within each
+projected volume, not across volumes. `subPath` mounts do not receive updates.
+Pipeline replacement stops the old poller and creates independent state for
+the new paths and policy.
+
 ### Static request headers
 
 `http.headers` is a map of header name to value applied to every outbound
