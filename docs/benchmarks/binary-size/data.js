@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796416955998,
+  "lastUpdate": 1796418438227,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -104893,6 +104893,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/059a0c9956a58db56590e15177669cbdc197fd4e"
         },
         "date": 1796416934827,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.39,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "5668844+bendu@users.noreply.github.com",
+            "name": "Ben Du",
+            "username": "bendu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "090fdaef526c0a7f2b89a84634a8f23b1a226447",
+          "message": "fix: harden SQL checkpoint reads and bound cleanup (#4868)\n\n# Change summary\n\nHarden checkpoint reads and bound post-commit cleanup.\n\nProtected opens and opened-handle checks reject symlinks, non-regular\nfiles, and Windows reparse points. Reads remain bounded, and Unix FIFOs\nfail without waiting for a writer.\n\nCleanup resumes across successful writes without sorting the directory\nor retaining a retry queue. It preserves committed progress, its\npredecessor, unrelated files, and unexpected future revisions. Cleanup\nfailures retain diagnostics without failing an already-committed write.\n\nA fresh process-incarnation token in temporary filenames prevents\nabandoned files from exhausting first-write attempts after PID reuse.\nExisting cleanup budgets remain unchanged.\n\nManaged directories, identity, completion, and delivery are separate\nchanges.\n\n## Related issue\n\nFollow-up to\n[#4110](https://github.com/open-telemetry/otel-arrow/pull/4110), tracked\nin [the SQL receiver follow-up\nlist](https://github.com/athomas9195/otel-arrow/issues/16).\n\n## Validation\nWindows checkpoint tests passed 40 cases with one explicit skip. A\nseparate qualified symlink run passed, executing readable and dangling\nfile-symlink assertions.\n\nThe process-isolated PID-reuse regression failed before the fix and\npassed afterward. The first checkpoint was readable, with at least eight\nof the 16 abandoned files left behind to verify bounded deletion.\n\nTest-target checks, warnings-denied Clippy, formatting, sanity,\nMarkdown, and diff checks passed without retries. Corrected\nLinux/combined execution was handled separately by integration.\n\n## User-facing changes\n\nUnsafe newest checkpoint files fail startup. Exhaustive Rust matches\nmust handle `CheckpointError::InvalidFileType`; trusted ancestors remain\nrequired.\n\nTwo-revision retention is a target, not a disk-usage ceiling. Old files\ncan remain between writes, and stopped sources may need operator\ncleanup.\n\nBoth feature changelogs are included.\n\n---------\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-04T20:25:09Z",
+          "tree_id": "7ee2c2eaa8f4ecb9213d03e586e44fe4ab732340",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/090fdaef526c0a7f2b89a84634a8f23b1a226447"
+        },
+        "date": 1796418411954,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
