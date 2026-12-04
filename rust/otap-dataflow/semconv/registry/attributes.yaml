@@ -160,6 +160,10 @@ attributes:
   type: string
   stability: development
   brief: The bucket.range.us value recorded by OTAP Dataflow internal telemetry.
+- key: budget
+  type: int
+  stability: development
+  brief: Number of file descriptors the filelog receiver budgets for its configured workload.
 - key: budget_cap
   type: int
   stability: development
@@ -602,6 +606,10 @@ attributes:
   type: double
   stability: development
   brief: The episode_seconds value recorded by OTAP Dataflow internal telemetry.
+- key: errno
+  type: int
+  stability: development
+  brief: Operating system error number reported by file discovery, or zero if none was available.
 - key: error
   type: string
   stability: development
@@ -2317,6 +2325,10 @@ attributes:
   type: int
   stability: development
   brief: The slot_id value recorded by OTAP Dataflow internal telemetry.
+- key: soft_limit
+  type: int
+  stability: development
+  brief: Process soft limit on the number of open file descriptors.
 - key: soft_limit_bytes
   type: int
   stability: development

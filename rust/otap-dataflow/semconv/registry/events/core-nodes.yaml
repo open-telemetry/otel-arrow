@@ -1317,6 +1317,82 @@ events:
         - crates/core-nodes/src/processors/durable_buffer_processor/mod.rs
         availability:
         - feature = "durable-buffer"
+- name: filelog_receiver.descriptor_budget
+  brief: The filelog receiver requires more than 80 percent of the process soft limit for open file descriptors.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: budget
+    requirement_level: required
+  - ref: soft_limit
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/startup.rs
+        availability:
+        - target_os = "linux"
+- name: filelog_receiver.discovery_failed
+  brief: The filelog receiver could not verify or read its configured source.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: errno
+    requirement_level: required
+  - ref: generation
+    requirement_level: required
+  - ref: reason
+    requirement_level: required
+    note: The debug name of the filelog discovery failure (ScanReason).
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
+- name: filelog_receiver.observation_channel_closed
+  brief: The filelog discovery worker could not hand off a verified observation.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
 - name: host_metrics.dropped_backpressure
   brief: The host_metrics.dropped_backpressure internal telemetry event occurred.
   stability: development
@@ -1884,26 +1960,6 @@ events:
         - debug
         sources:
         - crates/core-nodes/src/exporters/otap_exporter/mod.rs
-        availability:
-        - feature = "otap"
-- name: otap_receiver.deprecated_compression_method
-  brief: Emitted by OTAP Dataflow as `otap_receiver.deprecated_compression_method`.
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - otap.engine
-  annotations:
-    otap_dataflow:
-      scope_entities:
-      - otap.node
-      - otap.node.custom
-      wire:
-        scope_names:
-        - otel.receiver.otap
-        severity_levels:
-        - warn
-        sources:
-        - crates/core-nodes/src/receivers/otap_receiver/mod.rs
         availability:
         - feature = "otap"
 - name: otap_receiver.drain_ingress
