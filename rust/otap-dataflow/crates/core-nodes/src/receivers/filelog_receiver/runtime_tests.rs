@@ -184,57 +184,67 @@ impl Exporter<OtapPdata> for Controlled {
         mut inbox: ExporterInbox<OtapPdata>,
         effects: EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        use futures::StreamExt;
+        let mut pending = futures::stream::FuturesUnordered::new();
         loop {
-            match inbox.recv().await? {
-                Message::Control(NodeControlMsg::Shutdown { .. }) => break,
-                Message::PData(mut data) => {
-                    assert_eq!(data.num_items(), 1);
-                    let mut records = data
-                        .payload_ref()
-                        .otap_ref()
-                        .expect("Filelog publishes OTAP")
-                        .clone();
-                    let mut bytes = ProtoBuffer::default();
-                    LogsProtoBytesEncoder::new()
-                        .encode(&mut records, &mut bytes)
-                        .expect("encode OTAP logs");
-                    let logs =
-                        ExportLogsServiceRequest::decode(bytes.as_ref()).expect("decode OTLP logs");
-                    let body = &logs.resource_logs[0].scope_logs[0].log_records[0]
-                        .body
-                        .as_ref()
-                        .expect("record has a body")
-                        .value;
-                    let Some(Value::StringValue(body)) = body else {
-                        panic!("expected a text log body")
-                    };
-                    let route = data
-                        .source_route()
-                        .expect("subscription has a return route")
-                        .calldata
-                        .into_iter()
-                        .map(u64::from)
-                        .collect();
-                    let (reply, rx) = oneshot::channel();
-                    self.0
-                        .downstream
-                        .try_send(Received {
-                            body: body.clone(),
-                            route,
-                            reply,
-                        })
-                        .expect("deliver batch to test driver");
-                    if tokio::time::timeout(LIMIT, rx)
-                        .await
-                        .expect("destination reply deadline")
-                        .expect("destination reply channel")
-                    {
+            tokio::select! {
+                biased;
+                Some((ack, data)) = pending.next(), if !pending.is_empty() => {
+                    if ack {
                         effects.notify_ack(AckMsg::new(data)).await?;
                     } else {
                         effects.notify_nack(NackMsg::new("retry", data)).await?;
                     }
                 }
-                _ => {}
+                message = inbox.recv() => match message? {
+                    Message::Control(NodeControlMsg::Shutdown { .. }) => break,
+                    Message::PData(mut data) => {
+                        assert_eq!(data.num_items(), 1);
+                        let mut records = data
+                            .payload_ref()
+                            .otap_ref()
+                            .expect("Filelog publishes OTAP")
+                            .clone();
+                        let mut bytes = ProtoBuffer::default();
+                        LogsProtoBytesEncoder::new()
+                            .encode(&mut records, &mut bytes)
+                            .expect("encode OTAP logs");
+                        let logs = ExportLogsServiceRequest::decode(bytes.as_ref())
+                            .expect("decode OTLP logs");
+                        let body = &logs.resource_logs[0].scope_logs[0].log_records[0]
+                            .body
+                            .as_ref()
+                            .expect("record has a body")
+                            .value;
+                        let Some(Value::StringValue(body)) = body else {
+                            panic!("expected a text log body")
+                        };
+                        let route = data
+                            .source_route()
+                            .expect("subscription has a return route")
+                            .calldata
+                            .into_iter()
+                            .map(u64::from)
+                            .collect();
+                        let (reply, rx) = oneshot::channel();
+                        self.0
+                            .downstream
+                            .try_send(Received {
+                                body: body.clone(),
+                                route,
+                                reply,
+                            })
+                            .expect("deliver batch to test driver");
+                        pending.push(async move {
+                            let ack = tokio::time::timeout(LIMIT, rx)
+                                .await
+                                .expect("destination reply deadline")
+                                .expect("destination reply channel");
+                            (ack, data)
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(TerminalState::default())
@@ -359,8 +369,8 @@ impl Pipeline {
         let (eof, eof_rx) = flume::bounded(1);
         let (rescan, rescan_rx) = flume::bounded(1);
         let (commands, endpoints) = flume::bounded(1);
-        let (downstream, received) = flume::bounded(2);
-        let (applied, offset_rx) = flume::bounded(1);
+        let (downstream, received) = flume::bounded(64);
+        let (applied, offset_rx) = flume::bounded(64);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -1315,4 +1325,114 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
+}
+
+/// Scenario: Four records are available with `batch.max_in_flight: 3` and `batch.max_records: 1`.
+/// Guarantees: Three batches are published concurrently before the first Ack, the fourth stays bounded until batch 1 commits, and all four commit cleanly.
+#[test]
+fn multi_in_flight_publishes_concurrent_batches_before_first_ack() {
+    let mut fixture = Fixture::new(b"one\ntwo\nthree\nfour\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+    let b3 = pipeline.next("three");
+    assert_eq!(pipeline.snapshot(), (0, 3));
+    // Window is full (3 in flight), so the fourth batch must wait for batch 1 to commit.
+    assert!(pipeline.received.is_empty());
+
+    b1.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    let b4 = pipeline.next("four");
+
+    b2.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    b3.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    b4.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 19);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 19);
+}
+
+/// Scenario: Two concurrent batches are Acked out of order (batch 2 before batch 1).
+/// Guarantees: The checkpoint stays at zero until batch 1 Acks, then commits both in order.
+#[test]
+fn multi_in_flight_out_of_order_ack_commits_strictly_in_order() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    // Ack batch 2 while batch 1 is still pending; checkpoint must not advance.
+    b2.reply.send(true).unwrap();
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    assert!(pipeline.applied.is_empty());
+
+    // Ack batch 1; contiguous Acked prefix commits batch 1 then batch 2.
+    b1.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Batch 2 Acks while batch 1 is Nacked and subsequently retried and Acked.
+/// Guarantees: Batch 1 retries without resending batch 2, checkpoint never skips past batch 1, and both commit once batch 1 succeeds.
+#[test]
+fn multi_in_flight_nack_head_retries_while_tail_acked() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    b2.reply.send(true).unwrap();
+    b1.reply.send(false).unwrap();
+    let retry = pipeline.next("one");
+    assert_eq!(retry.route, [b1.route[0], b1.route[1] + 1]);
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    assert!(pipeline.applied.is_empty());
+
+    retry.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Shutdown arrives while multiple batches are in flight and new bytes are appended during drain.
+/// Guarantees: Drain stops further reads, commits all in-flight batches when Acked out of order, and restart emits only subsequent bytes.
+#[test]
+fn multi_in_flight_drain_commits_all_in_flight_batches() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    fixture.append(b"three\n");
+
+    b2.reply.send(true).unwrap();
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    b1.reply.send(true).unwrap();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("three").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 14);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 14);
 }

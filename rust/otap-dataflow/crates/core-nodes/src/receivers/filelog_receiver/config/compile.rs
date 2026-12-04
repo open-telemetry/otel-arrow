@@ -51,7 +51,7 @@ pub struct ResourceEstimates {
     pub framer_payload_bytes: u64,
     /// Complete partial-state slot: payload, source remainder, history, window and inline state.
     pub partial_state_floor_bytes: u64,
-    /// Simultaneous retained batch and one maximum logical carry-over record.
+    /// Simultaneous retained batches (up to `batch.max_in_flight`) and one maximum logical carry-over record.
     pub batch_and_carry_over_bytes: u64,
     /// Compiled path programs, owned roots, and bounded matching scratch.
     pub path_matcher_bytes: u64,
@@ -334,6 +334,7 @@ impl Config {
                 1,
                 super::super::batch::MAX_ARROW_BATCH_BYTES,
             ),
+            ("batch.max_in_flight", self.batch.max_in_flight, 1, 64),
             (
                 "checkpoint.compact_after_bytes",
                 self.checkpoint.compact_after_bytes,
@@ -640,10 +641,20 @@ impl Config {
                 ),
             ));
         }
-        let batch_and_carry_over_bytes = self.batch.max_bytes.checked_add(record_bytes)
-            .ok_or_else(|| ConfigError::new("batch.max_bytes", format!(
-                "batch_and_carry_over_bytes arithmetic overflow; batch.max_bytes={}, maximum_record_bytes={record_bytes}", self.batch.max_bytes
-            )))?;
+        let batch_and_carry_over_bytes = self
+            .batch
+            .max_bytes
+            .checked_mul(self.batch.max_in_flight)
+            .and_then(|n| n.checked_add(record_bytes))
+            .ok_or_else(|| {
+                ConfigError::new(
+                    "batch.max_bytes",
+                    format!(
+                        "batch_and_carry_over_bytes arithmetic overflow; batch.max_bytes={}, batch.max_in_flight={}, maximum_record_bytes={record_bytes}",
+                        self.batch.max_bytes, self.batch.max_in_flight
+                    ),
+                )
+            })?;
         let _ = usize::try_from(batch_and_carry_over_bytes).map_err(|_| {
             ConfigError::new(
                 "batch.max_bytes",
