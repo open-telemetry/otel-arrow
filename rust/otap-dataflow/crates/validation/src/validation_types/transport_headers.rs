@@ -199,10 +199,9 @@ impl TransportHeaderCheck {
 mod tests {
     use super::*;
     use crate::validation_exporter::VALIDATION_EXPORTER_FACTORY;
-    use otel_arrow_dfe_config::PipelineKey;
     use otel_arrow_dfe_config::context::transport_headers::{TransportHeader, TransportHeaders};
-    use otel_arrow_dfe_config::engine::OtelDataflowSpec;
     use otel_arrow_dfe_engine::PipelineFactory;
+    use otel_arrow_dfe_engine::testing::context::ContextFixture;
 
     fn context_name(raw: &str) -> ContextEntryName {
         ContextEntryName::try_from(raw).expect("valid test context entry name")
@@ -218,44 +217,38 @@ mod tests {
 
     /// Compiles `instruction` as the validation exporter does and observes
     /// one message per entry, `None` meaning a message without headers.
+    ///
+    /// The exporter's reads and every message's context come from one
+    /// pipeline that captures the headers of all messages.
     fn run(instruction: ValidationInstructions, suv: &[Option<TransportHeaders>]) -> bool {
-        let spec: OtelDataflowSpec = serde_json::from_value(serde_json::json!({
-            "version": "otel_dataflow/v1",
-            "engine": {},
-            "groups": {"group": {"pipelines": {"pipeline": {
-                "nodes": {"exporter": {
+        let mut captured = TransportHeaders::new();
+        for header in suv.iter().flatten().flat_map(TransportHeaders::iter) {
+            captured.push(header.into());
+        }
+        let fixture = ContextFixture::builder()
+            .capture(&captured)
+            .node(
+                "exporter",
+                serde_json::json!({
                     "type": "urn:otel:exporter:validation",
                     "config": {"suv_input": "suv", "validations": [instruction.clone()]}
-                }},
-                "connections": []
-            }}}}
-        }))
-        .expect("pipeline config");
-        let mut resolved = spec.resolve();
-        // This fixture does not register the implicit telemetry pipeline's nodes.
-        resolved
-            .pipelines
-            .retain(|pipeline| pipeline.pipeline_group_id.as_ref() == "group");
-        let prepared = PipelineFactory::new(
-            &[],
-            &[],
-            std::slice::from_ref(&VALIDATION_EXPORTER_FACTORY),
-            &[],
-        )
-        .compile_initial_context(&resolved)
-        .expect("compiled validation config");
-        let bindings = prepared.bindings.node_bindings(
-            &PipelineKey::new("group".into(), "pipeline".into()),
-            &"exporter".into(),
-        );
-        let mut check = TransportHeaderCheck::compile(&instruction, bindings.map(|b| &**b))
+                }),
+            )
+            .compile(&PipelineFactory::new(
+                &[],
+                &[],
+                std::slice::from_ref(&VALIDATION_EXPORTER_FACTORY),
+                &[],
+            ));
+        let bindings = fixture.node_bindings("exporter");
+        let mut check = TransportHeaderCheck::compile(&instruction, Some(&bindings))
             .expect("compiled check")
             .expect("header instruction");
         for headers in suv {
-            let mut metadata = Metadata::default();
-            if let Some(headers) = headers {
-                metadata.set_transport_headers(headers.clone());
-            }
+            let metadata = match headers {
+                Some(headers) => fixture.form_captured(headers, None),
+                None => fixture.form_empty(),
+            };
             check.observe(&metadata).expect("read succeeds");
         }
         check.passed()

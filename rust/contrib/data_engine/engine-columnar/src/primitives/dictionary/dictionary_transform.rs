@@ -3,6 +3,8 @@
 
 #![allow(unused)]
 
+use std::fmt::Display;
+
 use ahash::AHashMap;
 use arrow::{array::*, buffer::*, datatypes::*};
 use otel_arrow_contrib_data_engine_expressions::ExpressionError;
@@ -21,18 +23,43 @@ impl<'a> Dictionary<'a> {
     /// Empty value sets and non-null single-value outputs are normalized to null or scalar dictionaries.
     /// Implicit keys retain their original type when remapped.
     /// Unconvertible inputs are transformed as null; unrepresentable materialized keys remain null.
-    /// Each failure category emits at most one warning per transformation.
+    /// Callbacks must not emit diagnostics for potentially unreferenced values.
+    /// Use `evaluate_into_any` for fallible callbacks.
+    #[inline]
     pub(crate) fn transform_into_any<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
         FTransform,
     >(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-        mut transform: FTransform,
+        transform: FTransform,
     ) -> Dictionary<'a>
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
     {
+        self.evaluate_into_any(diagnostic_receiver, transform)
+    }
+
+    /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
+    /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
+    /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
+    /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
+    pub(crate) fn evaluate_into_any<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FTransform,
+        TResult,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        mut transform: FTransform,
+    ) -> Dictionary<'a>
+    where
+        FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+        TResult: ValueEvaluationResult<'a>,
+    {
+        if self.is_empty() {
+            return Dictionary::new_null(self.keys().data_type(), 0);
+        }
         let (keys, values) = self.into_parts();
 
         match keys {
@@ -47,7 +74,7 @@ impl<'a> Dictionary<'a> {
                 values: key_array,
             } => match data_type {
                 DictionaryKeyType::Int8 => {
-                    transform_boolean_array_into_any_typed::<Int8Type, _, _>(
+                    transform_boolean_array_into_any_typed::<Int8Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -56,7 +83,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::Int16 => {
-                    transform_boolean_array_into_any_typed::<Int16Type, _, _>(
+                    transform_boolean_array_into_any_typed::<Int16Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -65,7 +92,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::Int32 => {
-                    transform_boolean_array_into_any_typed::<Int32Type, _, _>(
+                    transform_boolean_array_into_any_typed::<Int32Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -74,7 +101,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::Int64 => {
-                    transform_boolean_array_into_any_typed::<Int64Type, _, _>(
+                    transform_boolean_array_into_any_typed::<Int64Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -84,7 +111,7 @@ impl<'a> Dictionary<'a> {
                 }
 
                 DictionaryKeyType::UInt8 => {
-                    transform_boolean_array_into_any_typed::<UInt8Type, _, _>(
+                    transform_boolean_array_into_any_typed::<UInt8Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -93,7 +120,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::UInt16 => {
-                    transform_boolean_array_into_any_typed::<UInt16Type, _, _>(
+                    transform_boolean_array_into_any_typed::<UInt16Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -102,7 +129,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::UInt32 => {
-                    transform_boolean_array_into_any_typed::<UInt32Type, _, _>(
+                    transform_boolean_array_into_any_typed::<UInt32Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -111,7 +138,7 @@ impl<'a> Dictionary<'a> {
                     )
                 }
                 DictionaryKeyType::UInt64 => {
-                    transform_boolean_array_into_any_typed::<UInt64Type, _, _>(
+                    transform_boolean_array_into_any_typed::<UInt64Type, _, _, _>(
                         diagnostic_receiver,
                         data_type,
                         key_array,
@@ -142,7 +169,7 @@ impl<'a> Dictionary<'a> {
                     },
                 };
 
-                match transform(&value) {
+                match transform_any_value(diagnostic_receiver, &value, &mut transform) {
                     ValueOrRef::Null => Dictionary::new_null(data_type.clone(), length),
                     v => Dictionary::new_scalar(data_type.clone(), length, v),
                 }
@@ -151,7 +178,8 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Uses typed eager comparison for compact tables and lazy memoization for sparse slices.
-    /// Only referenced failures emit diagnostics; eager comparison may still visit unused values.
+    /// Only referenced failures emit diagnostics; disabled warnings skip diagnostic key scans.
+    /// Eager comparison may still visit unused values.
     /// Stored values are compared once; failures retain their original value indexes.
     /// Empty inputs and implicit prefixes never visit retained suffix values.
     #[inline]
@@ -441,13 +469,19 @@ fn record_comparison_result<TResult: Default>(
     })
 }
 
-fn report_referenced_comparison_failures<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+fn report_referenced_comparison_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TError: Display,
+>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: impl Iterator<Item = Option<usize>>,
     value_count: usize,
-    failures: Vec<IndexedFailure>,
+    failures: Vec<IndexedFailure<TError>>,
 ) {
-    if failures.is_empty() {
+    if failures.is_empty()
+        || !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+    {
         return;
     }
     let mut referenced = BooleanBufferBuilder::new(value_count);
@@ -468,6 +502,7 @@ fn transform_primitive_array_into_any<
     'a,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     FTransform,
+    TResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: DictionaryArrowKeyArray,
@@ -475,7 +510,8 @@ fn transform_primitive_array_into_any<
     transform: FTransform,
 ) -> Dictionary<'a>
 where
-    FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
+    FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
 {
     let key_data_type = keys.data_type();
 
@@ -545,6 +581,7 @@ fn transform_primitive_array_into_any_typed<
     K: ArrowDictionaryKeyType,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     FTransform,
+    TResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     key_data_type: DictionaryKeyType,
@@ -553,18 +590,30 @@ fn transform_primitive_array_into_any_typed<
     mut transform: FTransform,
 ) -> Dictionary<'a>
 where
-    FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
+    FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
     DictionaryKeyArray: From<PrimitiveArray<K>>,
 {
     let key_length = keys.len();
 
-    let (mut transformed_values, value_index_lookup) =
-        values.transform_into_set(diagnostic_receiver, &mut transform);
+    let value_count = values.len();
+    let outcome = values.evaluate_into_set(&mut transform);
+    report_referenced_comparison_failures(
+        diagnostic_receiver,
+        keys.iter().map(|key| key.map(|key| key.as_usize())),
+        value_count,
+        outcome.failures,
+    );
+    let (mut transformed_values, value_index_lookup) = outcome.output;
 
     let mut null_value = None;
     if value_index_lookup.is_none() {
         if keys.null_count() > 0 {
-            null_value = Some(transform(&ValueOrRef::Null));
+            null_value = Some(transform_any_value(
+                diagnostic_receiver,
+                &ValueOrRef::Null,
+                &mut transform,
+            ));
         }
         if null_value
             .as_ref()
@@ -615,10 +664,9 @@ where
         let (has_value_index, value_index) = match null_index {
             Some(v) => v,
             None => {
-                let v = match null_value
-                    .take()
-                    .unwrap_or_else(|| transform(&ValueOrRef::Null))
-                {
+                let v = match null_value.take().unwrap_or_else(|| {
+                    transform_any_value(diagnostic_receiver, &ValueOrRef::Null, &mut transform)
+                }) {
                     ValueOrRef::Null => (
                         false,
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
@@ -677,6 +725,7 @@ fn transform_boolean_array_into_any_typed<
     K: ArrowDictionaryKeyType,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     FTransform,
+    TResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     key_data_type: DictionaryKeyType,
@@ -685,18 +734,30 @@ fn transform_boolean_array_into_any_typed<
     mut transform: FTransform,
 ) -> Dictionary<'a>
 where
-    FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
+    FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
     DictionaryKeyArray: From<PrimitiveArray<K>>,
 {
     let key_length = keys.len();
 
-    let (mut transformed_values, value_index_lookup) =
-        values.transform_into_set(diagnostic_receiver, &mut transform);
+    let value_count = values.len();
+    let outcome = values.evaluate_into_set(&mut transform);
+    report_referenced_comparison_failures(
+        diagnostic_receiver,
+        keys.iter().map(|key| key.map(usize::from)),
+        value_count,
+        outcome.failures,
+    );
+    let (mut transformed_values, value_index_lookup) = outcome.output;
 
     let mut null_value = None;
     if value_index_lookup.is_none() {
         if keys.null_count() > 0 {
-            null_value = Some(transform(&ValueOrRef::Null));
+            null_value = Some(transform_any_value(
+                diagnostic_receiver,
+                &ValueOrRef::Null,
+                &mut transform,
+            ));
         }
         if null_value
             .as_ref()
@@ -753,10 +814,9 @@ where
         let (has_value_index, value_index) = match null_index {
             Some(v) => v,
             None => {
-                let v = match null_value
-                    .take()
-                    .unwrap_or_else(|| transform(&ValueOrRef::Null))
-                {
+                let v = match null_value.take().unwrap_or_else(|| {
+                    transform_any_value(diagnostic_receiver, &ValueOrRef::Null, &mut transform)
+                }) {
                     ValueOrRef::Null => (
                         false,
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
@@ -814,6 +874,7 @@ fn transform_unique_values_into_any<
     'a,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     FTransform,
+    TResult,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: DictionaryKeyArray,
@@ -821,10 +882,11 @@ fn transform_unique_values_into_any<
     transform: FTransform,
 ) -> Dictionary<'a>
 where
-    FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
+    FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
 {
     let (transformed_values, value_index_lookup) =
-        values.transform_into_set(diagnostic_receiver, transform);
+        values.evaluate_prefix_into_set(diagnostic_receiver, keys.len(), transform);
 
     let value_index_lookup = match value_index_lookup {
         None => {
@@ -891,6 +953,22 @@ where
             value_index_lookup,
         ),
     }
+}
+
+#[inline]
+fn transform_any_value<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TResult: ValueEvaluationResult<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    value: &ValueOrRef<'a>,
+    transform: &mut impl FnMut(&ValueOrRef<'a>) -> TResult,
+) -> ValueOrRef<'a> {
+    transform(value).into_value(|error| {
+        diagnostic_receiver
+            .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || error.to_string());
+    })
 }
 
 fn transform_unique_values_into_any_typed<'a, K: ArrowDictionaryKeyType>(
@@ -1194,8 +1272,58 @@ mod tests {
         }
     }
 
-    /// Scenario: Empty, sliced, and word-boundary dictionaries transform every stored value to null, with optional replacement of original null keys.
-    /// Guarantees: General transforms still visit retained values, replace original null keys once without revisiting produced nulls, and preserve row counts and key types.
+    /// Scenario: Shared logical/general failure reporting receives repeated and null keys at every diagnostic level.
+    /// Guarantees: Disabled warnings and empty failures never scan keys; enabled warnings scan once and exclude unused failures.
+    #[test]
+    fn referenced_failure_reporting_skips_disabled_work() {
+        for level in [
+            ColumnarEngineDiagnosticLevel::Verbose,
+            ColumnarEngineDiagnosticLevel::Info,
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for has_failures in [false, true] {
+                let visited = std::cell::Cell::new(0);
+                let enabled = has_failures && level <= ColumnarEngineDiagnosticLevel::Warn;
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let failures = if has_failures {
+                            [0, 1]
+                                .into_iter()
+                                .map(|source_index| IndexedFailure {
+                                    source_index,
+                                    error: DictionaryComparisonFailure::Comparison(
+                                        ExpressionError::ValidationFailure(
+                                            QueryLocation::new_fake(),
+                                            "referenced failure".into(),
+                                        ),
+                                    ),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let keys = [Some(0), None, Some(0)].into_iter().inspect(|_| {
+                            visited.set(visited.get() + 1);
+                        });
+                        report_referenced_comparison_failures(receiver, keys, 2, failures);
+                        assert_eq!(visited.get(), if enabled { 3 } else { 0 });
+                    },
+                    |diagnostics| {
+                        if enabled {
+                            assert_warning(diagnostics, "referenced failure");
+                        } else {
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Scenario: Empty, sliced, and word-boundary dictionaries produce nulls, with optional replacement of original null keys.
+    /// Guarantees: General transforms skip empty inputs and implicit suffixes, replace original null keys once, and preserve row counts and key types.
     #[test]
     fn general_null_outputs_preserve_stored_and_null_key_callbacks() {
         for length in [0, 1, 63, 64, 65] {
@@ -1248,12 +1376,22 @@ mod tests {
                         run_bound_diagnostic_test(
                             |receiver| {
                                 let stored = dictionary.values().len();
+                                let any_stored = if length == 0 {
+                                    0
+                                } else if matches!(
+                                    dictionary.keys(),
+                                    DictionaryKeyArray::UniqueValues(_)
+                                ) {
+                                    length
+                                } else {
+                                    stored
+                                };
                                 let has_null_keys = (0..length)
                                     .any(|row| dictionary.get_value_index(row).is_none());
                                 let mut calls = 0;
                                 let any = dictionary.clone().transform_into_any(receiver, |_| {
                                     calls += 1;
-                                    if replace_null && calls > stored {
+                                    if replace_null && calls > any_stored {
                                         ValueOrRef::Integer(7)
                                     } else {
                                         ValueOrRef::Null
@@ -1271,7 +1409,7 @@ mod tests {
                                     .collect::<Vec<_>>();
                                 assert_rows(&any, &expected);
                                 assert_eq!(any.keys().data_type(), dictionary.keys().data_type());
-                                assert_eq!(calls, stored + usize::from(has_null_keys));
+                                assert_eq!(calls, any_stored + usize::from(has_null_keys));
                                 calls = 0;
                                 let boolean =
                                     dictionary.clone().transform_into_boolean(receiver, |_| {
@@ -1295,6 +1433,221 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Scenario: Compact callback errors occur in referenced or unused values with warnings enabled or disabled.
+    /// Guarantees: Only referenced, enabled warnings format their message, once per stored failure rather than once per referencing row.
+    #[test]
+    fn evaluate_into_any_formats_only_reported_failures() {
+        struct Failure<'a>(&'a std::cell::Cell<usize>);
+
+        impl Display for Failure<'_> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.write_str("invalid transform input")
+            }
+        }
+
+        for referenced in [false, true] {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                let formatted = std::cell::Cell::new(0);
+                let expected_warnings =
+                    usize::from(referenced && level == ColumnarEngineDiagnosticLevel::Warn);
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let keys = Int8Array::from(vec![i8::from(referenced); 3]);
+                        let actual = Dictionary::new(
+                            keys.into(),
+                            vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)].into(),
+                        )
+                        .expect("valid retained values")
+                        .evaluate_into_any(receiver, |value| {
+                            if matches!(value, ValueOrRef::Integer(9)) {
+                                Err(Failure(&formatted))
+                            } else {
+                                Ok(value.clone())
+                            }
+                        });
+                        let expected = if referenced {
+                            ValueOrRef::Null
+                        } else {
+                            ValueOrRef::Integer(7)
+                        };
+                        assert_rows(&actual, &[expected.clone(), expected.clone(), expected]);
+                    },
+                    |diagnostics| {
+                        assert_eq!(diagnostics.len(), expected_warnings);
+                        if expected_warnings > 0 {
+                            assert_warning(diagnostics, "invalid transform input");
+                        }
+                    },
+                );
+                assert_eq!(formatted.get(), expected_warnings);
+            }
+        }
+    }
+
+    /// Scenario: Compact and sparse retained tables contain referenced or unused conversion and callback failures.
+    /// Guarantees: Every key width preserves rows and null replacements, and only referenced source failures warn once regardless of remapping or repeated keys.
+    #[test]
+    fn evaluate_into_any_reports_only_referenced_failures() {
+        for stored in [4, 32] {
+            for fail_referenced in [false, true] {
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    for keys in primitive_keys(5) {
+                        run_bound_diagnostic_test_with_level(
+                            level,
+                            |receiver| {
+                                let mut values = if fail_referenced {
+                                    vec![9, u64::MAX, 8, u64::MAX]
+                                } else {
+                                    vec![7, 8, u64::MAX, 9]
+                                };
+                                values.resize(stored, 7);
+                                let data_type = keys.data_type();
+                                let dictionary = Dictionary::new(
+                                    keys,
+                                    DictionaryValueArray::from(&UInt64Array::from(values)),
+                                )
+                                .expect("valid retained values");
+                                let actual =
+                                    dictionary.evaluate_into_any(receiver, |value| match value {
+                                        ValueOrRef::Integer(9) => {
+                                            Err(ExpressionError::TypeMismatch(
+                                                QueryLocation::new_fake(),
+                                                "invalid transform input".into(),
+                                            ))
+                                        }
+                                        ValueOrRef::Null => Ok(ValueOrRef::Integer(99)),
+                                        value => Ok(value.clone()),
+                                    });
+                                let expected = if fail_referenced {
+                                    vec![
+                                        ValueOrRef::Null,
+                                        ValueOrRef::Integer(99),
+                                        ValueOrRef::Null,
+                                        ValueOrRef::Integer(99),
+                                        ValueOrRef::Integer(99),
+                                    ]
+                                } else {
+                                    vec![
+                                        ValueOrRef::Integer(7),
+                                        ValueOrRef::Integer(8),
+                                        ValueOrRef::Integer(7),
+                                        ValueOrRef::Integer(99),
+                                        ValueOrRef::Integer(99),
+                                    ]
+                                };
+                                assert_rows(&actual, &expected);
+                                assert_eq!(actual.keys().data_type(), data_type);
+                            },
+                            |diagnostics| {
+                                let mut expected = if fail_referenced
+                                    && level == ColumnarEngineDiagnosticLevel::Warn
+                                {
+                                    vec![
+                                        "invalid transform input",
+                                        "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                                    ]
+                                } else {
+                                    vec![]
+                                };
+                                let mut actual = diagnostics
+                                    .iter()
+                                    .map(|diagnostic| {
+                                        assert_eq!(
+                                            diagnostic.get_diagnostic_level(),
+                                            ColumnarEngineDiagnosticLevel::Warn,
+                                        );
+                                        diagnostic.get_message()
+                                    })
+                                    .collect::<Vec<_>>();
+                                expected.sort_unstable();
+                                actual.sort_unstable();
+                                assert_eq!(actual, expected);
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: Packed, implicit-prefix, and scalar keys retain an invalid unreferenced UInt64 value.
+    /// Guarantees: Stored failures are ignored when unused, prefixes and scalars stay bounded, and real null keys emit their own warning only once.
+    #[test]
+    fn evaluate_into_any_filters_retained_and_null_key_failures() {
+        for nullable in [false, true] {
+            let packed_keys =
+                BooleanArray::from(vec![Some(false), (!nullable).then_some(false), Some(false)]);
+            for (keys, calls_expected) in [
+                (
+                    DictionaryKeyArray::BooleanArray {
+                        data_type: DictionaryKeyType::Int8,
+                        values: packed_keys,
+                    },
+                    2 + usize::from(nullable),
+                ),
+                (
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 1),
+                    1,
+                ),
+                (
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int8,
+                        length: 3,
+                        value_index: nullable.then_some(0),
+                    },
+                    1,
+                ),
+            ] {
+                let expected = (0..keys.len())
+                    .map(|row| {
+                        keys.get_value_index_for_key_index(row)
+                            .map_or(ValueOrRef::Null, |_| ValueOrRef::Integer(7))
+                    })
+                    .collect::<Vec<_>>();
+                let has_nulls = expected
+                    .iter()
+                    .any(|value| matches!(value, ValueOrRef::Null));
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let dictionary = Dictionary::new(
+                            keys,
+                            DictionaryValueArray::from(&UInt64Array::from(vec![7, u64::MAX])),
+                        )
+                        .expect("valid retained values");
+                        let mut calls = 0;
+                        let actual = dictionary.evaluate_into_any(receiver, |value| {
+                            calls += 1;
+                            match value {
+                                ValueOrRef::Null => Err(ExpressionError::TypeMismatch(
+                                    QueryLocation::new_fake(),
+                                    "null transform input".into(),
+                                )),
+                                value => Ok(value.clone()),
+                            }
+                        });
+                        assert_rows(&actual, &expected);
+                        assert_eq!(calls, calls_expected);
+                    },
+                    |diagnostics| {
+                        if has_nulls {
+                            assert_warning(diagnostics, "null transform input");
+                        } else {
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        }
+                    },
+                );
             }
         }
     }
@@ -1532,7 +1885,7 @@ mod tests {
                 |diagnostics| {
                     if use_failure {
                         assert_warning(
-                            &diagnostics,
+                            diagnostics,
                             "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
                         );
                     } else {
@@ -2184,7 +2537,7 @@ mod tests {
                             |diagnostics| {
                                 if level == ColumnarEngineDiagnosticLevel::Warn {
                                     assert_warning(
-                                        &diagnostics,
+                                        diagnostics,
                                         &if scalar {
                                             error.to_string()
                                         } else {
@@ -2791,7 +3144,7 @@ mod tests {
     }
 
     /// Scenario: Primitive, Boolean, unique-value, scalar, and null dictionaries have zero rows.
-    /// Guarantees: Transformation preserves empty length and key type without introducing rows.
+    /// Guarantees: Transformation preserves empty length and key type without visiting retained values or emitting warnings.
     #[test]
     fn transform_into_any_preserves_empty_dictionaries() {
         run_bound_diagnostic_test(
@@ -2799,16 +3152,26 @@ mod tests {
                 for keys in primitive_keys(0) {
                     let data_type = keys.data_type();
                     for dictionary in [
-                        Dictionary::new(keys, vec![].into()).expect("valid"),
+                        Dictionary::new(
+                            keys,
+                            DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX])),
+                        )
+                        .expect("valid"),
                         Dictionary::new_boolean(
                             data_type.clone(),
                             BooleanArray::from(Vec::<bool>::new()),
                         ),
-                        Dictionary::new_unique_values(data_type.clone(), vec![].into()),
+                        Dictionary::new(
+                            DictionaryKeyArray::new_unique_values(data_type.clone(), 0),
+                            DictionaryValueArray::from(&UInt64Array::from(vec![u64::MAX])),
+                        )
+                        .expect("valid retained implicit values"),
                         Dictionary::new_scalar(data_type.clone(), 0, ValueOrRef::Integer(7)),
                         Dictionary::new_null(data_type.clone(), 0),
                     ] {
-                        let transformed = dictionary.transform_into_any(receiver, Clone::clone);
+                        let transformed = dictionary.transform_into_any(receiver, |_| {
+                            panic!("empty dictionaries must not evaluate retained values")
+                        });
                         assert!(transformed.is_empty());
                         assert_eq!(transformed.keys().data_type(), data_type);
                     }
@@ -2909,7 +3272,7 @@ mod tests {
                     |diagnostics| {
                         if value_count == capacity {
                             assert_warning(
-                                &diagnostics,
+                                diagnostics,
                                 "Encountered 1 value(s) which could not be stored due to key overflow",
                             );
                         } else {
@@ -3419,7 +3782,7 @@ mod tests {
                                         } else {
                                             "Encountered 2 Timestamp value(s) which could not be converted into 'DateTime'".into()
                                         };
-                                        assert_warning(&diagnostics, &message);
+                                        assert_warning(diagnostics, &message);
                                     } else {
                                         assert!(diagnostics.is_empty());
                                     }
@@ -3526,7 +3889,7 @@ mod tests {
                                 } else {
                                     "Encountered 2 UInt64 value(s) which could not be converted into 'Integer'".into()
                                 };
-                                assert_warning(&diagnostics, &message);
+                                assert_warning(diagnostics, &message);
                             } else {
                                 assert!(diagnostics.is_empty());
                             }
@@ -3576,7 +3939,7 @@ mod tests {
                 |diagnostics| {
                     if level == ColumnarEngineDiagnosticLevel::Warn {
                         assert_warning(
-                            &diagnostics,
+                            diagnostics,
                             "Encountered 3 UInt64 value(s) which could not be converted into 'Integer'",
                         );
                     } else {

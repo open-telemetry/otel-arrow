@@ -190,6 +190,16 @@ sql-events:
 This example relies on platform certificate trust. For a private CA, add
 `connection.tls.ca_file` with the path to its PEM bundle.
 
+### Logical source context
+
+Optional top-level `source_context: {principal: audit_reader, schema: dbo,
+revision: "1"}` declares the effective login, default schema, and visibility
+policy version. Context changes reject existing saved progress; password-only
+rotation does not. This does not configure the session or coordinate readers.
+See [logical database-source identity and migration](../../../../scraper/README.md#logical-database-source-identity)
+before enabling it for an existing checkpoint. The output `source_id` is a label,
+not the path-independent database identity or an exclusive-reader guard.
+
 ### Authentication
 
 Credentials come from the `basic_auth_provider` capability, never a connection
@@ -225,7 +235,8 @@ with defaults.
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `source_id` | **required** | Stable logical source identity: 1-256 ASCII letters, digits, underscores, hyphens, or dots. |
+| `source_id` | **required** | Stable output label and checkpoint namespace: 1-256 ASCII letters, digits, underscores, hyphens, or dots. |
+| `source_context` | omitted | Effective principal, default schema, and visibility revision; see [logical source context](#logical-source-context). |
 | `connection` | **required** | SQL Server endpoint and TLS settings. |
 | `query` | **required** | One read-only statement with explicit row and byte limits. |
 | `watermark` | **required** | `snapshot`, `scalar`, or `composite`; see [cursor modes](#cursor-modes). |
@@ -246,6 +257,7 @@ with defaults.
 | Field | Default | Description |
 | --- | --- | --- |
 | `query.statement` | **required** | One read-only [native query](#native-source-sql), with explicit cursor predicates/order for incremental collection, at most 16 KiB. |
+| `query.event_time_column` | unset | Selected `datetime2` or `datetimeoffset` column or alias for event time in any watermark mode. Values without a timezone are interpreted as UTC. |
 | `query.interval` | `1m` | `1m`-`24h`, in whole seconds. Delay after a polling cycle, not between acknowledged catch-up pages. |
 | `query.timeout` | `30s` | `1s`-`300s`, in whole seconds. Absolute deadline for metadata validation or a metadata-plus-fetch operation, not a downstream-ACK deadline. |
 | `query.max_rows_per_poll` | **required** | `1`-`10000`. Incremental per-page ceiling; snapshot complete-result ceiling. |
@@ -514,13 +526,14 @@ Each selected row becomes one structured OTLP log:
 | Resource attributes | `db.system.name=microsoft.sql_server` and `receiver.database.source_id=<source_id>`. |
 | Event name | `database.query.row`. |
 | Body | Selected column names and their converted values, including cursor columns. |
-| Event timestamp | Composite timestamp or scalar timestamp cursor; observation time for integer scalar and snapshot modes. |
+| Event timestamp | Explicit `query.event_time_column`, otherwise the timestamp cursor if present, or observation time when no column is mapped. |
 | Observed timestamp | Time the receiver observes the page. |
 
-If a source timestamp is outside OTLP's unsigned nanosecond range, the record
-uses observation time and retains the original value in its body. Selecting a
-timestamp in snapshot mode or alongside an integer cursor does not make it the
-event timestamp.
+Set `query.event_time_column: EVENT_TS` to use a selected timestamp result
+column or alias as event time without changing paging or checkpoints, even when
+the cursor uses another timestamp column. Null values, the exact Unix epoch,
+and out-of-range values use observation time. The original value remains in
+the body.
 
 ## Delivery Guarantees
 

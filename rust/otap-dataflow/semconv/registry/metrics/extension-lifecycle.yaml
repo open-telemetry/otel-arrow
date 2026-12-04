@@ -1,0 +1,122 @@
+file_format: definition/2
+metrics:
+- name: extension.lifecycle.completed.cancelled
+  brief: ''
+  instrument: counter
+  unit: '{completion}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.completed.error
+  brief: ''
+  instrument: counter
+  unit: '{completion}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.completed.ok
+  brief: ''
+  instrument: counter
+  unit: '{completion}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.completed.panic
+  brief: ''
+  instrument: counter
+  unit: '{completion}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.shutdown.sent
+  brief: ''
+  instrument: counter
+  unit: '{shutdown}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.shutdown.timeout
+  brief: ''
+  instrument: counter
+  unit: '{timeout}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.spawned
+  brief: ''
+  instrument: counter
+  unit: '{spawn}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle
+- name: extension.lifecycle.state
+  brief: ''
+  instrument: gauge
+  unit: '{state}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      metric_set: extension.lifecycle

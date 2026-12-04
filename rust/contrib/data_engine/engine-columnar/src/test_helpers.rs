@@ -38,7 +38,7 @@ pub(crate) fn run_scalar_expression_test<FValidate>(
     expression: ScalarExpression,
     validate: FValidate,
 ) where
-    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>),
+    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>, &[ColumnarEngineDiagnostic]),
 {
     run_scalar_expression_test_with_state(
         ExecutionContextState::new().with_records(records),
@@ -52,7 +52,7 @@ pub(crate) fn run_scalar_expression_test_with_state<FValidate>(
     expression: ScalarExpression,
     validate: FValidate,
 ) where
-    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>),
+    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>, &[ColumnarEngineDiagnostic]),
 {
     let d = RefCell::new(vec![]);
 
@@ -69,7 +69,7 @@ pub(crate) fn run_scalar_expression_test_with_state<FValidate>(
 
     println!("{ec}");
 
-    validate(result)
+    validate(result, d.borrow().as_slice());
 }
 
 pub(crate) fn run_bound_diagnostic_test<FRun, FValidate>(run: FRun, validate: FValidate)
@@ -77,7 +77,7 @@ where
     for<'a, 'b> FRun: FnOnce(
         &ColumnarEngineBoundDiagnosticReceiver<'a, 'b, ColumnarEngineDiagnosticReceiverImpl<'a, 'b>>,
     ),
-    FValidate: FnOnce(Vec<ColumnarEngineDiagnostic>),
+    FValidate: FnOnce(&[ColumnarEngineDiagnostic]),
 {
     run_bound_diagnostic_test_with_level(ColumnarEngineDiagnosticLevel::Verbose, run, validate)
 }
@@ -90,7 +90,7 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
     for<'a, 'b> FRun: FnOnce(
         &ColumnarEngineBoundDiagnosticReceiver<'a, 'b, ColumnarEngineDiagnosticReceiverImpl<'a, 'b>>,
     ),
-    FValidate: FnOnce(Vec<ColumnarEngineDiagnostic>),
+    FValidate: FnOnce(&[ColumnarEngineDiagnostic]),
 {
     let d = RefCell::new(vec![]);
 
@@ -114,7 +114,7 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
         ));
     }
 
-    validate(diagnostics)
+    validate(diagnostics.as_slice())
 }
 
 pub(crate) fn build_dictionary(
