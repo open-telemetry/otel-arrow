@@ -1561,22 +1561,12 @@ impl<
             &options.build_info,
         );
 
-        // Snapshot the resolved resource map (config + auto-detected) for the admin
-        // endpoint's target_info, mirroring the native ITS OTLP resource.
-        let admin_resource = engine.telemetry.resource.clone();
-
         // Initialize metrics system and observed event store.
         // ToDo A hierarchical metrics system will be implemented to better support hardware with multiple NUMA nodes.
         let telemetry_config = &engine.telemetry;
         let telemetry_reporting_interval = engine.telemetry.reporting_interval;
         let metrics_sampling_interval = engine.telemetry.metrics_sampling_interval;
         let process_metrics_enabled = engine.telemetry.process_metrics;
-        otel_info!(
-            "controller.start",
-            num_pipeline_groups = num_pipeline_groups,
-            num_pipelines = num_pipelines,
-            http_admin_enabled = admin_settings.enabled
-        );
 
         // Create the shared telemetry registry first - it will be used by both
         // the observed state store and the internal telemetry system.
@@ -1823,6 +1813,14 @@ impl<
         // successful startup. This ensures the channel receiver is being consumed
         // before we start sending logs.
         telemetry_system.init_global_subscriber();
+        // Log only once the global subscriber exists; earlier events from this
+        // thread are dropped on a fresh process start.
+        otel_info!(
+            "controller.start",
+            num_pipeline_groups = num_pipeline_groups,
+            num_pipelines = num_pipelines,
+            http_admin_enabled = admin_settings.enabled
+        );
         Self::emit_topic_mode_reports(&runtime.declared_topics().inferred_mode_reports);
 
         // Start the observed state store background task
@@ -2005,12 +2003,15 @@ impl<
         let signal_control_plane = Arc::clone(&control_plane);
         let admin_control_plane = Arc::clone(&control_plane);
         let admin_server_handle = if admin_settings.enabled {
+            // Snapshot the resolved resource map (config + auto-detected) for the admin
+            // endpoint's target_info, mirroring the native ITS OTLP resource.
+            let admin_resource = engine.telemetry.resource.clone();
             Some(spawn_thread_local_task(
                 "http-admin",
                 admin_tracing_setup,
                 move |cancellation_token| {
                     otel_arrow_dfe_admin::run(
-                        admin_settings,
+                        admin_settings.bind_address,
                         obs_state_handle,
                         admin_control_plane,
                         telemetry_registry,

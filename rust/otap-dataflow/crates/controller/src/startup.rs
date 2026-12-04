@@ -64,13 +64,22 @@ pub fn core_allocation_override(
     }
 }
 
-/// Converts an optional bind-address string into [`HttpAdminSettings`].
+/// Applies an optional bind-address override to existing [`HttpAdminSettings`].
+///
+/// Only `bind_address` changes, so an explicit `enabled: false` is preserved.
+/// Missing settings start from [`HttpAdminSettings::default`].
 #[must_use]
-pub fn http_admin_bind_override(http_admin_bind: Option<String>) -> Option<HttpAdminSettings> {
-    http_admin_bind.map(|bind_address| HttpAdminSettings {
-        bind_address,
-        ..Default::default()
-    })
+pub fn http_admin_bind_override(
+    http_admin: Option<HttpAdminSettings>,
+    http_admin_bind: Option<String>,
+) -> Option<HttpAdminSettings> {
+    match http_admin_bind {
+        Some(bind_address) => Some(HttpAdminSettings {
+            bind_address,
+            ..http_admin.unwrap_or_default()
+        }),
+        None => http_admin,
+    }
 }
 
 /// Applies core-allocation and HTTP-admin bind overrides to an
@@ -93,13 +102,8 @@ pub fn apply_cli_overrides(
         resources.core_allocation = Some(core_allocation);
         engine_cfg.policies.set_resources(resources);
     }
-    if let Some(bind_address) = http_admin_bind {
-        engine_cfg
-            .engine
-            .http_admin
-            .get_or_insert_with(HttpAdminSettings::default)
-            .bind_address = bind_address;
-    }
+    engine_cfg.engine.http_admin =
+        http_admin_bind_override(engine_cfg.engine.http_admin.take(), http_admin_bind);
 }
 
 /// Validates that every node and extension in a single pipeline references a
@@ -714,19 +718,35 @@ groups:
         assert_eq!(core_allocation_override(None, None), None);
     }
 
-    /// Scenario: a CLI bind address is converted to standalone HTTP admin settings.
-    /// Guarantees: the custom address is retained and the admin server defaults to enabled.
+    /// Scenario: a bind address is applied to omitted, enabled, or explicitly disabled admin settings.
+    /// Guarantees: the address is replaced while `enabled` keeps its configured value (default true).
     #[test]
     fn http_admin_bind_override_sets_custom_bind() {
-        let settings = http_admin_bind_override(Some("127.0.0.1:18080".to_string()));
-        let settings = settings.expect("bind override creates settings");
-        assert_eq!(settings.bind_address, "127.0.0.1:18080");
-        assert!(settings.enabled);
+        for enabled in [None, Some(true), Some(false)] {
+            let existing = enabled.map(|enabled| HttpAdminSettings {
+                enabled,
+                bind_address: "127.0.0.1:8080".to_string(),
+            });
+            let settings = http_admin_bind_override(existing, Some("127.0.0.1:18080".to_string()))
+                .expect("bind override creates settings");
+            assert_eq!(settings.bind_address, "127.0.0.1:18080");
+            assert_eq!(settings.enabled, enabled.unwrap_or(true));
+        }
     }
 
+    /// Scenario: no bind address is given for omitted or explicitly disabled admin settings.
+    /// Guarantees: the configured settings, including an explicit opt-out, are returned unchanged.
     #[test]
     fn http_admin_bind_override_none_keeps_config_value() {
-        assert!(http_admin_bind_override(None).is_none());
+        assert!(http_admin_bind_override(None, None).is_none());
+        let disabled = HttpAdminSettings {
+            enabled: false,
+            bind_address: "127.0.0.1:18080".to_string(),
+        };
+        assert_eq!(
+            http_admin_bind_override(Some(disabled.clone()), None),
+            Some(disabled)
+        );
     }
 
     /// Scenario: CLI bind overrides are present or absent with omitted, enabled, or disabled admin settings.

@@ -655,13 +655,14 @@ mod tests {
 
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// Scenario: HTTP admin settings are omitted, empty, bind-only, or explicitly enabled/disabled.
+    /// Scenario: HTTP admin settings are omitted, null, empty, bind-only, or explicitly enabled/disabled.
     /// Guarantees: YAML and JSON keep admin enabled by default and preserve an explicit opt-out.
     #[test]
     fn http_admin_enabled_defaults_and_roundtrips() {
         assert!(HttpAdminSettings::default().enabled);
         for (yaml, expected_enabled, expected_bind) in [
             ("{}", true, "127.0.0.1:8080"),
+            ("http_admin: null", true, "127.0.0.1:8080"),
             ("http_admin: {}", true, "127.0.0.1:8080"),
             (
                 "http_admin:\n  bind_address: '127.0.0.1:18080'",
