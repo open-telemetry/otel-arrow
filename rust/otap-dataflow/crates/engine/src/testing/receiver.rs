@@ -30,7 +30,6 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
-use tokio::task::LocalSet;
 use tokio::time::sleep;
 
 /// Context used during the test phase of a test.
@@ -144,9 +143,7 @@ pub struct TestRuntime<PData> {
     config: ReceiverConfig,
 
     /// Runtime instance
-    rt: tokio::runtime::Runtime,
-    /// Local task set for non-Send futures
-    local_tasks: LocalSet,
+    rt: tokio::runtime::LocalRuntime,
 
     /// Message counter for tracking processed messages
     counter: CtrlMsgCounters,
@@ -159,9 +156,7 @@ pub struct TestRuntime<PData> {
 /// Data and operations for the test phase of a receiver.
 pub struct TestPhase<PData> {
     /// Runtime instance
-    rt: tokio::runtime::Runtime,
-    /// Local task set for non-Send futures
-    local_tasks: LocalSet,
+    rt: tokio::runtime::LocalRuntime,
 
     control_sender: Sender<NodeControlMsg<PData>>,
     receiver: ReceiverWrapper<PData>,
@@ -173,9 +168,7 @@ pub struct TestPhase<PData> {
 /// Data and operations for the validation phase of a receiver.
 pub struct ValidationPhase<PData> {
     /// Runtime instance
-    rt: tokio::runtime::Runtime,
-    /// Local task set for non-Send futures
-    local_tasks: LocalSet,
+    rt: tokio::runtime::LocalRuntime,
 
     counters: CtrlMsgCounters,
 
@@ -201,12 +194,11 @@ impl<PData: Clone + Debug + 'static> TestRuntime<PData> {
     #[must_use]
     pub fn new() -> Self {
         let config = ReceiverConfig::new("test_receiver");
-        let (rt, local_tasks) = setup_test_runtime();
+        let rt = setup_test_runtime();
 
         Self {
             config,
             rt,
-            local_tasks,
             counter: CtrlMsgCounters::new(),
             metrics_reporter: None,
             _pd: PhantomData,
@@ -235,13 +227,48 @@ impl<PData: Clone + Debug + 'static> TestRuntime<PData> {
         let control_sender = receiver.control_sender();
         TestPhase {
             rt: self.rt,
-            local_tasks: self.local_tasks,
             receiver,
             control_sender,
             counters: self.counter,
             metrics_reporter: self.metrics_reporter,
         }
     }
+
+    /// Sets an arriving receiver, supplying a default arrival binding only for an unbound fixture.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_arrival_receiver(self, receiver: ReceiverWrapper<PData>) -> TestPhase<PData> {
+        let (ReceiverWrapper::Local { node_bindings, .. }
+        | ReceiverWrapper::Shared { node_bindings, .. }) = &receiver;
+        if node_bindings.is_none() {
+            self.set_receiver(receiver.with_capture_policy(None))
+        } else {
+            self.set_receiver(receiver)
+        }
+    }
+}
+
+/// Supplies a default arrival binding for a hand-built handler without node bindings.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_arrival_binding<PData>(
+    mut handler: crate::shared::receiver::EffectHandler<PData>,
+) -> crate::shared::receiver::EffectHandler<PData> {
+    if handler.node_bindings().is_none() {
+        // A cleared capture policy installs a default arrival binding.
+        handler.set_capture_policy(None);
+    }
+    handler
+}
+
+/// Installs compiled bindings on a hand-built receiver wrapper, as the
+/// pipeline build does.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_node_bindings<PData>(
+    receiver: ReceiverWrapper<PData>,
+    bindings: std::sync::Arc<crate::pdata_context::NodeBindings>,
+) -> ReceiverWrapper<PData> {
+    receiver.with_node_bindings(Some(bindings))
 }
 
 impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
@@ -321,7 +348,7 @@ impl<PData: Debug + 'static> TestPhase<PData> {
         let metrics_reporter = self.metrics_reporter.unwrap_or(fallback_reporter);
         let final_metrics_reporter = metrics_reporter.clone();
 
-        let run_receiver_handle = self.local_tasks.spawn_local(async move {
+        let run_receiver_handle = self.rt.spawn_local(async move {
             let terminal_state = self
                 .receiver
                 .start(
@@ -343,12 +370,11 @@ impl<PData: Debug + 'static> TestPhase<PData> {
         let context = TestContext {
             control_sender: control_sender_for_test,
         };
-        let run_test_handle = self.local_tasks.spawn_local(async move {
+        let run_test_handle = self.rt.spawn_local(async move {
             f(context).await;
         });
         ValidationPhase {
             rt: self.rt,
-            local_tasks: self.local_tasks,
             counters: self.counters,
             pdata_receiver,
             control_sender: control_sender_for_validation,
@@ -382,7 +408,6 @@ impl<PData> ValidationPhase<PData> {
     {
         let ValidationPhase {
             rt,
-            local_tasks,
             counters,
             pdata_receiver,
             run_receiver_handle,
@@ -396,9 +421,6 @@ impl<PData> ValidationPhase<PData> {
             counters,
             control_sender,
         };
-
-        // First run all the spawned tasks to completion
-        rt.block_on(local_tasks);
 
         rt.block_on(run_receiver_handle)
             .expect("Receiver task failed");
@@ -438,10 +460,7 @@ impl<PData> ValidationPhase<PData> {
         };
 
         // Spawn the validation task to run concurrently with test scenario
-        let validation_handle = self.local_tasks.spawn_local(future_fn(context));
-
-        // Run all spawned tasks concurrently until completion
-        self.rt.block_on(self.local_tasks);
+        let validation_handle = self.rt.spawn_local(future_fn(context));
 
         // Wait for receiver and test to complete
         self.rt
@@ -456,5 +475,62 @@ impl<PData> ValidationPhase<PData> {
         self.rt
             .block_on(validation_handle)
             .expect("Validation task failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::receiver as local;
+    use crate::pdata_context::{Arrival, ArrivalHeaders, ContextError};
+    use crate::terminal_state::TerminalState;
+    use crate::testing::test_node;
+    use otel_arrow_dfe_config::node::NodeUserConfig;
+
+    struct CheckArrival(bool);
+
+    #[async_trait::async_trait(?Send)]
+    impl local::Receiver<()> for CheckArrival {
+        async fn start(
+            self: Box<Self>,
+            _: local::ControlChannel<()>,
+            handler: local::EffectHandler<()>,
+        ) -> Result<TerminalState, Error> {
+            let result = handler.form_context(Arrival {
+                headers: ArrivalHeaders::Pairs(&[]),
+                identity: None,
+                peer: None,
+            });
+            assert_eq!(
+                result.map(|_| ()),
+                if self.0 {
+                    Ok(())
+                } else {
+                    Err(ContextError::MissingArrivalBinding)
+                }
+            );
+            Ok(TerminalState::default())
+        }
+    }
+
+    /// Scenario: The same hand-built receiver is installed with and without the arrival opt-in.
+    /// Guarantees: Only the opted-in handler can form arrival context.
+    #[test]
+    fn unbound_receiver_requires_opt_in_to_form_arrival_context() {
+        for arrival in [false, true] {
+            let runtime = TestRuntime::new();
+            let wrapper = ReceiverWrapper::local(
+                CheckArrival(arrival),
+                test_node("receiver"),
+                NodeUserConfig::new_receiver_config("test").into(),
+                runtime.config(),
+            );
+            let phase = if arrival {
+                runtime.set_arrival_receiver(wrapper)
+            } else {
+                runtime.set_receiver(wrapper)
+            };
+            phase.run_test(|_| async {}).run_validation(|_| async {});
+        }
     }
 }

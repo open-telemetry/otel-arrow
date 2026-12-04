@@ -427,7 +427,7 @@ macro_rules! oracle_module_tests {
                     _ = adapter.begin_operation()?;
                     _ = adapter.validate_query(&query).await?;
                     _ = adapter.begin_operation()?;
-                    let page = adapter.execute(&query, &query.watermark().initial()).await?;
+                    let page = adapter.execute(&query, &query.watermark().initial(), &|| {}).await?;
                     let cursor = page.rows.last().ok_or("fixture must contain one row")?.cursor.clone();
                     let writer = oracle::Connection::connect(
                         credential.expose_username(),
@@ -444,7 +444,7 @@ macro_rules! oracle_module_tests {
                     ).map_err(|error| OracleAdapterError::Query(error.into()))?;
                     writer.commit().map_err(|error| OracleAdapterError::Configure(error.into()))?;
                     _ = adapter.begin_operation()?;
-                    match adapter.execute(&query, &cursor).await {
+                    match adapter.execute(&query, &cursor, &|| {}).await {
                         Err(OracleAdapterError::ResultMetadataChanged) => Ok(()),
                         Err(OracleAdapterError::Query(error))
                             if error.oci_code() == Some(1466) => Ok(()),
@@ -486,10 +486,7 @@ macro_rules! oracle_module_tests {
                 assert!(growths <= 10, "{growths} growth requests for 1000 rows");
                 let measured = rows
                     .iter()
-                    .map(|row| {
-                        row.row.normalized_size() - size_of::<otel_arrow_dfe_scraper::database::Row>() as u64
-                            + super::cursor_heap_bytes(&row.cursor)
-                    })
+                    .map(otel_arrow_dfe_scraper::database::row_heap_bytes)
                     .sum::<u64>();
                 assert_eq!(payload, measured);
             }
@@ -498,7 +495,7 @@ macro_rules! oracle_module_tests {
             /// Guarantees: Header, spare slots and payload stay bounded and deferred rows do not alter the candidate cursor.
             #[test]
             fn page_growth_preserves_byte_bound_and_prefix_cursor() {
-                use otel_arrow_dfe_scraper::database::{CursorRow, Row};
+                use otel_arrow_dfe_scraper::database::CursorRow;
                 for limit in [1u64, 64, 256, 512, 1024, 4096] {
                     let mut rows = Vec::new();
                     let mut payload = 0;
@@ -511,10 +508,7 @@ macro_rules! oracle_module_tests {
                                     + (rows.capacity() * size_of::<CursorRow>()) as u64
                                     + rows
                                         .iter()
-                                        .map(|row| {
-                                            row.row.normalized_size() - size_of::<Row>() as u64
-                                                + super::cursor_heap_bytes(&row.cursor)
-                                        })
+                                        .map(otel_arrow_dfe_scraper::database::row_heap_bytes)
                                         .sum::<u64>();
                                 assert!(actual <= limit, "{actual} exceeds {limit}");
                             }
@@ -1329,6 +1323,67 @@ pub(super) fn documented_config() -> Value {
             "max_consecutive_failures": 5
         }
     })
+}
+
+/// Scenario: Oracle source labels, checkpoint paths, client paths, or initial positions change.
+/// Guarantees: Logical database identity ignores deployment details and overlapping start positions, but retains exact service and SQL semantics.
+#[test]
+fn logical_identity_is_path_independent() {
+    let original = parsed(documented_config()).unwrap();
+    let mut changed = documented_config();
+    changed["source_id"] = "another-label".into();
+    changed["checkpoint"]["directory"] = "another-state-dir".into();
+    changed["connection"]["instant_client_dir"] = "another-client-dir".into();
+    changed["watermark"]["tie_breaker"]["initial"] = 100.into();
+    assert_eq!(
+        original.logical_source_id(),
+        parsed(changed).unwrap().logical_source_id()
+    );
+    let mut changed = documented_config();
+    changed["connection"]["connect_string"] = "another-service".into();
+    assert_ne!(
+        original.logical_source_id(),
+        parsed(changed).unwrap().logical_source_id()
+    );
+    let mut changed = documented_config();
+    changed["query"]["statement"] = format!("  {COMPOSITE_STATEMENT};  ").into();
+    assert_eq!(
+        original.logical_source_id(),
+        parsed(changed).unwrap().logical_source_id()
+    );
+}
+
+/// Scenario: Oracle's effective principal, default schema, or visibility policy is explicitly declared.
+/// Guarantees: Introducing or changing context invalidates saved-progress compatibility in every watermark mode without weakening legacy fingerprints.
+#[test]
+fn source_context_invalidates_progress() {
+    for mode in ["composite", "scalar", "snapshot"] {
+        let mut raw = documented_config();
+        if mode == "snapshot" {
+            raw["watermark"] = serde_json::json!({"mode":"snapshot"});
+            raw["query"]["statement"] = "SELECT PAYLOAD FROM AUDIT_LOGS".into();
+        } else if mode == "scalar" {
+            raw["watermark"] = serde_json::json!({"mode":"scalar","column":"AUDIT_ID","bind":"last_id","initial":{"type":"int64","value":0}});
+            raw["query"]["statement"] =
+                "SELECT AUDIT_ID FROM AUDIT_LOGS WHERE AUDIT_ID > :last_id ORDER BY AUDIT_ID"
+                    .into();
+        }
+        let legacy = parsed(raw.clone()).unwrap();
+        raw["source_context"] = serde_json::json!({"principal":"reader","schema":"AUDIT"});
+        let contextual = parsed(raw.clone()).unwrap();
+        assert_ne!(legacy.config_fingerprint(), contextual.config_fingerprint());
+        assert_ne!(legacy.logical_source_id(), contextual.logical_source_id());
+        for field in ["principal", "schema", "revision"] {
+            let mut changed = raw.clone();
+            changed["source_context"][field] = "changed".into();
+            let changed = parsed(changed).unwrap();
+            assert_ne!(
+                contextual.config_fingerprint(),
+                changed.config_fingerprint()
+            );
+            assert_ne!(contextual.logical_source_id(), changed.logical_source_id());
+        }
+    }
 }
 
 fn with_statement(statement: &str) -> Value {

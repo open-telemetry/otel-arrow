@@ -72,13 +72,16 @@ Bind it through `basic_auth_provider`; receiver TLS and checkpoint behavior are 
 
 | Field | Required? | Default / contract |
 | --- | --- | --- |
-| `source_id` | Yes | Stable name, 1-128 UTF-8 bytes without control characters. |
+| `source_id` | Yes | Stable output label and checkpoint namespace, 1-128 UTF-8 bytes without control characters. |
+| `source_context` | No | Effective principal, ordered search path, and visibility revision; see [source identity](#authentication-and-source-identity). |
 | `connection.host` | Yes | One DNS name or IP address; no URI or host list. |
 | `connection.port` | No | `5432`; must be nonzero. |
 | `connection.database` | Yes | Database name, 1-63 UTF-8 bytes. |
 | `connection.tls.enabled` | No | `true`; set `false` only to request plaintext explicitly. |
-| `connection.tls.ca_file` | No | PEM CA bundle that augments platform trust. Valid only when TLS is enabled. |
+| `connection.tls.ca_file` | No | PEM CA bundle; augments platform trust by default. Valid only when TLS is enabled. |
+| `connection.tls.include_system_ca_certs_pool` | No | `true`; set `false` to trust only `ca_file`. Requires TLS and a nonempty `ca_file`. |
 | `query.statement` | Yes | One read-only `SELECT`, at most 16 KiB. |
+| `query.event_time_column` | No | Selected `timestamp` or `timestamptz` column or alias for event time in any watermark mode. Timestamps without a timezone are interpreted as UTC. |
 | `query.interval` | No | `1m`; `1m`-`24h` in whole seconds (`1.5m` is valid). |
 | `query.timeout` | N/A | Fixed at default `30s` and not configurable for v1. |
 | `query.max_rows_per_poll` | Yes | `1`-`10000`, no default. Composite/scalar: per-page ceiling, not a whole-cycle cap. Snapshot: complete-result ceiling; overflow rejects the entire observation. |
@@ -103,9 +106,9 @@ needed. Fetch size is a target; the existing byte-aware fetch sizing can reduce 
 
 | Mode | Required watermark fields | Collection behavior | OTLP event timestamp |
 | --- | --- | --- | --- |
-| `composite` | `timestamp` and `tie_breaker` | Incremental pages ordered by timestamp and integer tie-breaker; resume from acknowledged progress. | Cursor timestamp, with the existing observation-time fallback for values outside the OTLP time range. |
-| `scalar` | `column`, `bind`, and typed `initial` | Incremental pages ordered by one unique, non-null key; resume from acknowledged progress. | Timestamp key for `initial.type: timestamp`; observation time for `initial.type: int64`. |
-| `snapshot` | No fields beyond `mode` | Complete result each interval, including unchanged rows; no resumable row position. | Observation time. Selected timestamp columns remain body fields. |
+| `composite` | `timestamp` and `tie_breaker` | Incremental pages ordered by timestamp and integer tie-breaker; resume from acknowledged progress. | `query.event_time_column` or the timestamp cursor. |
+| `scalar` | `column`, `bind`, and typed `initial` | Incremental pages ordered by one unique, non-null key; resume from acknowledged progress. | `query.event_time_column`, or the timestamp cursor if present; otherwise observation time. |
+| `snapshot` | No fields beyond `mode` | Complete result each interval, including unchanged rows; no resumable row position. | `query.event_time_column` or observation time. Selected timestamp columns remain body fields. |
 
 The following are alternative `query` and `watermark` fragments under the
 receiver's `config`, not complete pipeline configurations. Keep the existing
@@ -180,8 +183,18 @@ keys are not supported.
 Scalar uniqueness must hold over the final result, but a catalog/index proof
 is no longer required. Runtime ordering checks include a successor cursor at
 row and byte boundaries. A timestamp shared by multiple rows requires composite
-mode instead. Merely selecting `last_updated` in the integer example does not
-make it the event timestamp.
+mode instead when the timestamp is the cursor. In the integer
+example, set `query.event_time_column: last_updated` to use the selected
+`timestamp` or `timestamptz` column as event time without changing the cursor.
+Use the result alias if the column is aliased. An explicit column also overrides
+the cursor timestamp in composite and timestamp scalar modes without changing
+paging or checkpoints.
+
+Null values, the exact Unix epoch (OTLP reserves zero), and successfully
+decoded timestamps outside OTLP's unsigned nanosecond range fall back to
+observation time; for example, `1900-01-01` falls back. PostgreSQL `infinity`,
+`-infinity`, and values outside the receiver's decoded year range (1 through
+9999 inclusive) instead fail page decoding.
 
 #### Snapshot: complete result
 
@@ -201,6 +214,10 @@ query:
 watermark:
   mode: snapshot
 ```
+
+Optionally set `query.event_time_column: last_updated` to use the projected
+timestamp as event time. Omitted, null, or out-of-range values use observation
+time. This does not change which rows are returned.
 
 Omitting `interval` uses the existing `1m` default; snapshot does not mean
 one-shot execution. Duplicate rows and nullable values are allowed. Each result
@@ -224,6 +241,23 @@ The bundle must be nonempty, valid PEM and no larger than 4 MiB. Platform
 roots are cached for the process lifetime. Trust changes do not replace a
 healthy session.
 
+To trust only a private CA bundle, without loading or trusting platform roots:
+
+```yaml
+connection:
+  host: database.example
+  database: telemetry
+  tls:
+    ca_file: /run/secrets/postgresql/ca.pem
+    include_system_ca_certs_pool: false
+```
+
+CA-only mode still verifies the certificate chain and configured hostname.
+A missing `ca_file` or disabled TLS is rejected during configuration validation;
+an unreadable, malformed, or empty bundle fails connection setup without falling
+back to system roots. Omitting `include_system_ca_certs_pool` preserves platform trust
+plus any configured CA bundle.
+
 Build with one of the workspace `crypto-*` features (for example
 `postgresql,crypto-ring`). Connection setup, including trust loading, DNS,
 TCP, TLS, and login, has a fixed 10-second deadline. Cancellation requests
@@ -241,10 +275,19 @@ connection:
     enabled: false
 ```
 
-`ca_file` cannot be combined with `enabled: false`. The receiver does not
+Neither `ca_file` nor `include_system_ca_certs_pool: false` can be combined with
+`enabled: false`. The receiver does not
 support skipping certificate or hostname verification.
 
 ### Authentication and source identity
+
+Optional top-level `source_context: {principal: audit_reader, schema: public,
+revision: "1"}` declares the effective login, ordered search path, and visibility
+policy version. Context changes reject existing saved progress; password-only
+rotation does not. This does not configure the session or coordinate readers.
+See [logical database-source identity and migration](../../../../scraper/README.md#logical-database-source-identity)
+before enabling it for an existing checkpoint. The output `source_id` is a label,
+not the path-independent database identity or an exclusive-reader guard.
 
 Bind `basic_auth_provider` to the [flat-file provider](../../../../contrib-extensions/src/flat_file_user_pass_auth/README.md), included by the root `postgresql` feature. The capability supplies credentials for PostgreSQL's native protocol, not HTTP Basic headers.
 
@@ -396,6 +439,13 @@ Invalid/unsupported values, UTF-8 errors, precision loss, and oversized records 
 The receiver fails closed: a failed page is never emitted partially and never
 advances the acknowledged checkpoint.
 
+Shared query and checkpoint validation reports the failing configuration field
+and rule, for example `query.fetch_size_rows must be greater than zero` or
+`checkpoint.max_consecutive_failures must be between 1 and 1000`. These
+diagnostics do not include SQL text, cursor values, paths, or credentials.
+Malformed configuration input still uses a generic error rather than exposing
+deserializer details.
+
 | Class | Examples | Behavior | Operator action |
 | --- | --- | --- | --- |
 | Configuration | Unknown or null fields, invalid host/database/cursor, unsupported SQL mapping, zero or out-of-range limits | Validation fails before collection starts. PostgreSQL has no configurable driver field. | Correct the configuration and restart the receiver. |
@@ -407,6 +457,17 @@ advances the acknowledged checkpoint.
 | Conversion or bounds | Unsupported type/value, overflow, malformed timestamp or UTF-8, precision loss, non-advancing cursor, oversized frame/row/page | The entire page fails without skipping, truncating, coercing to text, or advancing the checkpoint. | Repair the source value/query or increase `max_batch_bytes`, then restart the receiver. |
 | Downstream delivery | Closed output channel, retryable NACK, permanent NACK/export rejection | A matching ACK and successful checkpoint write are both required to commit. Retryable NACK re-queries from the durable cursor after `nack_backoff`; permanent NACK pauses the source by default or uses explicitly configured capped retry. | Repair downstream delivery. Restart a source that remains paused under the default permanent-NACK policy. |
 | Checkpoint or ownership | Corrupt/oversized state, checksum/version/source/fingerprint/revision mismatch, lease conflict, unavailable storage | Startup and reads fail closed. Write failures retry up to `max_consecutive_failures`, then terminate. The receiver never assumes a cursor position. | Repair or restore the exact checkpoint storage and ownership issue; do not delete or edit state without reviewing the replay position. |
+
+## Telemetry
+
+PostgreSQL uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
+`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
+`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
+checkpoint, and operational diagnostics.
+
+Collection succeeds after query validation and encoding, including empty
+results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
+separate from collection outcomes.
 
 ## Development
 

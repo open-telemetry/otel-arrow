@@ -31,12 +31,15 @@ pub enum AttrValue<'a> {
     Int(i64),
 }
 
-/// Receiver-specific inputs that are the same for every event in a batch.
+/// Receiver-specific batch metadata and optional per-event original XML.
 pub struct MappingContext<'a> {
     /// Instrumentation scope name recorded on each log record.
     pub scope_name: &'a str,
     /// Extra attributes (for example source identity) added to each record.
     pub extra_attributes: &'a [(&'a str, AttrValue<'a>)],
+    /// Optional original event XML, one entry per event in the same order.
+    /// When present, each entry is emitted as that record's `event.original`.
+    pub event_originals: Option<&'a [&'a str]>,
 }
 
 /// Encode a batch of decoded events into an OTAP log record set.
@@ -47,23 +50,70 @@ pub struct MappingContext<'a> {
 ///
 /// # Errors
 ///
-/// Returns a diagnostic string when the batch exceeds `u16::MAX` events or when
-/// structured-body serialization or Arrow construction fails.
+/// Returns a diagnostic string when the batch exceeds `u16::MAX` events, the
+/// original XML count differs from the event count, or structured-body
+/// serialization or Arrow construction fails.
 pub fn encode(
     events: &[WindowsEvent],
     ctx: &MappingContext<'_>,
     observed_time_unix_nano: i64,
 ) -> Result<Option<OtapArrowRecords>, String> {
+    if ctx
+        .event_originals
+        .is_some_and(|originals| originals.len() != events.len())
+    {
+        return Err("original XML count does not match event count".into());
+    }
     if events.is_empty() {
         return Ok(None);
     }
     if events.len() > usize::from(u16::MAX) {
         return Err("invalid event batch size".into());
     }
-    let mut logs = LogsRecordBatchBuilder::new();
-    let mut attributes = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+    let mut encoder = EventEncoder::new();
     for (index, event) in events.iter().enumerate() {
-        let record_id = u16::try_from(index).map_err(|error| error.to_string())?;
+        encoder.append(
+            event,
+            ctx,
+            ctx.event_originals.map(|originals| originals[index]),
+            observed_time_unix_nano,
+        )?;
+    }
+    encoder.finish(ctx.scope_name)
+}
+
+/// Incremental shared mapping, retaining all output until finalization.
+///
+/// Callers can cooperatively suspend between append calls without publishing
+/// partial records. Dropping the encoder discards all accumulated output.
+pub(crate) struct EventEncoder {
+    logs: LogsRecordBatchBuilder,
+    attributes: StrKeysAttributesRecordBatchBuilder<u16>,
+    count: usize,
+}
+
+impl EventEncoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            logs: LogsRecordBatchBuilder::new(),
+            attributes: StrKeysAttributesRecordBatchBuilder::new(),
+            count: 0,
+        }
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        event: &WindowsEvent,
+        ctx: &MappingContext<'_>,
+        original: Option<&str>,
+        observed_time_unix_nano: i64,
+    ) -> Result<(), String> {
+        if self.count >= usize::from(u16::MAX) {
+            return Err("invalid event batch size".into());
+        }
+        let record_id = u16::try_from(self.count).map_err(|error| error.to_string())?;
+        let logs = &mut self.logs;
+        let attributes = &mut self.attributes;
         logs.append_id(Some(record_id));
         logs.append_time_unix_nano(event.system.time_created_unix_nano);
         logs.append_observed_time_unix_nano(observed_time_unix_nano);
@@ -83,38 +133,58 @@ pub fn encode(
             Some(message) => logs.body.append_str(message.as_bytes()),
             None => logs.body.append_map(&structured_body(event)?),
         }
-        encode_attributes(&mut attributes, record_id, event, ctx)?;
+        encode_attributes(attributes, record_id, event, ctx)?;
+        if let Some(original) = original {
+            emit(
+                attributes,
+                record_id,
+                "event.original",
+                AttrValue::Str(original),
+            );
+        }
+        self.count += 1;
+        Ok(())
     }
-    let count = events.len();
-    logs.append_flags_n(None, count);
-    logs.append_trace_id_n(None, count)
-        .map_err(|error| error.to_string())?;
-    logs.append_span_id_n(None, count)
-        .map_err(|error| error.to_string())?;
-    logs.resource.append_id_n(0, count);
-    logs.resource.append_schema_url_n(None, count);
-    logs.resource.append_dropped_attributes_count_n(0, count);
-    logs.scope.append_id_n(0, count);
-    logs.scope
-        .append_name_n(Some(ctx.scope_name.as_bytes()), count);
-    logs.scope.append_version_n(None, count);
-    logs.scope.append_dropped_attributes_count_n(0, count);
-    logs.append_schema_url_n(None, count);
-    logs.append_dropped_attributes_count_n(0, count);
-    let mut records = OtapArrowRecords::Logs(Logs::default());
-    records
-        .set(
-            ArrowPayloadType::Logs,
-            logs.finish().map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-    records
-        .set(
-            ArrowPayloadType::LogAttrs,
-            attributes.finish().map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(Some(records))
+
+    /// Final Arrow construction is synchronous and bounded by accumulated input.
+    pub(crate) fn finish(self, scope_name: &str) -> Result<Option<OtapArrowRecords>, String> {
+        let Self {
+            mut logs,
+            mut attributes,
+            count,
+        } = self;
+        if count == 0 {
+            return Ok(None);
+        }
+        logs.append_flags_n(None, count);
+        logs.append_trace_id_n(None, count)
+            .map_err(|error| error.to_string())?;
+        logs.append_span_id_n(None, count)
+            .map_err(|error| error.to_string())?;
+        logs.resource.append_id_n(0, count);
+        logs.resource.append_schema_url_n(None, count);
+        logs.resource.append_dropped_attributes_count_n(0, count);
+        logs.scope.append_id_n(0, count);
+        logs.scope.append_name_n(Some(scope_name.as_bytes()), count);
+        logs.scope.append_version_n(None, count);
+        logs.scope.append_dropped_attributes_count_n(0, count);
+        logs.append_schema_url_n(None, count);
+        logs.append_dropped_attributes_count_n(0, count);
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records
+            .set(
+                ArrowPayloadType::Logs,
+                logs.finish().map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        records
+            .set(
+                ArrowPayloadType::LogAttrs,
+                attributes.finish().map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Some(records))
+    }
 }
 
 /// Append one event's attributes: typed `windows.eventlog.*`, context, and EventData.
@@ -424,6 +494,7 @@ mod tests {
         let ctx = MappingContext {
             scope_name: "scope",
             extra_attributes: &[],
+            event_originals: None,
         };
         let records = encode(&[event], &ctx, 0).unwrap().unwrap();
         let attrs = records.get(ArrowPayloadType::LogAttrs).unwrap();
@@ -447,8 +518,34 @@ mod tests {
         let ctx = MappingContext {
             scope_name: "scope",
             extra_attributes: &[],
+            event_originals: None,
         };
         assert!(encode(&[], &ctx, 0).unwrap().is_none());
+    }
+
+    /// Scenario: supplied originals have a different count than the decoded events.
+    /// Guarantees: mapping rejects misaligned originals rather than attaching XML to the wrong record or panicking.
+    #[test]
+    fn rejects_misaligned_originals() {
+        let event = WindowsEvent::default();
+        for originals in [vec![], vec!["one", "two"]] {
+            let ctx = MappingContext {
+                scope_name: "scope",
+                extra_attributes: &[],
+                event_originals: Some(&originals),
+            };
+            assert!(
+                encode(std::slice::from_ref(&event), &ctx, 0)
+                    .unwrap_err()
+                    .contains("original XML count")
+            );
+        }
+        let ctx = MappingContext {
+            scope_name: "scope",
+            extra_attributes: &[],
+            event_originals: Some(&["one"]),
+        };
+        assert!(encode(&[], &ctx, 0).is_err());
     }
 
     /// Scenario: a batch of events is encoded with typed system attributes and context attributes.
@@ -467,6 +564,7 @@ mod tests {
         let ctx = MappingContext {
             scope_name: "windows_event_forwarding",
             extra_attributes: &[("source.principal", AttrValue::Str("host"))],
+            event_originals: None,
         };
         let records = encode(&[event.clone(), event], &ctx, 123).unwrap().unwrap();
 

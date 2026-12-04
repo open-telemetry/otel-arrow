@@ -5,6 +5,7 @@
 //!
 //! - /api/v1/telemetry/live-schema - current semantic conventions registry
 //! - /api/v1/telemetry/logs - retained internal logs from the in-memory log tap
+//! - /api/v1/telemetry/logs/level - set or reset the running engine's internal log filter
 //! - /api/v1/telemetry/logs/stream - live internal log stream over WebSocket
 //! - /api/v1/telemetry/metrics - current aggregated metrics in JSON, line protocol, or Prometheus text format
 //! - /api/v1/telemetry/metrics/aggregate - aggregated metrics grouped by metric set name and optional attributes
@@ -16,10 +17,11 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use otel_arrow_dfe_admin_types::telemetry as api;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ResourceAttributeValue;
+use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
 use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
 use otel_arrow_dfe_telemetry::descriptor::{
     Instrument, MetricValueType, MetricsDescriptor, MetricsField,
@@ -44,6 +46,10 @@ use tokio::sync::broadcast;
 pub(crate) fn routes() -> Router<AppState> {
     let router = Router::new()
         .route("/telemetry/live-schema", get(get_live_schema))
+        .route(
+            "/telemetry/logs/level",
+            put(set_log_level).delete(reset_log_level),
+        )
         .route("/telemetry/logs", get(get_logs))
         .route("/telemetry/metrics", get(get_metrics))
         .route("/telemetry/metrics/aggregate", get(get_metrics_aggregate))
@@ -53,6 +59,33 @@ pub(crate) fn routes() -> Router<AppState> {
     let router = router.route("/telemetry/logs/stream", get(ws_logs_stream));
 
     router
+}
+
+async fn set_log_level(
+    State(state): State<AppState>,
+    Json(filter): Json<api::LogFilter>,
+) -> Response {
+    update_log_level(state, Some(filter.level)).await
+}
+
+async fn reset_log_level(State(state): State<AppState>) -> Response {
+    update_log_level(state, None).await
+}
+
+async fn update_log_level(state: AppState, level: Option<LogLevel>) -> Response {
+    match state
+        .run_terminal_control_plane(move |controller| controller.set_log_level(level))
+        .await
+    {
+        Ok(level) => Json(api::LogFilter { level }).into_response(),
+        Err(error) => {
+            let status = match error {
+                crate::ControlPlaneError::RolloutConflict => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(error.as_operation_error())).into_response()
+        }
+    }
 }
 
 /// All metric sets.
@@ -378,7 +411,7 @@ fn resolve_log_contexts(
                     schema_name: Some(attrs.schema_name().to_string()),
                     attributes: attrs
                         .iter_attributes()
-                        .map(|(key, value)| (key.to_string(), value.clone()))
+                        .map(|(key, value)| (key.to_string(), value.into_owned()))
                         .collect(),
                 })
                 .unwrap_or_else(|| ResolvedLogContext {
@@ -601,7 +634,7 @@ fn aggregate_metric_groups(
         if let Some(filter) = &group_filter {
             for (k, v) in attributes.iter_attributes() {
                 if filter.contains(k) {
-                    let _ = selected.insert(k, (v.to_string_value(), v.clone()));
+                    let _ = selected.insert(k, (v.to_string_value(), v.into_owned()));
                 }
             }
         }
@@ -1222,7 +1255,7 @@ fn collect_metrics_snapshot(
                 // Convert attributes to HashMap using the iterator
                 let mut attrs_map = HashMap::new();
                 for (key, value) in attributes.iter_attributes() {
-                    let _ = attrs_map.insert(key.to_string(), value.clone());
+                    let _ = attrs_map.insert(key.to_string(), value.into_owned());
                 }
 
                 metric_sets.push(MetricSetWithMetadata {
@@ -1265,7 +1298,7 @@ fn collect_metrics_snapshot_and_reset(
             if !metrics.is_empty() {
                 let mut attrs_map = HashMap::new();
                 for (key, value) in attributes.iter_attributes() {
-                    let _ = attrs_map.insert(key.to_string(), value.clone());
+                    let _ = attrs_map.insert(key.to_string(), value.into_owned());
                 }
 
                 metric_sets.push(MetricSetWithMetadata {
@@ -1303,7 +1336,7 @@ fn collect_compact_snapshot(
                 // include attributes in compact format
                 let mut attrs_map = HashMap::new();
                 for (key, value) in attributes.iter_attributes() {
-                    let _ = attrs_map.insert(key.to_string(), value.clone());
+                    let _ = attrs_map.insert(key.to_string(), value.into_owned());
                 }
 
                 metric_sets.push(MetricSet {
@@ -1340,7 +1373,7 @@ fn collect_compact_snapshot_and_reset(
             if !metrics.is_empty() {
                 let mut attrs_map = HashMap::new();
                 for (key, value) in attributes.iter_attributes() {
-                    let _ = attrs_map.insert(key.to_string(), value.clone());
+                    let _ = attrs_map.insert(key.to_string(), value.into_owned());
                 }
 
                 metric_sets.push(MetricSet {
@@ -2828,8 +2861,8 @@ mod tests {
             fn descriptor(&self) -> &'static AttributesDescriptor {
                 &MOCK_ATTR_DESC
             }
-            fn attribute_values(&self) -> &[AttributeValue] {
-                &self.values
+            fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
+                std::borrow::Cow::Borrowed(&self.values)
             }
         }
 
@@ -3906,8 +3939,8 @@ mod tests {
             &E2E_ATTRIBUTES_DESCRIPTOR
         }
 
-        fn attribute_values(&self) -> &[AttributeValue] {
-            &self.values
+        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
+            std::borrow::Cow::Borrowed(&self.values)
         }
     }
 

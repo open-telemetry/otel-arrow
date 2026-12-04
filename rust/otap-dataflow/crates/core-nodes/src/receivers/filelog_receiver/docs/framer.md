@@ -36,16 +36,23 @@ CR and NUL remain body data; empty lines still own LF.
 
 ```text
 next(input_offset, input) -> Result<LineStep, LineFailure>
+scheduler_step(input) -> Result<LineStep, LineFailure>
 complete_partial(Idle | PermanentEof) -> Result<CompletionStep, LineFailure>
 ```
 
 | Field | Caller contract |
 | --- | --- |
-| `LineStep.consumed` | Accepted fresh bytes, at most four per call. Advance input slice/offset by this amount. |
+| `LineStep.consumed` | Fresh bytes accepted by this entry point. Advance the input slice and offset by this amount. |
 | `LineStep.frame` | At most one owned output, with positive or zero consumption. Retain it. |
 | `LineStep.advanced` | True if bytes were consumed or an event processed, even without output. Continue with remaining/empty input; false means wait for bytes. |
 | `CompletionStep.frame` | At most one earlier or partial output. Retain it even when `complete` is true. |
 | `CompletionStep.complete` | True ends this operation, not necessarily the split sequence. Otherwise repeat with the same reason. |
+
+Scalar `LineFramer::next()` accepts at most four fresh bytes per call. In
+standalone UTF-8 line mode, `scheduler_step()` can consume one complete eligible
+ASCII line of up to 512 bytes including LF. A 512-byte line qualifies when it
+meets the other eligibility conditions. A 513-byte line falls back to scalar
+steps. The configured body size limit still excludes LF.
 
 `next` handles at most one decoded event or retained overflow unit. Empty input
 drains work without completing an incomplete line. On `Err(LineFailure)`, advance

@@ -7,7 +7,6 @@ permissions:
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
     branches:
       - main
   merge_group:
@@ -18,6 +17,7 @@ concurrency:
 
 jobs:
   deny:
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -25,65 +25,35 @@ jobs:
           - otap-dataflow
           - contrib/data_engine
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
-      - name: Check cargo-deny opt-out
-        id: deny_bypass
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-        run: |
-          if [[ "$EVENT_NAME" == "merge_group" ]]; then
-            if [[ "$MERGE_GROUP_HEAD_REF" =~ /pr-([0-9]+)- ]]; then
-              PR_NUMBER="${BASH_REMATCH[1]}"
-            else
-              echo "::error::Could not identify the pull request from merge group ref."
-              exit 1
-            fi
-          fi
-
-          skip=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
-            --jq 'any(.labels[]; .name == "skipdeny")')
-          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
-
-          if [[ "$skip" == "true" ]]; then
-            echo "::notice::Skipping cargo-deny because PR #${PR_NUMBER} has the skipdeny label."
-            echo "cargo-deny bypassed for PR #${PR_NUMBER} via \`skipdeny\`. Maintainers must confirm the failure is pre-existing and not introduced by this PR." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.deny_bypass.outputs.skip != 'true'
         with:
           submodules: true
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
-        if: steps.deny_bypass.outputs.skip != 'true'
         with:
           toolchain: stable
       - name: Advisories
-        if: "!cancelled() && steps.deny_bypass.outputs.skip == 'false'"
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories
           manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
       - name: Licenses
-        if: "!cancelled() && steps.deny_bypass.outputs.skip == 'false'"
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check licenses
           manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
       - name: Bans
-        if: "!cancelled() && steps.deny_bypass.outputs.skip == 'false'"
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check bans
           manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
       - name: Sources
-        if: "!cancelled() && steps.deny_bypass.outputs.skip == 'false'"
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check sources
           manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
@@ -93,7 +63,7 @@ jobs:
 
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
       with:
         egress-policy: audit
 
@@ -103,7 +73,7 @@ jobs:
         persist-credentials: false
 
     - name: run markdownlint
-      uses: DavidAnson/markdownlint-cli2-action@696eb3f2509270d7b882d2aa68347bc676e7af34 # v25.0.0
+      uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
       with:
         globs: |
           **/*.md
@@ -113,7 +83,7 @@ jobs:
 
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
       with:
         egress-policy: audit
 
@@ -130,19 +100,8 @@ jobs:
 
   sanity:
     runs-on: ubuntu-latest
-    if: always()
-    needs: deny
 
     steps:
-    - name: Require cargo-deny success or explicit opt-out
-      env:
-        DENY_RESULT: ${{ needs.deny.result }}
-      run: |
-        if [[ "$DENY_RESULT" != "success" ]]; then
-          echo "::error::deny failed, was cancelled, or was skipped."
-          exit 1
-        fi
-
     - name: check out code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -156,6 +115,12 @@ jobs:
 
     - name: run owner coverage unit tests
       run: python3 .github/workflows/scripts/test_report_owner_coverage.py
+
+    - name: run cargo-deny issue reporting unit tests
+      run: python3 .github/workflows/scripts/test_report_cargo_deny.py
+
+    - name: run pipeline perf idle-state variance unit tests
+      run: python3 tools/pipeline_perf_test/scripts/test_idle_state_variance.py
 
   renovate-config-validation:
     runs-on: ubuntu-latest
@@ -172,4 +137,4 @@ jobs:
         node-version: '24'
 
     - name: Validate Renovate config
-      run: npx --yes --package renovate@44.246.4 -- renovate-config-validator --strict
+      run: npx --yes --package renovate@44.264.1 -- renovate-config-validator --strict

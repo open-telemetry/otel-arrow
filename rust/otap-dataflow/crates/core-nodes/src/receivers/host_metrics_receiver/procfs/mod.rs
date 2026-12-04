@@ -220,6 +220,44 @@ impl Drop for AcceptedScrapeGuard {
     }
 }
 
+/// Reservation guard for an idle [`ProcfsScrapeWorker`] slot.
+///
+/// Releases the slot if dropped before [`ReservedScrape::dispatch`] succeeds.
+pub(crate) struct ReservedScrape<'a> {
+    worker: &'a ProcfsScrapeWorker,
+    dispatched: bool,
+}
+
+impl Drop for ReservedScrape<'_> {
+    fn drop(&mut self) {
+        if !self.dispatched {
+            self.worker.accepted.store(false, AtomicOrdering::Release);
+        }
+    }
+}
+
+impl ReservedScrape<'_> {
+    /// Dispatches one due scrape to the worker thread.
+    pub(crate) fn dispatch(
+        mut self,
+        due: ProcfsFamilies,
+    ) -> Result<oneshot::Receiver<io::Result<HostScrape>>, StartScrapeError> {
+        self.dispatched = true;
+        let (response, rx) = oneshot::channel();
+        self.worker
+            .tx
+            .try_send(ScrapeWorkerRequest { due, response })
+            .map_err(|err| {
+                self.worker.accepted.store(false, AtomicOrdering::Release);
+                match err {
+                    mpsc::TrySendError::Full(_) => StartScrapeError::Busy,
+                    mpsc::TrySendError::Disconnected(_) => StartScrapeError::Stopped,
+                }
+            })?;
+        Ok(rx)
+    }
+}
+
 impl ProcfsScrapeWorker {
     /// Starts a worker rooted at `/` or at a host root bind mount.
     pub fn new(root_path: Option<PathBuf>, config: ProcfsConfig) -> io::Result<Self> {
@@ -239,11 +277,8 @@ impl ProcfsScrapeWorker {
         Ok(Self { tx, accepted })
     }
 
-    /// Starts one scrape if the worker is idle.
-    pub fn try_start_scrape(
-        &self,
-        due: ProcfsFamilies,
-    ) -> Result<oneshot::Receiver<io::Result<HostScrape>>, StartScrapeError> {
+    /// Reserves the worker slot if idle so callers can start attempt timing before dispatch.
+    pub(crate) fn try_reserve_scrape(&self) -> Result<ReservedScrape<'_>, StartScrapeError> {
         if self
             .accepted
             .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
@@ -251,17 +286,19 @@ impl ProcfsScrapeWorker {
         {
             return Err(StartScrapeError::Busy);
         }
-        let (response, rx) = oneshot::channel();
-        self.tx
-            .try_send(ScrapeWorkerRequest { due, response })
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => StartScrapeError::Busy,
-                mpsc::TrySendError::Disconnected(_) => {
-                    self.accepted.store(false, AtomicOrdering::Release);
-                    StartScrapeError::Stopped
-                }
-            })?;
-        Ok(rx)
+        Ok(ReservedScrape {
+            worker: self,
+            dispatched: false,
+        })
+    }
+
+    /// Starts one scrape if the worker is idle.
+    #[cfg(test)]
+    pub fn try_start_scrape(
+        &self,
+        due: ProcfsFamilies,
+    ) -> Result<oneshot::Receiver<io::Result<HostScrape>>, StartScrapeError> {
+        self.try_reserve_scrape()?.dispatch(due)
     }
 }
 
