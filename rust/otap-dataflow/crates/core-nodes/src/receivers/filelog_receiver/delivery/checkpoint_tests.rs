@@ -1092,3 +1092,135 @@ fn drain_deadlines_exclude_resend_but_include_sync_and_growth_repair() {
         3
     );
 }
+
+/// Scenario: Two batches are in flight; batch 2 Acks first while batch 1 Nacks and retries.
+/// Guarantees: Batch 2 releases its Arrow payload immediately without advancing the checkpoint, batch 1 retries cleanly, and both commit in strict order once batch 1 Acks.
+#[test]
+fn multi_in_flight_out_of_order_ack_and_head_retry_commit_in_order() {
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+    use std::task::Waker;
+
+    let f = Fixture::new();
+    let path = f.write("app", b"one\ntwo\n");
+    let inputs = f.inputs(|c| {
+        c.batch.max_records = 1;
+        c.batch.max_in_flight = 3;
+        c.retry.initial_backoff = Duration::from_millis(10);
+    });
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let file_id = seed.file_id;
+    let now = Instant::now();
+
+    let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+        open(&path).map_err(AccessFailure::from)
+    });
+    let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+    let (epoch, offset, resume) = (seed.epoch, seed.offset, seed.resume);
+    let key = scheduler.admit(seed).unwrap();
+    let mut sink = Batcher::new(&inputs, || now, || 123);
+    sink.register(
+        key,
+        file_id,
+        epoch,
+        offset,
+        resume,
+        &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+    )
+    .unwrap();
+    let _ = scheduler.turn(
+        now,
+        Permission {
+            read: true,
+            process: true,
+            memory: true,
+        },
+        &mut sink,
+        Waker::noop(),
+        || false,
+    );
+    assert_eq!(sink.builder.retained_len(), 2);
+
+    let mut d = Delivery::new(sink, &inputs).unwrap();
+    let first = d.next_attempt(now).unwrap().unwrap();
+    let second = d.next_attempt(now).unwrap().unwrap();
+    assert_ne!(first.correlation, second.correlation);
+    assert!(d.next_attempt(now).unwrap().is_none());
+    d.sent(first.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+    d.sent(second.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+
+    // Out-of-order Ack on batch 2 drops its Arrow payload immediately but cannot advance WAL.
+    assert!(
+        d.complete(&second.correlation.calldata(), true, now)
+            .unwrap()
+    );
+    assert!(
+        d.builder()
+            .builder
+            .retained_at(1)
+            .unwrap()
+            .records
+            .get(ArrowPayloadType::Logs)
+            .is_none()
+    );
+    assert!(matches!(
+        d.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::NotReady
+    ));
+    assert_eq!(
+        owner
+            .state()
+            .unwrap()
+            .get(&file_id)
+            .unwrap()
+            .committed_offset,
+        0
+    );
+
+    // Nack batch 1; it retries after backoff while batch 2 stays authorized and is not resent.
+    assert!(
+        d.complete(&first.correlation.calldata(), false, now)
+            .unwrap()
+    );
+    let retry_at = d.next_deadline().unwrap();
+    let retry = d.next_attempt(retry_at).unwrap().unwrap();
+    assert!(d.next_attempt(retry_at).unwrap().is_none());
+    d.sent(retry.correlation, SendOutcome::Accepted, retry_at)
+        .unwrap();
+    assert!(
+        d.complete(&retry.correlation.calldata(), true, retry_at)
+            .unwrap()
+    );
+
+    // Now the contiguous Acked prefix commits both batch 1 and batch 2 in order.
+    let CheckpointOutcome::Applied(p1) = d.checkpoint(&mut owner, retry_at).unwrap() else {
+        panic!("expected batch 1 checkpoint");
+    };
+    assert_eq!(p1[0].new_committed_offset, 4);
+    assert!(d.builder().builder.unresolved(file_id, epoch));
+    let CheckpointOutcome::Applied(p2) = d.checkpoint(&mut owner, retry_at).unwrap() else {
+        panic!("expected batch 2 checkpoint");
+    };
+    assert_eq!(p2[0].new_committed_offset, 8);
+    assert!(!d.builder().builder.unresolved(file_id, epoch));
+    assert!(matches!(
+        d.checkpoint(&mut owner, retry_at).unwrap(),
+        CheckpointOutcome::NotReady
+    ));
+    assert_eq!(
+        owner
+            .state()
+            .unwrap()
+            .get(&file_id)
+            .unwrap()
+            .committed_offset,
+        8
+    );
+}

@@ -555,3 +555,83 @@ fn multiline_known_end_rejects_early_clean_resume() {
         }
     ));
 }
+
+/// Scenario: A multi-in-flight builder seals multiple batches from one file, drops payload on the second, and releases in order.
+/// Guarantees: Eviction vetoes persist across all retained batches, payload release keeps progress intact, and carry-over waits only when the window is full.
+#[test]
+fn multi_in_flight_retains_ordered_window_and_tracks_unresolved() {
+    let mut cfg = config(1, 300);
+    cfg.batch.max_in_flight = 3;
+    let inputs = cfg
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let now = Instant::now();
+    let file_id = cp::FileId::from_bytes(1u128.to_be_bytes());
+
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 1);
+    assert_eq!(
+        builder.offer(record(1, 4, "bbb"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 2);
+    assert_eq!(builder.offer(record(1, 8, "ccc"), now).unwrap(), Flow::Stop);
+    assert_eq!(builder.retained_len(), 3);
+    assert!(builder.is_full());
+    assert!(builder.unresolved(file_id, 7));
+
+    // Releasing Arrow records for an out-of-order Acked slot drops payload but keeps progress.
+    builder.release_records(1);
+    assert!(
+        builder
+            .retained_at(1)
+            .unwrap()
+            .records
+            .get(ArrowPayloadType::Logs)
+            .is_none()
+    );
+    assert_eq!(
+        builder.retained_at(1).unwrap().progress[0].new_committed_offset,
+        8
+    );
+    assert!(builder.unresolved(file_id, 7));
+
+    // Release batch 0 -> batches 1 and 2 remain unresolved and window opens for a new batch.
+    let p0 = builder.retained_at(0).unwrap().progress.clone();
+    builder.release_applied(&p0, now).unwrap();
+    assert_eq!(builder.retained_len(), 2);
+    assert!(!builder.is_full());
+    assert!(builder.unresolved(file_id, 7));
+
+    // Non-contiguous offer against the latest retained batch is rejected.
+    let bad = builder.offer(record(1, 10, "gap"), now).unwrap_err();
+    assert_eq!(bad.error, BatchError::Progress);
+
+    // Separate builder verifies full release clears unresolved only after the final batch.
+    let mut builder = BatchBuilder::new(&inputs);
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(
+        builder.offer(record(1, 4, "bbb"), now).unwrap(),
+        Flow::Continue
+    );
+    let p0 = builder.retained_at(0).unwrap().progress.clone();
+    let p1 = builder.retained_at(1).unwrap().progress.clone();
+    builder.release_applied(&p0, now).unwrap();
+    assert!(builder.unresolved(file_id, 7));
+    builder.release_applied(&p1, now).unwrap();
+    assert!(!builder.unresolved(file_id, 7));
+}
