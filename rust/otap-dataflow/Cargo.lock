@@ -8229,6 +8229,7 @@ version = "0.68.0"
 dependencies = [
  "arrow",
  "async-trait",
+ "caseless",
  "criterion",
  "datafusion",
  "futures-core",

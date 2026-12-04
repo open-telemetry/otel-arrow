@@ -5427,6 +5427,43 @@ mod test {
         );
     }
 
+    /// Scenario: a case-insensitive equals (`=~`) compares two string attributes whose values
+    /// differ in case outside ASCII (`\u{00C9}v\u{00E9}nement` vs `\u{00E9}v\u{00E9}nement`).
+    /// Guarantees: Unicode case folding matches the records with equal case-insensitive values and
+    /// drops the one whose non-ASCII letters differ.
+    #[tokio::test]
+    async fn test_filter_two_attributes_case_insensitive_equals_unicode() {
+        let log_records = vec![
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("\u{00C9}v\u{00E9}nement")),
+                    KeyValue::new("b", AnyValue::new_string("\u{00E9}v\u{00E9}nement")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("CAF\u{00C9}")),
+                    KeyValue::new("b", AnyValue::new_string("caf\u{00E9}")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("\u{00D1}")),
+                    KeyValue::new("b", AnyValue::new_string("\u{00F3}")),
+                ])
+                .finish(),
+        ];
+
+        let query = "logs | where attributes[\"a\"] =~ attributes[\"b\"]";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[0].clone(), log_records[1].clone()]
+        );
+    }
+
     /// Scenario: a case-insensitive equals (`=~`) compares two binary-valued attributes, a type
     /// the `eq_ignore_ascii_case` kernel does not support.
     /// Guarantees: the comparison falls back to a plain equality check instead of failing the

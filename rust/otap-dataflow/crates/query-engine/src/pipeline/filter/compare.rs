@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Datum, UInt8Array, make_array};
+use arrow::array::{Array, ArrayRef, AsArray, Datum, Scalar, StringArray, UInt8Array, make_array};
 use arrow::buffer::NullBuffer;
+use arrow::compute::kernels::cast::cast;
 use arrow::compute::kernels::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct};
 use arrow::compute::{and, eq_ignore_ascii_case, not, or};
 use arrow::datatypes::DataType;
@@ -649,7 +650,7 @@ fn case_insensitive_equals(
         return not_distinct(left, right);
     }
 
-    let str_compare = eq_ignore_ascii_case(left, right)?;
+    let str_compare = case_insensitive_str_compare(left, right)?;
     let Some(cmp_nulls) = str_compare.nulls() else {
         // if there are no nulls, we can simply return the result of case insensitive comparison
         // since there are no nulls that need to be coerced
@@ -721,11 +722,69 @@ fn case_insensitive_equals(
     Ok(BooleanArray::new(result_vals, None))
 }
 
-/// Check if this datum is a type that will be accepted by the [`eq_ignore_ascii_case`] kernel.
+/// Compare two string datums for case-insensitive equality, producing a `BooleanArray` that is
+/// null wherever either input is null (matching the [`eq_ignore_ascii_case`] kernel's output so
+/// the caller's null-coercion applies unchanged).
+///
+/// When both sides are pure ASCII the vectorized [`eq_ignore_ascii_case`] kernel is used
+/// directly. When either side holds non-ASCII bytes it folds both sides with Unicode full case
+/// folding first, so pairs like `\u{00C9}` and `\u{00E9}` compare equal.
+fn case_insensitive_str_compare(
+    left: &dyn Datum,
+    right: &dyn Datum,
+) -> std::result::Result<BooleanArray, ArrowError> {
+    let (left_str, left_scalar) = datum_as_utf8(left)?;
+    let (right_str, right_scalar) = datum_as_utf8(right)?;
+
+    if left_str.is_ascii() && right_str.is_ascii() {
+        return eq_ignore_ascii_case(left, right);
+    }
+
+    let left_folded = case_fold_string_array(&left_str);
+    let right_folded = case_fold_string_array(&right_str);
+
+    let left_scalar_datum;
+    let right_scalar_datum;
+    let left_datum: &dyn Datum = if left_scalar {
+        left_scalar_datum = Scalar::new(&left_folded);
+        &left_scalar_datum
+    } else {
+        &left_folded
+    };
+    let right_datum: &dyn Datum = if right_scalar {
+        right_scalar_datum = Scalar::new(&right_folded);
+        &right_scalar_datum
+    } else {
+        &right_folded
+    };
+
+    eq_ignore_ascii_case(left_datum, right_datum)
+}
+
+/// Resolve a string datum to a plain `Utf8` array, unwrapping dictionary encoding, and report
+/// whether it was a scalar.
+fn datum_as_utf8(datum: &dyn Datum) -> std::result::Result<(StringArray, bool), ArrowError> {
+    let (arr, is_scalar) = datum.get();
+    let arr = if matches!(arr.data_type(), DataType::Utf8) {
+        arr.as_string::<i32>().clone()
+    } else {
+        cast(arr, &DataType::Utf8)?.as_string::<i32>().clone()
+    };
+    Ok((arr, is_scalar))
+}
+
+/// Apply Unicode full case folding to every value of a string array, preserving null positions.
+fn case_fold_string_array(arr: &StringArray) -> StringArray {
+    arr.iter()
+        .map(|v| v.map(caseless::default_case_fold_str))
+        .collect()
+}
+
+/// Check if this datum is a type that will be accepted by [`case_insensitive_str_compare`].
 ///
 /// Note binary types (`Binary`, `LargeBinary`, `BinaryView`) are intentionally excluded: the
-/// kernel only supports the case-insensitive equals operation for the UTF-8 string types and
-/// returns an error for binary inputs. Binary values therefore fall back to a plain equality
+/// ASCII kernel only supports the case-insensitive equals operation for the UTF-8 string types
+/// and returns an error for binary inputs. Binary values therefore fall back to a plain equality
 /// comparison.
 fn is_stringlike_for_case_insensitive_compare(datum: &dyn Datum) -> bool {
     let (arr, _) = datum.get();
@@ -1831,6 +1890,52 @@ mod test {
             BooleanBuffer::from(vec![true, false, false, false, true]),
             None,
         );
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` compares strings that differ in case outside ASCII,
+    /// such as `\u{00C9}` (E-acute) versus `\u{00E9}` (e-acute), mixed with ASCII and nulls.
+    /// Guarantees: non-ASCII case pairs compare equal via Unicode case folding, distinct values
+    /// compare false, and `null == null` stays true.
+    #[test]
+    fn test_case_insensitive_equals_unicode_case_folding() {
+        let l = StringArray::from_iter([
+            Some("\u{00C9}v\u{00E9}nement"),          // E-acute ...
+            Some("CAF\u{00C9}"),                      // CAFE-acute
+            Some("hello"),                            // ascii match
+            Some("\u{0391}\u{03BB}\u{03C6}\u{03B1}"), // Greek Alpha ...
+            Some("\u{00D1}"),                         // N-tilde (no match)
+            None,
+            Some("x"),
+        ]);
+        let r = StringArray::from_iter([
+            Some("\u{00E9}v\u{00E9}nement"), // e-acute ...
+            Some("caf\u{00E9}"),             // cafe-acute
+            Some("HELLO"),
+            Some("\u{03B1}\u{03BB}\u{03C6}\u{03B1}"), // Greek alpha ...
+            Some("\u{00F3}"),                         // o-acute (different letter)
+            None,
+            Some("y"),
+        ]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(
+            BooleanBuffer::from(vec![true, true, true, true, false, true, false]),
+            None,
+        );
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` compares a non-ASCII scalar against a string array.
+    /// Guarantees: the scalar branch of the Unicode fold path broadcasts correctly, matching the
+    /// case-folded equal entry and nothing else.
+    #[test]
+    fn test_case_insensitive_equals_unicode_scalar() {
+        let l = ScalarValue::Utf8(Some("CAF\u{00C9}".into()))
+            .to_scalar()
+            .unwrap();
+        let r = StringArray::from_iter([Some("caf\u{00E9}"), Some("cafe"), None]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, false, false]), None);
         assert_eq!(result, expected);
     }
 }

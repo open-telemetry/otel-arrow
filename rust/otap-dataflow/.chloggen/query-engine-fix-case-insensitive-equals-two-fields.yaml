@@ -18,4 +18,5 @@ issues: [4963]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: A query such as `logs | where event_name =~ severity_text` now evaluates correctly instead of returning an "Unsupported operation for compare" error.
+subtext: |
+  A query such as `logs | where event_name =~ severity_text` now evaluates correctly instead of returning an "Unsupported operation for compare" error. Case-insensitive equals also folds non-ASCII letters, so values such as `Resume` and `resume` with accents match.
