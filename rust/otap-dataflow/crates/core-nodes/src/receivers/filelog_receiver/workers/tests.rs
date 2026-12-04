@@ -18,6 +18,7 @@ fn setup() -> (
     let (discovery, reader, owner) = channels(
         NonZeroUsize::new(1).unwrap(),
         NonZeroUsize::new(1).unwrap(),
+        NonZeroUsize::new(1).unwrap(),
         workers.cancellation(),
         workers.cancellation(),
     );
@@ -648,6 +649,7 @@ async fn independently_owned_discovery_has_separate_shutdown() {
     let (_discovery, _reader, _owner) = channels::<u8, u8, u8>(
         NonZeroUsize::new(1).unwrap(),
         NonZeroUsize::new(1).unwrap(),
+        NonZeroUsize::new(1).unwrap(),
         discovery_workers.cancellation(),
         read_workers.cancellation(),
     );
@@ -672,6 +674,7 @@ async fn independently_owned_discovery_has_separate_shutdown() {
 async fn ack_survives_interrupted_reservation() {
     let workers = Workers::new(GUARD).unwrap();
     let (_discovery, mut reader, owner) = channels::<(), (), String>(
+        NonZeroUsize::MIN,
         NonZeroUsize::MIN,
         NonZeroUsize::MIN,
         workers.cancellation(),
@@ -836,6 +839,7 @@ async fn failed_reservation_preserves_unsent_ack() {
     for expected in [ChannelError::Cancelled, ChannelError::CommandsClosed] {
         let workers = Workers::new(GUARD).unwrap();
         let (_discovery, reader, owner) = channels::<(), (), String>(
+            NonZeroUsize::MIN,
             NonZeroUsize::MIN,
             NonZeroUsize::MIN,
             workers.cancellation(),
