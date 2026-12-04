@@ -718,6 +718,12 @@ pub struct Config {
     pub role_name: String,
     /// Role instance identifier
     pub role_instance: String,
+    /// Optional additional identity components (default: none), appended in
+    /// order after the tenant, role, and role instance to each upload's source
+    /// identity and blob metadata. Geneva exposes each one as a scoping field.
+    /// The uploader validates the names when the exporter starts.
+    #[serde(default)]
+    pub extra_identity_components: Vec<IdentityComponentConfig>,
     /// Authentication configuration
     pub auth: AuthConfig,
     /// Log table configuration
@@ -742,6 +748,16 @@ pub struct Config {
 
 const fn default_buffer_size() -> usize {
     1000
+}
+
+/// One additional Geneva identity component, such as `Region`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityComponentConfig {
+    /// Component name, used as the scoping field name in Geneva.
+    pub name: String,
+    /// Component value.
+    pub value: String,
 }
 
 const fn default_max_concurrent() -> usize {
@@ -915,6 +931,11 @@ impl Config {
             tenant: self.tenant.clone(),
             role_name: self.role_name.clone(),
             role_instance: self.role_instance.clone(),
+            identity_components: self
+                .extra_identity_components
+                .iter()
+                .map(|component| (component.name.clone(), component.value.clone()))
+                .collect(),
             msi_resource: self.auth.msi_resource(),
             logs: logs_config,
             spans: traces_config,
@@ -2899,6 +2920,37 @@ mod tests {
         assert_eq!(
             spans_mapping.events.get("SERVER"),
             Some(&Some("ServerSpans".to_owned()))
+        );
+    }
+
+    /// Scenario: The exporter config lists extra identity components, or omits them.
+    /// Guarantees: The uploader config receives the components as name/value pairs
+    /// in the configured order, and an omitted list leaves the identity unchanged.
+    #[test]
+    fn extra_identity_components_are_passed_to_uploader_in_order() {
+        let mut config = agent_fed_test_config();
+        config["extra_identity_components"] = serde_json::json!([
+            { "name": "Region", "value": "uswest2" },
+            { "name": "NodeId", "value": "node-1" }
+        ]);
+
+        let parsed = Config::parse(&config).expect("valid identity components");
+        assert_eq!(
+            parsed
+                .to_agent_fed_geneva_client_config()
+                .identity_components,
+            vec![
+                ("Region".to_owned(), "uswest2".to_owned()),
+                ("NodeId".to_owned(), "node-1".to_owned()),
+            ]
+        );
+
+        let without = Config::parse(&agent_fed_test_config()).expect("valid agent-fed config");
+        assert!(
+            without
+                .to_agent_fed_geneva_client_config()
+                .identity_components
+                .is_empty()
         );
     }
 
