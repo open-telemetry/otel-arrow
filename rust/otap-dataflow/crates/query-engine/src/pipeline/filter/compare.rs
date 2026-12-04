@@ -1849,6 +1849,33 @@ mod test {
         assert_eq!(result, expected);
     }
 
+    /// Scenario: `case_insensitive_equals` compares dictionary-encoded string arrays whose values
+    /// differ in case outside ASCII, so the comparison must take the Unicode fold path.
+    /// Guarantees: dictionary encoding is resolved before folding, so `\u{00C9}` matches
+    /// `\u{00E9}` across dictionary keys and distinct letters do not.
+    #[test]
+    fn test_case_insensitive_equals_dictionary_unicode_case_folding() {
+        let l = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1, 2, 0]),
+            Arc::new(StringArray::from_iter([
+                Some("\u{00C9}"),
+                Some("caf\u{00C9}"),
+                Some("\u{00D1}"),
+            ])),
+        );
+        let r = DictionaryArray::new(
+            UInt16Array::from_iter_values([0, 1, 2, 2]),
+            Arc::new(StringArray::from_iter([
+                Some("\u{00E9}"),
+                Some("caf\u{00E9}"),
+                Some("\u{00F3}"),
+            ])),
+        );
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(BooleanBuffer::from(vec![true, true, false, false]), None);
+        assert_eq!(result, expected);
+    }
+
     /// Scenario: `case_insensitive_equals` is invoked with non-string-like inputs (integers),
     /// including null entries on both sides.
     /// Guarantees: it falls back to a plain equality comparison where equal values compare true
