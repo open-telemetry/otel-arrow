@@ -61,6 +61,7 @@ fn defaults() {
     assert_eq!(s.batch.max_records, 1024);
     assert_eq!(s.batch.max_bytes, 8 * 1024 * 1024);
     assert_eq!(s.batch.max_flush_period, Duration::from_secs(1));
+    assert_eq!(s.batch.max_in_flight, 1);
     assert_eq!(s.rotation.rotate_wait, Duration::from_secs(5));
     assert_eq!(s.rotation.on_truncate, TruncatePolicy::Fail);
     assert!(s.checkpoint.sync_interval.is_zero());
@@ -211,6 +212,8 @@ fn invalid_settings() {
         ("batch: {max_records: 65536}", "batch.max_records"),
         ("batch: {max_bytes: 1}", "batch.max_bytes"),
         ("batch: {max_flush_period: 0s}", "batch.max_flush_period"),
+        ("batch: {max_in_flight: 0}", "batch.max_in_flight"),
+        ("batch: {max_in_flight: 65}", "batch.max_in_flight"),
         ("rotation: {rotate_wait: 0s}", "rotation.rotate_wait"),
         (
             "checkpoint: {compact_after_bytes: 16777255}",
@@ -248,7 +251,7 @@ fn invalid_settings() {
 /// Guarantees: Boundary values and shared byte-unit parsing remain accepted.
 #[test]
 fn accepted_boundaries() {
-    let _ = compiled("max_recursion_depth: 1024\ndiscovery: {reconcile_interval: 24h, reconcile_jitter_percent: 25}\nreader: {eof_reprobe_interval: 1h}\nidentity: {fingerprint_bytes: 65535, ignored_header_bytes: 4294967295}\nlimits: {max_tracked_files: 1, max_pending_candidates: 1, max_open_files: 1}\nbatch: {max_records: 65535}\ncheckpoint: {compact_after_bytes: 16777256, compact_after_transactions: 18446744073709551615}").unwrap();
+    let _ = compiled("max_recursion_depth: 1024\ndiscovery: {reconcile_interval: 24h, reconcile_jitter_percent: 25}\nreader: {eof_reprobe_interval: 1h}\nidentity: {fingerprint_bytes: 65535, ignored_header_bytes: 4294967295}\nlimits: {max_tracked_files: 1, max_pending_candidates: 1, max_open_files: 1}\nbatch: {max_records: 65535, max_in_flight: 64}\ncheckpoint: {compact_after_bytes: 16777256, compact_after_transactions: 18446744073709551615}").unwrap();
     let _ = compiled("max_recursion_depth: 1\ndiscovery: {reconcile_interval: 100ms, reconcile_jitter_percent: 0}\nreader: {eof_reprobe_interval: 10ms}\nidentity: {fingerprint_bytes: 16}\nframing: {max_line_bytes: 4, max_record_bytes: 4, force_flush_period: 1ms}\nlimits: {max_read_bytes_per_turn: 1KiB}\ncheckpoint: {retention: 0s}").unwrap();
 }
 
@@ -660,6 +663,12 @@ fn resource_composition() {
     assert_eq!(
         m.batch_and_carry_over_bytes,
         c.inputs().settings().batch.max_bytes + m.record_bytes
+    );
+    let pipelined = compiled("batch: {max_in_flight: 8}").unwrap();
+    let pm = pipelined.inputs().resources();
+    assert_eq!(
+        pm.batch_and_carry_over_bytes,
+        pipelined.inputs().settings().batch.max_bytes * 8 + pm.record_bytes
     );
     let newline = compiled("").unwrap();
     let old_floor = newline.inputs().resources().framer_payload_bytes;
