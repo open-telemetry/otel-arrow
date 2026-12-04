@@ -143,7 +143,8 @@ pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     /// Output-port router.
     pub router: OutputRouter<Sender<PData>>,
-    /// Compiler-owned runtime bindings shared with the node's pipeline context.
+    /// Compiler-owned runtime bindings shared with the node's pipeline context,
+    /// or a test default arrival.
     node_bindings: Option<Arc<NodeBindings>>,
     /// Data-type-specific context materialization shared by local handler clones.
     context_materialization_plan: Option<ReceiverContextMaterialization<PData>>,
