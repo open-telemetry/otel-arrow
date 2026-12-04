@@ -269,6 +269,36 @@ fn bench_rfc3164_codec_materialization(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare ordinary and bracketed names on valid input and on late parse failures.
+fn bench_rfc5424_structured_data(c: &mut Criterion) {
+    let mut group = c.benchmark_group("rfc5424_structured_data");
+    let short_valid_values: &[u8] = br#"<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - [exampleSDID@32473 iut="3" eventSource="Application" eventID="1011"] An application event log entry"#;
+    let _ = group.throughput(Throughput::Bytes(short_valid_values.len() as u64));
+    let _ = group.bench_function("short_valid_values", |b| {
+        b.iter(|| black_box(bench_support::parse(black_box(short_valid_values))))
+    });
+    for len in [100, 10_000] {
+        let value = "a".repeat(len);
+        for (case, element) in [
+            ("ordinary_valid", format!(r#"[id k="{value}"] hello"#)),
+            ("ordinary_missing_quote", format!(r#"[id k="{value}"#)),
+            ("bracketed_valid", format!(r#"[a[b k="{value}"] hello"#)),
+            (
+                "late_bracketed_name_valid",
+                format!(r#"[id first="{value}" k[="v"] hello"#),
+            ),
+            ("bracketed_late_error", format!(r#"[a[b k="{value}" !]"#)),
+        ] {
+            let wire = format!("<14>1 - host app - - {element}");
+            let _ = group.throughput(Throughput::Bytes(wire.len() as u64));
+            let _ = group.bench_function(format!("{case}/{len}"), |b| {
+                b.iter(|| black_box(bench_support::parse(black_box(wire.as_bytes()))))
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parse_auto_detect,
@@ -276,6 +306,7 @@ criterion_group!(
     bench_cef_extensions,
     bench_arrow_batch_creation,
     bench_receiver_pdata_paths,
-    bench_rfc3164_codec_materialization
+    bench_rfc3164_codec_materialization,
+    bench_rfc5424_structured_data
 );
 criterion_main!(benches);
