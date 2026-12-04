@@ -9,7 +9,7 @@ use regex_automata::{
     util::captures::Captures,
 };
 use serde::Deserialize;
-use std::{cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
 
 mod json;
 mod update;
@@ -26,11 +26,65 @@ pub(super) enum DataError {
     ObservedFallback,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ExtractedStr<'a> {
+    /// Byte span into the original record `input`.
+    Input { start: usize, len: usize },
+    /// Borrowed slice backed by a parser-local scratch buffer.
+    Borrowed(&'a str),
+}
+
+impl<'a> ExtractedStr<'a> {
+    pub(super) fn as_str(self, input: &'a str) -> &'a str {
+        match self {
+            Self::Input { start, len } => &input[start..start + len],
+            Self::Borrowed(value) => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ParsedTimestamp {
+    None,
+    ObservedFallback,
+    Value(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParsedTemplate<'parser, B> {
+    pub body: Option<B>,
+    pub timestamp: ParsedTimestamp,
+    /// Deferred until timestamp fallback checks run so missing-timestamp errors preserve priority.
+    pub severity: Result<Option<(&'parser str, u8)>, DataError>,
+}
+
+impl<'parser, B> ParsedTemplate<'parser, B> {
+    pub(super) fn resolve(
+        self,
+        event: u64,
+        observed: u64,
+    ) -> Result<(Option<B>, Option<u64>, Option<(&'parser str, u8)>, bool), DataError> {
+        let (timestamp, fallback) = match self.timestamp {
+            ParsedTimestamp::None => (None, false),
+            ParsedTimestamp::Value(value) => (Some(value), false),
+            ParsedTimestamp::ObservedFallback if event != 0 => (None, false),
+            ParsedTimestamp::ObservedFallback => {
+                if observed == 0 {
+                    return Err(DataError::Timestamp);
+                }
+                (Some(observed), true)
+            }
+        };
+        let severity = self.severity?;
+        Ok((self.body, timestamp, severity, fallback))
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Candidate {
-    pub body: Option<String>,
+pub(super) struct Candidate<'parser, 'input> {
+    pub body: Option<Cow<'input, str>>,
     pub timestamp: Option<u64>,
-    pub severity: Option<(String, u8)>,
+    pub severity: Option<(&'parser str, u8)>,
     pub fallback: bool,
 }
 
@@ -155,12 +209,33 @@ impl Parser {
         Ok(scratch)
     }
 
-    pub(super) fn parse(
-        &self,
-        input: &str,
+    pub(super) fn parse<'parser, 'input>(
+        &'parser self,
+        input: &'input str,
         event: u64,
         observed: u64,
-    ) -> Result<Candidate, DataError> {
+    ) -> Result<Candidate<'parser, 'input>, DataError> {
+        let template = self.parse_with(input, Some((event, observed)), |extracted| {
+            Ok(match extracted {
+                ExtractedStr::Input { start, len } => Cow::Borrowed(&input[start..start + len]),
+                ExtractedStr::Borrowed(value) => Cow::Owned(value.to_owned()),
+            })
+        })?;
+        let (body, timestamp, severity, fallback) = template.resolve(event, observed)?;
+        Ok(Candidate {
+            body,
+            timestamp,
+            severity,
+            fallback,
+        })
+    }
+
+    pub(super) fn parse_with<'parser, B>(
+        &'parser self,
+        input: &str,
+        row_times: Option<(u64, u64)>,
+        store_body: impl FnOnce(ExtractedStr<'_>) -> Result<B, DataError>,
+    ) -> Result<ParsedTemplate<'parser, B>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
         }
@@ -184,9 +259,10 @@ impl Parser {
                     }
                 })?;
                 self.map(
-                    |index| document.lookup(&self.sources[index]),
-                    event,
-                    observed,
+                    input,
+                    row_times,
+                    |index| document.lookup_extracted(&self.sources[index]),
+                    store_body,
                 )
             }
             Format::Regex => {
@@ -199,13 +275,17 @@ impl Parser {
                     return Err(DataError::Extraction);
                 }
                 self.map(
+                    input,
+                    row_times,
                     |index| {
                         Ok(captures
                             .get_group_by_name(&self.sources[index][0])
-                            .map(|span| &input[span.start..span.end]))
+                            .map(|span| ExtractedStr::Input {
+                                start: span.start,
+                                len: span.end - span.start,
+                            }))
                     },
-                    event,
-                    observed,
+                    store_body,
                 )
             }
             Format::Csv => {
@@ -217,7 +297,12 @@ impl Parser {
                     .ok_or(DataError::Extraction)?
                     .as_bytes()[0];
                 if input.is_empty() && columns.len() == 1 {
-                    return self.map(|_| Ok(Some("")), event, observed);
+                    return self.map(
+                        input,
+                        row_times,
+                        |_| Ok(Some(ExtractedStr::Input { start: 0, len: 0 })),
+                        store_body,
+                    );
                 }
                 let fields = validate_csv(input, delimiter)?;
                 if fields > self.config.limits.max_entries.get() {
@@ -259,66 +344,94 @@ impl Parser {
                 let text =
                     std::str::from_utf8(&output[..written]).map_err(|_| DataError::Extraction)?;
                 self.map(
+                    input,
+                    row_times,
                     |index| {
                         let column = columns
                             .iter()
                             .position(|column| column == &self.sources[index][0])
                             .ok_or(())?;
                         let start = if column == 0 { 0 } else { ends[column - 1] };
-                        Ok(Some(&text[start..ends[column]]))
+                        Ok(Some(ExtractedStr::Borrowed(&text[start..ends[column]])))
                     },
-                    event,
-                    observed,
+                    store_body,
                 )
             }
         }
     }
 
-    fn map<'input>(
-        &self,
-        mut lookup: impl FnMut(usize) -> Result<Option<&'input str>, ()>,
-        event: u64,
-        observed: u64,
-    ) -> Result<Candidate, DataError> {
-        let mut result = Candidate::default();
+    fn map<'parser, 'tmp, B>(
+        &'parser self,
+        input: &str,
+        row_times: Option<(u64, u64)>,
+        mut lookup: impl FnMut(usize) -> Result<Option<ExtractedStr<'tmp>>, ()>,
+        store_body: impl FnOnce(ExtractedStr<'tmp>) -> Result<B, DataError>,
+    ) -> Result<ParsedTemplate<'parser, B>, DataError> {
         let mut index = 0;
-        if self.config.body.is_some() {
-            result.body = Some(
-                lookup(index)
-                    .map_err(|_| DataError::Body)?
-                    .ok_or(DataError::Body)?
-                    .to_owned(),
-            );
+        let raw_body = if self.config.body.is_some() {
+            let value = lookup(index)
+                .map_err(|_| DataError::Body)?
+                .ok_or(DataError::Body)?;
             index += 1;
-        }
-        if let Some(mapping) = &self.config.timestamp {
+            Some(value)
+        } else {
+            None
+        };
+        let timestamp = if let Some(mapping) = &self.config.timestamp {
             let TimestampFormat::Rfc3339 = mapping.format;
-            match lookup(index).map_err(|_| DataError::Timestamp)? {
-                Some(value) => {
-                    result.timestamp = Some(parse_timestamp(value).ok_or(DataError::Timestamp)?)
-                }
-                None if event != 0 => (),
+            let timestamp = match lookup(index).map_err(|_| DataError::Timestamp)? {
+                Some(value) => ParsedTimestamp::Value(
+                    parse_timestamp(value.as_str(input)).ok_or(DataError::Timestamp)?,
+                ),
                 None => match mapping.on_missing {
-                    MissingTimestamp::Preserve => (),
+                    MissingTimestamp::Preserve => ParsedTimestamp::None,
                     MissingTimestamp::Observed => {
-                        if observed == 0 {
+                        if let Some((0, 0)) = row_times {
                             return Err(DataError::Timestamp);
                         }
-                        result.timestamp = Some(observed);
-                        result.fallback = true;
+                        ParsedTimestamp::ObservedFallback
                     }
                 },
-            }
+            };
             index += 1;
-        }
-        if let Some(mapping) = &self.config.severity {
+            timestamp
+        } else {
+            ParsedTimestamp::None
+        };
+        let severity = if let Some(mapping) = &self.config.severity {
             let text = lookup(index)
                 .map_err(|_| DataError::Severity)?
-                .ok_or(DataError::Severity)?;
-            let number = mapping.mapping.get(text).ok_or(DataError::Severity)?;
-            result.severity = Some((text.to_owned(), *number));
+                .ok_or(DataError::Severity)?
+                .as_str(input);
+            // Borrow the configured severity key directly to avoid per-record string allocations.
+            mapping
+                .mapping
+                .get_key_value(text)
+                .map(|(key, &number)| Some((key.as_str(), number)))
+                .ok_or(DataError::Severity)
+        } else {
+            Ok(None)
+        };
+        if row_times.is_some() {
+            let severity = severity?;
+            let body = raw_body.map(store_body).transpose()?;
+            return Ok(ParsedTemplate {
+                body,
+                timestamp,
+                severity: Ok(severity),
+            });
         }
-        Ok(result)
+        // Only stage body bytes when severity succeeded; otherwise every row fails atomically.
+        let body = if severity.is_ok() {
+            raw_body.map(store_body).transpose()?
+        } else {
+            None
+        };
+        Ok(ParsedTemplate {
+            body,
+            timestamp,
+            severity,
+        })
     }
 }
 
@@ -626,7 +739,7 @@ mod tests {
                 Ok(Candidate {
                     body: Some(body.into()),
                     timestamp: Some(2_000_000_000),
-                    severity: Some((severity.0.into(), severity.1)),
+                    severity: Some(severity),
                     fallback: false,
                 }),
                 "{format}"
