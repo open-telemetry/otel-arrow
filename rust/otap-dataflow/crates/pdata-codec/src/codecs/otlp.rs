@@ -67,7 +67,10 @@ pub fn resolve_otlp() -> Result<ResolvedCodec, RegistryError> {
 }
 
 const INITIAL_BUFFER_CAPACITY: usize = 8 * 1024;
-const MAX_RETAINED_BUFFER_CAPACITY: usize = 256 * 1024;
+// Retained scratch cap per active signal encoder; 2 MiB covers typical
+// multi-thousand-record OTLP batches without per-batch Vec growth while still
+// bounding idle memory after oversized bursts.
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 2 * 1024 * 1024;
 
 /// OTLP decoder using borrowed raw views and best-effort validation.
 ///
@@ -556,5 +559,79 @@ mod tests {
             assert!(service.decode(&valid).is_ok());
         }
         assert_eq!(service.test_instance_count().unwrap(), 1);
+    }
+
+    fn sized_logs_records(count: usize, body_len: usize) -> OtapArrowRecords {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::AnyValue;
+
+        let mut logs = logs_with_full_resource_and_scope();
+        logs.resource_logs[0].scope_logs.truncate(1);
+        let records = &mut logs.resource_logs[0].scope_logs[0].log_records;
+        for record in records.iter_mut() {
+            record.body = Some(AnyValue::new_string("x".repeat(body_len)));
+        }
+        *records = records.iter().cycle().take(count).cloned().collect();
+        let bytes: Bytes = logs.encode_to_vec().into();
+        let service = CodecService::new().unwrap();
+        let codec = service
+            .registry()
+            .resolve_decoder(&OTLP_ENCODING, SignalType::Logs)
+            .unwrap();
+        let encoded = codec.admit(SignalType::Logs, bytes).unwrap();
+        service.decode(&encoded).unwrap()
+    }
+
+    /// Scenario: Repeated ~550 KiB OTLP log batches followed by a tiny batch on one encoder.
+    /// Guarantees: The scratch buffer stays warm without reallocating and detached bytes
+    /// do not pin oversized power-of-two capacity.
+    #[test]
+    fn encoder_reuses_warm_buffer_and_avoids_oversized_detached_slack() {
+        let mut encoder = OtlpEncoder::new(EncodePolicy::default());
+        let mut medium = sized_logs_records(1500, 320);
+
+        // First batch warms the scratch buffer (grows to 1 MiB <= 2 MiB cap).
+        let first = encoder.prepare_encode(&mut medium).unwrap().into_bytes();
+        let medium_len = first.len();
+        assert!(medium_len > 500 * 1024 && medium_len < 600 * 1024);
+        assert_eq!(Vec::from(first).capacity(), medium_len);
+
+        // Subsequent batches reuse the exact same scratch allocation in place.
+        let output = encoder.prepare_encode(&mut medium).unwrap();
+        let warm_ptr = output.as_ref().as_ptr();
+        let second = output.into_bytes();
+        assert_eq!(second.len(), medium_len);
+        assert_eq!(Vec::from(second).capacity(), medium_len);
+
+        let third_output = encoder.prepare_encode(&mut medium).unwrap();
+        assert_eq!(third_output.as_ref().as_ptr(), warm_ptr);
+        drop(third_output);
+
+        // A small batch encoded on the warm 1 MiB scratch still yields tight bytes.
+        let mut small = sized_logs_records(10, 320);
+        let small_bytes = encoder.prepare_encode(&mut small).unwrap().into_bytes();
+        let small_len = small_bytes.len();
+        assert!(small_len < 8 * 1024);
+        assert_eq!(Vec::from(small_bytes).capacity(), small_len);
+    }
+
+    /// Scenario: An OTLP batch exceeds the retained scratch capacity cap.
+    /// Guarantees: Detached bytes stay tight when slack is large and the encoder
+    /// bounds its retained scratch capacity afterward.
+    #[test]
+    fn encoder_bounds_retained_capacity_after_oversized_batch() {
+        let mut encoder = OtlpEncoder::new(EncodePolicy::default());
+        let mut burst = sized_logs_records(7000, 320);
+
+        let burst_bytes = encoder.prepare_encode(&mut burst).unwrap().into_bytes();
+        let burst_len = burst_bytes.len();
+        assert!(burst_len > MAX_RETAINED_BUFFER_CAPACITY);
+        assert_eq!(Vec::from(burst_bytes).capacity(), burst_len);
+
+        let logs_state = encoder
+            .state
+            .logs
+            .as_ref()
+            .expect("logs encoder initialized");
+        assert!(logs_state.buffer.capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
     }
 }
