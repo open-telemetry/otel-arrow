@@ -1179,7 +1179,7 @@ impl<'a> ExprPlanner<'a> {
         let either_side_literal = is_literal_eval(&left) || is_literal_eval(&right);
 
         // handle case-insensitive equality
-        let is_case_sensitive_equals = !case_sensitive && operator == Operator::Eq;
+        let is_case_insensitive_equals = !case_sensitive && operator == Operator::Eq;
 
         // Try fused attribute comparison optimization: when one side is an attribute
         // access and the other is a typed literal, skip the expensive key-filter +
@@ -1215,16 +1215,17 @@ impl<'a> ExprPlanner<'a> {
             resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
         }
         let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
-        if !either_side_literal || is_case_sensitive_equals {
-            // For cases where both sides of the comparison are not literals these cases, we want
-            // to use a special comparison evaluation which handles:
+        if !either_side_literal || is_case_insensitive_equals {
+            // When both sides of the comparison are not literals, we want to use a special
+            // comparison evaluation which handles:
             // - when each side resolves to a different type (the normal DF binary expr evaluation
             //   produces an error for this case)
-            // - when both sides are null we treat want to treat this as equal whereas datafusion
-            //   will produce a `null` which may get coerced into false by ScopedExpr.
+            // - when both sides are null we want to treat this as equal whereas datafusion will
+            //   produce a `null` which may get coerced into false by ScopedExpr.
             //
-            // This special function also handles case insensitive string equality check, hence why
-            // it's also used for this purpose regardless of whether either sides is a literals.
+            // This special function also handles the case-insensitive string equality check, which
+            // is why it is also used for that purpose regardless of whether either side is a
+            // literal.
             expr = self.compare_using_udf(operator, expr, case_sensitive);
         }
 

@@ -5427,6 +5427,37 @@ mod test {
         );
     }
 
+    /// Scenario: a case-insensitive equals (`=~`) compares two binary-valued attributes, a type
+    /// the `eq_ignore_ascii_case` kernel does not support.
+    /// Guarantees: the comparison falls back to a plain equality check instead of failing the
+    /// batch, so equal byte values match and unequal ones do not.
+    #[tokio::test]
+    async fn test_filter_two_binary_attributes_case_insensitive_equals() {
+        let log_records = vec![
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_bytes(b"val")),
+                    KeyValue::new("b", AnyValue::new_bytes(b"val")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_bytes(b"val")),
+                    KeyValue::new("b", AnyValue::new_bytes(b"other")),
+                ])
+                .finish(),
+        ];
+
+        let query = "logs | where attributes[\"a\"] =~ attributes[\"b\"]";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[0].clone()]
+        );
+    }
+
     #[tokio::test]
     async fn test_filter_by_attributes_case_insensitive_equals_opl_parser() {
         test_filter_by_attributes_case_insensitive_equals::<OplParser>().await

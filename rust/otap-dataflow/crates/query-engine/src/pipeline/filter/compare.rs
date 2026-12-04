@@ -721,19 +721,19 @@ fn case_insensitive_equals(
     Ok(BooleanArray::new(result_vals, None))
 }
 
-/// Check if this datum is a type that will be accepted by the [`eq_ignore_ascii_case`] kernel
-fn is_stringlike_for_case_insensitive_compare(dataum: &dyn Datum) -> bool {
-    let (arr, _) = dataum.get();
+/// Check if this datum is a type that will be accepted by the [`eq_ignore_ascii_case`] kernel.
+///
+/// Note binary types (`Binary`, `LargeBinary`, `BinaryView`) are intentionally excluded: the
+/// kernel only supports the case-insensitive equals operation for the UTF-8 string types and
+/// returns an error for binary inputs. Binary values therefore fall back to a plain equality
+/// comparison.
+fn is_stringlike_for_case_insensitive_compare(datum: &dyn Datum) -> bool {
+    let (arr, _) = datum.get();
     let arr_v = arr.as_any_dictionary_opt();
     let arr = arr_v.map(|d| d.values().as_ref()).unwrap_or(arr);
     matches!(
         arr.data_type(),
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::LargeBinary
-            | DataType::Binary
-            | DataType::BinaryView
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
 }
 
@@ -745,7 +745,7 @@ mod test {
 
     use arrow::{
         array::{
-            DictionaryArray, Int64Array, NullArray, StringArray, StructArray,
+            BinaryArray, DictionaryArray, Int64Array, NullArray, StringArray, StructArray,
             TimestampNanosecondArray, UInt16Array,
         },
         buffer::{BooleanBuffer, NullBuffer},
@@ -1801,6 +1801,34 @@ mod test {
         let result = case_insensitive_equals(&l, &r).unwrap();
         let expected = BooleanArray::new(
             BooleanBuffer::from(vec![true, false, true, false, false, true]),
+            None,
+        );
+        assert_eq!(result, expected);
+    }
+
+    /// Scenario: `case_insensitive_equals` is invoked with binary inputs, a type the
+    /// `eq_ignore_ascii_case` kernel does not support, including null entries on both sides.
+    /// Guarantees: it falls back to a plain equality comparison (no error) where equal byte values
+    /// compare true, unequal ones compare false, and two null entries compare true.
+    #[test]
+    fn test_case_insensitive_equals_binary_degenerates_to_eq() {
+        let l = BinaryArray::from_opt_vec(vec![
+            Some(b"val".as_ref()),
+            Some(b"abc".as_ref()),
+            None,
+            Some(b"xyz".as_ref()),
+            None,
+        ]);
+        let r = BinaryArray::from_opt_vec(vec![
+            Some(b"val".as_ref()),
+            Some(b"ABC".as_ref()),
+            Some(b"xyz".as_ref()),
+            None,
+            None,
+        ]);
+        let result = case_insensitive_equals(&l, &r).unwrap();
+        let expected = BooleanArray::new(
+            BooleanBuffer::from(vec![true, false, false, false, true]),
             None,
         );
         assert_eq!(result, expected);
