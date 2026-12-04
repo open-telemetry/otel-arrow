@@ -256,7 +256,6 @@ impl SourceQuery {
 
 fn tokenize(sql: &str, dialect: &dyn Dialect) -> Result<Vec<TokenWithSpan>, SourceQueryError> {
     let tokens = Tokenizer::new(dialect, sql)
-        .with_unescape(!dialect.is::<sqlparser::dialect::MySqlDialect>())
         .tokenize_with_location()
         .map_err(|_| SourceQueryError::Syntax)?;
     if dialect.is::<sqlparser::dialect::MySqlDialect>() {
@@ -927,6 +926,19 @@ impl Visitor for ReadOnly {
         if select.into.is_some() || select.projection.iter().any(|item| {
             matches!(item,SelectItem::ExprWithAlias {alias,..} if alias.quote_style.is_none() && alias.value.starts_with('@'))
         }) { return ControlFlow::Break(SourceQueryError::Statement); }
+        // MySQL string-literal column aliases use MySQL-specific backslash escapes
+        // that can diverge from sqlparser's string unescaping and shadow ORDER BY names.
+        if self.system == DatabaseSystem::MySql
+            && select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::ExprWithAlias { alias, .. }
+                        if matches!(alias.quote_style, Some('\'' | '"'))
+                )
+            })
+        {
+            return ControlFlow::Break(SourceQueryError::Columns);
+        }
         ControlFlow::Continue(())
     }
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {

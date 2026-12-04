@@ -298,3 +298,112 @@ fn fingerprint_and_diagnostics_are_redacted() {
     let deep = format!("SELECT {}1{}", "(".repeat(200), ")".repeat(200));
     assert!(prepare(config(&deep, "snapshot")).is_err());
 }
+
+/// Scenario: MySQL bit and hex literals contain quote or escape sequences that diverge from sqlparser.
+/// Guarantees: Malformed byte/hex literals that could hide SQL are rejected while valid bit/hex literals pass.
+#[test]
+fn bit_and_hex_literals_cannot_smuggle_sql() {
+    let smuggled_incremental = r#"SELECT e.id, b'01''p\'' FROM events e WHERE SLEEP(5) OR /*' AS x FROM events e WHERE e.id > /**/ :last_id ORDER BY e.id"#;
+    assert!(prepare(config(smuggled_incremental, "scalar")).is_err());
+
+    let smuggled_snapshot = r#"WITH c AS (SELECT 1 AS b) SELECT b"\"" FROM c WHERE GET_LOCK('x', 10) INTO OUTFILE '/tmp/out' -- ""#;
+    assert!(prepare(config(smuggled_snapshot, "snapshot")).is_err());
+
+    let smuggled_hex = r#"SELECT X'01''p\'' FROM events WHERE SLEEP(1) -- '"#;
+    assert!(prepare(config(smuggled_hex, "snapshot")).is_err());
+
+    for valid in [
+        "SELECT b'0101', B'', 0b0101, X'1A2B', 0x123 FROM events",
+        "SELECT id, b'01', X'AB', 0x123 FROM events WHERE id > :last_id ORDER BY id",
+    ] {
+        let mode = if valid.contains(":last_id") {
+            "scalar"
+        } else {
+            "snapshot"
+        };
+        assert!(prepare(config(valid, mode)).is_ok(), "{valid}");
+    }
+}
+
+/// Scenario: MySQL string-literal aliases or backtick-escaped identifiers interact with ORDER BY and metadata.
+/// Guarantees: String-literal aliases cannot shadow cursor ordering and backtick-escaped cursor columns unescape to live names.
+#[test]
+fn alias_unescaping_and_backtick_cursors_match_mysql() {
+    let mut shadowing = config(
+        r#"SELECT id AS cursor_id, bad_col AS "\i\d" FROM events WHERE id > :last_id ORDER BY id"#,
+        "scalar",
+    );
+    shadowing["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(shadowing).is_err());
+
+    let mut backtick = config(
+        "SELECT `a``b`, payload FROM events WHERE `a``b` > :last_id ORDER BY `a``b`",
+        "scalar",
+    );
+    backtick["watermark"]["column"] = json!("a`b");
+    let plan = prepare(backtick).expect("backtick-escaped cursor column should unescape");
+    let col = |name: &str| ColumnMetadata {
+        name: name.into(),
+        source_type: "BIGINT".into(),
+        nullable: false,
+    };
+    assert!(plan.validate_columns(&[col("a`b"), col("payload")]).is_ok());
+}
+
+/// Scenario: A non-LATERAL derived table in MySQL references a cursor-dependent grandparent query, or an inner differently-cased CTE tries to shadow an outer paginated CTE.
+/// Guarantees: Both cursor-dependent nested pagination patterns fail closed while genuinely independent derived limits remain accepted.
+#[test]
+fn mysql_nested_pagination_tracks_grandparent_and_cte_case() {
+    let grandparent_dependent = "\
+        SELECT e.id \
+        FROM events e CROSS JOIN (SELECT :last_id AS mark) p \
+        WHERE e.id > :last_id AND EXISTS ( \
+            SELECT 1 FROM ( \
+                SELECT n.id FROM events n \
+                WHERE n.id > p.mark ORDER BY n.id LIMIT 2 OFFSET 1 \
+            ) cut WHERE cut.id = e.id \
+        ) ORDER BY e.id";
+    assert!(prepare(config(grandparent_dependent, "scalar")).is_err());
+
+    let grandparent_independent = "\
+        SELECT e.id \
+        FROM events e CROSS JOIN (SELECT 1 AS mark) p \
+        WHERE e.id > :last_id AND EXISTS ( \
+            SELECT 1 FROM ( \
+                SELECT n.id FROM events n \
+                WHERE n.id > p.mark ORDER BY n.id LIMIT 2 OFFSET 1 \
+            ) cut WHERE cut.id = e.id \
+        ) ORDER BY e.id";
+    assert!(prepare(config(grandparent_independent, "scalar")).is_ok());
+
+    let cte_case_shadow = "\
+        WITH e AS (SELECT id FROM events WHERE id > :last_id LIMIT 5) \
+        SELECT id FROM ( \
+            WITH E AS (SELECT 1 AS id) \
+            SELECT id FROM e \
+        ) sub WHERE id > :last_id ORDER BY id";
+    assert!(prepare(config(cte_case_shadow, "scalar")).is_err());
+
+    let cte_exact_shadow = "\
+        WITH e AS (SELECT id FROM events WHERE id > :last_id LIMIT 5) \
+        SELECT id FROM ( \
+            WITH e AS (SELECT 1 AS id) \
+            SELECT id FROM e \
+        ) sub WHERE id > :last_id ORDER BY id";
+    assert!(prepare(config(cte_exact_shadow, "scalar")).is_ok());
+}
+
+/// Scenario: Valid MySQL SQL triggers mysql_common's named-parameter scanner bug on `-'`.
+/// Guarantees: Preparation fails closed rather than letting the driver silently rewrite a string literal.
+#[test]
+fn rejects_sql_that_driver_named_param_parser_would_rewrite() {
+    let rewritten = "SELECT 1-'2' AS n, ':tag' AS label";
+    assert!(prepare(config(rewritten, "snapshot")).is_err());
+
+    let safe = "SELECT 1 - '2' AS n, ':tag' AS label";
+    let plan = prepare(config(safe, "snapshot")).expect("spaced subtraction stays byte-identical");
+    let parsed = mysql_common::named_params::ParsedNamedParams::parse(plan.driver_sql().as_bytes())
+        .expect("no mixed params");
+    assert!(parsed.params().is_empty());
+    assert_eq!(parsed.query(), plan.driver_sql().as_bytes());
+}

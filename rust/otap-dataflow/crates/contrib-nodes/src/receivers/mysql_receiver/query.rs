@@ -70,6 +70,18 @@ impl MySqlQueryPlan {
         })?;
         let source =
             SourceQuery::compile(&query, DatabaseSystem::MySql).map_err(MySqlConfigError::from)?;
+        // mysql_async::Conn::prep always runs mysql_common's named-parameter scanner.
+        // Fail closed if that scanner would error or rewrite any bytes of execution SQL.
+        let execution_bytes = source.execution_sql().as_bytes();
+        let parsed = mysql_common::named_params::ParsedNamedParams::parse(execution_bytes)
+            .map_err(|_| {
+                MySqlConfigError::new("MySQL driver parameter scanner rejected the prepared query")
+            })?;
+        if !parsed.params().is_empty() || parsed.query() != execution_bytes {
+            return Err(MySqlConfigError::new(
+                "MySQL driver parameter scanner would rewrite the prepared query",
+            ));
+        }
         let mut parameters = source
             .parameter_order()
             .iter()

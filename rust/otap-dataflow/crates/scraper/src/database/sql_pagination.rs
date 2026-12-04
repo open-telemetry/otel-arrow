@@ -33,7 +33,7 @@ struct Scope {
     recursive: bool,
     definition: Option<usize>,
     sources: Option<usize>,
-    correlation_floor: usize,
+    visible_sources: Vec<usize>,
     single_select: bool,
 }
 
@@ -136,8 +136,9 @@ impl Dependencies<'_> {
     }
 }
 
-// Dependency checks must not assume a SQL Server collation is case-sensitive.
-// Uncertain matches retain outer candidates rather than hiding a dependency.
+// Dependency checks must not assume a SQL Server or MySQL collation/table-name
+// setting is case-sensitive. Uncertain matches retain outer candidates rather
+// than hiding a dependency.
 fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool, bool) {
     if system == DatabaseSystem::SqlServer {
         let left = left.value.trim_end_matches(' ');
@@ -145,6 +146,14 @@ fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool,
         return (
             !left.is_ascii() || !right.is_ascii() || left.eq_ignore_ascii_case(right),
             left == right,
+        );
+    }
+    if system == DatabaseSystem::MySql {
+        return (
+            !left.value.is_ascii()
+                || !right.value.is_ascii()
+                || left.value.eq_ignore_ascii_case(&right.value),
+            left.value == right.value,
         );
     }
     if left.value.is_ascii() && right.value.is_ascii() {
@@ -166,24 +175,28 @@ impl Visitor for Dependencies<'_> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         let node = self.query_node(query);
-        let correlation_floor = if self
+        let isolated = self
             .blocks
             .last()
-            .is_some_and(|&parent| self.nodes[parent].isolation_boundary)
-        {
-            self.scopes.len()
-        } else {
-            self.scopes
-                .last()
-                .map_or(0, |scope| scope.correlation_floor)
+            .is_some_and(|&parent| self.nodes[parent].isolation_boundary);
+        // Non-LATERAL derived tables in MySQL cannot reference same-FROM siblings,
+        // but can still correlate with grandparent scopes.
+        let visible_sources = match self.scopes.last() {
+            None => Vec::new(),
+            Some(_) if isolated && self.system != DatabaseSystem::MySql => Vec::new(),
+            Some(parent) if isolated => parent.visible_sources.clone(),
+            Some(parent) => {
+                let mut visible = parent.visible_sources.clone();
+                if let Some(sources) = parent.sources {
+                    visible.push(sources);
+                }
+                visible
+            }
         };
         // Correlated scopes can read cursor-derived values from outer inputs.
         // Do not inherit outer WHERE/projection dependencies: the mandatory
         // outer guard alone must not make an independent source unsafe.
-        for source in self.scopes[correlation_floor..]
-            .iter()
-            .filter_map(|scope| scope.sources)
-        {
+        for &source in &visible_sources {
             self.nodes[node].inputs.push(source);
         }
         let definition = if let Some(parent) = self.scopes.last_mut() {
@@ -214,7 +227,7 @@ impl Visitor for Dependencies<'_> {
             recursive: query.with.as_ref().is_some_and(|with| with.recursive),
             definition: None,
             sources: None,
-            correlation_floor,
+            visible_sources,
             single_select: matches!(&*query.body, SetExpr::Select(_)),
         });
         self.blocks.push(node);
@@ -246,10 +259,7 @@ impl Visitor for Dependencies<'_> {
         let Some(scope) = self.scopes.last() else {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
-        for source in self.scopes[scope.correlation_floor..self.scopes.len() - 1]
-            .iter()
-            .filter_map(|scope| scope.sources)
-        {
+        for &source in &scope.visible_sources {
             self.nodes[node].inputs.push(source);
         }
         let Some(scope) = self.scopes.last_mut() else {

@@ -109,14 +109,32 @@ impl Dialect for MySql {
 }
 
 pub(super) fn validate_tokens(tokens: &[TokenWithSpan]) -> Result<(), SourceQueryError> {
-    if tokens.iter().any(|token| match &token.token {
-        Token::Whitespace(Whitespace::MultiLineComment(text)) => {
-            text.starts_with(['!', '+']) || text.starts_with("M!")
+    for token in tokens {
+        match &token.token {
+            Token::Whitespace(Whitespace::MultiLineComment(text))
+                if text.starts_with(['!', '+']) || text.starts_with("M!") =>
+            {
+                return Err(SourceQueryError::Statement);
+            }
+            Token::Assignment => return Err(SourceQueryError::Statement),
+            // sqlparser tokenizes b'...' / b"..." / X'...' with quote/escape rules that
+            // diverge from MySQL 8.4 bit/hex literals. Require strict bit/hex payloads
+            // and reject unsupported double-quoted or triple-quoted byte literals.
+            Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_) => {
+                return Err(SourceQueryError::Syntax);
+            }
+            Token::SingleQuotedByteStringLiteral(bits)
+                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) =>
+            {
+                return Err(SourceQueryError::Syntax);
+            }
+            Token::HexStringLiteral(hex) if !hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                return Err(SourceQueryError::Syntax);
+            }
+            _ => {}
         }
-        Token::Assignment => true,
-        _ => false,
-    }) {
-        return Err(SourceQueryError::Statement);
     }
     Ok(())
 }
