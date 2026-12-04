@@ -6415,15 +6415,6 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
@@ -6763,7 +6754,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "keyed_priority_queue",
- "lru 0.18.5",
+ "lru",
  "mysql_common 0.37.3",
  "percent-encoding",
  "rand 0.10.4",
@@ -8591,12 +8582,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paris"
-version = "1.5.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fecab3723493c7851f292cb060f3ee1c42f19b8d749345d0d7eaf3fd19aa62d"
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9629,7 +9614,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "itertools 0.14.0",
  "kasuari",
- "lru 0.18.5",
+ "lru",
  "palette",
  "serde",
  "strum",
@@ -12899,8 +12884,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_common"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "dirs",
  "flate2",
@@ -12908,7 +12893,6 @@ dependencies = [
  "log",
  "miette",
  "once_cell",
- "paris",
  "regex",
  "reqwest 0.13.5",
  "schemars 1.2.3",
@@ -12924,8 +12908,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_diff"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "serde_json",
  "similar",
@@ -12934,8 +12918,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_forge"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "convert_case 0.12.0",
  "dirs",
@@ -12969,8 +12953,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_resolved_schema"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "log",
  "schemars 1.2.3",
@@ -12983,15 +12967,14 @@ dependencies = [
 
 [[package]]
 name = "weaver_resolver"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "globset",
  "itertools 0.15.0",
  "log",
- "lru 0.16.4",
+ "lru",
  "miette",
- "rand 0.10.4",
  "rayon",
  "semver",
  "serde",
@@ -13007,8 +12990,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_semconv"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "glob",
  "globset",
@@ -13031,8 +13014,8 @@ dependencies = [
 
 [[package]]
 name = "weaver_version"
-version = "0.28.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=e0f0703aad1adcaa28dc807e9e70a74e323ad4da#e0f0703aad1adcaa28dc807e9e70a74e323ad4da"
+version = "0.29.0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=4fdd930d8c7a05da00076b3462326559cec79670#4fdd930d8c7a05da00076b3462326559cec79670"
 dependencies = [
  "schemars 1.2.3",
  "semver",
