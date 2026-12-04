@@ -721,6 +721,22 @@ fn case_insensitive_equals(
     Ok(BooleanArray::new(result_vals, None))
 }
 
+/// Check if this datum is a type that will be accepted by [`case_insensitive_str_compare`].
+///
+/// Note binary types (`Binary`, `LargeBinary`, `BinaryView`) are intentionally excluded: the
+/// ASCII kernel only supports the case-insensitive equals operation for the UTF-8 string types
+/// and returns an error for binary inputs. Binary values therefore fall back to a plain equality
+/// comparison.
+fn is_stringlike_for_case_insensitive_compare(datum: &dyn Datum) -> bool {
+    let (arr, _) = datum.get();
+    let arr_v = arr.as_any_dictionary_opt();
+    let arr = arr_v.map(|d| d.values().as_ref()).unwrap_or(arr);
+    matches!(
+        arr.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
 /// Compare two string datums for case-insensitive equality, producing a `BooleanArray` that is
 /// null wherever either input is null (matching the [`eq_ignore_ascii_case`] kernel's output so
 /// the caller's null-coercion applies unchanged).
@@ -803,22 +819,6 @@ fn case_fold_values(arr: &dyn Array) -> ArrayRef {
 fn fold_string_iter<'a>(iter: impl Iterator<Item = Option<&'a str>>) -> StringArray {
     iter.map(|v| v.map(caseless::default_case_fold_str))
         .collect()
-}
-
-/// Check if this datum is a type that will be accepted by [`case_insensitive_str_compare`].
-///
-/// Note binary types (`Binary`, `LargeBinary`, `BinaryView`) are intentionally excluded: the
-/// ASCII kernel only supports the case-insensitive equals operation for the UTF-8 string types
-/// and returns an error for binary inputs. Binary values therefore fall back to a plain equality
-/// comparison.
-fn is_stringlike_for_case_insensitive_compare(datum: &dyn Datum) -> bool {
-    let (arr, _) = datum.get();
-    let arr_v = arr.as_any_dictionary_opt();
-    let arr = arr_v.map(|d| d.values().as_ref()).unwrap_or(arr);
-    matches!(
-        arr.data_type(),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
 }
 
 #[cfg(test)]
