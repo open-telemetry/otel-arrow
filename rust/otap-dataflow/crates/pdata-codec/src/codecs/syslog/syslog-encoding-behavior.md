@@ -69,8 +69,10 @@ still match. RFC 5424 preserves `syslog.version` (`0..=255`),
 brackets, and literal BOMs. Other profiles reject non-NIL structured data.
 Unclosed structured data cannot be combined with a message.
 Non-ASCII RFC 5424 messages, including wrapped CEF, carry a UTF-8 BOM.
-The encoder also marks a present but empty message. Nonempty ASCII messages
-are written without a BOM, even when they start with `[`. If the text starts
+The encoder also marks a present but empty message if the BOM fits within the
+16 KiB limit. Otherwise, the trailing space alone preserves the empty message.
+Nonempty ASCII messages are written without a BOM, even when they start with
+`[`. If the text starts
 with a literal BOM, the encoder prepends another so decoding preserves the
 original character.
 

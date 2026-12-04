@@ -75,8 +75,8 @@ pub(super) fn mark_message(message: &mut Vec<u8>, body_start: usize) -> Result<u
     let body = &message[body_start..];
     // Mark non-ASCII text as UTF-8. The decoder removes one BOM, so a BOM
     // already in the message text is kept.
-    // Also mark present but empty messages.
-    if !body.is_ascii() || body.is_empty() {
+    // Mark empty messages only if the BOM fits.
+    if !body.is_ascii() || (body.is_empty() && message.len() <= MAX_MESSAGE_SIZE - UTF8_BOM.len()) {
         append_bytes(message, UTF8_BOM)?;
         message[body_start..].rotate_right(UTF8_BOM.len());
         return Ok(body_start + UTF8_BOM.len());

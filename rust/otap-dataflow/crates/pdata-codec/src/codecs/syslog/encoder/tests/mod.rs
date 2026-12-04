@@ -1550,6 +1550,28 @@ fn syslog_rfc5424_exact_limit_bracket_message() {
     assert_eq!(messages(&encoded), [wire.as_slice()]);
 }
 
+/// Scenario: An empty RFC 5424 message leaves zero to three bytes below the record size limit.
+/// Guarantees: Re-encoding keeps the trailing separator and adds a BOM only when it fits.
+#[test]
+fn syslog_rfc5424_exact_limit_empty_message() {
+    let mut encoder = SyslogEncoder::for_format(EncodePolicy::default(), Format::Rfc5424);
+    for remaining in 0..=3 {
+        let mut wire = br#"<14>1 - host app - - [origin value=""#.to_vec();
+        let suffix = b"\"] ";
+        wire.resize(MAX_MESSAGE_SIZE - remaining - suffix.len(), b'x');
+        wire.extend_from_slice(suffix);
+        let mut builder = SyslogBatchBuilder::new();
+        builder.append_with_year(&wire, 2024).unwrap();
+        let logs = decode(builder.finish(123).unwrap().into_parts().0);
+        assert!(logs[0].attributes.contains(&text("syslog.message", "")));
+        let encoded = encoder.encode(records(logs, vec![])).unwrap();
+        if remaining == 3 {
+            wire.extend_from_slice(b"\xef\xbb\xbf");
+        }
+        assert_eq!(messages(&encoded), [wire.as_slice()]);
+    }
+}
+
 /// Scenario: A native log supplies structured data with a valid name or a malformed parameter.
 /// Guarantees: Encoding accepts the element and emits its message after the structured-data boundary.
 #[test]
