@@ -67,11 +67,9 @@ async fn metadata_deadline(connect_seconds: u64, query_seconds: u64, reply: Repl
         started.send(()).unwrap();
         if ready {
             released.await.unwrap();
-            packet(&mut stream, 1, &[0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]).await;
+            packet(&mut stream, 1, &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             packet(&mut stream, 2, &column(b"event_id")).await;
             packet(&mut stream, 3, EOF).await;
-            packet(&mut stream, 4, &column(b"event_id")).await;
-            packet(&mut stream, 5, EOF).await;
         }
         closed(stream.get_mut().0).await;
     };

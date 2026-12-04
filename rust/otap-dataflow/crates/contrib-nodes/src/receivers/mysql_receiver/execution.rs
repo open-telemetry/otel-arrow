@@ -63,6 +63,8 @@ pub async fn prepare(
 /// query-phase scope. A row/byte boundary consumes a strictly later cursor probe;
 /// the remaining first-set rows are counted and discarded within the native
 /// page limit. Extra sets, including empty OK sets, fail without arbitrary draining.
+/// Snapshots have no generated SQL limit: require EOF within all budgets and
+/// return overflow immediately, leaving retirement/disposal to the session owner.
 /// Any failure must remain an outer session-run error so the owner retires.
 pub async fn execute(
     conn: &mut Conn,
@@ -112,7 +114,11 @@ async fn collect_rows<'a>(
 ) -> Result<(MySqlPageBuilder<'a>, bool)> {
     let mut stopped = false;
     let mut count = 0;
-    while let Some(row) = next().await? {
+    loop {
+        _ = operation.remaining()?;
+        let Some(row) = next().await? else {
+            break;
+        };
         count += 1;
         if count > plan.page_limit() {
             return Err(MySqlSessionError::Protocol.into());

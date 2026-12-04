@@ -18,4 +18,4 @@ issues: [4452]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Enable mysql and a crypto provider with the bounded upstream Git driver. Offline/idle and connect-timeout outages recover after cleanup. Decode chunks yield cooperatively; unsafe cursor-dependent set windows are rejected. Production platform qualification remains required.
+subtext: Enable mysql and a crypto provider with the bounded upstream Git driver. Shared database query rules apply; operators own paging completeness. Snapshots retain authored limits and fail promptly on overflow. Earlier local checkpoints need fresh state. Production qualification remains required.

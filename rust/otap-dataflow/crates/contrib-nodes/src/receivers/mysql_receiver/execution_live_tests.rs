@@ -56,8 +56,8 @@ async fn page(
     .expect("live prepared page")
 }
 
-/// Scenario: The restricted MySQL 8.4 fixture executes snapshot, repeated scalar binds and reordered composite binds.
-/// Guarantees: Actual prepared metadata, duplicates/NULLs, exact cursors, row probes and cached reuse work inside the verified session.
+/// Scenario: The restricted MySQL 8.4 fixture executes an authored-limit snapshot, projection/repeated scalar binds and canonical composite guards.
+/// Guarantees: Zero-bind snapshot EOF, lexical typed binds, exact metadata/cursors, row probes and cached reuse work inside the verified session.
 #[tokio::test]
 #[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
 async fn mysql_native_executor_modes() {
@@ -66,12 +66,15 @@ async fn mysql_native_executor_modes() {
     let directory = tempfile::tempdir().unwrap();
     for mode in ["snapshot", "scalar", "composite"] {
         let mut input = configured(&metadata, mode, directory.path());
-        if mode != "snapshot" {
+        if mode == "snapshot" {
+            input["query"]["statement"] =
+                json!("SELECT label, value FROM snapshot_rows LIMIT 3 OFFSET 0");
+        } else {
             input["query"]["max_rows_per_poll"] = json!(2);
         }
         if mode == "scalar" {
             input["query"]["statement"] = json!(
-                "SELECT event_id, payload, '?' AS marker FROM scalar_events WHERE event_id > :id OR event_id > :id ORDER BY event_id"
+                "SELECT event_id, payload, CAST(:id AS SIGNED) AS previous, CAST(:id AS SIGNED) AS repeated, '?' AS marker FROM scalar_events WHERE event_id > :id ORDER BY event_id"
             );
         }
         let (mut session, plan) = connected(input, &metadata).await;
@@ -105,6 +108,14 @@ async fn mysql_native_executor_modes() {
                     2
                 );
             } else {
+                if let Cursor::Scalar(ScalarValue::Int64(previous)) = &cursor {
+                    for row in &page.rows {
+                        assert_eq!(
+                            &row.row.values[2..4],
+                            &[CellValue::Int64(*previous), CellValue::Int64(*previous)]
+                        );
+                    }
+                }
                 for row in page.rows {
                     positions.push(match &row.cursor {
                         Cursor::Scalar(ScalarValue::Int64(value)) => *value,

@@ -130,6 +130,8 @@ impl<'a> MySqlResult<'a> {
             .checked_sub(overhead)
             .ok_or(Error::Limit)?;
         let (columns, bytes) = normalize_columns(native, budget)?;
+        plan.validate_columns(&columns)
+            .map_err(|_| Error::Metadata)?;
         validate_mapping(&columns, plan.query().output()).map_err(|_| Error::Metadata)?;
         let keys = match plan.query().watermark() {
             CompiledWatermark::Snapshot => Keys::Snapshot,
@@ -194,7 +196,8 @@ impl<'a> MySqlResult<'a> {
     /// Builds bounded native values in actual lexical role order, including repeats.
     ///
     /// This separately bounded vector contains only inline integers/dates. Execute
-    /// the plan's already-limited driver_sql unchanged; do not append another LIMIT.
+    /// the plan's driver_sql unchanged. Only incremental plans bind a probe LIMIT;
+    /// snapshots retain authored SQL and require bounded successful EOF.
     pub fn parameters(&self, cursor: &Cursor) -> Result<Vec<Value>> {
         self.validate_cursor(cursor)?;
         let limit = self.plan.query().max_normalized_bytes();

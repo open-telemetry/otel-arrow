@@ -103,6 +103,7 @@ async fn bounded_protocol_and_drain_failures() {
                 for index in 0..count {
                     packet(&mut stream, 2 + index, &definition).await;
                 }
+
                 packet(&mut stream, 2 + count, EOF).await;
                 packet(&mut stream, 3 + count, &definition).await;
                 packet(&mut stream, 4 + count, EOF).await;
@@ -233,4 +234,85 @@ async fn bounded_protocol_and_drain_failures() {
     })
     .await
     .expect("bounded protocol scenario");
+}
+
+/// Scenario: Snapshot SQL retains an authored LIMIT/OFFSET and native preparation reports no parameters.
+/// Guarantees: A complete result reaches EOF, while row overflow retires and joins without waiting for or draining the suffix.
+#[tokio::test]
+async fn snapshots_keep_native_sql_and_stop_on_overflow() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for overflow in [false, true] {
+            let fixture = Fixture::new("localhost");
+            let (listener, port) = listen().await;
+            let options = fixture.options(port);
+            let mut input = raw("snapshot");
+            let sql = "SELECT event_id FROM scalar_events LIMIT 2 OFFSET 1";
+            input["query"]["statement"] = json!(sql);
+            input["query"]["max_rows_per_poll"] = json!(1);
+            let plan = plan(input);
+            assert_eq!(plan.driver_sql(), sql);
+            assert!(plan.parameters().is_empty());
+            let server = async {
+                let mut stream = fixture.authenticated(&listener).await;
+                budget(&mut stream).await;
+                assert_eq!(&command(&mut stream, 0x16).await[1..], sql.as_bytes());
+                packet(&mut stream, 1, &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                packet(&mut stream, 2, &column(b"event_id")).await;
+                packet(&mut stream, 3, EOF).await;
+                let execute = command(&mut stream, 0x17).await;
+                assert_eq!(execute.len(), 10, "no native snapshot bind payload");
+                packet(&mut stream, 1, &[1]).await;
+                packet(&mut stream, 2, &column(b"event_id")).await;
+                packet(&mut stream, 3, EOF).await;
+                row(&mut stream, 4, 1).await;
+                if overflow {
+                    row(&mut stream, 5, 2).await;
+                    // No EOF: failure must not wait for an unbounded drain.
+                } else {
+                    packet(&mut stream, 5, EOF).await;
+                }
+                closed(stream.get_mut().0).await;
+            };
+            let client = async {
+                let mut session = Owned::new(plan.query().timeout());
+                session
+                    .worker_for_test()
+                    .run::<_, MySqlExecutionError>(
+                        &MySqlOperation::new(plan.query().timeout()).unwrap(),
+                        move |slot| {
+                            Box::pin(async move {
+                                *slot = Some(
+                                    Conn::new(options).await.map_err(MySqlSessionError::from)?,
+                                );
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let result = execute_on(
+                    &mut session,
+                    &plan,
+                    &Cursor::Snapshot,
+                    &MySqlOperation::new(plan.query().timeout()).unwrap(),
+                )
+                .await;
+                if overflow {
+                    assert_eq!(result, Err(MySqlResultError::Limit.into()));
+                    assert_retired(&mut session).await;
+                } else {
+                    let page = result.unwrap();
+                    assert_eq!(page.rows.len(), 1);
+                    assert_eq!(
+                        page.completion,
+                        otel_arrow_dfe_scraper::database::QueryCompletion::Complete
+                    );
+                }
+                session.shutdown().await.unwrap();
+            };
+            tokio::join!(server, client);
+        }
+    })
+    .await
+    .expect("snapshot failure must not wait for an unbounded drain");
 }

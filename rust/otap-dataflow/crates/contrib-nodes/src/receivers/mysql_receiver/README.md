@@ -114,24 +114,29 @@ example. The timestamp may repeat; the **pair** must be stable and unique.
 Operators write the strict continuation predicates and final ascending
 `ORDER BY`; the receiver does not invent them. Named cursor binds become
 native prepared positional parameters in lexical order, including repetitions.
-The prepared SQL already adds the single N+1 probe limit; do not add a final
-LIMIT/OFFSET or interpolate cursor values yourself.
+Incremental SQL adds the single N+1 probe limit; do not add a final LIMIT/OFFSET
+or interpolate cursor values yourself. Snapshot SQL has no generated LIMIT or
+limit bind and retains authored LIMIT/OFFSET. The executor must observe EOF
+within its row, byte and operation budgets; overflow retires the session
+immediately instead of draining an unbounded snapshot or emitting a prefix.
 
-Incremental `INTERSECT`/`EXCEPT` queries reject any operand subtree containing
-both cursor binds and window functions, even when the window is independent of
-the binds. This conservative restriction prevents cursor-dependent set
-membership from losing rows between pages. Compute a fixed derived set first,
-then apply the cursor filter and ordering outside it, for example:
+MySQL uses the same `SourceQuery` contract as Oracle, PostgreSQL and SQL Server.
+Incremental queries require a final SELECT, explicitly projected cursor columns,
+a strict cursor guard in WHERE, and ascending ORDER BY exactly matching the
+cursor keys. Top-level incremental set operations, HAVING-only guards, wildcard
+projections and extra ordering columns are rejected. Fixed set queries can be
+used inside a derived source, with the cursor guard outside:
 
 ```sql
-SELECT id, n FROM (
-  SELECT id, COUNT(*) OVER () AS n FROM events
-  INTERSECT SELECT id, 3 FROM events
-) fixed WHERE id > :last_id ORDER BY id
+SELECT id FROM (
+  SELECT id FROM events UNION ALL SELECT id FROM archive
+) source WHERE id > :last_id ORDER BY id
 ```
 
-Snapshots, ordinary safe set queries, and a fixed window-only opposite operand
-remain supported.
+Configured cursor binds may appear in projections and other expressions.
+The compiler checks the required guard, not arbitrary paging completeness.
+Stable filtering, source uniqueness, immutability and commit visibility are
+operator responsibilities.
 
 One source owns one shared checkpoint binding derived from pipeline group,
 pipeline, receiver name, source ID and the plan's configuration fingerprint.
@@ -187,12 +192,13 @@ Those earlier module cuts must not declare the session, worker, executor,
 adapter, result builder, or runtime factory. Introduce the dependency pin
 with the session/worker transport layer, not with the earlier scaffolding.
 
-The upstream refresh retains MySQL's semantic SQL validator, native parameter
-order, N+1 probe, and versioned checkpoint fingerprint rather than routing SQL
-through another dialect's shared compiler. Shared capacity-aware normalized-row
-admission is reused after native cursor validation. A deferred successor marks
-the page incomplete even after draining the driver to EOF; snapshots still
-require actual exhaustion without any omitted row.
+The shared query compiler handles MySQL lexical rules and produces native
+parameter order. The receiver supplies typed bindings and validates normalized
+native prepared metadata against the shared result-column contract before
+execution. Capacity-aware normalized-row admission follows native cursor
+validation. An incremental deferred successor marks the page incomplete even
+after bounded draining to EOF; snapshots require actual exhaustion without any
+omitted row.
 
 ## Preparation contract
 
@@ -238,28 +244,24 @@ the shared byte limit. Factory validation also calls
 `MySqlQueryPlan::prepare(&config)` to
 prepare snapshot, int64-scalar, or timestamp/int64-composite queries without
 I/O. The plan exposes the shared `query()`, native `driver_sql()`, ordered
-`parameters()`, `config_fingerprint()`, and `page_limit()`.
+`parameters()`, `validate_columns()`, `config_fingerprint()`, and `page_limit()`.
 
 Operators own the watermark predicates and final ascending `ORDER BY`.
-Incremental preparation proves their relationship to the projected cursor,
-including complete qualified column paths; it does not add an outer filter
-or require a single table or unique index. Joins, CTEs and derived keys remain
-usable when the final cursor relationship is established. Native SQL keeps
-original lexemes, comments and adjacency, replacing only real configured binds
-with positional parameters and appending a real `LIMIT ?` outside trailing
-comments. Parameter roles follow lexical order and may repeat or reorder.
-Canonical SQL normalizes comments only when their token boundaries survive.
-Authored final/result-arm LIMIT/OFFSET is rejected, while source-relation limits
-remain operator-owned. Snapshots require no cursor columns or ordering.
-The `mysql_query_v1` snapshot fingerprint remains unchanged.
+Shared validation establishes the required guard and projection/ordering
+contract; it does not prove that every cursor-dependent expression preserves
+paging completeness. Native SQL retains original lexemes and replaces real
+configured binds with positional parameters. Incremental SQL ends with a
+newline and `LIMIT ?`, outside trailing comments. Parameter roles follow lexical
+order, including repeated binds and projection expressions. Snapshots require
+no cursor columns or ordering and retain authored limits and offsets.
 
-Every emitting set arm must retain its complete keyset; a complete arm cannot
-compensate for holes in another source. Cursor-independent filters remain
-allowed, but cursor binds in unproven comparisons, source relations or nested
-expressions are rejected. OR branches must retain the same fixed source
-selection throughout all strict continuation states.
+The `mysql_query_v2` fingerprint intentionally changes checkpoint identity.
+Earlier local MySQL checkpoints are not compatible; use a new checkpoint
+directory or explicitly retire old state before starting this implementation.
 
-`page_limit()` is `max_rows + 1` in every mode. Snapshots are all-or-nothing.
+`page_limit()` is `max_rows + 1` in every mode, but is bound only for incremental
+SQL. Snapshots are all-or-nothing and fail promptly if a row, byte or deadline
+bound is exceeded without EOF.
 The incremental adapter must compare and discard the next cursor at both
 row- and byte-limited boundaries, rejecting duplicate/non-increasing keys.
 Never emit the probe or advance progress through it; fail the page if the

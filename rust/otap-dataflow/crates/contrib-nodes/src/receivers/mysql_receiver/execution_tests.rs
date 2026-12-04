@@ -21,7 +21,7 @@ pub(in super::super) fn raw(mode: &str) -> Value {
                 "initial": {"type": "int64", "value": i64::MIN}}),
         ),
         "composite" => (
-            "SELECT event_ts, event_id, payload FROM composite_events WHERE (event_id > :id AND event_ts = :ts) OR event_ts > :ts ORDER BY event_ts, event_id",
+            "SELECT event_ts, event_id, payload FROM composite_events WHERE event_ts > :ts OR (event_ts = :ts AND event_id > :id) ORDER BY event_ts, event_id",
             json!({"mode": mode, "timestamp": {"column": "event_ts", "bind": "ts",
                 "initial": "2026-10-05T00:00:00.000000Z", "timezone": "UTC"},
                 "tie_breaker": {"column": "event_id", "bind": "id", "initial": -1}}),
@@ -173,6 +173,71 @@ async fn ready_rows_yield_in_configured_chunks() {
                 );
             }
         }
+    }
+}
+
+/// Scenario: An unbounded ready snapshot exceeds rows or bytes, or is cancelled/expired at a decode handoff.
+/// Guarantees: No partial page escapes and no extra row is read or drained after the first failed bound.
+#[tokio::test(start_paused = true)]
+async fn snapshot_overflow_and_interruption_stop_reading() {
+    use mysql_async::{Column, Value as NativeValue, consts::ColumnType};
+    use std::{cell::Cell, task::Poll};
+    let columns = [Column::new(ColumnType::MYSQL_TYPE_BLOB)
+        .with_name(b"payload")
+        .with_column_length(4096)
+        .with_character_set(63)];
+    for stop in 0..4 {
+        let mut input = raw("snapshot");
+        input["query"]["statement"] = json!("SELECT payload FROM snapshot_rows LIMIT 100 OFFSET 1");
+        input["query"]["max_rows_per_poll"] = json!(1);
+        input["query"]["max_batch_bytes"] = json!(if stop == 1 { 1024 } else { 65536 });
+        let plan = plan(input);
+        assert!(plan.parameters().is_empty());
+        assert_eq!(
+            plan.driver_sql(),
+            "SELECT payload FROM snapshot_rows LIMIT 100 OFFSET 1"
+        );
+        let page = MySqlResult::prepare(&plan, &columns, 0)
+            .unwrap()
+            .page(&columns, &Cursor::Snapshot)
+            .unwrap();
+        let reads = Cell::new(0);
+        let operation = MySqlOperation::new(Duration::from_secs(30)).unwrap();
+        let mut work = Box::pin(collect_rows(
+            async || {
+                reads.set(reads.get() + 1);
+                Ok(Some(vec![Some(NativeValue::Bytes(vec![
+                    b'x';
+                    if stop == 1 {
+                        2048
+                    } else {
+                        1
+                    }
+                ]))]))
+            },
+            page,
+            &plan,
+            &operation,
+        ));
+        if stop >= 2 {
+            assert!(matches!(futures::poll!(work.as_mut()), Poll::Pending));
+            assert_eq!(reads.get(), 1);
+            if stop == 2 {
+                operation.cancel();
+            } else {
+                tokio::time::advance(Duration::from_secs(31)).await;
+            }
+        }
+        let error = work
+            .await
+            .err()
+            .expect("bounded snapshot cannot emit a prefix");
+        match stop {
+            0 | 1 => assert_eq!(error, MySqlResultError::Limit.into()),
+            2 => assert_eq!(error, MySqlWorkerError::Cancelled.into()),
+            _ => assert_eq!(error, MySqlWorkerError::Deadline.into()),
+        }
+        assert_eq!(reads.get(), if stop == 0 { 2 } else { 1 });
     }
 }
 

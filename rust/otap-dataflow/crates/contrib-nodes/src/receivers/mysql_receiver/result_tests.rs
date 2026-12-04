@@ -115,10 +115,7 @@ fn snapshot_preserves_duplicates_and_nulls() {
     let plan = plan("snapshot", 3, 65536, None);
     let columns = columns("snapshot");
     let result = prepare(&plan, &columns);
-    assert_eq!(
-        result.parameters(&Cursor::Snapshot).unwrap(),
-        [Value::UInt(4)]
-    );
+    assert!(result.parameters(&Cursor::Snapshot).unwrap().is_empty());
     let mut page = result.page(&columns, &Cursor::Snapshot).unwrap();
     for _ in 0..3 {
         assert!(page.push(vec![Some(Value::NULL)]).unwrap().is_continue());
@@ -198,18 +195,19 @@ fn native_values_follow_actual_roles() {
     for (mode, sql, cursor, expected) in [
         (
             "scalar",
-            "SELECT id, payload FROM events WHERE id > :id OR id > :id ORDER BY id",
+            "SELECT :id AS previous, id, payload FROM events WHERE id > :id ORDER BY id",
             Cursor::Scalar(ScalarValue::Int64(-7)),
             vec![Value::Int(-7), Value::Int(-7), Value::UInt(3)],
         ),
         (
             "composite",
-            "SELECT ts, id, payload FROM events WHERE (id > :id AND ts = :ts) OR ts > :ts ORDER BY ts, id",
+            "SELECT :id AS previous, ts, id, payload FROM events WHERE ts > :ts OR (ts = :ts AND id > :id) ORDER BY ts, id",
             Cursor::composite("2026-01-01T01:00:00+01:00".into(), -7),
             vec![
                 Value::Int(-7),
                 Value::Date(2026, 1, 1, 0, 0, 0, 0),
                 Value::Date(2026, 1, 1, 0, 0, 0, 0),
+                Value::Int(-7),
                 Value::UInt(3),
             ],
         ),
@@ -217,7 +215,7 @@ fn native_values_follow_actual_roles() {
             "snapshot",
             "SELECT '?' AS payload FROM events",
             Cursor::Snapshot,
-            vec![Value::UInt(3)],
+            vec![],
         ),
     ] {
         let plan = plan(mode, 2, 65536, Some(sql));
@@ -226,13 +224,51 @@ fn native_values_follow_actual_roles() {
             prepare(&plan, &columns).parameters(&cursor).unwrap(),
             expected
         );
-        for count in [plan.parameters().len() - 1, plan.parameters().len() + 1] {
+        for count in [
+            plan.parameters().len().checked_sub(1),
+            Some(plan.parameters().len() + 1),
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(matches!(
                 MySqlResult::prepare(&plan, &columns, count),
                 Err(Error::Parameters)
             ));
         }
     }
+}
+
+/// Scenario: Native preparation returns an empty label or repeated projection cursor bindings.
+/// Guarantees: Shared column validation checks actual metadata and typed binds retain lexical roles before the incremental limit.
+#[test]
+fn shared_metadata_and_projection_bind_contract() {
+    let snapshot = plan(
+        "snapshot",
+        1,
+        65536,
+        Some("SELECT payload AS ` ` FROM events"),
+    );
+    let invalid = [column(b" ", MYSQL_TYPE_BLOB)];
+    assert!(matches!(
+        MySqlResult::prepare(&snapshot, &invalid, 0),
+        Err(Error::Metadata)
+    ));
+    let scalar = plan(
+        "scalar",
+        1,
+        65536,
+        Some("SELECT :id AS previous, id, payload FROM events WHERE id > :id ORDER BY id"),
+    );
+    let mut actual = vec![column(b"previous", MYSQL_TYPE_LONGLONG)];
+    actual.extend(columns("scalar"));
+    let result = prepare(&scalar, &actual);
+    assert_eq!(
+        result
+            .parameters(&Cursor::Scalar(ScalarValue::Int64(-7)))
+            .unwrap(),
+        [Value::Int(-7), Value::Int(-7), Value::UInt(2)]
+    );
 }
 
 /// Scenario: Cursor labels are absent, case-folded duplicates, reordered or differently cased.
@@ -965,8 +1001,8 @@ fn arithmetic_metadata_and_parameter_limits() {
     let plan = plan("snapshot", 1, 1, None);
     assert!(MySqlResult::prepare(&plan, &cols, 1).is_err());
     let sql = format!(
-        "SELECT id, payload FROM events WHERE {} ORDER BY id",
-        vec!["id > :id"; 20].join(" OR ")
+        "SELECT id, payload, CONCAT({}) AS previous FROM events WHERE id > :id ORDER BY id",
+        vec![":id"; 19].join(", ")
     );
     let cols = columns("scalar");
     let exact = (size_of::<Vec<Value>>() + 21 * size_of::<Value>()) as u64;

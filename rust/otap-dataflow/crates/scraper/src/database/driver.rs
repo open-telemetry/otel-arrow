@@ -120,9 +120,9 @@ pub trait DriverAdapter {
     /// Validates SQL and cursor metadata before polling starts.
     ///
     /// Each adapter must validate SQL before execution, including preparation or
-    /// metadata inspection. Oracle, PostgreSQL, and SQL Server use
-    /// [`super::SourceQuery`]; MySQL retains its dialect-specific query compiler
-    /// and checkpoint identity. Both paths must enforce the following contract:
+    /// metadata inspection. Oracle, PostgreSQL, SQL Server, and MySQL use
+    /// [`super::SourceQuery`] with their native dialect and typed bindings.
+    /// All adapters must enforce the following contract:
     ///
     /// - Require one read-only tabular source; reject extra statements and row-locking
     ///   forms such as `SELECT ... FOR UPDATE`.
