@@ -71,20 +71,12 @@ pub(super) fn append_header(
     Ok(())
 }
 
-pub(super) fn mark_message(
-    message: &mut Vec<u8>,
-    structured_data: &[u8],
-    body_start: usize,
-) -> Result<usize, CodecError> {
+pub(super) fn mark_message(message: &mut Vec<u8>, body_start: usize) -> Result<usize, CodecError> {
     let body = &message[body_start..];
     // Mark non-ASCII text as UTF-8. The decoder removes one BOM, so a BOM
     // already in the message text is kept.
-    // Also mark empty messages. After structured data,
-    // mark messages whose first non-space byte is `[`.
-    if !body.is_ascii()
-        || body.is_empty()
-        || (structured_data != b"-" && body.iter().find(|byte| **byte != b' ') == Some(&b'['))
-    {
+    // Also mark present but empty messages.
+    if !body.is_ascii() || body.is_empty() {
         append_bytes(message, UTF8_BOM)?;
         message[body_start..].rotate_right(UTF8_BOM.len());
         return Ok(body_start + UTF8_BOM.len());

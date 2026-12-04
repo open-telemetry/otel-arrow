@@ -2,4 +2,8 @@ change_type: bug_fix
 component: pdata
 note: 'RFC 5424 syslog decoding and encoding now keep the message separate from structured data when an element ID or parameter name contains `[`.'
 issues: [4773, 4994, 4995]
-subtext: 'Only adjacent elements belong to structured data. After a separating space, bracket-prefixed text is the message, and a trailing separator preserves an empty message.'
+subtext: >-
+  Only adjacent elements belong to structured data. After a separating space,
+  bracket-prefixed text is the message, and a trailing separator preserves an
+  empty message. The encoder no longer adds a BOM to nonempty bracket-prefixed
+  ASCII messages.

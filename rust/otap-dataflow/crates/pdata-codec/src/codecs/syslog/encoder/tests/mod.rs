@@ -1490,28 +1490,19 @@ const SD_NAME_CASES: &[&str] = &[
 ];
 
 /// Scenario: Structured data includes valid names or a malformed parameter followed by a message.
-/// Guarantees: The decoder keeps structured data separate from the message. The encoder leaves `hello`
-/// unchanged and adds a BOM before `[WARN]`, `[WARN]retry`, and ` [WARN]retry`.
+/// Guarantees: The decoder keeps structured data separate and the encoder preserves the ASCII bytes.
 #[test]
 fn syslog_rfc5424_structured_data_name_decode() {
     let mut encoder = SyslogEncoder::for_format(EncodePolicy::default(), Format::Rfc5424);
     let cases = SD_NAME_CASES
         .iter()
-        .map(|&element| (element, "hello", "hello"))
+        .map(|&element| (element, "hello"))
         .chain([
-            (
-                r#"[meta[app@32473 k="v"]"#,
-                "[WARN]retry",
-                "\u{feff}[WARN]retry",
-            ),
-            ("[a[b][c]", "[WARN]", "\u{feff}[WARN]"),
-            (
-                r#"[id first="[quoted\]" k[="v"]"#,
-                " [WARN]retry",
-                "\u{feff} [WARN]retry",
-            ),
+            (r#"[meta[app@32473 k="v"]"#, "[WARN]retry"),
+            ("[a[b][c]", "[WARN]"),
+            (r#"[id first="[quoted\]" k[="v"]"#, " [WARN]retry"),
         ]);
-    for (element, message, encoded_message) in cases {
+    for (element, message) in cases {
         let wire = format!("<14>1 - host app - - {element} {message}");
         let mut builder = SyslogBatchBuilder::new();
         builder.append_with_year(wire.as_bytes(), 2024).unwrap();
@@ -1536,9 +1527,27 @@ fn syslog_rfc5424_structured_data_name_decode() {
             "{wire}"
         );
         let encoded = encoder.encode(records(logs, vec![])).unwrap();
-        let expected = format!("<14>1 - host app - - {element} {encoded_message}");
-        assert_eq!(messages(&encoded), [expected.as_bytes()]);
+        assert_eq!(messages(&encoded), [wire.as_bytes()]);
     }
+}
+
+/// Scenario: An RFC 5424 record is exactly 16 KiB including its header, and its ASCII message starts with `[WARN]`.
+/// Guarantees: Re-encoding the decoded record preserves every byte without exceeding the limit.
+#[test]
+fn syslog_rfc5424_exact_limit_bracket_message() {
+    let mut wire = b"<14>1 - host app - - [origin] [WARN] retry".to_vec();
+    wire.resize(MAX_MESSAGE_SIZE, b'x');
+    let mut builder = SyslogBatchBuilder::new();
+    builder.append_with_year(&wire, 2024).unwrap();
+    let logs = decode(builder.finish(123).unwrap().into_parts().0);
+    assert!(
+        logs[0]
+            .attributes
+            .contains(&text("syslog.structured_data", "[origin]"))
+    );
+    let mut encoder = SyslogEncoder::for_format(EncodePolicy::default(), Format::Rfc5424);
+    let encoded = encoder.encode(records(logs, vec![])).unwrap();
+    assert_eq!(messages(&encoded), [wire.as_slice()]);
 }
 
 /// Scenario: A native log supplies structured data with a valid name or a malformed parameter.
