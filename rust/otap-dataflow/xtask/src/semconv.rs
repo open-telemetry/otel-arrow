@@ -53,6 +53,49 @@ pub fn print_inventory() -> Result<()> {
     Ok(())
 }
 
+/// Renders the observable entity and signal graph from the checked-in registry.
+pub fn render_diagram(output: Option<&Path>) -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Only supply the shared UI asset and the optional destination; Weaver
+    // resolves the v2 registry and renders the complete standalone SVG.
+    let output = output.unwrap_or_else(|| Path::new("semconv/entity-signal-graph.svg"));
+    let name = output
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("expected an SVG filename")?;
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let logo = STANDARD.encode(include_bytes!(
+        "../../crates/admin/ui/opentelemetry-logo.svg"
+    ));
+    let status = Command::new("weaver")
+        .args(["registry", "generate", "entity-map"])
+        .arg(dir)
+        .args([
+            "--v2",
+            "--registry",
+            SEMCONV_DIR,
+            "--templates",
+            "semconv-codegen/templates",
+            "--params",
+            "semconv-codegen/entity-map-layout.yaml",
+            "--param",
+            &format!("logo_base64={logo}"),
+            "--param",
+            &format!("output_file={}", serde_json::to_string(name)?),
+        ])
+        .status()
+        .context("could not run Weaver; install v0.28.0 and put weaver on PATH")?;
+    anyhow::ensure!(
+        status.success(),
+        "Weaver entity-map generation failed: {status}"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Default, Serialize)]
 struct Inventory {
     metrics: BTreeMap<String, MetricDefinition>,

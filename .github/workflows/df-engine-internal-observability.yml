@@ -63,6 +63,12 @@ jobs:
       - name: Check semantic conventions against production Rust telemetry
         run: cargo xtask semconv-check
         working-directory: ./rust/otap-dataflow
+      - name: Verify Weaver entity map
+        working-directory: ./rust/otap-dataflow
+        run: |
+          python3 semconv-codegen/tests/test_entity_map.py
+          cargo xtask semconv-graph "$RUNNER_TEMP/entity-signal-graph.svg"
+          cmp semconv/entity-signal-graph.svg "$RUNNER_TEMP/entity-signal-graph.svg"
       - name: Generate self-signed TLS cert
         run: |
           set -euo pipefail
