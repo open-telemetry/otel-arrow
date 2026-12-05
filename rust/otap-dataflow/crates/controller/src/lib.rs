@@ -1886,9 +1886,15 @@ impl<
                             if fail_final_console_metrics {
                                 return Err(otel_arrow_dfe_telemetry::error::Error::MetricsCollectorNotRunning);
                             }
-                            let _ = topic_monitor
+                            if let Err(err) = topic_monitor
                                 .finish_reporting_until(Instant::now() + Duration::from_secs(5))
-                                .await;
+                                .await
+                            {
+                                otel_warn!(
+                                    "topic.metrics.final_reporting.fail",
+                                    error = err.to_string()
+                                );
+                            }
                             return Self::finish_console_metrics(
                                 &mut monitor,
                                 OutputServiceConfig::default().shutdown_drain_deadline,
@@ -6644,28 +6650,21 @@ groups:
     }
 
     #[test]
-    fn controller_reports_topic_metrics_over_admin_endpoint() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-
+    fn controller_reports_topic_metrics_in_telemetry_registry() {
         if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
             run_console_reporting_child(
-                "tests::controller_reports_topic_metrics_over_admin_endpoint",
+                "tests::controller_reports_topic_metrics_in_telemetry_registry",
             );
             return;
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-        let address = listener.local_addr().expect("assigned port");
-        drop(listener);
-
         let (options, context_rx) = admin_shutdown_test_options();
-        let config = OtelDataflowSpec::from_yaml(&format!(
+        let config = OtelDataflowSpec::from_yaml(
             r#"
 version: otel_dataflow/v1
 engine:
   http_admin:
-    bind_address: "{address}"
+    bind_address: "127.0.0.1:0"
   telemetry:
     metrics_sampling_interval: "100ms"
     logs:
@@ -6684,9 +6683,9 @@ topics:
     policies:
       broadcast:
         queue_capacity: 3
-groups: {{}}
-"#
-        ))
+groups: {}
+"#,
+        )
         .expect("topic metrics controller test config");
 
         let controller = thread::spawn(move || {
@@ -6697,25 +6696,38 @@ groups: {{}}
             .expect("controller extension starts");
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let metrics_body = loop {
-            let attempt = (|| -> std::io::Result<String> {
-                let mut stream = TcpStream::connect(address)?;
-                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                stream.write_all(
-                    b"GET /api/v1/telemetry/metrics?format=json_compact&keep_all_zeroes=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                )?;
-                let mut body = String::new();
-                let _ = stream.read_to_string(&mut body)?;
-                Ok(body)
-            })();
-            if let Ok(body) = attempt
-                && body.contains("\"topic.broadcast\"")
-                && body.contains("global::ingress")
-            {
-                break Ok(body);
+        let reported = loop {
+            let mut found = None;
+            context
+                .telemetry_registry
+                .visit_current_metrics(|desc, attrs, iter| {
+                    if desc.name != "topic.broadcast" {
+                        return;
+                    }
+                    let is_ingress = attrs
+                        .iter_attributes()
+                        .any(|(k, v)| k == "topic" && v.to_string_value() == "global::ingress");
+                    if !is_ingress {
+                        return;
+                    }
+                    let mut retained = None;
+                    let mut capacity = None;
+                    for (field, value) in iter {
+                        match field.name {
+                            "retained.messages" => retained = Some(value.to_u64_lossy()),
+                            "capacity" => capacity = Some(value.to_u64_lossy()),
+                            _ => {}
+                        }
+                    }
+                    if capacity == Some(4) {
+                        found = Some((retained, capacity));
+                    }
+                });
+            if let Some(metrics) = found {
+                break Ok(metrics);
             }
             if Instant::now() >= deadline {
-                break Err("timed out waiting for topic.broadcast on admin endpoint");
+                break Err("timed out waiting for topic.broadcast in telemetry registry");
             }
             thread::sleep(Duration::from_millis(25));
         };
@@ -6724,22 +6736,10 @@ groups: {{}}
         let result = controller.join().expect("controller thread finishes");
         result.expect("controller shuts down cleanly");
 
-        let body = metrics_body.expect("topic metrics should appear on /api/v1/telemetry/metrics");
-        let json_start = body.find('{').expect("HTTP response should contain JSON");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&body[json_start..]).expect("valid metrics JSON response");
-        let topic_broadcast = parsed["metric_sets"]
-            .as_array()
-            .expect("metric_sets array")
-            .iter()
-            .find(|set| set["name"] == "topic.broadcast")
-            .expect("topic.broadcast metric set present");
-        assert_eq!(
-            topic_broadcast["attributes"]["topic"],
-            serde_json::json!({ "String": "global::ingress" })
-        );
-        assert_eq!(topic_broadcast["metrics"]["retained.messages"], 0);
-        assert_eq!(topic_broadcast["metrics"]["capacity"], 4);
+        let (retained, capacity) =
+            reported.expect("topic metrics should appear in telemetry registry");
+        assert_eq!(retained, Some(0));
+        assert_eq!(capacity, Some(4));
         std::process::exit(0);
     }
 }

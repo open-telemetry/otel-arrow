@@ -4,7 +4,7 @@
 //! Topic internals, nothing here is directly exposed to users.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -139,6 +139,9 @@ pub(crate) struct FastBroadcastRing<T: Send + Sync + 'static> {
     capacity: usize,
     mask: usize,
     write_seq: AtomicU64,
+    committed_seq: AtomicU64,
+    completed_commits: AtomicU64,
+    retained_slots: AtomicUsize,
     waker_set: WakerSet,
     closed: AtomicBool,
 }
@@ -158,6 +161,9 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
             capacity: cap,
             mask,
             write_seq: AtomicU64::new(0),
+            committed_seq: AtomicU64::new(0),
+            completed_commits: AtomicU64::new(0),
+            retained_slots: AtomicUsize::new(0),
             waker_set: WakerSet::new(),
             closed: AtomicBool::new(false),
         }
@@ -203,14 +209,22 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
     pub(crate) fn commit_slot(&self, seq: u64, envelope: Envelope<T>) -> bool {
         let idx = ((seq - 1) as usize) & self.mask;
         let mut slot = self.slots[idx].lock();
+        let was_empty = slot.is_none();
         let can_commit = match &*slot {
             Some((slot_seq, _)) => *slot_seq < seq,
             None => true,
         };
         if can_commit {
             *slot = Some((seq, envelope));
+            if was_empty {
+                _ = self.retained_slots.fetch_add(1, Ordering::Release);
+            }
+            _ = self.committed_seq.fetch_max(seq, Ordering::AcqRel);
         }
         drop(slot);
+        // Increment completion count after `committed_seq` so `unread_messages_from`
+        // can detect any active reserve/commit gap.
+        _ = self.completed_commits.fetch_add(1, Ordering::Release);
         self.waker_set.wake_all();
         can_commit
     }
@@ -260,10 +274,30 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         self.write_seq.load(Ordering::Acquire)
     }
 
+    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64) -> u64 {
+        let completed = self.completed_commits.load(Ordering::Acquire);
+        let committed_seq = self.committed_seq.load(Ordering::Acquire);
+        if committed_seq == 0 || next_unread_seq > committed_seq {
+            return 0;
+        }
+        let cap = self.capacity as u64;
+        let oldest_retained = committed_seq.saturating_sub(cap) + 1;
+        let effective_read = next_unread_seq.max(oldest_retained);
+        if completed == committed_seq {
+            return committed_seq - effective_read + 1;
+        }
+        (effective_read..=committed_seq)
+            .filter(|&seq| {
+                let idx = ((seq - 1) as usize) & self.mask;
+                let slot = self.slots[idx].lock();
+                matches!(&*slot, Some((slot_seq, _)) if *slot_seq >= seq)
+            })
+            .count() as u64
+    }
+
     pub(crate) fn metrics_snapshot(&self) -> BroadcastRingMetricsSnapshot {
-        let write_seq = self.current_seq();
         BroadcastRingMetricsSnapshot {
-            retained_messages: write_seq.min(self.capacity as u64),
+            retained_messages: self.retained_slots.load(Ordering::Acquire) as u64,
             capacity: self.capacity,
         }
     }
@@ -1263,21 +1297,19 @@ impl<T: Send + Sync + 'static> SubscriptionBackend<T> for BroadcastSub<T> {
 
 impl<T: Send + Sync + 'static> BroadcastSub<T> {
     fn unread_messages(&self) -> u64 {
-        let (read_seq, disconnected) = {
+        let (read_seq, permitted_seq, disconnected) = {
             let cursor = self.cursor.lock();
-            (cursor.read_seq, cursor.disconnected_on_lag)
+            (
+                cursor.read_seq,
+                cursor.permitted_seq,
+                cursor.disconnected_on_lag,
+            )
         };
         if disconnected {
             return 0;
         }
-        let write_seq = self.ring.current_seq();
-        if write_seq == 0 || read_seq > write_seq {
-            return 0;
-        }
-        let cap = self.ring.capacity as u64;
-        let oldest_retained = write_seq.saturating_sub(cap) + 1;
-        let effective_read = read_seq.max(oldest_retained);
-        write_seq - effective_read + 1
+        let next_unread_seq = permitted_seq.map_or(read_seq, |seq| seq + 1);
+        self.ring.unread_messages_from(next_unread_seq)
     }
 }
 

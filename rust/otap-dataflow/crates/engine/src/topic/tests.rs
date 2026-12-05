@@ -3631,3 +3631,79 @@ async fn mixed_topic_metrics_snapshot_reports_all_balanced_groups_and_broadcast_
     assert_eq!(ring.retained_messages, 2);
     assert_eq!(ring.capacity, 4);
 }
+
+#[test]
+fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
+    let ring = FastBroadcastRing::<u64>::new(4);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Reserved seq 1 is not committed yet.
+    let seq1 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    assert_eq!(ring.metrics_snapshot().retained_messages, 0);
+    assert_eq!(ring.unread_messages_from(1), 0);
+
+    // Out-of-order commit: seq 2 commits while seq 1 is still uncommitted.
+    let seq2 = ring.reserve_seq();
+    assert_eq!(seq2, 2);
+    assert!(ring.commit_slot(seq2, env(2)));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 1);
+    assert_eq!(ring.unread_messages_from(1), 1);
+
+    // Completing seq 1 fills the gap.
+    assert!(ring.commit_slot(seq1, env(1)));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 2);
+    assert_eq!(ring.unread_messages_from(1), 2);
+}
+
+#[tokio::test]
+async fn broadcast_unread_excludes_in_flight_permitted_delivery() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-in-flight-unread",
+            TopicOptions::BroadcastOnly {
+                capacity: 4,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    for i in 1..=3 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(sub.broadcast_unread_messages(), Some(3));
+
+    // Holding a permitted delivery must exclude it from unread even before commit.
+    let d1 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(2));
+    d1.commit();
+    assert_eq!(sub.broadcast_unread_messages(), Some(2));
+
+    let d2 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(1));
+    d2.commit();
+
+    let d3 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+    d3.commit();
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+}
