@@ -234,6 +234,7 @@ params:
       package: otel-arrow-dfe-validation
       type: ValidationExporterMetrics
   - id: extension.auth
+    availability: 'any (feature = "azure-identity-auth" , feature = "azure-key-vault-sasl-auth" , feature = "azure-key-vault-user-pass-auth" , feature = "gcp-auth" , feature = "oauth2-client-auth" , feature = "flat-file-api-key-auth" , feature = "flat-file-sasl-auth" , feature = "flat-file-user-pass-auth")'
     rust:
       package: otel-arrow-dfe-contrib-extensions
       type: AuthExtensionAcquisitionMetrics
