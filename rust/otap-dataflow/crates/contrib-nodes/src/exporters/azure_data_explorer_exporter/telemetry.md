@@ -59,10 +59,12 @@ dimension instead of separate instruments for each status category.
 | `exporter.azure_data_explorer.http.responses` | HTTP attempts by bounded `response` category. | Counter | `client.rs` |
 
 Token acquisition and refresh telemetry is emitted by the bound authentication
-provider. With `azure_identity_auth`, these instruments use scope
-`extension.azure_identity_auth`. The Microsoft JSON performance profile
-continues to rename its `auth.failures` instrument to
-`exporter_azure_data_explorer_auth_failures` for schema continuity.
+provider. With `azure_identity_auth`, these instruments use the shared
+`extension.auth` metric set with
+`extension.type="urn:microsoft:extension:azure_identity_auth"`. Failure counts
+come from `extension.auth.acquisitions` filtered to `outcome="failure"` (and
+that `extension.type`), since renaming the unfiltered counter would count
+successes as well.
 
 ## Logs
 

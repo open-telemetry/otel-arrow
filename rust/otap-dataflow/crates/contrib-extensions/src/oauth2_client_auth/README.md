@@ -238,7 +238,8 @@ Config validation rejects:
 
 ## Telemetry
 
-Metric set: `extension.auth` (shared).
+Metric set: `extension.auth` (shared, with
+`extension.type="urn:otel:extension:oauth2_client_auth"`).
 
 | Metric | Metric set | Type | Unit | Description |
 | --- | --- | --- | --- | --- |
@@ -265,7 +266,8 @@ Events:
 
 ## Metrics
 
-The `extension.auth` telemetry scope records:
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:oauth2_client_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

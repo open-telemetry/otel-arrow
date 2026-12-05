@@ -3,15 +3,32 @@
 
 //! Telemetry shared by every background provider extension.
 
+use std::borrow::Cow;
+
+use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
-use otel_arrow_dfe_telemetry_macros::metric_set;
+use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
-/// Shared credential or token acquisition metrics partitioned by outcome.
-#[metric_set(name = "extension.auth", measurement_attributes = OutcomeAttributes)]
+/// Extension type registration attribute shared by auth extension metrics.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct AuthExtensionRegistrationAttributes {
+    /// Registered extension type URN (for example, `urn:otel:extension:gcp_auth`).
+    #[attribute_key = "extension.type"]
+    pub extension_type: Cow<'static, str>,
+}
+
+/// Shared credential or token acquisition metrics partitioned by extension type and outcome.
+#[metric_set(
+    name = "extension.auth",
+    registration_attributes = AuthExtensionRegistrationAttributes,
+    measurement_attributes = OutcomeAttributes
+)]
 #[derive(Debug, Default, Clone)]
 pub struct AuthExtensionAcquisitionMetrics {
     /// Number of credential or token acquisitions partitioned by outcome.
@@ -23,6 +40,36 @@ pub struct AuthExtensionAcquisitionMetrics {
     /// Acquisition duration in seconds.
     #[metric(unit = "s")]
     pub duration: Mmsc,
+}
+
+/// Registers [`AuthExtensionAcquisitionMetrics`] for an extension entity with its `extension.type`.
+#[must_use]
+pub fn register_auth_extension_metrics(
+    ext_ctx: &ExtensionContext,
+    entity_key: EntityKey,
+    extension_type: &'static str,
+) -> MeasurementMetricSet<AuthExtensionAcquisitionMetrics> {
+    ext_ctx.register_registration_and_measurement_metric_set_for_entity::<AuthExtensionAcquisitionMetrics>(
+        entity_key,
+        &AuthExtensionRegistrationAttributes {
+            extension_type: Cow::Borrowed(extension_type),
+        },
+    )
+}
+
+/// Registers [`AuthExtensionAcquisitionMetrics`] with a test registry handle and `extension.type`.
+#[cfg(test)]
+#[must_use]
+pub fn new_test_auth_extension_metrics(
+    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    extension_type: &'static str,
+) -> MeasurementMetricSet<AuthExtensionAcquisitionMetrics> {
+    registry.register_metric_set_with_registration_and_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
+        otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
+        &AuthExtensionRegistrationAttributes {
+            extension_type: Cow::Borrowed(extension_type),
+        },
+    )
 }
 
 /// The metrics operations a background provider metric set must expose.
@@ -122,10 +169,8 @@ mod tests {
     #[test]
     fn shared_auth_metrics_partitioned_by_outcome() {
         let registry = TelemetryRegistryHandle::new();
-        let mut metrics = registry
-            .register_metric_set_with_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
-                otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
-            );
+        let mut metrics =
+            new_test_auth_extension_metrics(&registry, "urn:otel:extension:test_auth");
 
         metrics.record_acquisition(Outcome::Success, 0.0125);
         metrics.record_publish();
@@ -154,10 +199,7 @@ mod tests {
     #[test]
     fn tracker_lifecycle_and_snapshots() {
         let registry = TelemetryRegistryHandle::new();
-        let metrics = registry
-            .register_metric_set_with_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
-                otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
-            );
+        let metrics = new_test_auth_extension_metrics(&registry, "urn:otel:extension:test_auth");
         let mut tracker = BackgroundProviderMetricsTracker::new(metrics);
 
         tracker.record_success(0.025);
@@ -172,6 +214,40 @@ mod tests {
         tracker.record_failure(0.005);
         tracker.record_publish();
         tracker.report(&mut reporter).expect("report succeeds");
-        assert_eq!(rx.try_iter().count(), 2);
+        let reported: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reported.len(), 2);
+
+        for snapshot in reported {
+            registry.accumulate_metric_set_snapshot(
+                snapshot.key(),
+                snapshot.bucket(),
+                snapshot.get_metrics(),
+            );
+        }
+
+        let mut seen = Vec::new();
+        registry.visit_metrics_and_reset_with_item_attrs(
+            |_desc, _scope, dp_attrs, _iter| {
+                let attrs = dp_attrs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect::<Vec<_>>();
+                seen.push(attrs);
+            },
+            false,
+        );
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().any(|attrs| {
+            attrs.contains(&(
+                "extension.type".to_string(),
+                "urn:otel:extension:test_auth".to_string(),
+            )) && attrs.contains(&("outcome".to_string(), "success".to_string()))
+        }));
+        assert!(seen.iter().any(|attrs| {
+            attrs.contains(&(
+                "extension.type".to_string(),
+                "urn:otel:extension:test_auth".to_string(),
+            )) && attrs.contains(&("outcome".to_string(), "failure".to_string()))
+        }));
     }
 }

@@ -78,7 +78,8 @@ the `GCE_METADATA_HOST` environment variable is set) with the
 
 ## Telemetry
 
-Metric set: `extension.auth` (shared).
+Metric set: `extension.auth` (shared, with
+`extension.type="urn:otel:extension:gcp_auth"`).
 
 | Metric | Metric set | Type | Unit | Description |
 | --- | --- | --- | --- | --- |

@@ -109,7 +109,8 @@ it does not expose a Basic Auth capability or add separate synchronization.
 
 ## Metrics
 
-The `extension.auth` telemetry scope records:
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:flat_file_sasl_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

@@ -10,8 +10,10 @@ use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot}
 use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
+#[cfg(test)]
+use crate::common::background_refresh::new_test_auth_extension_metrics;
 use crate::common::background_refresh::{
-    AuthExtensionAcquisitionMetrics, BackgroundProviderMetrics,
+    AuthExtensionAcquisitionMetrics, BackgroundProviderMetrics, register_auth_extension_metrics,
 };
 
 /// Telemetry metrics for the flat file Basic Auth extension.
@@ -30,10 +32,11 @@ impl FlatFileUserPassAuthMetrics {
     #[must_use]
     pub fn register(ext_ctx: &ExtensionContext, entity_key: EntityKey) -> Self {
         Self {
-            acquisition_metrics: ext_ctx
-                .register_measurement_metric_set_for_entity::<AuthExtensionAcquisitionMetrics>(
-                    entity_key,
-                ),
+            acquisition_metrics: register_auth_extension_metrics(
+                ext_ctx,
+                entity_key,
+                super::FLAT_FILE_USER_PASS_AUTH_URN,
+            ),
         }
     }
 
@@ -44,10 +47,10 @@ impl FlatFileUserPassAuthMetrics {
         registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
     ) -> Self {
         Self {
-            acquisition_metrics: registry
-                .register_metric_set_with_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
-                    otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
-                ),
+            acquisition_metrics: new_test_auth_extension_metrics(
+                registry,
+                super::FLAT_FILE_USER_PASS_AUTH_URN,
+            ),
         }
     }
 }

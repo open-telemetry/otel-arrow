@@ -58,7 +58,8 @@ extension retries with bounded backoff.
 
 ## Metrics
 
-The `extension.auth` telemetry scope records:
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:flat_file_api_key_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.
