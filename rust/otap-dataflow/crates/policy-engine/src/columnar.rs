@@ -23,7 +23,66 @@ use otel_arrow_dfe_pdata::otlp::common::AnyValueArrays;
 
 use crate::bitset::{BitsetBufferPool, DenseBitset};
 use crate::model::{NumericValue, Predicate, ScalarValue, eq_i64_f64};
-use crate::otap_ops::{CborPathResult, StrColAccessor, byte_slice_at, extract_cbor_path_status};
+use crate::otap_ops::{
+    CborPathResult, StrColAccessor, byte_dict_len, byte_dict_valid_entry, byte_slice_at,
+    extract_cbor_path_status,
+};
+
+/// Per-dictionary-entry memo table that uses a dense `Vec` when `dict_len <= candidate_rows`
+/// and a sparse `AHashMap` when `dict_len > candidate_rows` (e.g., sliced batches from the OTAP
+/// splitter that retain the original large dictionary).
+enum DictMemo<V: Copy> {
+    Dense(Vec<Option<V>>),
+    Sparse(AHashMap<usize, V>),
+}
+
+impl<V: Copy> DictMemo<V> {
+    fn new(dict_len: usize, candidate_rows: usize) -> Self {
+        if dict_len <= candidate_rows {
+            Self::Dense(vec![None; dict_len])
+        } else {
+            Self::Sparse(AHashMap::new())
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: usize) -> Option<V> {
+        match self {
+            Self::Dense(v) => v.get(key).copied().flatten(),
+            Self::Sparse(m) => m.get(&key).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: usize, val: V) {
+        match self {
+            Self::Dense(v) => {
+                if let Some(slot) = v.get_mut(key) {
+                    *slot = Some(val);
+                }
+            }
+            Self::Sparse(m) => {
+                let _ = m.insert(key, val);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CborBodyState {
+    Present,
+    Absent,
+    Error,
+}
+
+#[inline]
+fn classify_cbor_body(raw: &[u8]) -> CborBodyState {
+    match extract_cbor_path_status(raw, &[]) {
+        Ok(CborPathResult::Present(_)) => CborBodyState::Present,
+        Ok(CborPathResult::Absent | CborPathResult::PresentEmpty) => CborBodyState::Absent,
+        Err(_) => CborBodyState::Error,
+    }
+}
 
 /// Maximum number of exact string-equality predicates on a plain `StringArray` where
 /// per-predicate `arrow_ord::cmp::eq` beats `AHashMap` lookup.
@@ -603,6 +662,8 @@ pub(crate) fn eval_anyval_body_exists_mask(
         .attr_str
         .as_ref()
         .map(StrColAccessor::from_maybe_dict);
+    let ser_dict_len = arrays.attr_ser.as_ref().and_then(byte_dict_len);
+    let mut ser_memo: Option<DictMemo<CborBodyState>> = None;
     let mut out = DenseBitset::new();
 
     for wi in 0..max_words {
@@ -633,16 +694,36 @@ pub(crate) fn eval_anyval_body_exists_mask(
                     .is_some_and(|s| !s.is_empty()),
                 Ok(AttributeValueType::Bool) => arrays.attr_bool.is_some_and(|ba| ba.is_valid(row)),
                 Ok(AttributeValueType::Map | AttributeValueType::Slice) => {
-                    match arrays.attr_ser.as_ref().and_then(|c| byte_slice_at(c, row)) {
-                        Some(raw) => match extract_cbor_path_status(raw, &[]) {
-                            Ok(CborPathResult::Present(_)) => true,
-                            Ok(CborPathResult::Absent | CborPathResult::PresentEmpty) => false,
-                            Err(_) => {
-                                err_word |= 1u64 << bit_idx;
-                                false
+                    let state = match (&arrays.attr_ser, ser_dict_len) {
+                        (Some(ser), Some(dict_len)) => {
+                            if let Some((dict_idx, raw)) = byte_dict_valid_entry(ser, row) {
+                                let memo = ser_memo.get_or_insert_with(|| {
+                                    let candidates =
+                                        base_mask.map_or(len, |m| m.count_ones_prefix(len));
+                                    DictMemo::new(dict_len, candidates)
+                                });
+                                if let Some(cached) = memo.get(dict_idx) {
+                                    cached
+                                } else {
+                                    let computed = classify_cbor_body(raw);
+                                    memo.insert(dict_idx, computed);
+                                    computed
+                                }
+                            } else {
+                                CborBodyState::Absent
                             }
-                        },
-                        None => false,
+                        }
+                        (Some(ser), None) => byte_slice_at(ser, row)
+                            .map_or(CborBodyState::Absent, classify_cbor_body),
+                        (None, _) => CborBodyState::Absent,
+                    };
+                    match state {
+                        CborBodyState::Present => true,
+                        CborBodyState::Absent => false,
+                        CborBodyState::Error => {
+                            err_word |= 1u64 << bit_idx;
+                            false
+                        }
                     }
                 }
                 Ok(AttributeValueType::Empty) | Err(_) => false,
@@ -970,24 +1051,62 @@ pub(crate) fn eval_fixed_id_columnar<const N: usize>(
 
     let mut hex_buf = [0u8; 32];
     let hex_slice = &mut hex_buf[..N * 2];
+    let mut matched_pids: Vec<usize> = Vec::new();
+    let mut dict_memo: Option<DictMemo<(usize, usize)>> =
+        byte_dict_len(&byte_acc).map(|dict_len| DictMemo::new(dict_len, non_zero.len() as usize));
+    let mut prev_native_id: Option<[u8; N]> = None;
+
     for row_u32 in non_zero.iter() {
         let row = row_u32 as usize;
-        let Some(bytes) = byte_slice_at(&byte_acc, row) else {
-            continue;
+        let pid_slice = if let Some(memo) = dict_memo.as_mut() {
+            let Some((dict_idx, bytes)) = byte_dict_valid_entry(&byte_acc, row) else {
+                continue;
+            };
+            let (start, count) = if let Some(cached) = memo.get(dict_idx) {
+                cached
+            } else {
+                let Ok(id_bytes) = <[u8; N]>::try_from(bytes) else {
+                    continue;
+                };
+                let start = matched_pids.len();
+                if let Some(&pid) = equals_map.get(&id_bytes) {
+                    matched_pids.push(pid);
+                }
+                if has_string_preds
+                    && hex::encode_to_slice(id_bytes, hex_slice).is_ok()
+                    && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                {
+                    eval_hex(hex_str, &mut |pid| matched_pids.push(pid));
+                }
+                let range = (start, matched_pids.len() - start);
+                memo.insert(dict_idx, range);
+                range
+            };
+            &matched_pids[start..start + count]
+        } else {
+            let Some(bytes) = byte_slice_at(&byte_acc, row) else {
+                continue;
+            };
+            let Ok(id_bytes) = <[u8; N]>::try_from(bytes) else {
+                continue;
+            };
+            if prev_native_id != Some(id_bytes) {
+                matched_pids.clear();
+                if let Some(&pid) = equals_map.get(&id_bytes) {
+                    matched_pids.push(pid);
+                }
+                if has_string_preds
+                    && hex::encode_to_slice(id_bytes, hex_slice).is_ok()
+                    && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                {
+                    eval_hex(hex_str, &mut |pid| matched_pids.push(pid));
+                }
+                prev_native_id = Some(id_bytes);
+            }
+            matched_pids.as_slice()
         };
-        let Ok(id_bytes) = <[u8; N]>::try_from(bytes) else {
-            continue;
-        };
-        if let Some(&pid) = equals_map.get(&id_bytes) {
+        for &pid in pid_slice {
             pred_bitmaps[pid].insert_with_pool(row_u32, row_words, pool);
-        }
-        if has_string_preds
-            && hex::encode_to_slice(id_bytes, hex_slice).is_ok()
-            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-        {
-            eval_hex(hex_str, &mut |pid| {
-                pred_bitmaps[pid].insert_with_pool(row_u32, row_words, pool);
-            });
         }
     }
     pool.recycle(non_zero);

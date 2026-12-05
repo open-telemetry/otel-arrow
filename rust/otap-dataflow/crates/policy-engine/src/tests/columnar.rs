@@ -6,8 +6,8 @@ use std::sync::Arc;
 use ahash::AHashMap;
 use arrow_array::types::{UInt8Type, UInt16Type};
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Float64Array,
-    Int32Array, Int64Array, StringArray, StructArray, UInt8Array, UInt16Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
+    Float64Array, Int32Array, Int64Array, StringArray, StructArray, UInt8Array, UInt16Array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field};
@@ -527,6 +527,112 @@ fn test_eval_fixed_id_columnar_trace_and_span_paths() {
     assert!(wrong_masked[0].is_empty());
     assert_eq!(wrong_masked[1], DenseBitset::from_indices([0, 2]));
     pool.recycle_vec(&mut wrong_masked);
+
+    // 5. Memoization: repeated dictionary trace IDs invoke eval_hex once per referenced entry
+    //    (both dense dict_len <= non_zero and sparse dict_len > non_zero), and consecutive
+    //    duplicate native trace IDs also reuse the previous hex evaluation.
+    let rep_keys =
+        UInt8Array::from_iter((0..100).map(|i| if i % 2 == 0 { Some(2) } else { Some(3) }));
+    let rep_dict: ArrayRef = Arc::new(
+        DictionaryArray::<UInt8Type>::try_new(
+            rep_keys,
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(
+                    [[0u8; 16], [0x99; 16], [0x11; 16], [0x22; 16]].into_iter(),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap(),
+    );
+    let mut hex_calls = 0usize;
+    let mut rep_bitmaps = vec![DenseBitset::new(); 3];
+    let mut rep_eq: AHashMap<[u8; 16], usize> = AHashMap::new();
+    let _ = rep_eq.insert([0x11; 16], 1);
+    eval_fixed_id_columnar::<16>(
+        &rep_dict,
+        Some(0),
+        &rep_eq,
+        &[],
+        true,
+        None,
+        2,
+        &mut pool,
+        &mut rep_bitmaps,
+        |hex_str, emit| {
+            hex_calls += 1;
+            if hex_str.starts_with("2222") {
+                emit(2);
+            }
+        },
+    );
+    assert_eq!(hex_calls, 2);
+    assert_eq!(rep_bitmaps[0].len(), 100);
+    assert_eq!(rep_bitmaps[1].len(), 50);
+    assert_eq!(rep_bitmaps[2].len(), 50);
+    pool.recycle_vec(&mut rep_bitmaps);
+
+    // Sparse dict (dict_len = 16 > non_zero = 4) with repeated keys.
+    let sparse_vals = FixedSizeBinaryArray::try_from_iter((0u8..16).map(|b| [b + 1; 16])).unwrap();
+    let sparse_dict: ArrayRef = Arc::new(
+        DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![Some(0), Some(5), Some(0), Some(5)]),
+            Arc::new(sparse_vals),
+        )
+        .unwrap(),
+    );
+    let mut sparse_calls = 0usize;
+    let mut sparse_bitmaps = vec![DenseBitset::new(); 1];
+    eval_fixed_id_columnar::<16>(
+        &sparse_dict,
+        None,
+        &AHashMap::new(),
+        &[],
+        true,
+        None,
+        1,
+        &mut pool,
+        &mut sparse_bitmaps,
+        |hex_str, emit| {
+            sparse_calls += 1;
+            if hex_str.starts_with("0606") {
+                emit(0);
+            }
+        },
+    );
+    assert_eq!(sparse_calls, 2);
+    assert_eq!(sparse_bitmaps[0], DenseBitset::from_indices([1, 3]));
+    pool.recycle_vec(&mut sparse_bitmaps);
+
+    // Consecutive duplicate native IDs invoke eval_hex once per run.
+    let native_runs: ArrayRef = Arc::new(
+        FixedSizeBinaryArray::try_from_iter(
+            [[0xaa; 8], [0xaa; 8], [0xaa; 8], [0xbb; 8], [0xbb; 8]].into_iter(),
+        )
+        .unwrap(),
+    );
+    let mut native_calls = 0usize;
+    let mut native_bitmaps = vec![DenseBitset::new(); 1];
+    eval_fixed_id_columnar::<8>(
+        &native_runs,
+        None,
+        &AHashMap::new(),
+        &[],
+        true,
+        None,
+        1,
+        &mut pool,
+        &mut native_bitmaps,
+        |hex_str, emit| {
+            native_calls += 1;
+            if hex_str.starts_with("aaaa") {
+                emit(0);
+            }
+        },
+    );
+    assert_eq!(native_calls, 2);
+    assert_eq!(native_bitmaps[0], DenseBitset::from_indices([0, 1, 2]));
+    pool.recycle_vec(&mut native_bitmaps);
 }
 
 /// Scenario: Evaluate `eval_str_exists_bitmap` across plain `StringArray`, clean `Dict<U8|U16, StringArray>` (O(N/64) fast path), dirty dictionaries with `""` and null dictionary values, parent `StructArray` nulls, `active_rows` masks, and unsupported column types.
@@ -934,7 +1040,7 @@ fn test_anyval_columnar_kernels_and_body_exists() {
         ),
     )
     .unwrap();
-    for fsb0_col in [&fsb0_native as &dyn arrow_array::Array, &fsb0_dict] {
+    for fsb0_col in [&fsb0_native as &dyn Array, &fsb0_dict] {
         let mut out_fsb0_empty = DenseBitset::new();
         eval_anyval_bytes_eq_into(
             Some(fsb0_col),
@@ -1101,4 +1207,67 @@ fn test_anyval_columnar_kernels_and_body_exists() {
     assert_eq!(cbor_errors, DenseBitset::from_indices([11, 12]));
     pool.recycle(exists_mask);
     pool.recycle(cbor_errors);
+
+    // Dictionary-encoded body.ser memoization (dense and sparse) preserves Present, Absent,
+    // and CborReadError states across repeated rows referencing the same dictionary entry.
+    let ser_dict_vals = BinaryArray::from_opt_vec(vec![
+        Some(valid_map.as_slice()),
+        Some(cbor_null.as_slice()),
+        Some(cbor_corrupt.as_slice()),
+        None,
+    ]);
+    let ser_dict = DictionaryArray::<UInt8Type>::try_new(
+        UInt8Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(0),
+            Some(2),
+            None,
+        ]),
+        Arc::new(ser_dict_vals),
+    )
+    .unwrap();
+    let ser_dict_types = UInt8Array::from(vec![AttributeValueType::Map as u8; 7]);
+    let ser_dict_struct = StructArray::new(
+        vec![
+            Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+            Arc::new(Field::new(
+                consts::ATTRIBUTE_SER,
+                ser_dict.data_type().clone(),
+                true,
+            )),
+        ]
+        .into(),
+        vec![Arc::new(ser_dict_types), Arc::new(ser_dict)],
+        None,
+    );
+    let ser_dict_arrays = AnyValueArrays::try_from(&ser_dict_struct).unwrap();
+    let mut dict_cbor_errors = DenseBitset::new();
+    let dict_exists = eval_anyval_body_exists_mask(
+        &ser_dict_arrays,
+        None,
+        &mut pool,
+        Some(&mut dict_cbor_errors),
+    );
+    assert_eq!(dict_exists, DenseBitset::from_indices([0, 4]));
+    assert_eq!(dict_cbor_errors, DenseBitset::from_indices([2, 5]));
+    pool.recycle(dict_exists);
+    pool.recycle(dict_cbor_errors);
+
+    // Sparse base_mask (3 candidate rows < dict_len = 4) exercises DictMemo::Sparse including a
+    // cache hit on CborBodyState::Error across rows 2 and 5 (both referencing dict entry 2).
+    let sparse_base = DenseBitset::from_indices([0, 2, 5]);
+    let mut sparse_cbor_errors = DenseBitset::new();
+    let sparse_exists = eval_anyval_body_exists_mask(
+        &ser_dict_arrays,
+        Some(&sparse_base),
+        &mut pool,
+        Some(&mut sparse_cbor_errors),
+    );
+    assert_eq!(sparse_exists, DenseBitset::from_indices([0]));
+    assert_eq!(sparse_cbor_errors, DenseBitset::from_indices([2, 5]));
+    pool.recycle(sparse_exists);
+    pool.recycle(sparse_cbor_errors);
 }

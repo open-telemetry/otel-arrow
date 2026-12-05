@@ -1473,6 +1473,55 @@ fn dict_valid_key<K: ArrowDictionaryKeyType>(
     (k < values.len() && values.is_valid(k)).then_some(k)
 }
 
+/// Returns the dictionary value count if `acc` is dictionary-encoded, or `None` for native arrays.
+#[inline]
+#[must_use]
+pub(crate) fn byte_dict_len(acc: &ByteArrayAccessor<'_>) -> Option<usize> {
+    match acc {
+        ByteArrayAccessor::Binary(b) => match b {
+            MaybeDictArrayAccessor::Native(_) => None,
+            MaybeDictArrayAccessor::Dictionary8(d) => Some(d.values().len()),
+            MaybeDictArrayAccessor::Dictionary16(d) => Some(d.values().len()),
+        },
+        ByteArrayAccessor::FixedSizeBinary(b) => match b {
+            MaybeDictArrayAccessor::Native(_) => None,
+            MaybeDictArrayAccessor::Dictionary8(d) => Some(d.values().len()),
+            MaybeDictArrayAccessor::Dictionary16(d) => Some(d.values().len()),
+        },
+    }
+}
+
+/// Returns `(dict_idx, slice)` for a dictionary-encoded [`ByteArrayAccessor`] at `row`, checking
+/// both dictionary-key validity and dictionary-value validity. Returns `None` for native arrays,
+/// out-of-bounds rows, or null keys/values.
+#[inline]
+#[must_use]
+pub(crate) fn byte_dict_valid_entry<'a>(
+    acc: &ByteArrayAccessor<'a>,
+    row: usize,
+) -> Option<(usize, &'a [u8])> {
+    match acc {
+        ByteArrayAccessor::Binary(b) => match b {
+            MaybeDictArrayAccessor::Native(_) => None,
+            MaybeDictArrayAccessor::Dictionary8(d) => {
+                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
+            }
+            MaybeDictArrayAccessor::Dictionary16(d) => {
+                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
+            }
+        },
+        ByteArrayAccessor::FixedSizeBinary(b) => match b {
+            MaybeDictArrayAccessor::Native(_) => None,
+            MaybeDictArrayAccessor::Dictionary8(d) => {
+                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
+            }
+            MaybeDictArrayAccessor::Dictionary16(d) => {
+                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
+            }
+        },
+    }
+}
+
 /// Borrows the byte slice at `row` from a `pdata` [`ByteArrayAccessor`], checking both
 /// dictionary-key validity and dictionary-value validity (`pdata`'s `ByteArrayAccessor::slice_at`
 /// checks only key validity).
@@ -1480,28 +1529,13 @@ fn dict_valid_key<K: ArrowDictionaryKeyType>(
 #[must_use]
 pub(crate) fn byte_slice_at<'a>(acc: &ByteArrayAccessor<'a>, row: usize) -> Option<&'a [u8]> {
     match acc {
-        ByteArrayAccessor::Binary(b) => match b {
-            MaybeDictArrayAccessor::Native(arr) => {
-                (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
-            }
-            MaybeDictArrayAccessor::Dictionary8(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| d.values().value(k))
-            }
-            MaybeDictArrayAccessor::Dictionary16(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| d.values().value(k))
-            }
-        },
-        ByteArrayAccessor::FixedSizeBinary(b) => match b {
-            MaybeDictArrayAccessor::Native(arr) => {
-                (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
-            }
-            MaybeDictArrayAccessor::Dictionary8(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| d.values().value(k))
-            }
-            MaybeDictArrayAccessor::Dictionary16(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| d.values().value(k))
-            }
-        },
+        ByteArrayAccessor::Binary(MaybeDictArrayAccessor::Native(arr)) => {
+            (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
+        }
+        ByteArrayAccessor::FixedSizeBinary(MaybeDictArrayAccessor::Native(arr)) => {
+            (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
+        }
+        _ => byte_dict_valid_entry(acc, row).map(|(_, slice)| slice),
     }
 }
 
