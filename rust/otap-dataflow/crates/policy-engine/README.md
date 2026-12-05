@@ -35,8 +35,10 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   `AnyValue` typed scalars, `logs.body` existence, root string existence,
   `SeverityNumber` (treating `0` as absent), and fixed-size `TraceId`/`SpanId`
   columns with IEEE-754 `NaN`/`-0.0` and exact `i64`/`f64` precision.
-- Zero C/C++ build dependencies, relying only on crates already present in
-  `rust/otap-dataflow/Cargo.lock`.
+- No C/C++ dependencies added by the policy matcher itself, relying only on
+  crates already in `rust/otap-dataflow/Cargo.lock` (`otel-arrow-dfe-pdata`
+  transitively enables `arrow-ipc` and `tonic`'s workspace `zstd` features /
+  `zstd-sys`).
 
 ## Not Yet Implemented & Limitations
 
