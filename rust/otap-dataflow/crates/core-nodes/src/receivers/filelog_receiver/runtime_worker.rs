@@ -3,7 +3,7 @@
 
 use super::{
     config::{PathPolicy, ValidatedInputs},
-    delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, SendOutcome},
+    delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, RetainedBatch, SendOutcome},
     discovery::{
         Observation, ProbeBudget, ScanCompletion, ScanLimits, ScanReason, Scanner,
         VerificationError,
@@ -16,7 +16,11 @@ use super::{
         Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner, ReaderSeed,
         decision::Context, lease::LeaseRegistry,
     },
-    scheduler::{Permission, ReaderKey, Reason, Scheduler, batch::Batcher, io::LinuxIo},
+    scheduler::{
+        Permission, ReaderKey, Reason, Scheduler,
+        batch::Batcher,
+        io::{LinuxIo, ReaderIo},
+    },
     source::{FileAccessError, FileLocator, PinnedSource, SourceFile, SymlinkPolicy},
     startup::WorkerInputs,
     workers::{Cancellation, Discovery, Input, ReadCheckpoint},
@@ -305,6 +309,7 @@ pub(super) fn discover(
     };
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
+    let mut last_replacement_warning: Option<Instant> = None;
     while !cancel.is_cancelled() {
         if !discovery_ready() {
             return Ok(());
@@ -437,6 +442,18 @@ pub(super) fn discover(
             };
             // Rotation/lifecycle integration is not enabled by this stable-file slice.
             if replacement != Replacement::Unrelated {
+                if last_replacement_warning
+                    .is_none_or(|last| last.elapsed() >= DISCOVERY_WARNING_INTERVAL)
+                {
+                    last_replacement_warning = Some(Instant::now());
+                    otel_warn!(
+                        "filelog_receiver.discovery_failed",
+                        generation = generation,
+                        reason = "ReplacementUnsupported",
+                        errno = 0_i64,
+                        message = "Filelog ignored a replacement at an admitted path; this experimental receiver supports stable files only"
+                    );
+                }
                 state.reconcile.acknowledge(
                     token,
                     IdentityFeedback::Rejected,
@@ -807,11 +824,25 @@ pub(super) fn run(
                                 replace_id: None,
                             }],
                             |_| {
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.before_registration(&mut owner, &offer.source.path);
+                                }
                                 seed = commit_registration(
                                     &mut owner,
                                     plan,
                                     &mut endpoint,
                                     settings.settings().retry.max_backoff,
+                                    || {
+                                        begin_drain(
+                                            &mut scheduler,
+                                            &mut delivery,
+                                            &mut pending,
+                                            &mut set_discovery_blocked,
+                                            #[cfg(test)]
+                                            probe.as_ref(),
+                                        )
+                                    },
                                     #[cfg(test)]
                                     probe.as_ref(),
                                 )?;
@@ -827,31 +858,32 @@ pub(super) fn run(
                                 AdmissionError::Preflight(error) => Failure::from(error),
                                 AdmissionError::Commit(error) => error,
                             })?;
-                            let Some(seed) = seed else {
-                                let _ = owner.sync_checkpoint()?;
-                                return Ok(WorkerExit::Drained);
-                            };
-                            let id = seed.file_id;
-                            let record =
-                                owner.state()?.get(&id).ok_or("missing registered file")?;
-                            let key = scheduler
-                                .admit(seed)
-                                .map_err(|_| "reader admission failed")?;
-                            sink.register(
-                                key,
-                                id,
-                                record.file_epoch,
-                                record.committed_offset,
-                                record.framing_resume,
-                                &record.advisory_path,
-                            )?;
-                            let _ = readers.insert(id, key);
-                            offer.source.fingerprint = Vec::new();
-                            let _ = sources.borrow_mut().insert(key, offer.source);
-                            offer.state.reconcile.set_identity_capacity_available(
-                                owner.state()?.records().len() < tracked_limit,
-                            );
-                            let _ = offer.reply.send(offer.state);
+                            if let Some(seed) = seed {
+                                let id = seed.file_id;
+                                let record =
+                                    owner.state()?.get(&id).ok_or("missing registered file")?;
+                                let key = scheduler
+                                    .admit(seed)
+                                    .map_err(|_| "reader admission failed")?;
+                                delivery
+                                    .builder_mut(now)
+                                    .ok_or("batcher unavailable")?
+                                    .register(
+                                        key,
+                                        id,
+                                        record.file_epoch,
+                                        record.committed_offset,
+                                        record.framing_resume,
+                                        &record.advisory_path,
+                                    )?;
+                                let _ = readers.insert(id, key);
+                                offer.source.fingerprint = Vec::new();
+                                let _ = sources.borrow_mut().insert(key, offer.source);
+                                offer.state.reconcile.set_identity_capacity_available(
+                                    owner.state()?.records().len() < tracked_limit,
+                                );
+                                let _ = offer.reply.send(offer.state);
+                            }
                         }
                     }
                     Some(
@@ -886,9 +918,15 @@ pub(super) fn run(
                     && !pending.as_ref().is_some_and(|(_, admission, _)| {
                         matches!(admission, Some(Admission::Ready(_)))
                     }),
-                ..permission
+                // Intake is already closed during drain. Complete owned data
+                // within its existing reservations even under hard pressure.
+                memory: permission.memory || draining,
             };
             let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
+            #[cfg(test)]
+            if draining {
+                assert_eq!(turn.bytes, 0, "drain must not perform another source read");
+            }
             #[cfg(test)]
             if matches!(turn.reason, Reason::Probe)
                 && let Some(probe) = &probe
@@ -906,7 +944,10 @@ pub(super) fn run(
             }
             if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                 sink.builder.seal()?;
-                if sink.builder.retained().is_none() {
+                if turn.key.is_none()
+                    && matches!(turn.reason, Reason::Idle)
+                    && sink.builder.retained().is_none()
+                {
                     let _ = owner.sync_checkpoint()?;
                     return Ok(WorkerExit::Drained);
                 }
@@ -919,6 +960,7 @@ pub(super) fn run(
                 | Reason::Probe
                 | Reason::Retry(_)
                 | Reason::OpenBackoff => Some(now),
+                Reason::Idle if turn.key.is_some() => Some(now),
                 Reason::Idle | Reason::Paused => scheduler.next_deadline(scheduling, sink),
                 Reason::Cancelled => break,
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
@@ -931,15 +973,27 @@ pub(super) fn run(
         );
         // A drain never waits out a retry backoff to start another attempt.
         if let Some(attempt) = delivery.next_attempt(now)? {
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.before_publication(pending.as_ref().is_some_and(|(_, admission, _)| {
+                    matches!(admission, Some(Admission::Ready(_)))
+                }));
+            }
             let mut command_error = None;
             endpoint.publish(attempt, |command| {
                 if matches!(command, Command::Drain) {
-                    scheduler.stop_source_reads();
-                    delivery.begin_drain();
                     #[cfg(test)]
                     if let Some(probe) = &probe {
-                        probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
+                        probe.publication_drain();
                     }
+                    begin_drain(
+                        &mut scheduler,
+                        &mut delivery,
+                        &mut pending,
+                        &mut set_discovery_blocked,
+                        #[cfg(test)]
+                        probe.as_ref(),
+                    );
                 } else if let Command::Completion(data, ack) = command {
                     if let Err(e) = delivery.complete(&data, ack, worker_now()) {
                         command_error = Some(e);
@@ -961,6 +1015,7 @@ pub(super) fn run(
                 checked_at: now,
             });
         }
+        let intake_allowed = intake_allowed && !delivery.is_draining();
         let admission_deadline = pending
             .as_ref()
             .filter(|_| intake_allowed && delivery.builder_mut(now).is_some())
@@ -1039,13 +1094,14 @@ pub(super) fn run(
                 let _ = reply.try_send((offsets, delivery.builder().frames));
             }
             Ok(Input::Command(Command::Drain)) => {
-                pending = None;
-                scheduler.stop_source_reads();
-                delivery.begin_drain();
-                #[cfg(test)]
-                if let Some(probe) = &probe {
-                    probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
-                }
+                begin_drain(
+                    &mut scheduler,
+                    &mut delivery,
+                    &mut pending,
+                    &mut set_discovery_blocked,
+                    #[cfg(test)]
+                    probe.as_ref(),
+                );
             }
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(offer)) => pending = Some((offer, None, worker_now())),
@@ -1057,12 +1113,30 @@ pub(super) fn run(
     Ok(WorkerExit::Stopped)
 }
 
+fn begin_drain(
+    scheduler: &mut Scheduler<impl ReaderIo>,
+    delivery: &mut Delivery<impl RetainedBatch>,
+    pending: &mut Option<(Offer, Option<Admission>, Instant)>,
+    pause_discovery: &mut impl FnMut(bool),
+    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+) {
+    *pending = None;
+    scheduler.stop_source_reads();
+    delivery.begin_drain();
+    pause_discovery(true);
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
+    }
+}
+
 /// Commit once. A pending registration and its lease remain with this owner until resolution.
 fn commit_registration(
     owner: &mut IdentityOwner,
     plan: super::identity::PreparedAdmission,
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     backoff: Duration,
+    mut on_drain: impl FnMut(),
     #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
 ) -> Result<Option<ReaderSeed>, Failure> {
     let mut result = owner.commit(plan);
@@ -1077,7 +1151,10 @@ fn commit_registration(
         }
         match endpoint.next_until(false, Some(retry_at))? {
             // Settle the outstanding WAL operation, but do not start its reader.
-            Input::Command(Command::Drain) => draining = true,
+            Input::Command(Command::Drain) => {
+                draining = true;
+                on_drain();
+            }
             Input::Deadline => {}
             _ => return Err("unexpected input while resolving registration".into()),
         }

@@ -84,11 +84,13 @@ validated recovery of existing ones, including before any readers have been
 rediscovered after restart. This slice does not remove tracked history
 automatically.
 
-During graceful shutdown, Filelog stops new reads and finishes delivery of
-records it has already read. It waits until the earlier of the engine's
-shutdown deadline and `drain_timeout`. If that time expires, unacknowledged
-bytes remain available for replay after restart. A Nack during shutdown does
-not trigger a resend. Previously acknowledged progress still follows its
+During graceful shutdown, Filelog stops new reads and admissions, settles any
+outstanding registration write, and finishes processable buffered records from
+all admitted files. Already-owned data may drain within its existing memory
+reservations even under hard process pressure. It waits until the earlier of the
+engine's shutdown deadline and `drain_timeout`. If that time expires,
+unacknowledged bytes remain available for replay after restart. A Nack during
+shutdown does not trigger a resend. Previously acknowledged progress follows its
 configured checkpoint sync deadline.
 
 ### File and directory checks
@@ -110,6 +112,13 @@ temporarily unavailable candidates are checked again on later passes. Persistent
 scan failures produce a warning at most once per minute. New-file latency is not
 guaranteed when traversal, memory, tracked capacity, or delivery is blocked.
 
+Delivery pressure can interrupt an in-progress scan. The next pass starts
+traversal again, so frequent interruptions during sustained ingestion can
+repeatedly prevent a complete inventory and delay matches beyond the visited
+prefix. Positive evidence from an incomplete pass can still admit files, but
+cannot authorize disappearance or removal. This receiver does not promise a
+bounded discovery latency under that workload.
+
 A parent directory may be a symlink. Filelog uses the verified directory for
 discovery and reopening, but keeps the configured path in exported file
 metadata. Before first reading the file and on each reopen, it refreshes the
@@ -128,6 +137,9 @@ rotation/finalization, disappearance and exclusion retirement, automatic history
 retention, and broader failure-containment integration remain unsupported. A
 changed parent directory can block discovery until the receiver is restarted;
 restart still requires normal identity and continuity validation.
+Recognized replacement candidates at an admitted path are ignored and produce a
+`ReplacementUnsupported` discovery warning at most once per minute. The warning
+does not enable rotation or transfer the old file's progress.
 
 ### Using a topic exporter
 

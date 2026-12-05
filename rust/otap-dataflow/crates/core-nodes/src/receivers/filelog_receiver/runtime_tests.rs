@@ -82,6 +82,7 @@ pub(super) enum DrainEvent {
 #[derive(Clone)]
 enum RegistrationFault {
     Partial(flume::Sender<()>),
+    AtPath(std::path::PathBuf, flume::Sender<()>),
     Sync,
 }
 
@@ -104,6 +105,8 @@ pub(super) struct Probe {
     applied: flume::Sender<u64>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
+    publication_gate: Option<AdmissionGate>,
+    publication_drain: flume::Sender<()>,
     paused: tokio::sync::watch::Sender<bool>,
     rescan: flume::Sender<()>,
     retry: tokio::sync::watch::Sender<Option<Instant>>,
@@ -114,15 +117,38 @@ impl Probe {
         match self.registration_fault {
             Some(RegistrationFault::Partial(_)) => store.inject_write_failure_after(12),
             Some(RegistrationFault::Sync) => store.inject_sync_failure("append file sync"),
-            None => {}
+            Some(RegistrationFault::AtPath(..)) | None => {}
         }
     }
     pub(super) fn pending_registration(&self) {
-        if let Some(RegistrationFault::Partial(observed)) = &self.registration_fault {
+        if let Some(RegistrationFault::Partial(observed) | RegistrationFault::AtPath(_, observed)) =
+            &self.registration_fault
+        {
             observed
                 .try_send(())
                 .expect("one injected registration failure");
         }
+    }
+    pub(super) fn before_registration(
+        &self,
+        owner: &mut super::identity::IdentityOwner,
+        path: &std::path::Path,
+    ) {
+        if matches!(&self.registration_fault, Some(RegistrationFault::AtPath(target, _)) if target == path)
+        {
+            owner.inject_write_failure_after(12);
+        }
+    }
+    pub(super) fn before_publication(&self, admission_ready: bool) {
+        if admission_ready && let Some(gate) = &self.publication_gate {
+            let (release, wait) = flume::bounded(1);
+            gate.try_send(release)
+                .expect("publication with ready admission");
+            wait.recv_timeout(LIMIT).expect("allow publication");
+        }
+    }
+    pub(super) fn publication_drain(&self) {
+        let _ = self.publication_drain.try_send(());
     }
     pub(super) fn before_admission(&self) {
         if let Some(gate) = &self.admission {
@@ -295,6 +321,7 @@ impl Exporter<OtapPdata> for Controlled {
 struct Fixture {
     initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
+    publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
     temp: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -323,6 +350,7 @@ impl Fixture {
         Self {
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
+            publication_gate: None,
             sync_clock: None,
             temp,
             path,
@@ -464,6 +492,7 @@ struct Pipeline {
     commands: tokio::sync::mpsc::Sender<super::runtime_worker::Command>,
     received: flume::Receiver<Received>,
     applied: flume::Receiver<u64>,
+    publication_drain: flume::Receiver<()>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -489,6 +518,7 @@ impl Pipeline {
         let (commands, endpoints) = flume::bounded(1);
         let (downstream, received) = flume::bounded(2);
         let (applied, offset_rx) = flume::bounded(64);
+        let (publication_drain, publication_drain_rx) = flume::bounded(1);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -500,6 +530,8 @@ impl Pipeline {
             commands,
             applied,
             admission,
+            publication_gate: fixture.publication_gate.clone(),
+            publication_drain,
             rescan,
             retry,
             drain,
@@ -608,6 +640,7 @@ impl Pipeline {
             commands,
             received,
             applied: offset_rx,
+            publication_drain: publication_drain_rx,
         }
     }
     fn wait_for_drain_event(&self, predicate: impl FnMut(&DrainEvent) -> bool) -> DrainEvent {
@@ -1517,6 +1550,251 @@ fn drain_processes_buffered_frames() {
     pipeline.next("two").reply.send(true).unwrap();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 8);
+}
+
+type AdmissionControl = (AdmissionGate, flume::Receiver<flume::Sender<()>>);
+
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn buffered_drain_fixture(max_records: u64) -> Fixture {
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["encoding"] = "utf-16le".into();
+    fixture.config["batch"]["max_records"] = max_records.into();
+    fixture
+}
+
+fn start_empty_drain_pair(
+    fixture: &Fixture,
+    admission: Option<&AdmissionControl>,
+) -> (Pipeline, std::path::PathBuf) {
+    assert!(
+        fixture.sync_clock.is_some(),
+        "freeze EOF deadlines during setup"
+    );
+    let pipeline = Pipeline::start(fixture, admission.map(|control| control.0.clone()));
+    let wait_for_eof = || {
+        let Some(control) = admission else {
+            pipeline.wait_for_file_eofs(1);
+            return;
+        };
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let eof = futures::executor::block_on(async {
+                tokio::select! {
+                    result = pipeline.file_eof.recv_async() => {
+                        let _ = result.expect("empty reader EOF");
+                        true
+                    }
+                    step = control.1.recv_async() => {
+                        step.expect("admission step").send(()).expect("allow empty reader");
+                        false
+                    }
+                    _ = futures_timer::Delay::new(deadline.saturating_duration_since(Instant::now())) =>
+                        panic!("empty reader admission deadline"),
+                }
+            });
+            if eof {
+                break;
+            }
+        }
+    };
+    wait_for_eof();
+    let peer = fixture.temp.path().join("peer.log");
+    std::fs::write(&peer, b"").expect("empty peer");
+    wait_for_eof();
+    (pipeline, peer)
+}
+
+fn continue_admissions(control: AdmissionControl) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        drop(control.0);
+        loop {
+            match control.1.recv_timeout(LIMIT) {
+                Ok(step) => step.send(()).expect("continue admission"),
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+                Err(flume::RecvTimeoutError::Timeout) => panic!("admission worker did not finish"),
+            }
+        }
+    })
+}
+
+fn collect_drained_rows(
+    pipeline: Pipeline,
+    mut rows: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    drop(pipeline.stop);
+    loop {
+        match pipeline.received.recv_timeout(LIMIT) {
+            Ok(batch) => {
+                rows.extend(batch.rows);
+                batch.reply.send(true).expect("Ack buffered records");
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+            Err(flume::RecvTimeoutError::Timeout) => panic!("drain did not finish"),
+        }
+    }
+    let result = pipeline
+        .finished
+        .recv_timeout(LIMIT)
+        .expect("pipeline drain result");
+    pipeline.thread.join().expect("pipeline thread");
+    result.expect("clean pipeline drain");
+    rows.sort();
+    rows
+}
+
+fn assert_buffered_pair(
+    fixture: &Fixture,
+    peer: &std::path::Path,
+    rows: Vec<(String, String)>,
+    registered: Option<&std::path::Path>,
+) {
+    let mut expected = vec![
+        (
+            "a".repeat(4096),
+            fixture.path.to_str().expect("fixture path").to_owned(),
+        ),
+        ("b".to_owned(), peer.to_str().expect("peer path").to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(rows, expected, "every complete buffered record must drain");
+    let mut offsets = std::collections::BTreeMap::from([
+        (
+            fixture.path.to_str().expect("fixture path").to_owned(),
+            8194,
+        ),
+        (peer.to_str().expect("peer path").to_owned(), 4),
+    ]);
+    if let Some(path) = registered {
+        let _ = offsets.insert(path.to_str().expect("registered path").to_owned(), 0);
+    }
+    let mut saved = fixture.saved_offsets();
+    saved.retain(|path, _| path.starts_with(fixture.temp.path().to_str().expect("fixture root")));
+    assert_eq!(saved, offsets, "reopened acknowledged frontiers");
+}
+
+/// Scenario: the short reader exhausts its buffer after Ack while a peer still owns a complete long UTF-16 record.
+/// Guarantees: per-reader idle cannot finish receiver drain; all buffered records are acknowledged, and later appends remain unread.
+#[test]
+fn drain_multi_file_idle_reader_preserves_buffered_peer() {
+    let mut fixture = buffered_drain_fixture(1);
+    let clock = fixture.clock();
+    let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let short = pipeline.next("b");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    fixture.append(&utf16_bytes("after-drain\n"));
+    append_file(&peer, &utf16_bytes("after-drain\n"));
+    short.reply.send(true).unwrap();
+    let rows = collect_drained_rows(pipeline, short.rows);
+    assert_buffered_pair(&fixture, &peer, rows, None);
+}
+
+/// Scenario: publication is gated with a Ready admission while two admitted readers already own source bytes.
+/// Guarantees: Drain handled inside publication discards the uncommitted candidate and drains the existing peer without reading post-drain appends.
+#[test]
+fn drain_multi_file_publication_discards_ready_admission() {
+    let mut fixture = buffered_drain_fixture(2);
+    fixture.retain_unrelated(130);
+    let (publication, published) = flume::bounded(1);
+    fixture.publication_gate = Some(publication);
+    let clock = fixture.clock();
+    let admission = flume::bounded(1);
+    let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
+    let candidate = fixture.temp.path().join("candidate.log");
+    std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
+    let prepare = admission
+        .1
+        .recv_timeout(LIMIT)
+        .expect("candidate preparation");
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let admissions = continue_admissions(admission);
+    prepare.send(()).unwrap();
+    let publish = published
+        .recv_timeout(LIMIT)
+        .expect("Ready admission at publication");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Queued);
+    publish.send(()).unwrap();
+    pipeline
+        .publication_drain
+        .recv_timeout(LIMIT)
+        .expect("Drain processed in publication");
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    for path in [&fixture.path, &peer, &candidate] {
+        append_file(path, &utf16_bytes("after-drain\n"));
+    }
+    let rows = collect_drained_rows(pipeline, Vec::new());
+    admissions.join().unwrap();
+    assert_buffered_pair(&fixture, &peer, rows, None);
+}
+
+/// Scenario: a later candidate's partial registration write is pending while an admitted reader still owns a complete buffered record.
+/// Guarantees: Drain settles registration at zero, then drains existing readers instead of returning early; no post-drain append is read.
+#[test]
+fn drain_multi_file_registration_repair_preserves_buffered_peer() {
+    let mut fixture = buffered_drain_fixture(2);
+    fixture.retain_unrelated(130);
+    let candidate = fixture.temp.path().join("candidate.log");
+    let (fault, pending) = flume::bounded(1);
+    fixture.registration_fault = Some(RegistrationFault::AtPath(candidate.clone(), fault));
+    fixture.config["retry"]["max_backoff"] = "1h".into();
+    let clock = fixture.clock();
+    let admission = flume::bounded(1);
+    let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
+    std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
+    let prepare = admission
+        .1
+        .recv_timeout(LIMIT)
+        .expect("candidate preparation");
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let admissions = continue_admissions(admission);
+    prepare.send(()).unwrap();
+    let short = pipeline.next("b");
+    short.reply.send(true).unwrap();
+    pending
+        .recv_timeout(LIMIT)
+        .expect("later registration write pending");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Queued);
+    for path in [&fixture.path, &peer, &candidate] {
+        append_file(path, &utf16_bytes("after-drain\n"));
+    }
+    let rows = collect_drained_rows(pipeline, short.rows);
+    admissions.join().unwrap();
+    assert_buffered_pair(&fixture, &peer, rows, Some(&candidate));
+}
+
+/// Scenario: enforced hard memory pressure is active when drain starts with already-read complete records.
+/// Guarantees: bounded owned data still drains under closed source frontiers; pressure cannot be mistaken for successful completion.
+#[test]
+fn drain_multi_file_pressure_preserves_buffered_peer() {
+    let mut fixture = buffered_drain_fixture(1);
+    let clock = fixture.clock();
+    let (mut pipeline, peer) = start_empty_drain_pair(&fixture, None);
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let short = pipeline.next("b");
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    fixture.append(&utf16_bytes("after-drain\n"));
+    append_file(&peer, &utf16_bytes("after-drain\n"));
+    short.reply.send(true).unwrap();
+    let rows = collect_drained_rows(pipeline, short.rows);
+    assert_buffered_pair(&fixture, &peer, rows, None);
 }
 
 /// Scenario: the destination holds its reply through the local drain deadline.
