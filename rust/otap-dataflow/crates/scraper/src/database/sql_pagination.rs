@@ -229,12 +229,14 @@ fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool,
     )
 }
 
-fn query_has_identifier_ref(query: &Query) -> bool {
+fn query_has_unqualified_ident(query: &Query) -> bool {
     struct HasIdent;
     impl Visitor for HasIdent {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            // Outer MySQL SELECT-list aliases have no table qualifier and can
+            // only be referenced by an unqualified Expr::Identifier.
+            if matches!(expr, Expr::Identifier(_)) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -266,7 +268,7 @@ impl Visitor for Dependencies<'_> {
                 }
                 if parent.projections_suspended == 0
                     && !parent.visible_projections.is_empty()
-                    && query_has_identifier_ref(query)
+                    && query_has_unqualified_ident(query)
                 {
                     visible.extend_from_slice(&parent.visible_projections);
                 }

@@ -749,6 +749,14 @@ fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem, order_id: &Ident) 
                 | Value::HexStringLiteral(_)
                 | Value::SingleQuotedByteStringLiteral(_)
         ),
+        // Bare zero-argument MySQL built-ins parsed as Expr::Identifier (e.g. UTC_TIMESTAMP,
+        // CURRENT_USER) have their ASCII keyword as item_name and can only shadow a matching ORDER BY name.
+        Expr::Identifier(ident)
+            if is_mysql_non_column_ident(std::slice::from_ref(ident), DatabaseSystem::MySql)
+                && !ident.value.starts_with('@') =>
+        {
+            ident.value.is_ascii() && !ident.value.eq_ignore_ascii_case(&order_id.value)
+        }
         _ => false,
     }
 }

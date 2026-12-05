@@ -794,10 +794,33 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
         ))
         .is_ok()
     );
+    assert!(
+        prepare(config(
+            "SELECT id, UTC_TIMESTAMP FROM events WHERE id > :last_id ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    let mut utc_shadow = config(
+        "SELECT UTC_TIMESTAMP, e.id AS `UTC_TIMESTAMP`, e.id AS cursor_id \
+         FROM events e WHERE e.id > :last_id ORDER BY `UTC_TIMESTAMP`",
+        "scalar",
+    );
+    utc_shadow["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(utc_shadow).is_err());
 
     assert!(
         prepare(config(
             "SELECT e.id, :last_id AS previous, (SELECT 1 LIMIT 1) AS fixed \
+             FROM events AS e WHERE e.id > :last_id ORDER BY e.id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT e.id, :last_id AS previous, \
+             (SELECT k.id FROM kinds AS k ORDER BY k.id LIMIT 1) AS first_kind \
              FROM events AS e WHERE e.id > :last_id ORDER BY e.id",
             "scalar"
         ))
