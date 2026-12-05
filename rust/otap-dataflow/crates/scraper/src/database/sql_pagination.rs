@@ -97,12 +97,11 @@ impl Dependencies<'_> {
         let mut inputs = Vec::new();
         for scope in self.scopes.iter().rev() {
             let visible = match scope.definition {
+                Some(index) if self.system == DatabaseSystem::MySql => {
+                    index + usize::from(scope.recursive)
+                }
                 Some(index) if !scope.recursive => {
-                    index
-                        + usize::from(!matches!(
-                            self.system,
-                            DatabaseSystem::PostgreSQL | DatabaseSystem::MySql
-                        ))
+                    index + usize::from(self.system != DatabaseSystem::PostgreSQL)
                 }
                 _ => scope.ctes.len(),
             };

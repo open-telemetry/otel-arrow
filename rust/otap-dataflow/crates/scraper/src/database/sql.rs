@@ -583,10 +583,19 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
     }
 }
 
+fn is_mysql_session_var(ids: &[Ident], system: DatabaseSystem) -> bool {
+    system == DatabaseSystem::MySql
+        && ids.len() == 1
+        && ids[0].quote_style.is_none()
+        && ids[0].value.starts_with('@')
+}
+
 fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     match (identifiers(left), identifiers(right)) {
         (Some(left), Some(right)) => {
-            left.len() == right.len()
+            !is_mysql_session_var(left, system)
+                && !is_mysql_session_var(right, system)
+                && left.len() == right.len()
                 && left.iter().zip(right).enumerate().all(|(index, (a, b))| {
                     if system == DatabaseSystem::MySql && index + 1 != left.len() {
                         a.value == b.value
@@ -609,14 +618,20 @@ fn named_projection(item: &SelectItem) -> Option<(&Expr, &Ident)> {
     }
 }
 
-fn projected_cursor<'a>(select: &'a Select, output: &str) -> Result<&'a Expr, SourceQueryError> {
+fn projected_cursor<'a>(
+    select: &'a Select,
+    output: &str,
+    system: DatabaseSystem,
+) -> Result<&'a Expr, SourceQueryError> {
     let mut matches = select
         .projection
         .iter()
         .filter_map(named_projection)
         .filter(|(_, name)| name.value.eq_ignore_ascii_case(output));
     let (expr, _) = matches.next().ok_or(SourceQueryError::Columns)?;
-    if matches.next().is_some() || identifiers(expr).is_none() {
+    if matches.next().is_some()
+        || identifiers(expr).is_none_or(|ids| is_mysql_session_var(ids, system))
+    {
         return Err(SourceQueryError::Columns);
     }
     Ok(expr)
@@ -624,6 +639,9 @@ fn projected_cursor<'a>(select: &'a Select, output: &str) -> Result<&'a Expr, So
 
 fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: DatabaseSystem) -> bool {
     if let Expr::Identifier(id) = order {
+        if is_mysql_session_var(std::slice::from_ref(id), system) {
+            return false;
+        }
         // A bare ORDER BY name resolves output aliases before input columns.
         // Unknown native expression names must not silently shadow an input key.
         let mut output_match = false;
@@ -819,7 +837,7 @@ fn compile_keyset(
     }
     let keys = names
         .iter()
-        .map(|name| projected_cursor(select, name))
+        .map(|name| projected_cursor(select, name, system))
         .collect::<Result<Vec<_>, _>>()?;
     let binds = roles
         .iter()

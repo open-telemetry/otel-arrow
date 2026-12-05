@@ -137,7 +137,7 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
             Token::SingleQuotedByteStringLiteral(_) | Token::HexStringLiteral(_) => {
                 let offsets = positions.get_or_insert_with(|| super::offsets(sql));
                 let range = super::byte_range(offsets, token.span)?;
-                let raw = sql.get(range).ok_or(SourceQueryError::Syntax)?;
+                let raw = sql.get(range.clone()).ok_or(SourceQueryError::Syntax)?;
                 match &token.token {
                     Token::SingleQuotedByteStringLiteral(_) => {
                         let inner = raw
@@ -160,10 +160,17 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
                             {
                                 return Err(SourceQueryError::Syntax);
                             }
-                        } else if let Some(inner) =
-                            raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
-                        {
-                            if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        } else if let Some(inner) = raw.strip_prefix("0x") {
+                            // MySQL only treats lowercase `0x` as hex and lexes `0x<hex><ident>`
+                            // as a single identifier rather than hex + trailing keyword.
+                            let followed_by_ident = sql
+                                .get(range.end..)
+                                .and_then(|rest| rest.chars().next())
+                                .is_some_and(|ch| MySql.is_identifier_part(ch));
+                            if inner.is_empty()
+                                || followed_by_ident
+                                || !inner.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
                                 return Err(SourceQueryError::Syntax);
                             }
                         } else {
@@ -180,16 +187,29 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
 }
 
 pub(super) fn proof_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut prev: Option<&Token> = None;
     tokens
         .iter()
-        .cloned()
-        .map(|mut token| {
-            token.token = match token.token {
+        .map(|token| {
+            let mut next = token.clone();
+            next.token = match &token.token {
                 Token::StringConcat => Token::make_word("OR", None),
                 Token::Overlap => Token::make_word("AND", None),
-                other => other,
+                // MySQL lexes unquoted lowercase `0b[01]+` (not immediately after `.`)
+                // as a bit-value literal, never an identifier or column alias.
+                Token::Word(word)
+                    if prev != Some(&Token::Period)
+                        && word.quote_style.is_none()
+                        && word.value.strip_prefix("0b").is_some_and(|bits| {
+                            !bits.is_empty() && bits.bytes().all(|b| matches!(b, b'0' | b'1'))
+                        }) =>
+                {
+                    Token::SingleQuotedByteStringLiteral(word.value[2..].to_owned())
+                }
+                other => other.clone(),
             };
-            token
+            prev = Some(&token.token);
+            next
         })
         .collect()
 }

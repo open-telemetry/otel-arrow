@@ -481,4 +481,41 @@ fn mysql_hex_literals_validate_raw_span_and_parity() {
     assert!(prepare(config(r#"SELECT X'\41'"#, "snapshot")).is_err());
     assert!(prepare(config("SELECT X'F'", "snapshot")).is_err());
     assert!(prepare(config("SELECT X'', X'41', x'0aFF', 0xF, 0x123", "snapshot")).is_ok());
+
+    let hex_ident_split = "SELECT e.id FROM events e \
+        LEFT JOIN (SELECT 0 AS `0x1where`) c ON 0x1where + 1 AND e.id > :last_id ORDER BY e.id";
+    assert!(prepare(config(hex_ident_split, "scalar")).is_err());
+}
+
+/// Scenario: MySQL WITH RECURSIVE forward CTE references, bare session variables, and unquoted 0b bit literals.
+/// Guarantees: Forward CTEs cannot shadow outer paginated CTEs, bare `@k` cannot satisfy ORDER BY, and `0b1` is treated as a literal rather than an alias.
+#[test]
+fn mysql_recursive_cte_session_var_and_bit_literal_guards() {
+    let forward_cte = "\
+        WITH e AS (SELECT id FROM events WHERE id > :last_id ORDER BY id LIMIT 1 OFFSET 1) \
+        SELECT id FROM ( \
+            WITH RECURSIVE a AS (SELECT id FROM e), e AS (SELECT 0 AS id) \
+            SELECT id FROM a \
+        ) d WHERE id > :last_id ORDER BY id";
+    assert!(prepare(config(forward_cte, "scalar")).is_err());
+
+    let session_var_order = "SELECT id, id AS `@k` FROM events WHERE id > :last_id ORDER BY @k";
+    assert!(prepare(config(session_var_order, "scalar")).is_err());
+
+    let quoted_at_order = "SELECT id, id AS `@k` FROM events WHERE id > :last_id ORDER BY `@k`";
+    assert!(prepare(config(quoted_at_order, "scalar")).is_ok());
+
+    let mut bit_literal_order = config(
+        "SELECT id AS `0b1`, payload FROM events WHERE id > :last_id ORDER BY 0b1",
+        "scalar",
+    );
+    bit_literal_order["watermark"]["column"] = json!("0b1");
+    assert!(prepare(bit_literal_order).is_err());
+
+    let mut quoted_bit_order = config(
+        "SELECT id AS `0b1`, payload FROM events WHERE id > :last_id ORDER BY `0b1`",
+        "scalar",
+    );
+    quoted_bit_order["watermark"]["column"] = json!("0b1");
+    assert!(prepare(quoted_bit_order).is_ok());
 }
