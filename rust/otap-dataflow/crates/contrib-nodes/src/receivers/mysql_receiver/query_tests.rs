@@ -551,3 +551,40 @@ fn mysql_dotted_session_vars_bare_builtins_and_numeric_boundaries() {
     let long_suffix = "SELECT 1e1L FROM events";
     assert!(prepare(config(long_suffix, "snapshot")).is_err());
 }
+
+/// Scenario: Prefix BINARY precedence, unaliased dotted system variables, and snapshot string aliases.
+/// Guarantees: Prefix BINARY binds tightly so OR bypasses fail, unaliased `@@session.*` cannot shadow ORDER BY, and snapshots accept string aliases.
+#[test]
+fn mysql_binary_prefix_precedence_and_snapshot_string_aliases() {
+    for bypass in [
+        "SELECT id, payload FROM events WHERE id > :last_id AND BINARY 0 OR 1 ORDER BY id",
+        "SELECT id, payload FROM events WHERE id > :last_id AND BINARY 'a' = 'a' OR 1 ORDER BY id",
+        "SELECT id, payload FROM events WHERE id > :last_id AND BINARY (0) OR 1 ORDER BY id",
+    ] {
+        assert!(prepare(config(bypass, "scalar")).is_err(), "{bypass}");
+    }
+    assert!(
+        prepare(config(
+            "SELECT id, payload FROM events WHERE id > :last_id AND BINARY payload = 'a' ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT id, CAST(payload AS BINARY(8)) AS b FROM events WHERE id > :last_id ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+
+    let mut sys_var_shadow = config(
+        "SELECT `@@session.time_zone` AS cursor_id, @@session.time_zone \
+         FROM events WHERE `@@session.time_zone` > :last_id ORDER BY `@@session.time_zone`",
+        "scalar",
+    );
+    sys_var_shadow["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(sys_var_shadow).is_err());
+
+    assert!(prepare(config("SELECT 1 AS 'value'", "snapshot")).is_ok());
+}

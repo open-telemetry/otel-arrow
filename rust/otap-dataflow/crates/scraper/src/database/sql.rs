@@ -629,9 +629,10 @@ fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     }
 }
 
-fn named_projection(item: &SelectItem) -> Option<(&Expr, &Ident)> {
+fn named_projection(item: &SelectItem, system: DatabaseSystem) -> Option<(&Expr, &Ident)> {
     match item {
         SelectItem::UnnamedExpr(expr) => identifiers(expr)
+            .filter(|ids| !is_mysql_non_column_ident(ids, system))
             .and_then(|ids| ids.last())
             .map(|name| (expr, name)),
         SelectItem::ExprWithAlias { expr, alias } => Some((expr, alias)),
@@ -647,7 +648,7 @@ fn projected_cursor<'a>(
     let mut matches = select
         .projection
         .iter()
-        .filter_map(named_projection)
+        .filter_map(|item| named_projection(item, system))
         .filter(|(_, name)| name.value.eq_ignore_ascii_case(output));
     let (expr, _) = matches.next().ok_or(SourceQueryError::Columns)?;
     if matches.next().is_some()
@@ -668,7 +669,7 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
         let mut output_match = false;
         let mut unknown_names = false;
         for item in &select.projection {
-            let Some((expr, name)) = named_projection(item) else {
+            let Some((expr, name)) = named_projection(item, system) else {
                 unknown_names = true;
                 continue;
             };
@@ -686,6 +687,9 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                     return false;
                 }
             }
+        }
+        if unknown_names && system == DatabaseSystem::MySql && id.value.starts_with('@') {
+            return false;
         }
         if output_match {
             return true;
@@ -856,6 +860,19 @@ fn compile_keyset(
     if system == DatabaseSystem::Oracle && has_rownum_filter(select) {
         return Err(SourceQueryError::Pagination);
     }
+    // MySQL string-literal column aliases use MySQL-specific backslash escapes
+    // that can diverge from sqlparser's string unescaping and shadow ORDER BY names.
+    if system == DatabaseSystem::MySql
+        && select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::ExprWithAlias { alias, .. }
+                    if matches!(alias.quote_style, Some('\'' | '"'))
+            )
+        })
+    {
+        return Err(SourceQueryError::Columns);
+    }
     let keys = names
         .iter()
         .map(|name| projected_cursor(select, name, system))
@@ -976,19 +993,6 @@ impl Visitor for ReadOnly {
         if select.into.is_some() || select.projection.iter().any(|item| {
             matches!(item,SelectItem::ExprWithAlias {alias,..} if alias.quote_style.is_none() && alias.value.starts_with('@'))
         }) { return ControlFlow::Break(SourceQueryError::Statement); }
-        // MySQL string-literal column aliases use MySQL-specific backslash escapes
-        // that can diverge from sqlparser's string unescaping and shadow ORDER BY names.
-        if self.system == DatabaseSystem::MySql
-            && select.projection.iter().any(|item| {
-                matches!(
-                    item,
-                    SelectItem::ExprWithAlias { alias, .. }
-                        if matches!(alias.quote_style, Some('\'' | '"'))
-                )
-            })
-        {
-            return ControlFlow::Break(SourceQueryError::Columns);
-        }
         ControlFlow::Continue(())
     }
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {

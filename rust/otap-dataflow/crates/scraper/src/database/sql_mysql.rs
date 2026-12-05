@@ -44,6 +44,21 @@ impl Dialect for MySql {
     fn supports_string_literal_table_alias(&self, explicit: bool) -> bool {
         MySqlDialect {}.supports_string_literal_table_alias(explicit)
     }
+    fn parse_prefix(&self, parser: &mut Parser<'_>) -> Option<Result<Expr, ParserError>> {
+        // sqlparser parses prefix `BINARY expr` with lowest precedence, which can
+        // swallow trailing `OR`/`XOR` predicates. MySQL 8.4 gives prefix `BINARY`
+        // high unary precedence; `CAST(expr AS BINARY[(N)])` does not use parse_prefix.
+        if parser.parse_keyword(Keyword::BINARY) {
+            let prec = MySqlDialect {}.prec_value(Precedence::DoubleColon);
+            return Some(parser.parse_subexpr(prec).map(|expr| Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: Box::new(expr),
+                data_type: sqlparser::ast::DataType::Binary(None),
+                format: None,
+            }));
+        }
+        MySqlDialect {}.parse_prefix(parser)
+    }
     fn parse_infix(
         &self,
         parser: &mut Parser<'_>,
