@@ -787,7 +787,9 @@ where
                 .inner
                 .key(idx)
                 .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
+            self.value
+                .is_valid(offset)
+                .then(|| self.value.value(offset))
         } else {
             None
         }
@@ -804,7 +806,9 @@ where
                 .inner
                 .key(idx)
                 .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
+            self.value
+                .is_valid(offset)
+                .then(|| self.value.value(offset))
         } else {
             None
         }
@@ -821,7 +825,9 @@ where
                 .inner
                 .key(idx)
                 .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
+            self.value
+                .is_valid(offset)
+                .then(|| self.value.value(offset))
         } else {
             None
         }
@@ -928,9 +934,13 @@ impl<'a> StructColumnAccessor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrays::{NullableArrayAccessor, StringArrayAccessor};
-    use arrow::array::{ArrayRef, DictionaryArray};
-    use arrow::datatypes::UInt16Type;
+    use crate::arrays::{ByteArrayAccessor, NullableArrayAccessor, StringArrayAccessor};
+    use arrow::array::{
+        ArrayRef, BinaryArray, DictionaryArray, FixedSizeBinaryArray, StringArray, UInt8Array,
+        UInt16Array,
+    };
+    use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+    use arrow::datatypes::{UInt8Type, UInt16Type};
     use std::sync::Arc;
 
     #[test]
@@ -942,5 +952,81 @@ mod tests {
         assert_eq!("a", accessor.value_at(1).unwrap());
         assert_eq!("b", accessor.value_at(2).unwrap());
         assert_eq!("c", accessor.value_at(3).unwrap());
+    }
+
+    #[test]
+    fn test_dictionary_borrowed_accessors_check_value_validity() {
+        let nulls = Some(NullBuffer::from(vec![false, true]));
+
+        let bin_values = Arc::new(
+            BinaryArray::try_new(
+                OffsetBuffer::from_lengths([5, 3]),
+                Buffer::from_slice_ref(b"staleok!"),
+                nulls.clone(),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                bin_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                bin_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = ByteArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(accessor.slice_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.slice_at(1), Some(b"ok!".as_slice()));
+            assert_eq!(accessor.slice_at(2), None);
+        }
+
+        let fsb_values = Arc::new(
+            FixedSizeBinaryArray::try_new(4, Buffer::from_slice_ref(b"stalok!!"), nulls.clone())
+                .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                fsb_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                fsb_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = ByteArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(accessor.slice_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.slice_at(1), Some(b"ok!!".as_slice()));
+            assert_eq!(accessor.slice_at(2), None);
+        }
+
+        let str_values = Arc::new(
+            StringArray::try_new(
+                OffsetBuffer::from_lengths([5, 2]),
+                Buffer::from_slice_ref(b"staleok"),
+                nulls,
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                str_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                str_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = StringArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(accessor.str_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.str_at(1), Some("ok"));
+            assert_eq!(accessor.str_at(2), None);
+        }
     }
 }
