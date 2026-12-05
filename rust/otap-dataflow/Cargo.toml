@@ -98,7 +98,7 @@ arrow-array = { version = "59.3" }
 arrow-cast = { version = "59.3" }
 arrow-select = { version = "59.3" }
 prometheus-expfmt = { version = "0.1.0", default-features = false, features = ["arrow"] }
-wasmtime = { version = "49.0.3", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
+wasmtime = { version = "50.0.0", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
 wasmtime-wasi = { version = "49.0.3", default-features = false, features = ["p3"] }
 wat = "1.262.0"
 async-stream = "0.3.6"
