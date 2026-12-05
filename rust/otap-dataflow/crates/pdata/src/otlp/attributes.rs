@@ -526,4 +526,79 @@ mod test {
             }
         }
     }
+
+    #[test]
+    fn test_null_dictionary_value_with_nonempty_backing_bytes_not_emitted() {
+        use arrow::array::{ArrayRef, BinaryArray, DictionaryArray, StringArray, UInt8Array};
+        use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+        use arrow::datatypes::{DataType, Field, UInt8Type};
+
+        let nulls = Some(NullBuffer::from(vec![false]));
+        let bytes_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from(vec![Some(0), None, None]),
+            Arc::new(
+                BinaryArray::try_new(
+                    OffsetBuffer::from_lengths([5]),
+                    Buffer::from_slice_ref(b"stale"),
+                    nulls.clone(),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let str_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from(vec![None, Some(0), None]),
+            Arc::new(
+                StringArray::try_new(
+                    OffsetBuffer::from_lengths([5]),
+                    Buffer::from_slice_ref(b"stale"),
+                    nulls.clone(),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let ser_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from(vec![None, None, Some(0)]),
+            Arc::new(
+                BinaryArray::try_new(
+                    OffsetBuffer::from_lengths([1]),
+                    Buffer::from_slice_ref([0xa0]),
+                    nulls,
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+
+        let types = Arc::new(UInt8Array::from(vec![
+            AttributeValueType::Bytes as u8,
+            AttributeValueType::Str as u8,
+            AttributeValueType::Map as u8,
+        ])) as ArrayRef;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(
+                consts::ATTRIBUTE_BYTES,
+                bytes_dict.data_type().clone(),
+                true,
+            ),
+            Field::new(consts::ATTRIBUTE_STR, str_dict.data_type().clone(), true),
+            Field::new(consts::ATTRIBUTE_SER, ser_dict.data_type().clone(), true),
+        ]));
+        let rb = RecordBatch::try_new(schema, vec![types, bytes_dict, str_dict, ser_dict]).unwrap();
+        let anyval_arrays = AnyValueArrays::try_from(&rb).unwrap();
+
+        let expected = [
+            (AttributeValueType::Bytes, AnyValue::new_bytes(Vec::new())),
+            (AttributeValueType::Str, AnyValue::new_string("")),
+            (AttributeValueType::Map, AnyValue::default()),
+        ];
+        let mut buf = ProtoBuffer::default();
+        for (i, (value_type, want)) in expected.into_iter().enumerate() {
+            buf.clear();
+            encode_any_value_field(LOG_RECORD_BODY, &anyval_arrays, i, value_type, &mut buf)
+                .unwrap();
+            let decoded = LogRecord::decode(buf.as_ref()).unwrap();
+            assert_eq!(decoded.body, Some(want), "row {i}");
+        }
+    }
 }
