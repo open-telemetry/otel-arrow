@@ -34,6 +34,8 @@ pub fn selected_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
     cfg_select! {
         feature = "crypto-ring" => {
+            // ring remains a supported compatibility provider without post-quantum key exchange.
+            #[allow(deprecated)]
             Arc::new(rustls::crypto::ring::default_provider())
         }
 
