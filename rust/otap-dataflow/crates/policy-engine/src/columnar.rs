@@ -9,10 +9,9 @@
 #![allow(dead_code)]
 
 use ahash::AHashMap;
-use arrow_array::types::{UInt8Type, UInt16Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
-    Float64Array, Int32Array, Int64Array, StringArray, UInt8Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int32Array,
+    Int64Array, StringArray, UInt8Array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_ord::cmp;
@@ -784,16 +783,10 @@ pub(crate) fn eval_str_exists_bitmap(
         return DenseBitset::from_boolean_array(&non_empty, false, active_rows, pool);
     }
 
-    let dict_values: Option<&StringArray> =
-        if let Some(da) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-            da.values().as_any().downcast_ref::<StringArray>()
-        } else if let Some(da) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>() {
-            da.values().as_any().downcast_ref::<StringArray>()
-        } else {
-            None
-        };
-
-    let Some(values) = dict_values else {
+    let Some(acc) = StrColAccessor::try_from_dict_array(col) else {
+        return DenseBitset::new();
+    };
+    let Some(values) = acc.dict_values() else {
         return DenseBitset::new();
     };
 
@@ -817,9 +810,44 @@ pub(crate) fn eval_str_exists_bitmap(
         );
     }
 
-    // When `skip_empty` is true, check whether any dictionary entry is null or `""`.
-    // Under OTAP `default_values_optional`, `""` is omitted/null rather than stored in the dict,
-    // so this O(dict_len) check almost always unlocks an O(N/64) validity-bitmap fast path.
+    // Sliced batches (e.g., from the OTAP splitter) keep the full original dictionary values array.
+    // When fewer candidate rows exist than dictionary entries, inspect referenced keys directly
+    // instead of scanning the entire dictionary.
+    let candidate_rows = match active_rows {
+        Some(act) => act.count_ones_prefix(num_rows),
+        None => num_rows,
+    };
+    if candidate_rows < values.len() {
+        let mut out = DenseBitset::new();
+        let row_words = num_rows.div_ceil(64);
+        match active_rows {
+            Some(act) => {
+                let max_words = row_words.min(act.word_len());
+                for row_u32 in act.iter().take_while(|&r| (r as usize) < num_rows) {
+                    let row = row_u32 as usize;
+                    if parent_validity.is_none_or(|p| p.is_valid(row))
+                        && acc.str_at(row).is_some_and(|s| !s.is_empty())
+                    {
+                        out.insert_with_pool(row_u32, max_words, pool);
+                    }
+                }
+            }
+            None => {
+                for row in 0..num_rows {
+                    if parent_validity.is_none_or(|p| p.is_valid(row))
+                        && acc.str_at(row).is_some_and(|s| !s.is_empty())
+                    {
+                        out.insert_with_pool(row as u32, row_words, pool);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // When the dictionary is small relative to candidate rows, check whether any dictionary entry
+    // is null or `""`. Under OTAP `default_values_optional`, `""` is omitted/null rather than
+    // stored in the dict, so this O(dict_len) check unlocks an O(N/64) validity-bitmap fast path.
     let has_null_or_empty =
         values.null_count() > 0 || (0..values.len()).any(|i| values.value(i).is_empty());
     if !has_null_or_empty {

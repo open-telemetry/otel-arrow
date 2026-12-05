@@ -718,7 +718,44 @@ fn test_eval_str_exists_bitmap_all_paths() {
         pool.recycle(skip_with_parent);
     }
 
-    // 4. Unsupported column type returns empty bitset.
+    // 4. Sliced large dictionary (candidate_rows < dict_len, matching OTAP splitter output):
+    //    8,192-entry dict with "" at index 0, None at index 1, and non-empty strings elsewhere.
+    let large_vals = StringArray::from_iter((0..8_192).map(|i| match i {
+        0 => Some(String::new()),
+        1 => None,
+        _ => Some(format!("v{i}")),
+    }));
+    let base_keys = UInt16Array::from(vec![
+        Some(2),
+        Some(3),
+        Some(0), // slice row 0: ""
+        Some(1), // slice row 1: null dict val
+        None,    // slice row 2: null key
+        Some(42),
+        Some(100), // slice row 4: masked by parent null below
+        Some(8_191),
+    ]);
+    let full_large =
+        DictionaryArray::<UInt16Type>::try_new(base_keys, Arc::new(large_vals)).unwrap();
+    let sliced_large: ArrayRef = Arc::new(full_large.slice(2, 6));
+    let bs = eval_str_exists_bitmap(&sliced_large, None, 6, None, true, &mut pool);
+    assert_eq!(bs, DenseBitset::from_indices([3, 4, 5]));
+    pool.recycle(bs);
+
+    let slice_parent = NullBuffer::from(vec![true, true, true, true, false, true]);
+    let slice_active = DenseBitset::from_indices([0, 3, 4, 5, 99]); // stray bit 99 ignored
+    let bs = eval_str_exists_bitmap(
+        &sliced_large,
+        Some(&slice_parent),
+        6,
+        Some(&slice_active),
+        true,
+        &mut pool,
+    );
+    assert_eq!(bs, DenseBitset::from_indices([3, 5]));
+    pool.recycle(bs);
+
+    // 5. Unsupported column type returns empty bitset.
     let non_str: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
     let bs = eval_str_exists_bitmap(&non_str, None, 4, None, true, &mut pool);
     assert!(bs.is_empty());
