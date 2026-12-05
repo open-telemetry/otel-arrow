@@ -587,4 +587,29 @@ fn mysql_binary_prefix_precedence_and_snapshot_string_aliases() {
     assert!(prepare(sys_var_shadow).is_err());
 
     assert!(prepare(config("SELECT 1 AS 'value'", "snapshot")).is_ok());
+
+    let bang_snapshot = prepare(config("SELECT !0 AS enabled", "snapshot")).unwrap();
+    assert_eq!(bang_snapshot.driver_sql(), "SELECT !0 AS enabled");
+    let bang_filter =
+        "SELECT id FROM events WHERE id > :last_id AND !archived ORDER BY id";
+    let bang_plan = prepare(config(bang_filter, "scalar")).unwrap();
+    assert_eq!(
+        bang_plan.driver_sql(),
+        format!("{}\nLIMIT ?", bang_filter.replace(":last_id", "?"))
+    );
+    // Prefix `!` binds tighter than `>` in MySQL 8.4 (`(!id) > :last_id`), so it is not a valid cursor guard.
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE !id > :last_id ORDER BY id",
+            "scalar"
+        ))
+        .is_err()
+    );
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id AND !0 = 1 ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
 }

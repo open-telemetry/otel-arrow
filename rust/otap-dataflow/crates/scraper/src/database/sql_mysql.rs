@@ -5,7 +5,7 @@
 
 use super::SourceQueryError;
 use sqlparser::{
-    ast::{Expr, FunctionArguments, Statement},
+    ast::{Expr, FunctionArguments, Statement, UnaryOperator},
     dialect::{BindPlaceholderStyle, Dialect, MySqlDialect, Precedence},
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -55,6 +55,15 @@ impl Dialect for MySql {
                 expr: Box::new(expr),
                 data_type: sqlparser::ast::DataType::Binary(None),
                 format: None,
+            }));
+        }
+        // MySQL 8.4 supports prefix `!` at high unary precedence (above comparisons),
+        // unlike sqlparser's `supports_bang_not_operator` which uses `UnaryNot`.
+        if parser.consume_token(&Token::ExclamationMark) {
+            let prec = MySqlDialect {}.prec_value(Precedence::DoubleColon);
+            return Some(parser.parse_subexpr(prec).map(|expr| Expr::UnaryOp {
+                op: UnaryOperator::BangNot,
+                expr: Box::new(expr),
             }));
         }
         MySqlDialect {}.parse_prefix(parser)
