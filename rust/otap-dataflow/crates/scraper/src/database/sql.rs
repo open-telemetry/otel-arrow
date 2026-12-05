@@ -725,12 +725,17 @@ fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem) -> bool {
     match unnest(expr) {
         // Parenthesized function calls always include `(` in their MySQL auto-generated
         // item_name, except NAME_CONST which synthesizes an arbitrary column name.
-        Expr::Function(function) => function
-            .name
-            .0
-            .last()
-            .and_then(|part| part.as_ident())
-            .is_some_and(|name| !name.value.eq_ignore_ascii_case("NAME_CONST")),
+        // Parenthesis-free temporal functions (`FunctionArguments::None`, e.g. CURRENT_TIMESTAMP)
+        // have plain identifier item_names and can shadow ORDER BY.
+        Expr::Function(function) => {
+            matches!(function.args, sqlparser::ast::FunctionArguments::List(_))
+                && function
+                    .name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|name| !name.value.eq_ignore_ascii_case("NAME_CONST"))
+        }
         // Numeric, hex, and bit literals begin with a digit, `.`, or quote, so their
         // MySQL item_name can never match a plain ASCII identifier starting with a letter/`_`.
         Expr::Value(value) => matches!(

@@ -767,6 +767,26 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
         ORDER BY e.id";
     assert!(prepare(config(independent_where_limit, "scalar")).is_ok());
 
+    let independent_join_on_limit = "\
+        SELECT e.id, :last_id AS mark FROM events AS e \
+        JOIN kinds AS k ON k.id = (SELECT 1 LIMIT 1) \
+        WHERE e.id > :last_id ORDER BY e.id";
+    assert!(prepare(config(independent_join_on_limit, "scalar")).is_ok());
+
+    let dependent_join_on_limit = "\
+        SELECT e.id, :last_id AS mark FROM events AS e \
+        JOIN kinds AS k ON k.id = (SELECT :last_id LIMIT 1) \
+        WHERE e.id > :last_id ORDER BY e.id";
+    assert!(prepare(config(dependent_join_on_limit, "scalar")).is_err());
+
+    let mut niladic_temporal_shadow = config(
+        "SELECT CURRENT_TIMESTAMP, e.id AS `CURRENT_TIMESTAMP`, e.id AS cursor_id \
+         FROM events e WHERE e.id > :last_id ORDER BY `CURRENT_TIMESTAMP`",
+        "scalar",
+    );
+    niladic_temporal_shadow["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(niladic_temporal_shadow).is_err());
+
     assert!(
         prepare(config(
             "SELECT e.id, 0 FROM events AS e WHERE e.id > :last_id ORDER BY `id`",

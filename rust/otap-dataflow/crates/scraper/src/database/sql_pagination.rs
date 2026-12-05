@@ -5,8 +5,8 @@
 
 use super::{DatabaseSystem, SourceQueryError, has_rownum_filter, parameter, same_ident};
 use sqlparser::ast::{
-    Expr, Ident, JoinOperator, Query, Select, SetExpr, TableFactor, TableWithJoins, Value,
-    ValueWithSpan, Visit, Visitor,
+    Expr, Ident, JoinConstraint, JoinOperator, Query, Select, SetExpr, TableFactor, TableWithJoins,
+    Value, ValueWithSpan, Visit, Visitor,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -47,7 +47,7 @@ struct Dependencies<'a> {
     queries: HashMap<*const Query, usize>,
     relations: HashMap<*const TableFactor, usize>,
     projection_exprs: HashMap<*const Expr, usize>,
-    where_exprs: HashSet<*const Expr>,
+    suspended_exprs: HashSet<*const Expr>,
     apply: HashSet<*const TableFactor>,
     blocks: Vec<usize>,
     scopes: Vec<Scope>,
@@ -84,6 +84,58 @@ impl Dependencies<'_> {
         };
         self.nodes[node].cursor = true;
         ControlFlow::Continue(())
+    }
+
+    fn suspend_join_exprs(&mut self, from: &TableWithJoins) {
+        let mut stack = vec![from];
+        while let Some(twj) = stack.pop() {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = &twj.relation
+            {
+                stack.push(table_with_joins);
+            }
+            for join in &twj.joins {
+                if let TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } = &join.relation
+                {
+                    stack.push(table_with_joins);
+                }
+                let constraint = match &join.join_operator {
+                    JoinOperator::Join(c)
+                    | JoinOperator::Inner(c)
+                    | JoinOperator::Left(c)
+                    | JoinOperator::LeftOuter(c)
+                    | JoinOperator::Right(c)
+                    | JoinOperator::RightOuter(c)
+                    | JoinOperator::FullOuter(c)
+                    | JoinOperator::CrossJoin(c)
+                    | JoinOperator::Semi(c)
+                    | JoinOperator::LeftSemi(c)
+                    | JoinOperator::RightSemi(c)
+                    | JoinOperator::Anti(c)
+                    | JoinOperator::LeftAnti(c)
+                    | JoinOperator::RightAnti(c)
+                    | JoinOperator::StraightJoin(c) => Some(c),
+                    JoinOperator::AsOf {
+                        match_condition,
+                        constraint,
+                    } => {
+                        let _ = self.suspended_exprs.insert(ptr::from_ref(match_condition));
+                        Some(constraint)
+                    }
+                    JoinOperator::CrossApply
+                    | JoinOperator::OuterApply
+                    | JoinOperator::ArrayJoin
+                    | JoinOperator::LeftArrayJoin
+                    | JoinOperator::InnerArrayJoin => None,
+                };
+                if let Some(JoinConstraint::On(expr)) = constraint {
+                    let _ = self.suspended_exprs.insert(ptr::from_ref(expr));
+                }
+            }
+        }
     }
 
     fn mark_apply(&mut self, from: &TableWithJoins) {
@@ -295,7 +347,10 @@ impl Visitor for Dependencies<'_> {
                 }
             }
             if let Some(selection) = &select.selection {
-                let _ = self.where_exprs.insert(ptr::from_ref(selection));
+                let _ = self.suspended_exprs.insert(ptr::from_ref(selection));
+            }
+            for from in &select.from {
+                self.suspend_join_exprs(from);
             }
         }
         for from in &select.from {
@@ -369,7 +424,7 @@ impl Visitor for Dependencies<'_> {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         let address = ptr::from_ref(expr);
-        if self.where_exprs.contains(&address)
+        if self.suspended_exprs.contains(&address)
             && let Some(scope) = self.scopes.last_mut()
         {
             scope.projections_suspended += 1;
@@ -394,7 +449,7 @@ impl Visitor for Dependencies<'_> {
                 scope.visible_projections.push(proj_node);
             }
         }
-        if self.where_exprs.contains(&address)
+        if self.suspended_exprs.contains(&address)
             && let Some(scope) = self.scopes.last_mut()
         {
             scope.projections_suspended = scope.projections_suspended.saturating_sub(1);
@@ -424,7 +479,7 @@ pub(super) fn validate(
         queries: HashMap::new(),
         relations: HashMap::new(),
         projection_exprs: HashMap::new(),
-        where_exprs: HashSet::new(),
+        suspended_exprs: HashSet::new(),
         apply: HashSet::new(),
         blocks: Vec::new(),
         scopes: Vec::new(),
