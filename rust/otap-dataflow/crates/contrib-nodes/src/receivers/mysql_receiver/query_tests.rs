@@ -407,3 +407,78 @@ fn rejects_sql_that_driver_named_param_parser_would_rewrite() {
     assert!(parsed.params().is_empty());
     assert_eq!(parsed.query(), plan.driver_sql().as_bytes());
 }
+
+/// Scenario: Inner non-recursive CTE reuses the name of an outer cursor-dependent paginated CTE in MySQL.
+/// Guarantees: Self-reference resolves outward in MySQL 8.4 and fails pagination validation instead of shadowing.
+#[test]
+fn mysql_non_recursive_cte_does_not_shadow_outer_paginated_cte() {
+    let sql = "\
+        WITH e AS (SELECT id FROM events WHERE id > :last_id ORDER BY id LIMIT 2 OFFSET 1) \
+        SELECT id FROM ( \
+            WITH e AS (SELECT id FROM e) \
+            SELECT id FROM e \
+        ) d WHERE id > :last_id ORDER BY id";
+    assert!(prepare(config(sql, "scalar")).is_err());
+}
+
+/// Scenario: Non-ASCII aliases could fold onto ASCII or Unicode cursor names in MySQL ORDER BY.
+/// Guarantees: Bare ORDER BY fails closed when a non-ASCII alias denotes another expression, while qualified ORDER BY passes.
+#[test]
+fn mysql_unicode_aliases_cannot_shadow_cursor_ordering() {
+    let mut turkish_i = config(
+        "SELECT id AS cursor_id, bad_col AS \u{0130}d FROM events WHERE id > :last_id ORDER BY id",
+        "scalar",
+    );
+    turkish_i["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(turkish_i).is_err());
+
+    let mut umlaut = config(
+        "SELECT `\u{00e4}` AS cursor_id, priority AS `\u{00c4}` FROM events WHERE `\u{00e4}` > :last_id ORDER BY `\u{00e4}`",
+        "scalar",
+    );
+    umlaut["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(umlaut).is_err());
+
+    let mut qualified = config(
+        "SELECT events.`\u{00e4}` AS cursor_id, priority AS `\u{00c4}` FROM events WHERE events.`\u{00e4}` > :last_id ORDER BY events.`\u{00e4}`",
+        "scalar",
+    );
+    qualified["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(qualified).is_ok());
+}
+
+/// Scenario: MySQL `--` comments are followed by non-ASCII Unicode whitespace rather than ASCII whitespace.
+/// Guarantees: Non-ASCII whitespace after `--` is rejected while ASCII space and tab comments remain accepted.
+#[test]
+fn mysql_dash_comment_rejects_unicode_whitespace() {
+    let nbsp_snapshot = "WITH c AS (SELECT 0 AS `\u{00a0}`) SELECT 1 FROM c WHERE 1--\u{00a0}+ GET_LOCK('x', 10) FOR UPDATE";
+    assert!(prepare(config(nbsp_snapshot, "snapshot")).is_err());
+
+    let em_space_incremental =
+        "SELECT id FROM events WHERE id > :last_id ORDER BY id--\u{2003}delta";
+    assert!(prepare(config(em_space_incremental, "scalar")).is_err());
+
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id ORDER BY id -- ok",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id ORDER BY id --\tok",
+            "scalar"
+        ))
+        .is_ok()
+    );
+}
+
+/// Scenario: Quoted MySQL hex literals use backslash escapes or odd digit counts.
+/// Guarantees: Raw span validation rejects invalid quoted hex literals while preserving valid even quoted hex and odd `0x` literals.
+#[test]
+fn mysql_hex_literals_validate_raw_span_and_parity() {
+    assert!(prepare(config(r#"SELECT X'\41'"#, "snapshot")).is_err());
+    assert!(prepare(config("SELECT X'F'", "snapshot")).is_err());
+    assert!(prepare(config("SELECT X'', X'41', x'0aFF', 0xF, 0x123", "snapshot")).is_ok());
+}

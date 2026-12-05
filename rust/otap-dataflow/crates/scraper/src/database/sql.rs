@@ -259,7 +259,7 @@ fn tokenize(sql: &str, dialect: &dyn Dialect) -> Result<Vec<TokenWithSpan>, Sour
         .tokenize_with_location()
         .map_err(|_| SourceQueryError::Syntax)?;
     if dialect.is::<sqlparser::dialect::MySqlDialect>() {
-        mysql::validate_tokens(&tokens)?;
+        mysql::validate_tokens(sql, &tokens)?;
     }
     // sqlparser 0.63 stops -- comments at CR only in its PostgreSQL dialect.
     // SQL Server also treats CR as a line end, so accepting the opaque token
@@ -565,7 +565,10 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
         // SQL Server can use a case-sensitive collation; never infer alias equivalence.
         left.value == right.value
     } else if system == DatabaseSystem::MySql {
-        left.value.eq_ignore_ascii_case(&right.value)
+        (left.value.is_ascii()
+            && right.value.is_ascii()
+            && left.value.eq_ignore_ascii_case(&right.value))
+            || left.value == right.value
     } else {
         let fold = |id: &Ident| {
             if id.quote_style.is_some() {
@@ -630,8 +633,16 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                 unknown_names = true;
                 continue;
             };
-            if same_ident(id, name, system) {
-                output_match = true;
+            let definite = same_ident(id, name, system);
+            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci, which can fold
+            // non-ASCII characters onto ASCII or other Unicode names.
+            let possible = definite
+                || (system == DatabaseSystem::MySql
+                    && (!id.value.is_ascii() || !name.value.is_ascii()));
+            if possible {
+                if definite {
+                    output_match = true;
+                }
                 if !same_column(expr, key, system) {
                     return false;
                 }

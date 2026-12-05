@@ -98,7 +98,11 @@ impl Dependencies<'_> {
         for scope in self.scopes.iter().rev() {
             let visible = match scope.definition {
                 Some(index) if !scope.recursive => {
-                    index + usize::from(self.system != DatabaseSystem::PostgreSQL)
+                    index
+                        + usize::from(!matches!(
+                            self.system,
+                            DatabaseSystem::PostgreSQL | DatabaseSystem::MySql
+                        ))
                 }
                 _ => scope.ctes.len(),
             };

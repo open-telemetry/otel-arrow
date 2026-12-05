@@ -108,7 +108,8 @@ impl Dialect for MySql {
     );
 }
 
-pub(super) fn validate_tokens(tokens: &[TokenWithSpan]) -> Result<(), SourceQueryError> {
+pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(), SourceQueryError> {
+    let mut positions = None;
     for token in tokens {
         match &token.token {
             Token::Whitespace(Whitespace::MultiLineComment(text))
@@ -116,22 +117,61 @@ pub(super) fn validate_tokens(tokens: &[TokenWithSpan]) -> Result<(), SourceQuer
             {
                 return Err(SourceQueryError::Statement);
             }
+            // sqlparser accepts any Unicode char::is_whitespace after `--`, whereas
+            // MySQL 8.4 requires an ASCII space/control byte. Reject non-ASCII
+            // whitespace after `--` so live SQL cannot be hidden as a comment.
+            Token::Whitespace(Whitespace::SingleLineComment { prefix, comment })
+                if prefix == "--" && comment.chars().next().is_some_and(|ch| !ch.is_ascii()) =>
+            {
+                return Err(SourceQueryError::Syntax);
+            }
             Token::Assignment => return Err(SourceQueryError::Statement),
             // sqlparser tokenizes b'...' / b"..." / X'...' with quote/escape rules that
-            // diverge from MySQL 8.4 bit/hex literals. Require strict bit/hex payloads
-            // and reject unsupported double-quoted or triple-quoted byte literals.
+            // diverge from MySQL 8.4 bit/hex literals. Validate the raw source span so
+            // decoded escapes and odd-length quoted hex literals cannot pass.
             Token::DoubleQuotedByteStringLiteral(_)
             | Token::TripleSingleQuotedByteStringLiteral(_)
             | Token::TripleDoubleQuotedByteStringLiteral(_) => {
                 return Err(SourceQueryError::Syntax);
             }
-            Token::SingleQuotedByteStringLiteral(bits)
-                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) =>
-            {
-                return Err(SourceQueryError::Syntax);
-            }
-            Token::HexStringLiteral(hex) if !hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                return Err(SourceQueryError::Syntax);
+            Token::SingleQuotedByteStringLiteral(_) | Token::HexStringLiteral(_) => {
+                let offsets = positions.get_or_insert_with(|| super::offsets(sql));
+                let range = super::byte_range(offsets, token.span)?;
+                let raw = sql.get(range).ok_or(SourceQueryError::Syntax)?;
+                match &token.token {
+                    Token::SingleQuotedByteStringLiteral(_) => {
+                        let inner = raw
+                            .strip_prefix("b'")
+                            .or_else(|| raw.strip_prefix("B'"))
+                            .and_then(|rest| rest.strip_suffix('\''))
+                            .ok_or(SourceQueryError::Syntax)?;
+                        if !inner.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                            return Err(SourceQueryError::Syntax);
+                        }
+                    }
+                    Token::HexStringLiteral(_) => {
+                        if let Some(inner) = raw
+                            .strip_prefix("x'")
+                            .or_else(|| raw.strip_prefix("X'"))
+                            .and_then(|rest| rest.strip_suffix('\''))
+                        {
+                            if !inner.len().is_multiple_of(2)
+                                || !inner.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                return Err(SourceQueryError::Syntax);
+                            }
+                        } else if let Some(inner) =
+                            raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+                        {
+                            if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(SourceQueryError::Syntax);
+                            }
+                        } else {
+                            return Err(SourceQueryError::Syntax);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
             _ => {}
         }
