@@ -590,8 +590,7 @@ fn mysql_binary_prefix_precedence_and_snapshot_string_aliases() {
 
     let bang_snapshot = prepare(config("SELECT !0 AS enabled", "snapshot")).unwrap();
     assert_eq!(bang_snapshot.driver_sql(), "SELECT !0 AS enabled");
-    let bang_filter =
-        "SELECT id FROM events WHERE id > :last_id AND !archived ORDER BY id";
+    let bang_filter = "SELECT id FROM events WHERE id > :last_id AND !archived ORDER BY id";
     let bang_plan = prepare(config(bang_filter, "scalar")).unwrap();
     assert_eq!(
         bang_plan.driver_sql(),
