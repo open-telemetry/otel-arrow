@@ -34,6 +34,8 @@ struct Scope {
     definition: Option<usize>,
     sources: Option<usize>,
     visible_sources: Vec<usize>,
+    visible_projections: Vec<usize>,
+    projections_suspended: usize,
     single_select: bool,
 }
 
@@ -44,6 +46,8 @@ struct Dependencies<'a> {
     // Addresses identify nodes only during this immutable AST traversal.
     queries: HashMap<*const Query, usize>,
     relations: HashMap<*const TableFactor, usize>,
+    projection_exprs: HashMap<*const Expr, usize>,
+    where_exprs: HashSet<*const Expr>,
     apply: HashSet<*const TableFactor>,
     blocks: Vec<usize>,
     scopes: Vec<Scope>,
@@ -193,6 +197,9 @@ impl Visitor for Dependencies<'_> {
                 if let Some(sources) = parent.sources {
                     visible.push(sources);
                 }
+                if parent.projections_suspended == 0 {
+                    visible.extend_from_slice(&parent.visible_projections);
+                }
                 visible
             }
         };
@@ -231,6 +238,8 @@ impl Visitor for Dependencies<'_> {
             definition: None,
             sources: None,
             visible_sources,
+            visible_projections: Vec::new(),
+            projections_suspended: 0,
             single_select: matches!(&*query.body, SetExpr::Select(_)),
         });
         self.blocks.push(node);
@@ -269,6 +278,26 @@ impl Visitor for Dependencies<'_> {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
         scope.sources = Some(sources);
+        scope.visible_projections.clear();
+        scope.projections_suspended = 0;
+        if self.system == DatabaseSystem::MySql {
+            // MySQL exposes SELECT-list aliases to later SELECT items and post-WHERE
+            // clauses (GROUP BY, HAVING, ORDER BY), but not to FROM or WHERE.
+            for item in &select.projection {
+                let expr = match item {
+                    sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                    | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                    _ => None,
+                };
+                if let Some(expr) = expr {
+                    let proj_node = self.new_node();
+                    let _ = self.projection_exprs.insert(ptr::from_ref(expr), proj_node);
+                }
+            }
+            if let Some(selection) = &select.selection {
+                let _ = self.where_exprs.insert(ptr::from_ref(selection));
+            }
+        }
         for from in &select.from {
             self.mark_apply(from);
         }
@@ -288,6 +317,7 @@ impl Visitor for Dependencies<'_> {
         };
         if !scope.single_select {
             scope.sources = None;
+            scope.visible_projections.clear();
         }
         ControlFlow::Continue(())
     }
@@ -300,9 +330,13 @@ impl Visitor for Dependencies<'_> {
             matches!(table, TableFactor::Derived { lateral: false, .. })
                 && !self.apply.contains(&address);
         self.input(node)?;
-        let Some(source) = self.scopes.last().and_then(|scope| scope.sources) else {
+        let Some(scope) = self.scopes.last_mut() else {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
+        let Some(source) = scope.sources else {
+            return ControlFlow::Break(SourceQueryError::Composition);
+        };
+        scope.projections_suspended += 1;
         self.nodes[source].inputs.push(node);
         self.blocks.push(node);
         if let TableFactor::NestedJoin {
@@ -327,12 +361,43 @@ impl Visitor for Dependencies<'_> {
         if self.blocks.pop() != self.relations.get(&ptr::from_ref(table)).copied() {
             return ControlFlow::Break(SourceQueryError::Composition);
         }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.projections_suspended = scope.projections_suspended.saturating_sub(1);
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let address = ptr::from_ref(expr);
+        if self.where_exprs.contains(&address)
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.projections_suspended += 1;
+        }
+        if let Some(&proj_node) = self.projection_exprs.get(&address) {
+            self.input(proj_node)?;
+            self.blocks.push(proj_node);
+        }
         if self.binds.iter().any(|bind| parameter(expr, bind)) {
             self.mark_cursor()?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let address = ptr::from_ref(expr);
+        if let Some(&proj_node) = self.projection_exprs.get(&address) {
+            if self.blocks.pop() != Some(proj_node) {
+                return ControlFlow::Break(SourceQueryError::Composition);
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.visible_projections.push(proj_node);
+            }
+        }
+        if self.where_exprs.contains(&address)
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.projections_suspended = scope.projections_suspended.saturating_sub(1);
         }
         ControlFlow::Continue(())
     }
@@ -358,6 +423,8 @@ pub(super) fn validate(
         nodes: Vec::new(),
         queries: HashMap::new(),
         relations: HashMap::new(),
+        projection_exprs: HashMap::new(),
+        where_exprs: HashSet::new(),
         apply: HashSet::new(),
         blocks: Vec::new(),
         scopes: Vec::new(),

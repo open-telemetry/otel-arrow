@@ -742,4 +742,56 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
     );
     long_alias["watermark"]["column"] = json!("cursor_id");
     assert!(prepare(long_alias).is_err());
+
+    let having_alias_corr = "\
+        SELECT e.id, :last_id AS mark FROM events e \
+        WHERE e.id > :last_id \
+        HAVING EXISTS ( \
+            SELECT 1 FROM ( \
+                SELECT n.id FROM events n WHERE n.id > mark ORDER BY n.id LIMIT 2 OFFSET 1 \
+            ) cut WHERE cut.id = e.id \
+        ) ORDER BY e.id";
+    assert!(prepare(config(having_alias_corr, "scalar")).is_err());
+
+    let select_alias_corr = "\
+        SELECT id FROM ( \
+            SELECT e.id, :last_id AS mark, \
+                (SELECT n.id FROM events n WHERE n.id > mark ORDER BY n.id LIMIT 1 OFFSET 1) AS cut_id \
+            FROM events e \
+        ) sub WHERE id > :last_id AND id = cut_id ORDER BY id";
+    assert!(prepare(config(select_alias_corr, "scalar")).is_err());
+
+    let independent_where_limit = "\
+        SELECT e.id, :last_id AS mark FROM events e \
+        WHERE e.id > :last_id AND EXISTS (SELECT 1 FROM events n ORDER BY n.id LIMIT 1) \
+        ORDER BY e.id";
+    assert!(prepare(config(independent_where_limit, "scalar")).is_ok());
+
+    assert!(
+        prepare(config(
+            "SELECT e.id, 0 FROM events AS e WHERE e.id > :last_id ORDER BY `id`",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT e.id, 0 FROM events AS e WHERE e.id > :last_id ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    let mod_filter = "SELECT id FROM events WHERE id > :last_id AND id MOD 2 = 0 ORDER BY id";
+    let mod_plan = prepare(config(mod_filter, "scalar")).unwrap();
+    assert_eq!(
+        mod_plan.driver_sql(),
+        format!("{}\nLIMIT ?", mod_filter.replace(":last_id", "?"))
+    );
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id AND MOD(id, 2) = 0 ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
 }

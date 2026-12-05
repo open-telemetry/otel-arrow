@@ -779,10 +779,12 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
             }
         }
         if unknown_names && system == DatabaseSystem::MySql {
-            let plain_ascii_ident = id.quote_style.is_none()
-                && id.value.is_ascii()
-                && !id.value.starts_with('@')
-                && !id.value.bytes().next().is_some_and(|b| b.is_ascii_digit());
+            let plain_ascii_ident = !id.value.is_empty()
+                && !id.value.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && id
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
             if !plain_ascii_ident || mysql_shadow_risk {
                 return false;
             }

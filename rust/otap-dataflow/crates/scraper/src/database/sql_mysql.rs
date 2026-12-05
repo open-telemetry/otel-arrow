@@ -5,7 +5,7 @@
 
 use super::SourceQueryError;
 use sqlparser::{
-    ast::{Expr, FunctionArguments, Statement, UnaryOperator},
+    ast::{BinaryOperator, Expr, FunctionArguments, Statement, UnaryOperator},
     dialect::{BindPlaceholderStyle, Dialect, MySqlDialect, Precedence},
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -74,6 +74,17 @@ impl Dialect for MySql {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        if parser.parse_keyword(Keyword::MOD) {
+            return Some(
+                parser
+                    .parse_subexpr(precedence)
+                    .map(|right| Expr::BinaryOp {
+                        left: Box::new(expr.clone()),
+                        op: BinaryOperator::Modulo,
+                        right: Box::new(right),
+                    }),
+            );
+        }
         MySqlDialect {}.parse_infix(parser, expr, precedence)
     }
     fn parse_statement(&self, parser: &mut Parser<'_>) -> Option<Result<Statement, ParserError>> {
@@ -92,6 +103,10 @@ impl Dialect for MySql {
             if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("XOR"))
         {
             Some(Ok(MySqlDialect {}.prec_value(Precedence::Or)))
+        } else if matches!(&parser.peek_token_ref().token, Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("MOD"))
+        {
+            Some(Ok(MySqlDialect {}.prec_value(Precedence::MulDivModOp)))
         } else {
             MySqlDialect {}.get_next_precedence(parser)
         }
