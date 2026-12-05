@@ -583,18 +583,39 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
     }
 }
 
-fn is_mysql_session_var(ids: &[Ident], system: DatabaseSystem) -> bool {
-    system == DatabaseSystem::MySql
-        && ids.len() == 1
-        && ids[0].quote_style.is_none()
-        && ids[0].value.starts_with('@')
+fn is_mysql_non_column_ident(ids: &[Ident], system: DatabaseSystem) -> bool {
+    if system != DatabaseSystem::MySql {
+        return false;
+    }
+    if ids
+        .iter()
+        .any(|id| id.quote_style.is_none() && id.value.starts_with('@'))
+    {
+        return true;
+    }
+    // MySQL 8.4 parses these unquoted zero-argument built-in functions without
+    // parentheses, whereas sqlparser 0.64 parses them as bare identifiers.
+    matches!(ids, [id] if id.quote_style.is_none()
+        && [
+            "CURRENT_USER",
+            "CURRENT_DATE",
+            "CURRENT_TIME",
+            "CURRENT_TIMESTAMP",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "UTC_DATE",
+            "UTC_TIME",
+            "UTC_TIMESTAMP",
+        ]
+        .iter()
+        .any(|name| id.value.eq_ignore_ascii_case(name)))
 }
 
 fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     match (identifiers(left), identifiers(right)) {
         (Some(left), Some(right)) => {
-            !is_mysql_session_var(left, system)
-                && !is_mysql_session_var(right, system)
+            !is_mysql_non_column_ident(left, system)
+                && !is_mysql_non_column_ident(right, system)
                 && left.len() == right.len()
                 && left.iter().zip(right).enumerate().all(|(index, (a, b))| {
                     if system == DatabaseSystem::MySql && index + 1 != left.len() {
@@ -630,7 +651,7 @@ fn projected_cursor<'a>(
         .filter(|(_, name)| name.value.eq_ignore_ascii_case(output));
     let (expr, _) = matches.next().ok_or(SourceQueryError::Columns)?;
     if matches.next().is_some()
-        || identifiers(expr).is_none_or(|ids| is_mysql_session_var(ids, system))
+        || identifiers(expr).is_none_or(|ids| is_mysql_non_column_ident(ids, system))
     {
         return Err(SourceQueryError::Columns);
     }
@@ -639,7 +660,7 @@ fn projected_cursor<'a>(
 
 fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: DatabaseSystem) -> bool {
     if let Expr::Identifier(id) = order {
-        if is_mysql_session_var(std::slice::from_ref(id), system) {
+        if is_mysql_non_column_ident(std::slice::from_ref(id), system) {
             return false;
         }
         // A bare ORDER BY name resolves output aliases before input columns.

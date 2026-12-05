@@ -519,3 +519,35 @@ fn mysql_recursive_cte_session_var_and_bit_literal_guards() {
     quoted_bit_order["watermark"]["column"] = json!("0b1");
     assert!(prepare(quoted_bit_order).is_ok());
 }
+
+/// Scenario: Dotted MySQL session variables, bare built-in functions, and decimal/exponent lexer divergences.
+/// Guarantees: Dotted `@` variables and bare built-ins cannot satisfy cursor ordering, and numeric-keyword merges or `L` suffixes are rejected.
+#[test]
+fn mysql_dotted_session_vars_bare_builtins_and_numeric_boundaries() {
+    let dotted_var =
+        "SELECT `@e`.id, payload FROM events AS `@e` WHERE `@e`.id > :last_id ORDER BY @e.id";
+    assert!(prepare(config(dotted_var, "scalar")).is_err());
+
+    let quoted_dotted =
+        "SELECT `@e`.id, payload FROM events AS `@e` WHERE `@e`.id > :last_id ORDER BY `@e`.id";
+    assert!(prepare(config(quoted_dotted, "scalar")).is_ok());
+
+    let bare_builtin =
+        "SELECT id, id AS `CURRENT_USER` FROM events WHERE id > :last_id ORDER BY CURRENT_USER";
+    assert!(prepare(config(bare_builtin, "scalar")).is_err());
+
+    let quoted_builtin =
+        "SELECT id, id AS `CURRENT_USER` FROM events WHERE id > :last_id ORDER BY `CURRENT_USER`";
+    assert!(prepare(config(quoted_builtin, "scalar")).is_ok());
+
+    let decimal_keyword =
+        "SELECT id, payload FROM events WHERE id > :last_id AND 1.0or + 1 ORDER BY id";
+    assert!(prepare(config(decimal_keyword, "scalar")).is_err());
+
+    let post_dot_exponent = "SELECT e.id FROM events e \
+        LEFT JOIN (SELECT 0 AS `1e1where`) c ON c.1e1where + 1 AND e.id > :last_id ORDER BY e.id";
+    assert!(prepare(config(post_dot_exponent, "scalar")).is_err());
+
+    let long_suffix = "SELECT 1e1L FROM events";
+    assert!(prepare(config(long_suffix, "snapshot")).is_err());
+}

@@ -110,6 +110,7 @@ impl Dialect for MySql {
 
 pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(), SourceQueryError> {
     let mut positions = None;
+    let is_ident = |ch: char| ch != '@' && MySql.is_identifier_part(ch);
     for token in tokens {
         match &token.token {
             Token::Whitespace(Whitespace::MultiLineComment(text))
@@ -126,6 +127,40 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
                 return Err(SourceQueryError::Syntax);
             }
             Token::Assignment => return Err(SourceQueryError::Statement),
+            // MySQL 8.4 has no Spark/Hive `L` numeric suffix.
+            Token::Number(_, true) => return Err(SourceQueryError::Syntax),
+            Token::Number(_, false) => {
+                let offsets = positions.get_or_insert_with(|| super::offsets(sql));
+                let range = super::byte_range(offsets, token.span)?;
+                if sql
+                    .get(range.end..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(is_ident)
+                {
+                    return Err(SourceQueryError::Syntax);
+                }
+            }
+            // Reject sqlparser decimal-keyword merges (`1.0or`), invalid `@` shapes,
+            // and post-period exponent splits (`c.1e1where`) that diverge from MySQL 8.4.
+            Token::Word(word) if word.quote_style.is_none() => {
+                let body = word
+                    .value
+                    .strip_prefix("@@")
+                    .or_else(|| word.value.strip_prefix('@'))
+                    .unwrap_or(&word.value);
+                if body.is_empty() || !body.chars().all(is_ident) {
+                    return Err(SourceQueryError::Syntax);
+                }
+                let offsets = positions.get_or_insert_with(|| super::offsets(sql));
+                let range = super::byte_range(offsets, token.span)?;
+                if sql
+                    .get(range.end..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(is_ident)
+                {
+                    return Err(SourceQueryError::Syntax);
+                }
+            }
             // sqlparser tokenizes b'...' / b"..." / X'...' with quote/escape rules that
             // diverge from MySQL 8.4 bit/hex literals. Validate the raw source span so
             // decoded escapes and odd-length quoted hex literals cannot pass.
@@ -166,7 +201,7 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
                             let followed_by_ident = sql
                                 .get(range.end..)
                                 .and_then(|rest| rest.chars().next())
-                                .is_some_and(|ch| MySql.is_identifier_part(ch));
+                                .is_some_and(is_ident);
                             if inner.is_empty()
                                 || followed_by_ident
                                 || !inner.bytes().all(|b| b.is_ascii_hexdigit())
