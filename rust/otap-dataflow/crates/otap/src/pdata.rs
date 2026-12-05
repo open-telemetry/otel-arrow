@@ -14,11 +14,9 @@
 //! This functionality is exposed through various traits implemented by effect handlers.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
 use async_trait::async_trait;
-use otel_arrow_dfe_config::context::transport_headers::{TransportHeaders, TransportHeadersData};
 use otel_arrow_dfe_config::{PortName, SignalType};
 use otel_arrow_dfe_engine::_private::AckNackRouting;
 use otel_arrow_dfe_engine::control::{
@@ -26,10 +24,7 @@ use otel_arrow_dfe_engine::control::{
 };
 use otel_arrow_dfe_engine::error::{Error, TypedError};
 use otel_arrow_dfe_engine::flow_metrics::FlowMetricInterests;
-use otel_arrow_dfe_engine::pdata_context::{
-    AuthorizedIdentityEntries, ContextError, ContextMaterializationPlan, ContextProjection,
-    MaterializedContext, MaterializedContextProjection, Metadata, PeerAddrMerger,
-};
+use otel_arrow_dfe_engine::pdata_context::{ContextMaterializationPlan, Metadata};
 use otel_arrow_dfe_engine::processor::{
     FlowMetricEffectHandler, FlowMetricHook, ProcessorRuntimeRequirements,
 };
@@ -432,82 +427,6 @@ impl Context {
         self
     }
 
-    /// Returns a reference to the captured transport headers, if any.
-    #[must_use]
-    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
-        self.metadata.transport_headers()
-    }
-
-    /// Takes and returns the captured transport headers, if any.
-    #[must_use]
-    pub fn take_transport_headers(&mut self) -> Option<TransportHeaders> {
-        self.metadata.take_transport_headers()
-    }
-
-    /// Set the transport headers for this context.
-    pub fn set_transport_headers(&mut self, headers: TransportHeaders) {
-        self.metadata.set_transport_headers(headers);
-    }
-
-    /// Returns the authorization-derived context entries, if any.
-    #[must_use]
-    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
-        self.metadata.authorized_identity_entries()
-    }
-
-    /// Materializes selected composite snapshots exactly once.
-    pub fn materialize_context(&mut self, plan: &ContextMaterializationPlan) {
-        self.metadata.materialize_context(plan);
-    }
-
-    /// Returns the materialized composite snapshots, if any.
-    #[must_use]
-    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
-        self.metadata.materialized_context()
-    }
-
-    /// Resolves an existing materialized composite projection.
-    ///
-    /// Returns `Ok(None)` when the entry is not materialized and fails when
-    /// the projection does not belong to `plan`; see
-    /// `MaterializedContext::resolve`.
-    pub fn resolve_materialized_context<'a>(
-        &'a self,
-        plan: &'a ContextMaterializationPlan,
-        projection: &'a ContextProjection,
-    ) -> Result<Option<MaterializedContextProjection<'a>>, ContextError> {
-        self.metadata.resolve_materialized_context(plan, projection)
-    }
-
-    /// Returns the peer address observed by the receiving socket, if any.
-    #[must_use]
-    pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.metadata.peer_addr()
-    }
-
-    /// Set the peer address for this context.
-    pub fn set_peer_addr(&mut self, addr: SocketAddr) {
-        self.metadata.set_peer_addr(addr);
-    }
-
-    /// Merge peer addresses from a set of contributing inputs.
-    ///
-    /// Returns `Some(addr)` only when every contributing input observed the
-    /// same peer address. Returns `None` if any input was peerless or if
-    /// distinct peers contributed -- merging processors must use this to
-    /// avoid attributing a multi-peer output to one arbitrary contributor.
-    #[must_use]
-    pub fn merge_peer_addr<I>(inputs: I) -> Option<SocketAddr>
-    where
-        I: IntoIterator<Item = Option<SocketAddr>>,
-    {
-        let mut merger = PeerAddrMerger::new();
-        for next in inputs {
-            merger.push(next);
-        }
-        merger.finish()
-    }
-
     /// Get the source node for this context.
     #[must_use]
     pub fn source_node(&self) -> Option<usize> {
@@ -613,7 +532,7 @@ impl FlowMetricAccumulation for OtapPdata {
 impl OtapPdata {
     /// Materializes selected composites.
     pub(crate) fn materialize_context(&mut self, plan: &ContextMaterializationPlan) {
-        self.context.materialize_context(plan);
+        self.context.metadata.materialize_context(plan);
     }
 
     /// Returns `true` if a flow_metric accumulator is currently active.
@@ -963,72 +882,6 @@ impl OtapPdata {
     #[must_use]
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
         self.context = self.context.with_metadata(metadata);
-        self
-    }
-
-    /// Returns a reference to the captured transport headers, if any.
-    #[must_use]
-    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
-        self.context.transport_headers()
-    }
-
-    /// Returns the authorization-derived context entries, if any.
-    #[must_use]
-    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
-        self.context.authorized_identity_entries()
-    }
-
-    /// Returns selected composite snapshots materialized for this pdata.
-    #[must_use]
-    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
-        self.context.materialized_context()
-    }
-
-    /// Resolves an existing materialized composite projection.
-    ///
-    /// Returns `Ok(None)` when the entry is not materialized and fails when
-    /// the projection does not belong to `plan`; see
-    /// `MaterializedContext::resolve`.
-    pub fn resolve_materialized_context<'a>(
-        &'a self,
-        plan: &'a ContextMaterializationPlan,
-        projection: &'a ContextProjection,
-    ) -> Result<Option<MaterializedContextProjection<'a>>, ContextError> {
-        self.context.resolve_materialized_context(plan, projection)
-    }
-
-    /// Set transport headers on this pdata's context.
-    pub fn set_transport_headers(&mut self, headers: TransportHeaders) {
-        self.context.set_transport_headers(headers);
-    }
-
-    /// Builder-style method to attach transport headers.
-    #[must_use]
-    pub fn with_transport_headers(mut self, headers: TransportHeaders) -> Self {
-        self.context.set_transport_headers(headers);
-        self
-    }
-
-    /// Returns the peer address observed by the receiving socket, if any.
-    ///
-    /// Receivers backed by a real socket (OTLP gRPC/HTTP, OTAP gRPC,
-    /// syslog/CEF) populate this at request acceptance time. Receivers
-    /// without a socket (file-based, journald) leave it `None`. Processors
-    /// and exporters that do not consult the peer address pay nothing.
-    #[must_use]
-    pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.context.peer_addr()
-    }
-
-    /// Set the peer address on this pdata's context.
-    pub fn set_peer_addr(&mut self, addr: SocketAddr) {
-        self.context.set_peer_addr(addr);
-    }
-
-    /// Builder-style method to attach a peer address.
-    #[must_use]
-    pub fn with_peer_addr(mut self, addr: SocketAddr) -> Self {
-        self.context.set_peer_addr(addr);
         self
     }
 }
@@ -1675,6 +1528,7 @@ impl otel_arrow_dfe_engine::ReceivedAtNode for OtapPdata {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::net::SocketAddr;
 
     use crate::testing::{
         TestCallData, create_empty_test_pdata, create_test_pdata, next_ack, next_nack,
@@ -1683,7 +1537,9 @@ mod test {
     use otel_arrow_dfe_config::ContextEntryName;
     use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
     use otel_arrow_dfe_config::context::policy::{ContextEntryPart, ContextRandomnessKind};
-    use otel_arrow_dfe_config::context::transport_headers::{TransportHeader, ValueKind};
+    use otel_arrow_dfe_config::context::transport_headers::{
+        TransportHeader, TransportHeaders, ValueKind,
+    };
     use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
     use otel_arrow_dfe_engine::capability::auth::{AuthorizedIdentity, ClaimValue};
     use otel_arrow_dfe_engine::control::{
@@ -4363,20 +4219,6 @@ mod test {
         assert!(!cloned.has_active_flow_metric());
     }
 
-    #[test]
-    fn peer_addr_default_is_none_and_round_trips() {
-        let pdata = create_test_pdata();
-        assert!(pdata.peer_addr().is_none());
-
-        let addr: SocketAddr = "10.0.0.1:5005".parse().unwrap();
-        let pdata = create_test_pdata().with_peer_addr(addr);
-        assert_eq!(pdata.peer_addr(), Some(addr));
-
-        let mut pdata = create_test_pdata();
-        pdata.set_peer_addr(addr);
-        assert_eq!(pdata.peer_addr(), Some(addr));
-    }
-
     /// Scenario: pdata carrying a peer observed at arrival is cloned across a
     /// transport boundary with `clone_without_context`.
     /// Guarantees: the clone resets routing state but still reports the same
@@ -4392,32 +4234,6 @@ mod test {
             Some(addr),
             "peer_addr must survive transport-boundary clone"
         );
-    }
-
-    #[test]
-    fn merge_peer_addr_rules() {
-        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
-        let b: SocketAddr = "10.0.0.2:2".parse().unwrap();
-
-        // Empty input -> None.
-        assert_eq!(Context::merge_peer_addr(std::iter::empty()), None);
-
-        // Single Some -> that address.
-        assert_eq!(Context::merge_peer_addr([Some(a)]), Some(a));
-
-        // All identical -> that address.
-        assert_eq!(
-            Context::merge_peer_addr([Some(a), Some(a), Some(a)]),
-            Some(a)
-        );
-
-        // Any None -> None.
-        assert_eq!(Context::merge_peer_addr([Some(a), None]), None);
-        assert_eq!(Context::merge_peer_addr([None, Some(a)]), None);
-        assert_eq!(Context::merge_peer_addr([None, None]), None);
-
-        // Distinct Somes -> None (refuse to misattribute).
-        assert_eq!(Context::merge_peer_addr([Some(a), Some(b)]), None);
     }
 
     /// Scenario: OTLP PData is cloned before and after its item count is measured.
