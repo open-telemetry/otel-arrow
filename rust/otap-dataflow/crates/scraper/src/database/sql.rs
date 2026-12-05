@@ -242,13 +242,15 @@ impl SourceQuery {
     ) -> Result<String, SourceQueryError> {
         let key = |name: &str| {
             if self.system == DatabaseSystem::MySql {
-                // Mirror MySQL's utf8mb3_general_ci folding (including U+0130 and U+212A)
-                // so collation-equivalent live column names cannot pass as distinct.
+                // Mirror MySQL's utf8mb3_general_ci folding (including U+0130 -> i,
+                // U+212A -> k, and keeping U+1E9E distinct from U+00DF) so
+                // collation-equivalent live column names cannot pass as distinct.
                 let mut folded = String::with_capacity(name.len());
                 for ch in name.chars() {
                     match ch {
                         '\u{0130}' => folded.push('i'),
                         '\u{212a}' => folded.push('k'),
+                        '\u{1e9e}' => folded.push('\u{1e9e}'),
                         other => folded.extend(other.to_lowercase()),
                     }
                 }
@@ -258,11 +260,18 @@ impl SourceQuery {
             }
         };
         let mut names = HashSet::new();
+        let mut ascii_names = HashSet::new();
         if columns.is_empty()
-            || columns
+            || columns.iter().any(|c| {
+                let ascii = c.name.to_ascii_lowercase();
+                c.name.trim().is_empty()
+                    || !names.insert(key(&c.name))
+                    || !ascii_names.insert(ascii)
+            })
+            || self
+                .columns
                 .iter()
-                .any(|c| c.name.trim().is_empty() || !names.insert(key(&c.name)))
-            || self.columns.iter().any(|c| !names.contains(&key(c)))
+                .any(|c| !ascii_names.contains(&c.to_ascii_lowercase()))
         {
             return Err(SourceQueryError::Columns);
         }
@@ -720,11 +729,17 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                 continue;
             };
             let definite = same_ident(id, name, system);
-            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci, which can fold
-            // non-ASCII characters onto ASCII or other Unicode names.
+            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci (which can fold
+            // non-ASCII characters onto ASCII or other Unicode names) and strips leading
+            // spaces from aliases in Name_string::copy.
             let possible = definite
                 || (system == DatabaseSystem::MySql
-                    && (!id.value.is_ascii() || !name.value.is_ascii()));
+                    && (!id.value.is_ascii()
+                        || !name.value.is_ascii()
+                        || name
+                            .value
+                            .trim_start_matches(|ch: char| ch.is_ascii_whitespace())
+                            .eq_ignore_ascii_case(&id.value)));
             if possible {
                 if definite {
                     output_match = true;

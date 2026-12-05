@@ -668,5 +668,27 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
         plan.validate_columns(&[col("id"), col("\u{0130}d")])
             .is_err()
     );
+    assert!(
+        plan.validate_columns(&[col("\u{0130}d"), col("payload")])
+            .is_err()
+    );
     assert!(plan.validate_columns(&[col("id"), col("payload")]).is_ok());
+
+    let snapshot_eszett = prepare(config(
+        "SELECT 1 AS `\u{00df}`, 2 AS `\u{1e9e}`",
+        "snapshot",
+    ))
+    .unwrap();
+    assert!(
+        snapshot_eszett
+            .validate_columns(&[col("\u{00df}"), col("\u{1e9e}")])
+            .is_ok()
+    );
+
+    let mut leading_space_alias = config(
+        "SELECT (id = 1) AS ` id`, id AS cursor_id FROM events WHERE id > :last_id ORDER BY id",
+        "scalar",
+    );
+    leading_space_alias["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(leading_space_alias).is_err());
 }
