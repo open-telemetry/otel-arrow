@@ -789,6 +789,39 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
 
     assert!(
         prepare(config(
+            "SELECT id, CURRENT_TIMESTAMP FROM events WHERE id > :last_id ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+
+    assert!(
+        prepare(config(
+            "SELECT e.id, :last_id AS previous, (SELECT 1 LIMIT 1) AS fixed \
+             FROM events AS e WHERE e.id > :last_id ORDER BY e.id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT e.id, :last_id AS previous, (SELECT previous LIMIT 1) AS dep \
+             FROM events AS e WHERE e.id > :last_id ORDER BY e.id",
+            "scalar"
+        ))
+        .is_err()
+    );
+
+    let mut rollup_shadow = config(
+        "SELECT e.bad AS id, e.id AS cursor_id FROM events AS e \
+         WHERE e.id > :last_id GROUP BY e.bad, e.id WITH ROLLUP ORDER BY e.id",
+        "scalar",
+    );
+    rollup_shadow["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(rollup_shadow).is_err());
+
+    assert!(
+        prepare(config(
             "SELECT e.id, 0 FROM events AS e WHERE e.id > :last_id ORDER BY `id`",
             "scalar"
         ))

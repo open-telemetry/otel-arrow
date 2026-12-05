@@ -718,7 +718,7 @@ fn projected_cursor<'a>(
     Ok(expr)
 }
 
-fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem) -> bool {
+fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem, order_id: &Ident) -> bool {
     let SelectItem::UnnamedExpr(expr) = item else {
         return false;
     };
@@ -726,16 +726,21 @@ fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem) -> bool {
         // Parenthesized function calls always include `(` in their MySQL auto-generated
         // item_name, except NAME_CONST which synthesizes an arbitrary column name.
         // Parenthesis-free temporal functions (`FunctionArguments::None`, e.g. CURRENT_TIMESTAMP)
-        // have plain identifier item_names and can shadow ORDER BY.
-        Expr::Function(function) => {
-            matches!(function.args, sqlparser::ast::FunctionArguments::List(_))
-                && function
-                    .name
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .is_some_and(|name| !name.value.eq_ignore_ascii_case("NAME_CONST"))
-        }
+        // have their ASCII keyword as item_name and can only shadow a matching ORDER BY name.
+        Expr::Function(function) => function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|name| match &function.args {
+                sqlparser::ast::FunctionArguments::List(_) => {
+                    !name.value.eq_ignore_ascii_case("NAME_CONST")
+                }
+                sqlparser::ast::FunctionArguments::None => {
+                    name.value.is_ascii() && !name.value.eq_ignore_ascii_case(&order_id.value)
+                }
+                sqlparser::ast::FunctionArguments::Subquery(_) => false,
+            }),
         // Numeric, hex, and bit literals begin with a digit, `.`, or quote, so their
         // MySQL item_name can never match a plain ASCII identifier starting with a letter/`_`.
         Expr::Value(value) => matches!(
@@ -761,7 +766,8 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
         for item in &select.projection {
             let Some((expr, name)) = named_projection(item, system) else {
                 unknown_names = true;
-                if system == DatabaseSystem::MySql && !mysql_unnamed_cannot_shadow_plain_ident(item)
+                if system == DatabaseSystem::MySql
+                    && !mysql_unnamed_cannot_shadow_plain_ident(item, id)
                 {
                     mysql_shadow_risk = true;
                 }
@@ -962,6 +968,18 @@ fn compile_keyset(
     }
     if system == DatabaseSystem::Oracle && has_rownum_filter(select) {
         return Err(SourceQueryError::Pagination);
+    }
+    // MySQL GROUP BY ... WITH ROLLUP wraps projected expressions in rollup items
+    // that can shadow even table-qualified ORDER BY identifiers and emit NULL rollup rows.
+    if system == DatabaseSystem::MySql
+        && matches!(
+            &select.group_by,
+            sqlparser::ast::GroupByExpr::All(modifiers)
+                | sqlparser::ast::GroupByExpr::Expressions(_, modifiers)
+                if !modifiers.is_empty()
+        )
+    {
+        return Err(SourceQueryError::Ordering);
     }
     // MySQL string-literal column aliases use MySQL-specific backslash escapes
     // that can diverge from sqlparser's string unescaping, and Name_string::copy

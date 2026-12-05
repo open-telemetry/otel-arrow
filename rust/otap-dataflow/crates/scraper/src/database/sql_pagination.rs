@@ -229,6 +229,21 @@ fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool,
     )
 }
 
+fn query_has_identifier_ref(query: &Query) -> bool {
+    struct HasIdent;
+    impl Visitor for HasIdent {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    query.visit(&mut HasIdent).is_break()
+}
+
 impl Visitor for Dependencies<'_> {
     type Break = SourceQueryError;
 
@@ -249,7 +264,10 @@ impl Visitor for Dependencies<'_> {
                 if let Some(sources) = parent.sources {
                     visible.push(sources);
                 }
-                if parent.projections_suspended == 0 {
+                if parent.projections_suspended == 0
+                    && !parent.visible_projections.is_empty()
+                    && query_has_identifier_ref(query)
+                {
                     visible.extend_from_slice(&parent.visible_projections);
                 }
                 visible
