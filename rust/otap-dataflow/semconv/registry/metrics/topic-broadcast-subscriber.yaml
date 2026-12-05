@@ -1,0 +1,19 @@
+file_format: definition/2
+metrics:
+- name: topic.broadcast.subscriber.unread.messages
+  brief: Unread messages still available within the retained ring window.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
+      metric_set: topic.broadcast.subscriber
+      availability: feature = "topic"

@@ -37,8 +37,8 @@ use crate::error::Error;
 use crate::topic::subscription::RecvDelivery;
 use crate::topic::topic::TopicInner;
 use crate::topic::types::{
-    PublishOutcome, SubscriberOptions, TopicOptions, TrackedPublishPermit, TrackedPublishReceipt,
-    TrackedTryPublishOutcome,
+    PublishOutcome, SubscriberOptions, TopicMetricsSnapshot, TopicOptions, TrackedPublishPermit,
+    TrackedPublishReceipt, TrackedTryPublishOutcome,
 };
 use otel_arrow_dfe_config::topic::TopicBroadcastOnLagPolicy;
 use otel_arrow_dfe_config::{SubscriptionGroupName, TopicName};
@@ -123,6 +123,11 @@ pub trait TopicState<T: Send + Sync + 'static>: Send + Sync {
     /// Close the topic. Existing subscriptions eventually observe closure.
     fn close(&self);
 
+    /// Snapshot current occupancy and capacity metrics for this topic.
+    fn metrics_snapshot(&self) -> Option<TopicMetricsSnapshot> {
+        None
+    }
+
     #[cfg(test)]
     /// Snapshot the currently available balanced permits by consumer group.
     fn debug_balanced_available_permits(&self) -> Vec<(SubscriptionGroupName, usize)>;
@@ -142,6 +147,12 @@ pub trait SubscriptionBackend<T: Send + Sync + 'static>: Send {
     ///
     /// Nack a previously received message id.
     fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error>;
+
+    /// Unread messages still available within the retained broadcast ring window,
+    /// or `None` for non-broadcast subscriptions.
+    fn broadcast_unread_messages(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The default in-memory backend.

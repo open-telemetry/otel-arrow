@@ -1,0 +1,6 @@
+change_type: enhancement
+component: observability
+note: Expose topic balanced queue depth/capacity, broadcast retention/capacity, and per-subscriber unread gauges.
+issues: [4976]
+subtext: |
+  Adds `topic.balanced.queue.depth`, `topic.balanced.capacity`, `topic.broadcast.retained.messages`, `topic.broadcast.capacity`, and `topic.broadcast.subscriber.unread.messages` with `{message}` units and corresponding Weaver v2 definitions.
