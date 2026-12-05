@@ -634,7 +634,7 @@ pub(crate) fn eval_anyval_body_exists_mask(
                 Ok(AttributeValueType::Bool) => arrays.attr_bool.is_some_and(|ba| ba.is_valid(row)),
                 Ok(AttributeValueType::Map | AttributeValueType::Slice) => {
                     match arrays.attr_ser.as_ref().and_then(|c| byte_slice_at(c, row)) {
-                        Some(raw) => match extract_cbor_path_status(raw, &[], false) {
+                        Some(raw) => match extract_cbor_path_status(raw, &[]) {
                             Ok(CborPathResult::Present(_)) => true,
                             Ok(CborPathResult::Absent | CborPathResult::PresentEmpty) => false,
                             Err(_) => {

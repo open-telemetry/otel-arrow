@@ -25,10 +25,10 @@ use crate::otap_ops::{
     CborPathResult, CborReadError, ExtractedValue, LogsBatchView, MAX_CBOR_DEPTH, StrColAccessor,
     byte_slice_at, cbor_item_depth, decode_cbor_value, extract_anyval_from_attr_batch,
     extract_anyval_from_struct, extract_bytes_from_array, extract_cbor_path,
-    extract_cbor_path_for_eval, extract_cbor_path_status, extract_fixed_bytes_from_array,
-    extract_i64_from_array, extract_parent_id_u16, extract_str_from_array,
-    filter_otap_logs_by_bitmap, format_non_zero_hex, is_valid_single_cbor_item,
-    navigate_extracted_path, parse_cbor_map_entries,
+    extract_cbor_path_status, extract_fixed_bytes_from_array, extract_i64_from_array,
+    extract_parent_id_u16, extract_str_from_array, filter_otap_logs_by_bitmap, format_non_zero_hex,
+    is_valid_single_cbor_item, navigate_extracted_path, parse_cbor_map_entries,
+    visit_cbor_path_status,
 };
 
 use super::helpers::{build_attr_batch, build_custom_test_batch, encode_cbor};
@@ -1201,7 +1201,7 @@ fn test_logs_batch_view_and_extract_field_at_row() {
     );
 }
 
-/// Scenario: Stream nested CBOR paths via `extract_cbor_path` and `extract_cbor_path_for_eval` across definite and indefinite containers/strings/bytes, half/single/double floats, `i64::MIN`/`i64::MAX`/overflow integers, skipped non-text keys and nested sibling subtrees, and truncated/depth-bomb payloads.
+/// Scenario: Stream nested CBOR paths via `extract_cbor_path`, `extract_cbor_path_status`, and `visit_cbor_path_status` across definite and indefinite containers/strings/bytes, half/single/double floats, `i64::MIN`/`i64::MAX`/overflow integers, skipped non-text keys and nested sibling subtrees, and truncated/depth-bomb payloads.
 /// Guarantees: Definite leaf text and bytes borrow zero-copy from the input slice, skipped siblings and post-match entries are not materialized, indefinite-length CBOR and binary16 floats decode accurately, and malicious depth/length headers fail closed to `None`.
 #[test]
 fn test_streaming_cbor_path_traversal_and_edge_cases() {
@@ -1253,25 +1253,166 @@ fn test_streaming_cbor_path_traversal_and_edge_cases() {
         raw_bytes,
         ExtractedValue::Bytes(Cow::Borrowed(&[0xde, 0xad]))
     ));
-    // Eval mode skips map and (when decode_array_elements=false) array interiors without allocating.
+    // Eval mode skips map and array interiors without allocating, while visit_cbor_path_status
+    // streams top-level array scalars in a single pass without building Vec<ExtractedValue>.
     assert_eq!(
-        extract_cbor_path_for_eval(&complex_map, &["http".into(), "headers".into()], false),
-        Ok(Some(ExtractedValue::Map(vec![])))
+        extract_cbor_path_status(&complex_map, &["http".into(), "headers".into()]),
+        Ok(CborPathResult::Present(ExtractedValue::Map(vec![])))
     );
     assert_eq!(
-        extract_cbor_path_for_eval(&complex_map, &["http".into(), "tags".into()], false),
-        Ok(Some(ExtractedValue::Array(vec![])))
+        extract_cbor_path_status(&complex_map, &["http".into(), "tags".into()]),
+        Ok(CborPathResult::Present(ExtractedValue::Array(vec![])))
     );
-    let tags = extract_cbor_path_for_eval(&complex_map, &["http".into(), "tags".into()], true)
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        tags,
-        ExtractedValue::Array(ref elems)
-            if elems.len() == 2
-                && matches!(elems[0], ExtractedValue::Str(Cow::Borrowed("canary")))
-                && elems[1] == ExtractedValue::Int(7)
-    ));
+    let mut matched_canary = false;
+    let mut matched_seven = false;
+    let mut visited_count = 0usize;
+    let visit_res = visit_cbor_path_status(&complex_map, &["http".into(), "tags".into()], |ev| {
+        visited_count += 1;
+        if matches!(ev, ExtractedValue::Str(Cow::Borrowed("canary"))) {
+            matched_canary = true;
+        }
+        if *ev == ExtractedValue::Int(7) {
+            matched_seven = true;
+        }
+    });
+    assert_eq!(
+        visit_res,
+        Ok(CborPathResult::Present(ExtractedValue::Array(vec![])))
+    );
+    assert_eq!(visited_count, 2);
+    assert!(matched_canary && matched_seven);
+
+    // Array visitor skips nested containers/null (still validating them) and surfaces
+    // Err(CborReadError) if a trailing element after a match is truncated or corrupt.
+    let mixed_nested = encode_cbor(&ciborium::Value::Array(vec![
+        ciborium::Value::Text("hit".into()),
+        ciborium::Value::Array(vec![ciborium::Value::Integer(1.into())]),
+        ciborium::Value::Map(vec![(
+            ciborium::Value::Text("k".into()),
+            ciborium::Value::Bool(true),
+        )]),
+        ciborium::Value::Null,
+        ciborium::Value::Integer(9.into()),
+    ]));
+    let mut seen_scalars = Vec::new();
+    assert_eq!(
+        visit_cbor_path_status(&mixed_nested, &[], |ev| {
+            seen_scalars.push(ev.clone().into_owned());
+        }),
+        Ok(CborPathResult::Present(ExtractedValue::Array(vec![])))
+    );
+    assert_eq!(
+        seen_scalars,
+        vec![
+            ExtractedValue::Str(Cow::Owned("hit".into())),
+            ExtractedValue::Int(9),
+        ]
+    );
+    // Indefinite array: first element matches "hit", second element is truncated -> Err(CborReadError).
+    let mut corrupt_tail_arr = vec![0x9fu8, 0x63, b'h', b'i', b't', 0x65, b'x'];
+    let mut staged_hit = false;
+    assert_eq!(
+        visit_cbor_path_status(&corrupt_tail_arr, &[], |ev| {
+            if ev.equals_scalar(&ScalarValue::String("hit".into())) {
+                staged_hit = true;
+            }
+        }),
+        Err(CborReadError)
+    );
+    assert!(staged_hit); // visited in single pass, but Err tells caller to discard staged match
+    // Valid indefinite array followed by trailing garbage also returns Err(CborReadError).
+    corrupt_tail_arr = vec![0x9fu8, 0x63, b'h', b'i', b't', 0xff, 0x00];
+    assert_eq!(
+        visit_cbor_path_status(&corrupt_tail_arr, &[], |_| {}),
+        Err(CborReadError)
+    );
+    // Valid indefinite array succeeds and visits each scalar element.
+    let valid_indef_arr = vec![0x9fu8, 0x63, b'h', b'i', b't', 0x03, 0xff];
+    let mut indef_count = 0usize;
+    assert_eq!(
+        visit_cbor_path_status(&valid_indef_arr, &[], |_| indef_count += 1),
+        Ok(CborPathResult::Present(ExtractedValue::Array(vec![])))
+    );
+    assert_eq!(indef_count, 2);
+
+    // Definite array: "hit" followed by corrupt nested map (invalid UTF-8 key) -> Err(CborReadError),
+    // forged definite array count -> Err(CborReadError), and non-array scalar leaf -> Ok(Present) with 0 calls.
+    let def_corrupt_nested = [0x82u8, 0x63, b'h', b'i', b't', 0xa1, 0x62, 0xff, 0xfe, 0x01];
+    assert_eq!(
+        visit_cbor_path_status(&def_corrupt_nested, &[], |_| {}),
+        Err(CborReadError)
+    );
+    let def_forged = [0x9au8, 0x00, 0x10, 0x00, 0x00, 0x01, 0x02];
+    assert_eq!(
+        visit_cbor_path_status(&def_forged, &[], |_| {}),
+        Err(CborReadError)
+    );
+    let mut scalar_calls = 0usize;
+    assert_eq!(
+        visit_cbor_path_status(&complex_map, &["http".into(), "method".into()], |_| {
+            scalar_calls += 1;
+        }),
+        Ok(CborPathResult::Present(ExtractedValue::Str(Cow::Borrowed(
+            "POST"
+        ))))
+    );
+    assert_eq!(scalar_calls, 0);
+
+    // Post-match outer-map truncation, unterminated indefinite outer map, corrupt post-match
+    // sibling, and 1-pair map with trailing byte must all return Err(CborReadError) in *_status.
+    let trunc_outer = [0xa2u8, 0x64, b'h', b't', b't', b'p', 0xa0];
+    assert_eq!(
+        extract_cbor_path_status(&trunc_outer, &["http".into(), "env".into()]),
+        Err(CborReadError)
+    );
+    let unterm_outer = [0xbfu8, 0x64, b'h', b't', b't', b'p', 0xa0];
+    assert_eq!(
+        extract_cbor_path_status(&unterm_outer, &["http".into(), "env".into()]),
+        Err(CborReadError)
+    );
+    let corrupt_sibling_tags = [
+        0xa2u8, 0x64, b't', b'a', b'g', b's', 0x81, 0x63, b'h', b'i', b't', 0x65, b'x',
+    ];
+    assert_eq!(
+        visit_cbor_path_status(&corrupt_sibling_tags, &["tags".into()], |_| {}),
+        Err(CborReadError)
+    );
+    let trailing_after_hit = [0xa1u8, 0x63, b'e', b'n', b'v', 0x01, 0xff];
+    assert_eq!(
+        extract_cbor_path_status(&trailing_after_hit, &["env".into()]),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path(&trailing_after_hit, &["env".into()]),
+        None
+    );
+    // 1-pair definite outer map wrapping an indefinite inner map stops early without rejecting the
+    // unconsumed inner 0xff break byte, whereas a fully consumed nested definite map still rejects
+    // top-level trailing bytes.
+    let def_outer_indef_inner = [
+        0xa1u8, 0x64, b'h', b't', b't', b'p', 0xbf, 0x63, b'e', b'n', b'v', 0x01, 0xff,
+    ];
+    assert_eq!(
+        extract_cbor_path(&def_outer_indef_inner, &["http".into(), "env".into()]),
+        Some(ExtractedValue::Int(1))
+    );
+    let nested_last_pair_trailing = [
+        0xa1u8, 0x64, b'h', b't', b't', b'p', 0xa1, 0x63, b'e', b'n', b'v', 0x01, 0xff,
+    ];
+    assert_eq!(
+        extract_cbor_path(&nested_last_pair_trailing, &["http".into(), "env".into()]),
+        None
+    );
+    let trailing_after_nested_miss = [0xa1u8, 0x64, b'h', b't', b't', b'p', 0xa0, 0xff];
+    assert_eq!(
+        extract_cbor_path_status(&trailing_after_nested_miss, &["http".into(), "env".into()]),
+        Err(CborReadError)
+    );
+    let trailing_after_tags = [0xa1u8, 0x64, b't', b'a', b'g', b's', 0x81, 0x01, 0xff];
+    assert_eq!(
+        visit_cbor_path_status(&trailing_after_tags, &["tags".into()], |_| {}),
+        Err(CborReadError)
+    );
     assert_eq!(
         extract_cbor_path(&complex_map, &["http".into(), "missing".into()]),
         None
@@ -1405,7 +1546,7 @@ fn test_cbor_item_depth_map_entries_and_null_path_status() {
     assert_eq!(cbor_item_depth(&[0xa0, 0x00]), None);
     assert!(!is_valid_single_cbor_item(&[0xa0, 0x00]));
     assert_eq!(
-        extract_cbor_path_status(&[0xf6, 0x00], &[], false),
+        extract_cbor_path_status(&[0xf6, 0x00], &[]),
         Err(CborReadError)
     );
     // Single-level map {"k": 1} has depth 2.
@@ -1488,49 +1629,49 @@ fn test_cbor_item_depth_map_entries_and_null_path_status() {
         ),
     ]));
     assert_eq!(
-        extract_cbor_path_status(&map_with_null, &["empty_key".into()], false),
+        extract_cbor_path_status(&map_with_null, &["empty_key".into()]),
         Ok(CborPathResult::PresentEmpty)
     );
     assert_eq!(
-        extract_cbor_path_status(&map_with_null, &["missing_key".into()], false),
+        extract_cbor_path_status(&map_with_null, &["missing_key".into()]),
         Ok(CborPathResult::Absent)
     );
     assert_eq!(
-        extract_cbor_path_status(&map_with_null, &["real_key".into()], false),
+        extract_cbor_path_status(&map_with_null, &["real_key".into()]),
         Ok(CborPathResult::Present(ExtractedValue::Str(Cow::Borrowed(
             "ok"
         ))))
     );
     // Valid non-map intermediate is a type mismatch (Ok(Absent)), not a read error.
     assert_eq!(
-        extract_cbor_path_status(&[0x18, 0x2a], &["env".into()], false),
+        extract_cbor_path_status(&[0x18, 0x2a], &["env".into()]),
         Ok(CborPathResult::Absent)
     );
     // Truncated map, truncated non-map, empty buffer, invalid UTF-8 key, and trailing bytes on a
     // fully scanned root map all return Err(CborReadError) rather than Ok(Absent).
     let truncated_map = [0xa2u8, 0x61, b'a', 0x01];
     assert_eq!(
-        extract_cbor_path_status(&truncated_map, &["env".into()], false),
+        extract_cbor_path_status(&truncated_map, &["env".into()]),
         Err(CborReadError)
     );
     assert_eq!(
-        extract_cbor_path_status(&[0x65, b'a'], &["env".into()], false),
+        extract_cbor_path_status(&[0x65, b'a'], &["env".into()]),
         Err(CborReadError)
     );
     assert_eq!(
-        extract_cbor_path_status(&[], &["env".into()], false),
+        extract_cbor_path_status(&[], &["env".into()]),
         Err(CborReadError)
     );
     assert_eq!(
-        extract_cbor_path_status(&[0xa1, 0x62, 0xff, 0xfe, 0x01], &["env".into()], false),
+        extract_cbor_path_status(&[0xa1, 0x62, 0xff, 0xfe, 0x01], &["env".into()]),
         Err(CborReadError)
     );
     assert_eq!(
-        extract_cbor_path_status(&[0xa1, 0x61, b'a', 0x01, 0xff], &["env".into()], false),
+        extract_cbor_path_status(&[0xa1, 0x61, b'a', 0x01, 0xff], &["env".into()]),
         Err(CborReadError)
     );
     assert_eq!(
-        extract_cbor_path_status(&[0x18, 0x2a, 0xff], &["env".into()], false),
+        extract_cbor_path_status(&[0x18, 0x2a, 0xff], &["env".into()]),
         Err(CborReadError)
     );
 }

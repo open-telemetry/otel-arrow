@@ -127,8 +127,6 @@ enum CborArg {
 enum CborDecodeMode {
     /// Decode scalars, arrays, and maps in full.
     Full,
-    /// Decode scalars and top-level array elements; skip map and nested container interiors.
-    EvalWithArrays,
     /// Decode scalars only; skip array and map interiors without allocating.
     EvalScalarsOnly,
 }
@@ -445,12 +443,6 @@ impl<'a> CborCursor<'a> {
                     let _ = self.skip_array_body(ai, depth)?;
                     return Ok(Some(ExtractedValue::Array(Vec::new())));
                 }
-                let elem_mode = match mode {
-                    CborDecodeMode::Full => CborDecodeMode::Full,
-                    CborDecodeMode::EvalWithArrays | CborDecodeMode::EvalScalarsOnly => {
-                        CborDecodeMode::EvalScalarsOnly
-                    }
-                };
                 match self.read_arg(ai)? {
                     CborArg::Val(count) => {
                         let count = usize::try_from(count).map_err(|_| ())?;
@@ -459,7 +451,7 @@ impl<'a> CborCursor<'a> {
                         }
                         let mut out = Vec::with_capacity(count);
                         for _ in 0..count {
-                            if let Some(ev) = self.decode_value(depth + 1, elem_mode)? {
+                            if let Some(ev) = self.decode_value(depth + 1, CborDecodeMode::Full)? {
                                 out.push(ev);
                             }
                         }
@@ -474,7 +466,9 @@ impl<'a> CborCursor<'a> {
                                     return Ok(Some(ExtractedValue::Array(out)));
                                 }
                                 Some(_) => {
-                                    if let Some(ev) = self.decode_value(depth + 1, elem_mode)? {
+                                    if let Some(ev) =
+                                        self.decode_value(depth + 1, CborDecodeMode::Full)?
+                                    {
                                         out.push(ev);
                                     }
                                 }
@@ -624,12 +618,56 @@ impl<'a> CborCursor<'a> {
         }
     }
 
+    fn visit_array_body(
+        &mut self,
+        ai: u8,
+        depth: usize,
+        on_elem: &mut dyn FnMut(&ExtractedValue<'a>),
+    ) -> Result<(), ()> {
+        match self.read_arg(ai)? {
+            CborArg::Val(count) => {
+                let count = usize::try_from(count).map_err(|_| ())?;
+                if count > self.remaining_len() {
+                    return Err(());
+                }
+                for _ in 0..count {
+                    if let Some(ev) =
+                        self.decode_value(depth + 1, CborDecodeMode::EvalScalarsOnly)?
+                        && !matches!(ev, ExtractedValue::Array(_) | ExtractedValue::Map(_))
+                    {
+                        on_elem(&ev);
+                    }
+                }
+                Ok(())
+            }
+            CborArg::Indefinite => loop {
+                match self.peek_byte() {
+                    Some(0xff) => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        if let Some(ev) =
+                            self.decode_value(depth + 1, CborDecodeMode::EvalScalarsOnly)?
+                            && !matches!(ev, ExtractedValue::Array(_) | ExtractedValue::Map(_))
+                        {
+                            on_elem(&ev);
+                        }
+                    }
+                    None => return Err(()),
+                }
+            },
+        }
+    }
+
     fn extract_path_status(
         &mut self,
         segments: &[String],
         depth: usize,
         mode: CborDecodeMode,
-    ) -> Result<CborPathResult<'a>, ()> {
+        on_array_elem: Option<&mut dyn FnMut(&ExtractedValue<'a>)>,
+        validate_rest: bool,
+    ) -> Result<(CborPathResult<'a>, bool), ()> {
         let Some((seg, rest)) = segments.split_first() else {
             let res = if self.peek_byte() == Some(0xf6) {
                 if depth >= MAX_CBOR_DEPTH {
@@ -637,16 +675,22 @@ impl<'a> CborCursor<'a> {
                 }
                 let _ = self.read_byte()?;
                 CborPathResult::PresentEmpty
+            } else if let Some(visitor) = on_array_elem
+                && self.peek_byte().is_some_and(|ib| (ib >> 5) == 4)
+            {
+                if depth >= MAX_CBOR_DEPTH {
+                    return Err(());
+                }
+                let ib = self.read_byte()?;
+                self.visit_array_body(ib & 0x1f, depth, visitor)?;
+                CborPathResult::Present(ExtractedValue::Array(Vec::new()))
             } else {
                 match self.decode_value(depth, mode)? {
                     Some(v) => CborPathResult::Present(v),
                     None => CborPathResult::Absent,
                 }
             };
-            if depth == 0 && self.pos != self.bytes.len() {
-                return Err(());
-            }
-            return Ok(res);
+            return Ok((res, true));
         };
         if depth >= MAX_CBOR_DEPTH {
             return Err(());
@@ -654,10 +698,7 @@ impl<'a> CborCursor<'a> {
         let ib = self.peek_byte().ok_or(())?;
         if (ib >> 5) != 5 {
             self.skip_value(depth)?;
-            if depth == 0 && self.pos != self.bytes.len() {
-                return Err(());
-            }
-            return Ok(CborPathResult::Absent);
+            return Ok((CborPathResult::Absent, true));
         }
         let _ = self.read_byte()?;
         match self.read_arg(ib & 0x1f)? {
@@ -666,29 +707,64 @@ impl<'a> CborCursor<'a> {
                 if pairs > self.remaining_len() / 2 {
                     return Err(());
                 }
-                for _ in 0..pairs {
+                for i in 0..pairs {
                     if self.match_text_key(seg, depth + 1)? {
-                        return self.extract_path_status(rest, depth + 1, mode);
+                        let (res, child_consumed) = self.extract_path_status(
+                            rest,
+                            depth + 1,
+                            mode,
+                            on_array_elem,
+                            validate_rest,
+                        )?;
+                        let consumed = if validate_rest {
+                            for _ in (i + 1)..pairs {
+                                self.skip_value(depth + 1)?;
+                                self.skip_value(depth + 1)?;
+                            }
+                            true
+                        } else {
+                            child_consumed && i + 1 == pairs
+                        };
+                        return Ok((res, consumed));
                     }
                     self.skip_value(depth + 1)?;
                 }
-                if depth == 0 && self.pos != self.bytes.len() {
-                    return Err(());
-                }
-                Ok(CborPathResult::Absent)
+                Ok((CborPathResult::Absent, true))
             }
             CborArg::Indefinite => loop {
                 match self.peek_byte() {
                     Some(0xff) => {
                         self.pos += 1;
-                        if depth == 0 && self.pos != self.bytes.len() {
-                            return Err(());
-                        }
-                        return Ok(CborPathResult::Absent);
+                        return Ok((CborPathResult::Absent, true));
                     }
                     Some(_) => {
                         if self.match_text_key(seg, depth + 1)? {
-                            return self.extract_path_status(rest, depth + 1, mode);
+                            let (res, _) = self.extract_path_status(
+                                rest,
+                                depth + 1,
+                                mode,
+                                on_array_elem,
+                                validate_rest,
+                            )?;
+                            let consumed = if validate_rest {
+                                loop {
+                                    match self.peek_byte() {
+                                        Some(0xff) => {
+                                            self.pos += 1;
+                                            break;
+                                        }
+                                        Some(_) => {
+                                            self.skip_value(depth + 1)?;
+                                            self.skip_value(depth + 1)?;
+                                        }
+                                        None => return Err(()),
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            return Ok((res, consumed));
                         }
                         self.skip_value(depth + 1)?;
                     }
@@ -714,7 +790,7 @@ pub(crate) struct CborReadError;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CborPathResult<'a> {
     /// Path does not exist, intermediate is a valid non-map item, or leaf is a valid unsupported
-    /// CBOR item (tag, unassigned simple value, or integer outside `i64`).
+    /// CBOR item (tag, `undefined` `0xf7`, unassigned simple value, or integer outside `i64`).
     Absent,
     /// Key exists and holds CBOR `null` (`0xf6`, OTLP empty `AnyValue`).
     PresentEmpty,
@@ -772,46 +848,66 @@ pub(crate) fn extract_cbor_path<'a>(
     segments: &[String],
 ) -> Option<ExtractedValue<'a>> {
     let mut cursor = CborCursor::new(bytes);
-    let result = cursor
-        .extract_path_status(segments, 0, CborDecodeMode::Full)
+    let (result, consumed) = cursor
+        .extract_path_status(segments, 0, CborDecodeMode::Full, None, false)
         .ok()?;
+    if consumed && cursor.pos != cursor.bytes.len() {
+        return None;
+    }
     match result {
         CborPathResult::Present(v) => Some(v),
         CborPathResult::Absent | CborPathResult::PresentEmpty => None,
     }
 }
 
-/// Streams a CBOR byte slice along `segments` for predicate evaluation, skipping map interiors
-/// and (when `decode_array_elements` is `false`) array interiors without allocating, while
-/// distinguishing CBOR `null` (`0xf6`) from an absent key and returning `Err(CborReadError)` on
-/// malformed, truncated, over-deep, or trailing-byte payloads.
+/// Streams a CBOR byte slice along `segments` for predicate evaluation, skipping and validating
+/// map/array interiors and remaining enclosing-map siblings without allocating, distinguishing
+/// CBOR `null` (`0xf6`) from an absent key, and returning `Err(CborReadError)` on malformed,
+/// truncated, over-deep, or trailing-byte payloads.
 pub(crate) fn extract_cbor_path_status<'a>(
     bytes: &'a [u8],
     segments: &[String],
-    decode_array_elements: bool,
 ) -> Result<CborPathResult<'a>, CborReadError> {
-    let mode = if decode_array_elements {
-        CborDecodeMode::EvalWithArrays
-    } else {
-        CborDecodeMode::EvalScalarsOnly
-    };
     let mut cursor = CborCursor::new(bytes);
-    cursor
-        .extract_path_status(segments, 0, mode)
-        .map_err(|()| CborReadError)
+    let (result, _) = cursor
+        .extract_path_status(segments, 0, CborDecodeMode::EvalScalarsOnly, None, true)
+        .map_err(|()| CborReadError)?;
+    if cursor.pos != cursor.bytes.len() {
+        return Err(CborReadError);
+    }
+    Ok(result)
 }
 
-/// Streams a CBOR byte slice along `segments` for predicate evaluation, returning typed values
-/// separately from [`CborReadError`].
-pub(crate) fn extract_cbor_path_for_eval<'a>(
+/// Streams a CBOR byte slice along `segments` in a single pass, visiting each top-level scalar
+/// element of a leaf CBOR array via `on_array_elem` without allocating a `Vec<ExtractedValue>`.
+///
+/// Nested arrays/maps, `null`, `undefined` (`0xf7`), unassigned simple values, tags, and
+/// out-of-range integers inside the array are validated and skipped without calling
+/// `on_array_elem`. Non-array leaves are returned directly (matching
+/// [`extract_cbor_path_status`]) without invoking `on_array_elem`. All remaining elements in the
+/// array, remaining enclosing-map siblings, and top-level trailing bytes are validated before
+/// returning `Ok(CborPathResult::Present(ExtractedValue::Array(Vec::new())))`; callers must
+/// discard any predicate matches recorded during `on_array_elem` if `Err(CborReadError)` is
+/// returned.
+pub(crate) fn visit_cbor_path_status<'a>(
     bytes: &'a [u8],
     segments: &[String],
-    decode_array_elements: bool,
-) -> Result<Option<ExtractedValue<'a>>, CborReadError> {
-    match extract_cbor_path_status(bytes, segments, decode_array_elements)? {
-        CborPathResult::Present(v) => Ok(Some(v)),
-        CborPathResult::Absent | CborPathResult::PresentEmpty => Ok(None),
+    mut on_array_elem: impl FnMut(&ExtractedValue<'a>),
+) -> Result<CborPathResult<'a>, CborReadError> {
+    let mut cursor = CborCursor::new(bytes);
+    let (result, _) = cursor
+        .extract_path_status(
+            segments,
+            0,
+            CborDecodeMode::EvalScalarsOnly,
+            Some(&mut on_array_elem),
+            true,
+        )
+        .map_err(|()| CborReadError)?;
+    if cursor.pos != cursor.bytes.len() {
+        return Err(CborReadError);
     }
+    Ok(result)
 }
 
 /// Measures the nesting depth (`1..=MAX_CBOR_DEPTH`) of a single well-formed RFC 8949 CBOR item
