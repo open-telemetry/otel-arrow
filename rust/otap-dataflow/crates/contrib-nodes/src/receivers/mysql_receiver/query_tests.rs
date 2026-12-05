@@ -720,4 +720,26 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
             .driver_sql(),
         nbsp_ident
     );
+
+    let mut wildcard_space_cursor = config(
+        "SELECT e.*, e.seq AS ` id` FROM events AS e WHERE e.seq > :last_id ORDER BY e.seq",
+        "scalar",
+    );
+    wildcard_space_cursor["watermark"]["column"] = json!(" id");
+    assert!(prepare(wildcard_space_cursor.clone()).is_err());
+    wildcard_space_cursor["watermark"]["column"] = json!("id");
+    assert!(prepare(wildcard_space_cursor).is_ok());
+
+    let a256 = "a".repeat(256);
+    let a257 = format!("{a256}x");
+    let mut long_alias = config(
+        &format!(
+            "WITH sub AS (SELECT id AS {a256}, -id AS bad_col FROM events) \
+             SELECT {a256} AS cursor_id, (bad_col + 0) AS {a257} \
+             FROM sub WHERE {a256} > :last_id ORDER BY {a256}"
+        ),
+        "scalar",
+    );
+    long_alias["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(long_alias).is_err());
 }

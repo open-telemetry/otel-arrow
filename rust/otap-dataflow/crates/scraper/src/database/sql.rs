@@ -674,13 +674,27 @@ fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     }
 }
 
-fn named_projection(item: &SelectItem, system: DatabaseSystem) -> Option<(&Expr, &Ident)> {
+fn mysql_effective_alias(alias: &Ident) -> &str {
+    // MySQL's Name_string::copy strips leading non-graphic ASCII bytes (`<= 0x20` and `0x7F`).
+    alias
+        .value
+        .trim_start_matches(|ch: char| ch == ' ' || ch.is_ascii_control())
+}
+
+fn named_projection(item: &SelectItem, system: DatabaseSystem) -> Option<(&Expr, Ident)> {
     match item {
         SelectItem::UnnamedExpr(expr) => identifiers(expr)
             .filter(|ids| !is_mysql_non_column_ident(ids, system))
             .and_then(|ids| ids.last())
-            .map(|name| (expr, name)),
-        SelectItem::ExprWithAlias { expr, alias } => Some((expr, alias)),
+            .map(|name| (expr, name.clone())),
+        SelectItem::ExprWithAlias { expr, alias } => {
+            if system == DatabaseSystem::MySql {
+                let effective = mysql_effective_alias(alias);
+                (!effective.is_empty()).then(|| (expr, Ident::new(effective)))
+            } else {
+                Some((expr, alias.clone()))
+            }
+        }
         _ => None,
     }
 }
@@ -748,24 +762,13 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                 }
                 continue;
             };
-            // MySQL's Name_string::copy strips leading non-graphic ASCII bytes (`<= 0x20`
-            // and `0x7F`) on explicit AS aliases, and resolves ORDER BY aliases using
-            // utf8mb3_general_ci (which can fold non-ASCII onto ASCII/Unicode names).
-            let effective_name = if system == DatabaseSystem::MySql
-                && matches!(item, SelectItem::ExprWithAlias { .. })
-            {
-                Ident::new(
-                    name.value
-                        .trim_start_matches(|ch: char| ch == ' ' || ch.is_ascii_control()),
-                )
-            } else {
-                name.clone()
-            };
-            let definite =
-                !effective_name.value.is_empty() && same_ident(id, &effective_name, system);
+            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci (which can fold
+            // non-ASCII onto ASCII/Unicode names); named_projection already applied
+            // Name_string::copy leading-byte trimming to explicit aliases.
+            let definite = same_ident(id, &name, system);
             let possible = definite
                 || (system == DatabaseSystem::MySql
-                    && (!id.value.is_ascii() || !effective_name.value.is_ascii()));
+                    && (!id.value.is_ascii() || !name.value.is_ascii()));
             if possible {
                 if definite {
                     output_match = true;
@@ -954,13 +957,17 @@ fn compile_keyset(
         return Err(SourceQueryError::Pagination);
     }
     // MySQL string-literal column aliases use MySQL-specific backslash escapes
-    // that can diverge from sqlparser's string unescaping and shadow ORDER BY names.
+    // that can diverge from sqlparser's string unescaping, and Name_string::copy
+    // truncates explicit aliases at MAX_ALIAS_NAME (256 bytes) after trimming
+    // leading non-graphic ASCII bytes.
     if system == DatabaseSystem::MySql
         && select.projection.iter().any(|item| {
             matches!(
                 item,
                 SelectItem::ExprWithAlias { alias, .. }
                     if matches!(alias.quote_style, Some('\'' | '"'))
+                        || mysql_effective_alias(alias).is_empty()
+                        || mysql_effective_alias(alias).len() > 256
             )
         })
     {
