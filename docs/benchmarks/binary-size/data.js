@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796427207714,
+  "lastUpdate": 1796429278277,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -105325,6 +105325,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/04a45d2a7db788f491f2e1aef5b451cd1a48eb10"
         },
         "date": 1796427184584,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.79,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.15,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.84,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "43051891+hestolz@users.noreply.github.com",
+            "name": "Henry Stolz",
+            "username": "hestolz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de241da99fcd27532c683908904ac9f414e5b4a0",
+          "message": "feat(geneva_exporter): add extra identity components (geneva-uploader 0.10.0) (#5036)\n\n# Change summary\n\nUpdate the Geneva exporter to geneva-uploader 0.10.0 and expose its new\nidentity components setting as `extra_identity_components`.\n\nThe Geneva Monitoring Agent uploads with an identity of\n`Tenant/Role/RoleInstance` followed by any further configured\n`<IdentityComponent>`s, and Geneva exposes each component as a scoping\nfield. geneva-uploader 0.10.0\n([open-telemetry/opentelemetry-rust-contrib#910](https://github.com/open-telemetry/opentelemetry-rust-contrib/pull/910))\ncan send these, but the exporter had no way to configure them.\n\n- Bump `geneva-uploader` from 0.9.0 to 0.10.0. The only change in 0.10.0\nis the new `GenevaClientConfig::identity_components` field.\n- Add an optional, ordered `extra_identity_components` list of\n`name`/`value` pairs to the exporter config, passed to the uploader's\n`identity_components` as-is. Omitting it keeps the current identity. The\n`extra_` prefix (as in `extra_response_headers`) makes clear these come\nafter the exporter's existing `tenant`, `role_name`, and\n`role_instance`, which are identity components too.\n- The uploader validates the names (no empty, repeated, or reserved\nnames such as `Tenant`, `namespace`, or `d`; no `/`, `=`, or control\ncharacters) when the exporter creates its client, as it already does for\nevent name mappings, so the rules aren't duplicated here.\n- Document the setting in the exporter README and add a changelog entry.\n\n```yaml\nconfig:\n  tenant: \"my-tenant\"\n  role_name: \"df-engine\"\n  role_instance: \"instance-001\"\n  extra_identity_components:\n    - name: Region\n      value: westus2\n```\n\n## Related issue\n\n* Follows open-telemetry/opentelemetry-rust-contrib#910.\n\n## Validation\n\n- New unit test\n`extra_identity_components_are_passed_to_uploader_in_order` checks that\nthe components reach the uploader config in the configured order, and\nthat omitting them leaves the identity unchanged.\n- `cargo test -p otel-arrow-dfe-contrib-nodes --features geneva --lib\ngeneva_exporter`: 112 passed.\n- `cargo clippy -p otel-arrow-dfe-contrib-nodes --features\ngeneva,geneva-certificate-auth --all-targets -- -D warnings`, `cargo fmt\n--all -- --check`, `python3 tools/sanitycheck.py`, and markdownlint on\nthe README pass.\n- `Cargo.lock` changes only the `geneva-uploader` entry, and `cargo\nmetadata --locked` accepts it.\n- The full `cargo xtask check` didn't finish locally (it exhausted the\nmachine's memory), so I'm relying on CI for the full workspace run.\n\n## User-facing changes\n\nThe Geneva exporter accepts a new optional `extra_identity_components`\nsetting; see `.chloggen/geneva-identity-components.yaml`. Existing\nconfigurations are unchanged.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-04T23:18:48Z",
+          "tree_id": "1803b4300073bf0fc942a6288dace49626455be2",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/de241da99fcd27532c683908904ac9f414e5b4a0"
+        },
+        "date": 1796429261681,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
