@@ -809,6 +809,13 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
     utc_shadow["watermark"]["column"] = json!("cursor_id");
     assert!(prepare(utc_shadow).is_err());
 
+    let mut utc_aliased_cursor = config(
+        "SELECT id AS cursor_id, UTC_TIMESTAMP FROM events WHERE id > :last_id ORDER BY id",
+        "scalar",
+    );
+    utc_aliased_cursor["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(utc_aliased_cursor).is_ok());
+
     assert!(
         prepare(config(
             "SELECT e.id, :last_id AS previous, (SELECT 1 LIMIT 1) AS fixed \

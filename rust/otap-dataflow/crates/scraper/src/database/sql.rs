@@ -811,7 +811,7 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
         if output_match {
             return true;
         }
-        if unknown_names {
+        if unknown_names && system != DatabaseSystem::MySql {
             return false;
         }
     }
