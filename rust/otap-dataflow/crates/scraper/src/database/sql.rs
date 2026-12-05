@@ -29,16 +29,21 @@ const MAX_NESTING: usize = 128;
 #[path = "sql_pagination.rs"]
 mod pagination;
 
+#[path = "sql_mysql.rs"]
+mod mysql;
+
 /// One validated authored query, with native parameter names and a bounded fetch plan.
 ///
 /// Edits use token spans rather than AST rendering so literal escaping and
 /// optimizer comments retain their exact native meaning.
 #[derive(Clone)]
 pub struct SourceQuery {
+    system: DatabaseSystem,
     sql: String,
     execution: String,
     fingerprint: String,
     columns: Vec<String>,
+    parameter_order: Vec<usize>,
 }
 
 impl fmt::Debug for SourceQuery {
@@ -49,18 +54,38 @@ impl fmt::Debug for SourceQuery {
     }
 }
 
+fn is_mysql_whitespace(ch: char) -> bool {
+    ch.is_ascii_whitespace() || ch == '\u{000b}'
+}
+
+fn trim_sql(sql: &str, system: DatabaseSystem) -> &str {
+    if system == DatabaseSystem::MySql {
+        sql.trim_matches(is_mysql_whitespace)
+    } else {
+        sql.trim()
+    }
+}
+
+fn trim_sql_end(sql: &str, system: DatabaseSystem) -> &str {
+    if system == DatabaseSystem::MySql {
+        sql.trim_end_matches(is_mysql_whitespace)
+    } else {
+        sql.trim_end()
+    }
+}
+
 impl SourceQuery {
     /// Removes one real final statement terminator before applying an adapter's
     /// legacy trimmed-input bound, without stripping semicolons inside literals.
     pub fn trim_statement(sql: &str, system: DatabaseSystem) -> Result<String, SourceQueryError> {
-        let sql = sql.trim();
+        let sql = trim_sql(sql, system);
         let Some(before_terminator) = sql.strip_suffix(';') else {
             if sql.is_empty() || sql.len() > MAX_QUERY_BYTES {
                 return Err(SourceQueryError::Size);
             }
             return Ok(sql.to_owned());
         };
-        let body = before_terminator.trim_end();
+        let body = trim_sql_end(before_terminator, system);
         if body.is_empty() || body.len() > MAX_QUERY_BYTES {
             return Err(SourceQueryError::Size);
         }
@@ -68,6 +93,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => &mysql::MySql {},
         };
         // Tokenize only the bounded body, not arbitrarily long whitespace before
         // its terminator. A trailing line comment may itself end in a semicolon.
@@ -97,6 +123,7 @@ impl SourceQuery {
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => &mysql::MySql {},
         };
         let authored = query.sql();
         if authored.trim().is_empty() || authored.len() > MAX_QUERY_BYTES {
@@ -107,6 +134,7 @@ impl SourceQuery {
             DatabaseSystem::PostgreSQL => authored.to_owned(),
             DatabaseSystem::Oracle => authored.trim().trim_end_matches(';').trim().to_owned(),
             DatabaseSystem::SqlServer => canonical_tsql(&tokens),
+            DatabaseSystem::MySql => authored.to_owned(),
         };
         let (names, roles, string_key) = match query.watermark() {
             CompiledWatermark::Snapshot => (vec![], vec![], false),
@@ -127,11 +155,19 @@ impl SourceQuery {
                 false,
             ),
         };
-        let sql = compile_parameters(authored, &tokens, &roles, system, dialect)?;
+        let (sql, parameter_order) =
+            compile_parameters(authored, &tokens, &roles, system, dialect, |role| {
+                native_bind(system, &roles, role)
+            })?;
         let tokens = tokenize(&sql, dialect)?;
+        let proof_tokens = if system == DatabaseSystem::MySql {
+            mysql::proof_tokens(&tokens)
+        } else {
+            tokens.clone()
+        };
         let mut parser = Parser::new(dialect)
             .with_recursion_limit(MAX_NESTING)
-            .with_tokens_with_locations(tokens.clone());
+            .with_tokens_with_locations(proof_tokens);
         let statements = parser
             .parse_statements()
             .map_err(|_| SourceQueryError::Syntax)?;
@@ -158,11 +194,34 @@ impl SourceQuery {
                 query.max_rows(),
             )?
         };
+        let (sql, execution) = if system == DatabaseSystem::MySql {
+            let render = |text: &str| {
+                compile_parameters(
+                    text,
+                    &tokenize(text, dialect)?,
+                    &roles,
+                    system,
+                    dialect,
+                    |_| "?".to_owned(),
+                )
+                .map(|(sql, _)| sql)
+            };
+            let sql = render(&sql)?;
+            let mut execution = render(&execution)?;
+            if !names.is_empty() {
+                execution.push_str("\nLIMIT ?");
+            }
+            (sql, execution)
+        } else {
+            (sql, execution)
+        };
         Ok(Self {
+            system,
             sql,
             execution,
             fingerprint,
             columns: names.into_iter().map(str::to_owned).collect(),
+            parameter_order,
         })
     }
 
@@ -170,6 +229,23 @@ impl SourceQuery {
     #[must_use]
     pub fn sql(&self) -> &str {
         &self.sql
+    }
+
+    /// Returns native execution SQL for preparation before result metadata is known.
+    ///
+    /// Call [`Self::paged_sql`] with the actual metadata before admitting results.
+    #[must_use]
+    pub fn execution_sql(&self) -> &str {
+        &self.execution
+    }
+
+    /// Returns cursor-role indices in lexical parameter-occurrence order.
+    ///
+    /// Scalar cursors have role 0; composite cursors use timestamp 0 and tie-breaker 1.
+    /// Repeated occurrences are retained. The generated page-limit bind is excluded.
+    #[must_use]
+    pub fn parameter_order(&self) -> &[usize] {
+        &self.parameter_order
     }
 
     /// Returns the original dialect's checkpoint-identity spelling.
@@ -184,15 +260,38 @@ impl SourceQuery {
         _query: &CompiledQuery,
         columns: &[ColumnMetadata],
     ) -> Result<String, SourceQueryError> {
+        let key = |name: &str| {
+            if self.system == DatabaseSystem::MySql {
+                // Mirror MySQL's utf8mb3_general_ci folding (including U+0130 -> i,
+                // U+212A -> k, and keeping U+1E9E distinct from U+00DF) so
+                // collation-equivalent live column names cannot pass as distinct.
+                let mut folded = String::with_capacity(name.len());
+                for ch in name.chars() {
+                    match ch {
+                        '\u{0130}' => folded.push('i'),
+                        '\u{212a}' => folded.push('k'),
+                        '\u{1e9e}' => folded.push('\u{1e9e}'),
+                        other => folded.extend(other.to_lowercase()),
+                    }
+                }
+                folded
+            } else {
+                name.to_ascii_lowercase()
+            }
+        };
         let mut names = HashSet::new();
+        let mut ascii_names = HashSet::new();
         if columns.is_empty()
-            || columns
-                .iter()
-                .any(|c| c.name.trim().is_empty() || !names.insert(c.name.to_ascii_lowercase()))
+            || columns.iter().any(|c| {
+                let ascii = c.name.to_ascii_lowercase();
+                c.name.trim().is_empty()
+                    || !names.insert(key(&c.name))
+                    || !ascii_names.insert(ascii)
+            })
             || self
                 .columns
                 .iter()
-                .any(|c| !names.contains(&c.to_ascii_lowercase()))
+                .any(|c| !ascii_names.contains(&c.to_ascii_lowercase()))
         {
             return Err(SourceQueryError::Columns);
         }
@@ -204,6 +303,9 @@ fn tokenize(sql: &str, dialect: &dyn Dialect) -> Result<Vec<TokenWithSpan>, Sour
     let tokens = Tokenizer::new(dialect, sql)
         .tokenize_with_location()
         .map_err(|_| SourceQueryError::Syntax)?;
+    if dialect.is::<sqlparser::dialect::MySqlDialect>() {
+        mysql::validate_tokens(sql, &tokens)?;
+    }
     // sqlparser 0.63 stops -- comments at CR only in its PostgreSQL dialect.
     // SQL Server also treats CR as a line end, so accepting the opaque token
     // could hide native executable SQL. Do not normalize literal contents.
@@ -315,6 +417,7 @@ fn native_bind(system: DatabaseSystem, roles: &[&str], index: usize) -> String {
         DatabaseSystem::Oracle => format!(":{}", roles[index]),
         DatabaseSystem::SqlServer => format!("@P{}", index + 1),
         DatabaseSystem::PostgreSQL => format!("${}", index + 1),
+        DatabaseSystem::MySql => format!(":{}", roles[index]),
     }
 }
 
@@ -353,7 +456,8 @@ fn compile_parameters(
     roles: &[&str],
     system: DatabaseSystem,
     dialect: &dyn Dialect,
-) -> Result<String, SourceQueryError> {
+    mut bind: impl FnMut(usize) -> String,
+) -> Result<(String, Vec<usize>), SourceQueryError> {
     // Slice and JSON-constructor colons are syntax, not binds. Use native
     // expression context, including parameters nested inside those constructs.
     let parameter_locations = if matches!(
@@ -386,6 +490,7 @@ fn compile_parameters(
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
         .collect();
     let mut edits = Vec::new();
+    let mut order = Vec::new();
     let mut named = false;
     let mut positional = false;
     let mut index = 0;
@@ -429,7 +534,11 @@ fn compile_parameters(
                 Some(format!(":{}", word.value))
             }
             Token::Placeholder(value) => Some(value.clone()),
-            Token::Word(word) if word.quote_style.is_none() && word.value.starts_with('@') => {
+            Token::Word(word)
+                if system != DatabaseSystem::MySql
+                    && word.quote_style.is_none()
+                    && word.value.starts_with('@') =>
+            {
                 if word.value.starts_with("@@") {
                     None
                 } else {
@@ -469,15 +578,16 @@ fn compile_parameters(
             };
             edits.push(Edit {
                 range,
-                text: native_bind(system, roles, role),
+                text: bind(role),
             });
+            order.push(role);
         }
         index += 1;
     }
     if named && positional {
         return Err(SourceQueryError::Parameters);
     }
-    edit_sql(sql, edits).map(|sql| sql.trim().to_owned())
+    edit_sql(sql, edits).map(|sql| (trim_sql(&sql, system).to_owned(), order))
 }
 
 fn unnest(mut expr: &Expr) -> &Expr {
@@ -499,6 +609,11 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
     if system == DatabaseSystem::SqlServer {
         // SQL Server can use a case-sensitive collation; never infer alias equivalence.
         left.value == right.value
+    } else if system == DatabaseSystem::MySql {
+        (left.value.is_ascii()
+            && right.value.is_ascii()
+            && left.value.eq_ignore_ascii_case(&right.value))
+            || left.value == right.value
     } else {
         let fold = |id: &Ident| {
             if id.quote_style.is_some() {
@@ -513,64 +628,190 @@ fn same_ident(left: &Ident, right: &Ident, system: DatabaseSystem) -> bool {
     }
 }
 
+fn is_mysql_non_column_ident(ids: &[Ident], system: DatabaseSystem) -> bool {
+    if system != DatabaseSystem::MySql {
+        return false;
+    }
+    if ids
+        .iter()
+        .any(|id| id.quote_style.is_none() && id.value.starts_with('@'))
+    {
+        return true;
+    }
+    // MySQL 8.4 parses these unquoted zero-argument built-in functions without
+    // parentheses, whereas sqlparser 0.64 parses them as bare identifiers.
+    matches!(ids, [id] if id.quote_style.is_none()
+        && [
+            "CURRENT_USER",
+            "CURRENT_DATE",
+            "CURRENT_TIME",
+            "CURRENT_TIMESTAMP",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "UTC_DATE",
+            "UTC_TIME",
+            "UTC_TIMESTAMP",
+        ]
+        .iter()
+        .any(|name| id.value.eq_ignore_ascii_case(name)))
+}
+
 fn same_column(left: &Expr, right: &Expr, system: DatabaseSystem) -> bool {
     match (identifiers(left), identifiers(right)) {
         (Some(left), Some(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(a, b)| same_ident(a, b, system))
+            !is_mysql_non_column_ident(left, system)
+                && !is_mysql_non_column_ident(right, system)
+                && left.len() == right.len()
+                && left.iter().zip(right).enumerate().all(|(index, (a, b))| {
+                    if system == DatabaseSystem::MySql && index + 1 != left.len() {
+                        a.value == b.value
+                    } else {
+                        same_ident(a, b, system)
+                    }
+                })
         }
         _ => false,
     }
 }
 
-fn named_projection(item: &SelectItem) -> Option<(&Expr, &Ident)> {
+fn mysql_effective_alias(alias: &Ident) -> &str {
+    // MySQL's Name_string::copy strips leading non-graphic ASCII bytes (`<= 0x20` and `0x7F`).
+    alias
+        .value
+        .trim_start_matches(|ch: char| ch == ' ' || ch.is_ascii_control())
+}
+
+fn named_projection(item: &SelectItem, system: DatabaseSystem) -> Option<(&Expr, Ident)> {
     match item {
         SelectItem::UnnamedExpr(expr) => identifiers(expr)
+            .filter(|ids| !is_mysql_non_column_ident(ids, system))
             .and_then(|ids| ids.last())
-            .map(|name| (expr, name)),
-        SelectItem::ExprWithAlias { expr, alias } => Some((expr, alias)),
+            .map(|name| (expr, name.clone())),
+        SelectItem::ExprWithAlias { expr, alias } => {
+            if system == DatabaseSystem::MySql {
+                let effective = mysql_effective_alias(alias);
+                (!effective.is_empty()).then(|| (expr, Ident::new(effective)))
+            } else {
+                Some((expr, alias.clone()))
+            }
+        }
         _ => None,
     }
 }
 
-fn projected_cursor<'a>(select: &'a Select, output: &str) -> Result<&'a Expr, SourceQueryError> {
+fn projected_cursor<'a>(
+    select: &'a Select,
+    output: &str,
+    system: DatabaseSystem,
+) -> Result<&'a Expr, SourceQueryError> {
     let mut matches = select
         .projection
         .iter()
-        .filter_map(named_projection)
+        .filter_map(|item| named_projection(item, system))
         .filter(|(_, name)| name.value.eq_ignore_ascii_case(output));
     let (expr, _) = matches.next().ok_or(SourceQueryError::Columns)?;
-    if matches.next().is_some() || identifiers(expr).is_none() {
+    if matches.next().is_some()
+        || identifiers(expr).is_none_or(|ids| is_mysql_non_column_ident(ids, system))
+    {
         return Err(SourceQueryError::Columns);
     }
     Ok(expr)
 }
 
+fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem, order_id: &Ident) -> bool {
+    let SelectItem::UnnamedExpr(expr) = item else {
+        return false;
+    };
+    match unnest(expr) {
+        // Parenthesized function calls always include `(` in their MySQL auto-generated
+        // item_name, except NAME_CONST which synthesizes an arbitrary column name.
+        // Parenthesis-free temporal functions (`FunctionArguments::None`, e.g. CURRENT_TIMESTAMP)
+        // have their ASCII keyword as item_name and can only shadow a matching ORDER BY name.
+        Expr::Function(function) => function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|name| match &function.args {
+                sqlparser::ast::FunctionArguments::List(_) => {
+                    !name.value.eq_ignore_ascii_case("NAME_CONST")
+                }
+                sqlparser::ast::FunctionArguments::None => {
+                    name.value.is_ascii() && !name.value.eq_ignore_ascii_case(&order_id.value)
+                }
+                sqlparser::ast::FunctionArguments::Subquery(_) => false,
+            }),
+        // Numeric, hex, and bit literals begin with a digit, `.`, or quote, so their
+        // MySQL item_name can never match a plain ASCII identifier starting with a letter/`_`.
+        Expr::Value(value) => matches!(
+            value.value,
+            Value::Number(_, _)
+                | Value::HexStringLiteral(_)
+                | Value::SingleQuotedByteStringLiteral(_)
+        ),
+        // Bare zero-argument MySQL built-ins parsed as Expr::Identifier (e.g. UTC_TIMESTAMP,
+        // CURRENT_USER) have their ASCII keyword as item_name and can only shadow a matching ORDER BY name.
+        Expr::Identifier(ident)
+            if is_mysql_non_column_ident(std::slice::from_ref(ident), DatabaseSystem::MySql)
+                && !ident.value.starts_with('@') =>
+        {
+            ident.value.is_ascii() && !ident.value.eq_ignore_ascii_case(&order_id.value)
+        }
+        _ => false,
+    }
+}
+
 fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: DatabaseSystem) -> bool {
     if let Expr::Identifier(id) = order {
+        if is_mysql_non_column_ident(std::slice::from_ref(id), system) {
+            return false;
+        }
         // A bare ORDER BY name resolves output aliases before input columns.
         // Unknown native expression names must not silently shadow an input key.
         let mut output_match = false;
         let mut unknown_names = false;
+        let mut mysql_shadow_risk = false;
         for item in &select.projection {
-            let Some((expr, name)) = named_projection(item) else {
+            let Some((expr, name)) = named_projection(item, system) else {
                 unknown_names = true;
+                if system == DatabaseSystem::MySql
+                    && !mysql_unnamed_cannot_shadow_plain_ident(item, id)
+                {
+                    mysql_shadow_risk = true;
+                }
                 continue;
             };
-            if same_ident(id, name, system) {
-                output_match = true;
+            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci (which can fold
+            // non-ASCII onto ASCII/Unicode names); named_projection already applied
+            // Name_string::copy leading-byte trimming to explicit aliases.
+            let definite = same_ident(id, &name, system);
+            let possible = definite
+                || (system == DatabaseSystem::MySql
+                    && (!id.value.is_ascii() || !name.value.is_ascii()));
+            if possible {
+                if definite {
+                    output_match = true;
+                }
                 if !same_column(expr, key, system) {
                     return false;
                 }
             }
         }
+        if unknown_names && system == DatabaseSystem::MySql {
+            let plain_ascii_ident = !id.value.is_empty()
+                && !id.value.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && id
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+            if !plain_ascii_ident || mysql_shadow_risk {
+                return false;
+            }
+        }
         if output_match {
             return true;
         }
-        if unknown_names {
+        if unknown_names && system != DatabaseSystem::MySql {
             return false;
         }
     }
@@ -736,9 +977,38 @@ fn compile_keyset(
     if system == DatabaseSystem::Oracle && has_rownum_filter(select) {
         return Err(SourceQueryError::Pagination);
     }
+    // MySQL GROUP BY ... WITH ROLLUP wraps projected expressions in rollup items
+    // that can shadow even table-qualified ORDER BY identifiers and emit NULL rollup rows.
+    if system == DatabaseSystem::MySql
+        && matches!(
+            &select.group_by,
+            sqlparser::ast::GroupByExpr::All(modifiers)
+                | sqlparser::ast::GroupByExpr::Expressions(_, modifiers)
+                if !modifiers.is_empty()
+        )
+    {
+        return Err(SourceQueryError::Ordering);
+    }
+    // MySQL string-literal column aliases use MySQL-specific backslash escapes
+    // that can diverge from sqlparser's string unescaping, and Name_string::copy
+    // truncates explicit aliases at MAX_ALIAS_NAME (256 bytes) after trimming
+    // leading non-graphic ASCII bytes.
+    if system == DatabaseSystem::MySql
+        && select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::ExprWithAlias { alias, .. }
+                    if matches!(alias.quote_style, Some('\'' | '"'))
+                        || mysql_effective_alias(alias).is_empty()
+                        || mysql_effective_alias(alias).len() > 256
+            )
+        })
+    {
+        return Err(SourceQueryError::Columns);
+    }
     let keys = names
         .iter()
-        .map(|name| projected_cursor(select, name))
+        .map(|name| projected_cursor(select, name, system))
         .collect::<Result<Vec<_>, _>>()?;
     let binds = roles
         .iter()
@@ -847,6 +1117,9 @@ impl Visitor for ReadOnly {
         if query.for_clause.is_some() || query.settings.is_some() || query.format_clause.is_some() {
             return ControlFlow::Break(SourceQueryError::Composition);
         }
+        if self.system == DatabaseSystem::MySql && !query.pipe_operators.is_empty() {
+            return ControlFlow::Break(SourceQueryError::Composition);
+        }
         ControlFlow::Continue(())
     }
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
@@ -855,7 +1128,10 @@ impl Visitor for ReadOnly {
         }) { return ControlFlow::Break(SourceQueryError::Statement); }
         ControlFlow::Continue(())
     }
-    fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<Self::Break> {
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.system == DatabaseSystem::MySql && mysql::side_effecting(expr) {
+            return ControlFlow::Break(SourceQueryError::Statement);
+        }
         self.depth += 1;
         if self.depth > MAX_NESTING {
             return ControlFlow::Break(SourceQueryError::Complexity);
