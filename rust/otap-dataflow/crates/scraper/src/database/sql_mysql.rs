@@ -151,6 +151,10 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
                 return Err(SourceQueryError::Syntax);
             }
             Token::Assignment => return Err(SourceQueryError::Statement),
+            // PostgreSQL regex operators do not exist in MySQL 8.4.
+            Token::TildeAsterisk | Token::ExclamationMarkTildeAsterisk => {
+                return Err(SourceQueryError::Syntax);
+            }
             // MySQL 8.4 has no Spark/Hive `L` numeric suffix.
             Token::Number(_, true) => return Err(SourceQueryError::Syntax),
             Token::Number(_, false) => {
@@ -247,30 +251,54 @@ pub(super) fn validate_tokens(sql: &str, tokens: &[TokenWithSpan]) -> Result<(),
 
 pub(super) fn proof_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut prev: Option<&Token> = None;
-    tokens
-        .iter()
-        .map(|token| {
-            let mut next = token.clone();
-            next.token = match &token.token {
-                Token::StringConcat => Token::make_word("OR", None),
-                Token::Overlap => Token::make_word("AND", None),
-                // MySQL lexes unquoted lowercase `0b[01]+` (not immediately after `.`)
-                // as a bit-value literal, never an identifier or column alias.
-                Token::Word(word)
-                    if prev != Some(&Token::Period)
-                        && word.quote_style.is_none()
-                        && word.value.strip_prefix("0b").is_some_and(|bits| {
-                            !bits.is_empty() && bits.bytes().all(|b| matches!(b, b'0' | b'1'))
-                        }) =>
-                {
-                    Token::SingleQuotedByteStringLiteral(word.value[2..].to_owned())
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        match &token.token {
+            Token::StringConcat => {
+                let mut next = token.clone();
+                next.token = Token::make_word("OR", None);
+                out.push(next);
+            }
+            Token::Overlap => {
+                let mut next = token.clone();
+                next.token = Token::make_word("AND", None);
+                out.push(next);
+            }
+            // sqlparser merges adjacent `!!` and `!~` into PostgreSQL operators;
+            // MySQL 8.4 lexes them as separate unary `!` / `~` prefix tokens.
+            Token::DoubleExclamationMark => {
+                for _ in 0..2 {
+                    let mut next = token.clone();
+                    next.token = Token::ExclamationMark;
+                    out.push(next);
                 }
-                other => other.clone(),
-            };
-            prev = Some(&token.token);
-            next
-        })
-        .collect()
+            }
+            Token::ExclamationMarkTilde => {
+                let mut bang = token.clone();
+                bang.token = Token::ExclamationMark;
+                out.push(bang);
+                let mut tilde = token.clone();
+                tilde.token = Token::Tilde;
+                out.push(tilde);
+            }
+            // MySQL lexes unquoted lowercase `0b[01]+` (not immediately after `.`)
+            // as a bit-value literal, never an identifier or column alias.
+            Token::Word(word)
+                if prev != Some(&Token::Period)
+                    && word.quote_style.is_none()
+                    && word.value.strip_prefix("0b").is_some_and(|bits| {
+                        !bits.is_empty() && bits.bytes().all(|b| matches!(b, b'0' | b'1'))
+                    }) =>
+            {
+                let mut next = token.clone();
+                next.token = Token::SingleQuotedByteStringLiteral(word.value[2..].to_owned());
+                out.push(next);
+            }
+            _ => out.push(token.clone()),
+        }
+        prev = Some(&token.token);
+    }
+    out
 }
 
 pub(super) fn side_effecting(expr: &Expr) -> bool {

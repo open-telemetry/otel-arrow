@@ -611,4 +611,62 @@ fn mysql_binary_prefix_precedence_and_snapshot_string_aliases() {
         ))
         .is_ok()
     );
+    let double_bang = prepare(config("SELECT !!0 AS enabled", "snapshot")).unwrap();
+    assert_eq!(double_bang.driver_sql(), "SELECT !!0 AS enabled");
+    let bang_tilde = prepare(config("SELECT !~0 AS flag", "snapshot")).unwrap();
+    assert_eq!(bang_tilde.driver_sql(), "SELECT !~0 AS flag");
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id AND !!archived ORDER BY id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id AND payload !~ 'x' ORDER BY id",
+            "scalar"
+        ))
+        .is_err()
+    );
+    assert!(
+        prepare(config(
+            "SELECT id FROM events WHERE id > :last_id AND payload !~* 'x' ORDER BY id",
+            "scalar"
+        ))
+        .is_err()
+    );
+}
+
+/// Scenario: Unaliased expressions, wildcards, or Unicode-colliding live column names attempt to shadow bare ORDER BY.
+/// Guarantees: Ambiguous bare ORDER BY fails closed while qualified ORDER BY and non-colliding function/numeric projections remain accepted.
+#[test]
+fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
+    for shadowed in [
+        "SELECT '\u{0130}d', e.id AS id FROM events e WHERE e.id > :last_id ORDER BY id",
+        "SELECT e.id, 0 + (e.id = 1) + LENGTH('\u{0130}'), e.id AS `0 + (e.id = 1) + length('i')` \
+         FROM events e WHERE e.id > :last_id ORDER BY `0 + (e.id = 1) + length('i')`",
+        "SELECT v.*, v.id AS id FROM v WHERE v.id > :last_id ORDER BY id",
+        "SELECT NAME_CONST('id', 1), e.id AS id FROM events e WHERE e.id > :last_id ORDER BY id",
+    ] {
+        assert!(prepare(config(shadowed, "scalar")).is_err(), "{shadowed}");
+    }
+    assert!(
+        prepare(config(
+            "SELECT v.*, v.id AS id FROM v WHERE v.id > :last_id ORDER BY v.id",
+            "scalar"
+        ))
+        .is_ok()
+    );
+    let plan = prepare(config(SCALAR, "scalar")).unwrap();
+    let col = |name: &str| ColumnMetadata {
+        name: name.into(),
+        source_type: "BIGINT".into(),
+        nullable: false,
+    };
+    assert!(
+        plan.validate_columns(&[col("id"), col("\u{0130}d")])
+            .is_err()
+    );
+    assert!(plan.validate_columns(&[col("id"), col("payload")]).is_ok());
 }

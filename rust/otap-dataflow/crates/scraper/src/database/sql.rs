@@ -38,6 +38,7 @@ mod mysql;
 /// optimizer comments retain their exact native meaning.
 #[derive(Clone)]
 pub struct SourceQuery {
+    system: DatabaseSystem,
     sql: String,
     execution: String,
     fingerprint: String,
@@ -195,6 +196,7 @@ impl SourceQuery {
             (sql, execution)
         };
         Ok(Self {
+            system,
             sql,
             execution,
             fingerprint,
@@ -238,15 +240,29 @@ impl SourceQuery {
         _query: &CompiledQuery,
         columns: &[ColumnMetadata],
     ) -> Result<String, SourceQueryError> {
+        let key = |name: &str| {
+            if self.system == DatabaseSystem::MySql {
+                // Mirror MySQL's utf8mb3_general_ci folding (including U+0130 and U+212A)
+                // so collation-equivalent live column names cannot pass as distinct.
+                let mut folded = String::with_capacity(name.len());
+                for ch in name.chars() {
+                    match ch {
+                        '\u{0130}' => folded.push('i'),
+                        '\u{212a}' => folded.push('k'),
+                        other => folded.extend(other.to_lowercase()),
+                    }
+                }
+                folded
+            } else {
+                name.to_ascii_lowercase()
+            }
+        };
         let mut names = HashSet::new();
         if columns.is_empty()
             || columns
                 .iter()
-                .any(|c| c.name.trim().is_empty() || !names.insert(c.name.to_ascii_lowercase()))
-            || self
-                .columns
-                .iter()
-                .any(|c| !names.contains(&c.to_ascii_lowercase()))
+                .any(|c| c.name.trim().is_empty() || !names.insert(key(&c.name)))
+            || self.columns.iter().any(|c| !names.contains(&key(c)))
         {
             return Err(SourceQueryError::Columns);
         }
@@ -659,6 +675,31 @@ fn projected_cursor<'a>(
     Ok(expr)
 }
 
+fn mysql_unnamed_cannot_shadow_plain_ident(item: &SelectItem) -> bool {
+    let SelectItem::UnnamedExpr(expr) = item else {
+        return false;
+    };
+    match unnest(expr) {
+        // Parenthesized function calls always include `(` in their MySQL auto-generated
+        // item_name, except NAME_CONST which synthesizes an arbitrary column name.
+        Expr::Function(function) => function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|name| !name.value.eq_ignore_ascii_case("NAME_CONST")),
+        // Numeric, hex, and bit literals begin with a digit, `.`, or quote, so their
+        // MySQL item_name can never match a plain ASCII identifier starting with a letter/`_`.
+        Expr::Value(value) => matches!(
+            value.value,
+            Value::Number(_, _)
+                | Value::HexStringLiteral(_)
+                | Value::SingleQuotedByteStringLiteral(_)
+        ),
+        _ => false,
+    }
+}
+
 fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: DatabaseSystem) -> bool {
     if let Expr::Identifier(id) = order {
         if is_mysql_non_column_ident(std::slice::from_ref(id), system) {
@@ -668,9 +709,14 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
         // Unknown native expression names must not silently shadow an input key.
         let mut output_match = false;
         let mut unknown_names = false;
+        let mut mysql_shadow_risk = false;
         for item in &select.projection {
             let Some((expr, name)) = named_projection(item, system) else {
                 unknown_names = true;
+                if system == DatabaseSystem::MySql && !mysql_unnamed_cannot_shadow_plain_ident(item)
+                {
+                    mysql_shadow_risk = true;
+                }
                 continue;
             };
             let definite = same_ident(id, name, system);
@@ -688,8 +734,14 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                 }
             }
         }
-        if unknown_names && system == DatabaseSystem::MySql && id.value.starts_with('@') {
-            return false;
+        if unknown_names && system == DatabaseSystem::MySql {
+            let plain_ascii_ident = id.quote_style.is_none()
+                && id.value.is_ascii()
+                && !id.value.starts_with('@')
+                && !id.value.bytes().next().is_some_and(|b| b.is_ascii_digit());
+            if !plain_ascii_ident || mysql_shadow_risk {
+                return false;
+            }
         }
         if output_match {
             return true;
