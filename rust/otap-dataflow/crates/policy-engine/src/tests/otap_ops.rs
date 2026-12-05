@@ -22,12 +22,13 @@ use otel_arrow_dfe_pdata::schema::consts;
 use crate::bitset::{BitsetBufferPool, DenseBitset};
 use crate::model::{AttributePath, LogFieldSelector, LogRecordField, ScalarValue, ScopeField};
 use crate::otap_ops::{
-    CborPathResult, ExtractedValue, LogsBatchView, MAX_CBOR_DEPTH, StrColAccessor, byte_slice_at,
-    cbor_item_depth, decode_cbor_value, extract_anyval_from_attr_batch, extract_anyval_from_struct,
-    extract_bytes_from_array, extract_cbor_path, extract_cbor_path_for_eval,
-    extract_cbor_path_status, extract_fixed_bytes_from_array, extract_i64_from_array,
-    extract_parent_id_u16, extract_str_from_array, filter_otap_logs_by_bitmap, format_non_zero_hex,
-    is_valid_single_cbor_item, navigate_extracted_path, parse_cbor_map_entries,
+    CborPathResult, CborReadError, ExtractedValue, LogsBatchView, MAX_CBOR_DEPTH, StrColAccessor,
+    byte_slice_at, cbor_item_depth, decode_cbor_value, extract_anyval_from_attr_batch,
+    extract_anyval_from_struct, extract_bytes_from_array, extract_cbor_path,
+    extract_cbor_path_for_eval, extract_cbor_path_status, extract_fixed_bytes_from_array,
+    extract_i64_from_array, extract_parent_id_u16, extract_str_from_array,
+    filter_otap_logs_by_bitmap, format_non_zero_hex, is_valid_single_cbor_item,
+    navigate_extracted_path, parse_cbor_map_entries,
 };
 
 use super::helpers::{build_attr_batch, build_custom_test_batch, encode_cbor};
@@ -1255,14 +1256,15 @@ fn test_streaming_cbor_path_traversal_and_edge_cases() {
     // Eval mode skips map and (when decode_array_elements=false) array interiors without allocating.
     assert_eq!(
         extract_cbor_path_for_eval(&complex_map, &["http".into(), "headers".into()], false),
-        Some(ExtractedValue::Map(vec![]))
+        Ok(Some(ExtractedValue::Map(vec![])))
     );
     assert_eq!(
         extract_cbor_path_for_eval(&complex_map, &["http".into(), "tags".into()], false),
-        Some(ExtractedValue::Array(vec![]))
+        Ok(Some(ExtractedValue::Array(vec![])))
     );
-    let tags =
-        extract_cbor_path_for_eval(&complex_map, &["http".into(), "tags".into()], true).unwrap();
+    let tags = extract_cbor_path_for_eval(&complex_map, &["http".into(), "tags".into()], true)
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         tags,
         ExtractedValue::Array(ref elems)
@@ -1404,7 +1406,7 @@ fn test_cbor_item_depth_map_entries_and_null_path_status() {
     assert!(!is_valid_single_cbor_item(&[0xa0, 0x00]));
     assert_eq!(
         extract_cbor_path_status(&[0xf6, 0x00], &[], false),
-        CborPathResult::Absent
+        Err(CborReadError)
     );
     // Single-level map {"k": 1} has depth 2.
     let map_d2 = encode_cbor(&ciborium::Value::Map(vec![(
@@ -1473,7 +1475,8 @@ fn test_cbor_item_depth_map_entries_and_null_path_status() {
     );
     assert!(parse_cbor_map_entries(&[0xbf, 0x61, b'a']).is_none());
 
-    // Nested CBOR null (`0xf6`) reports PresentEmpty whereas absent key reports Absent.
+    // Nested CBOR null (`0xf6`) reports Ok(PresentEmpty), absent key / valid non-map report
+    // Ok(Absent), and malformed/truncated/trailing-byte payloads return Err(CborReadError).
     let map_with_null = encode_cbor(&ciborium::Value::Map(vec![
         (
             ciborium::Value::Text("empty_key".into()),
@@ -1486,15 +1489,49 @@ fn test_cbor_item_depth_map_entries_and_null_path_status() {
     ]));
     assert_eq!(
         extract_cbor_path_status(&map_with_null, &["empty_key".into()], false),
-        CborPathResult::PresentEmpty
+        Ok(CborPathResult::PresentEmpty)
     );
     assert_eq!(
         extract_cbor_path_status(&map_with_null, &["missing_key".into()], false),
-        CborPathResult::Absent
+        Ok(CborPathResult::Absent)
     );
     assert_eq!(
         extract_cbor_path_status(&map_with_null, &["real_key".into()], false),
-        CborPathResult::Present(ExtractedValue::Str(Cow::Borrowed("ok")))
+        Ok(CborPathResult::Present(ExtractedValue::Str(Cow::Borrowed(
+            "ok"
+        ))))
+    );
+    // Valid non-map intermediate is a type mismatch (Ok(Absent)), not a read error.
+    assert_eq!(
+        extract_cbor_path_status(&[0x18, 0x2a], &["env".into()], false),
+        Ok(CborPathResult::Absent)
+    );
+    // Truncated map, truncated non-map, empty buffer, invalid UTF-8 key, and trailing bytes on a
+    // fully scanned root map all return Err(CborReadError) rather than Ok(Absent).
+    let truncated_map = [0xa2u8, 0x61, b'a', 0x01];
+    assert_eq!(
+        extract_cbor_path_status(&truncated_map, &["env".into()], false),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path_status(&[0x65, b'a'], &["env".into()], false),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path_status(&[], &["env".into()], false),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path_status(&[0xa1, 0x62, 0xff, 0xfe, 0x01], &["env".into()], false),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path_status(&[0xa1, 0x61, b'a', 0x01, 0xff], &["env".into()], false),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        extract_cbor_path_status(&[0x18, 0x2a, 0xff], &["env".into()], false),
+        Err(CborReadError)
     );
 }
 

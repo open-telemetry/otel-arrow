@@ -1085,11 +1085,20 @@ fn test_anyval_columnar_kernels_and_body_exists() {
     assert_eq!(int_type_mask, DenseBitset::from_indices([0]));
     pool.recycle(int_type_mask);
 
-    // eval_anyval_body_exists_mask with base_mask excluding row 69
-    let exists_mask = eval_anyval_body_exists_mask(&any_arrays, Some(&base_mask), &mut pool);
+    // eval_anyval_body_exists_mask with base_mask excluding row 69; corrupt (11) and trailing-byte
+    // (12) CBOR rows are captured in cbor_errors while valid CBOR null (10) is not.
+    let mut cbor_errors = DenseBitset::new();
+    let exists_mask = eval_anyval_body_exists_mask(
+        &any_arrays,
+        Some(&base_mask),
+        &mut pool,
+        Some(&mut cbor_errors),
+    );
     assert_eq!(
         exists_mask,
         DenseBitset::from_indices([0, 1, 2, 3, 6, 8, 9, 68])
     );
+    assert_eq!(cbor_errors, DenseBitset::from_indices([11, 12]));
     pool.recycle(exists_mask);
+    pool.recycle(cbor_errors);
 }

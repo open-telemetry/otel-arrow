@@ -572,15 +572,18 @@ pub(crate) fn eval_anyval_type_mask(
 /// from a nullable `logs.body` `StructArray` must already exclude null parent struct rows via
 /// `base_mask`.
 ///
-/// Mirrors `policy.md` ("exists", "Add", "Redact"): `Int`/`Double`/`Bytes` exist (via
-/// `default_values_optional`), `Str` exists iff non-empty (empty `""` on `Body` is treated as
-/// absent), `Bool` exists iff `attr_bool` is valid, `Map`/`Slice` exist iff `attr_ser` decodes as
-/// a typed CBOR value (not CBOR `null`), and `Empty`/invalid/null rows do not exist.
+/// Mirrors `policy.md` ("exists", "Add", "Redact", "Runtime Errors"): `Int`/`Double`/`Bytes`
+/// exist (via `default_values_optional`), `Str` exists iff non-empty (empty `""` on `Body` is
+/// treated as absent), `Bool` exists iff `attr_bool` is valid, `Map`/`Slice` exist iff `attr_ser`
+/// decodes as a typed CBOR value (not CBOR `null`), and `Empty`/invalid/null rows do not exist.
+/// When `cbor_error_rows` is `Some`, rows whose `attr_ser` payload fails CBOR validation are
+/// recorded separately so negated `Exists` matchers do not treat read errors as missing bodies.
 #[must_use]
 pub(crate) fn eval_anyval_body_exists_mask(
     arrays: &AnyValueArrays<'_>,
     base_mask: Option<&DenseBitset>,
     pool: &mut BitsetBufferPool,
+    mut cbor_error_rows: Option<&mut DenseBitset>,
 ) -> DenseBitset {
     let len = arrays.attr_type.len();
     if len == 0 || base_mask.is_some_and(DenseBitset::is_empty) {
@@ -610,6 +613,7 @@ pub(crate) fn eval_anyval_body_exists_mask(
         let start = wi << 6;
         let end = (start + 64).min(len);
         let mut word = 0u64;
+        let mut err_word = 0u64;
         for (bit_idx, row) in (start..end).enumerate() {
             if (base_word & (1u64 << bit_idx)) == 0 {
                 continue;
@@ -628,16 +632,19 @@ pub(crate) fn eval_anyval_body_exists_mask(
                     .and_then(|acc| acc.str_at(row))
                     .is_some_and(|s| !s.is_empty()),
                 Ok(AttributeValueType::Bool) => arrays.attr_bool.is_some_and(|ba| ba.is_valid(row)),
-                Ok(AttributeValueType::Map | AttributeValueType::Slice) => arrays
-                    .attr_ser
-                    .as_ref()
-                    .and_then(|c| byte_slice_at(c, row))
-                    .is_some_and(|raw| {
-                        matches!(
-                            extract_cbor_path_status(raw, &[], false),
-                            CborPathResult::Present(_)
-                        )
-                    }),
+                Ok(AttributeValueType::Map | AttributeValueType::Slice) => {
+                    match arrays.attr_ser.as_ref().and_then(|c| byte_slice_at(c, row)) {
+                        Some(raw) => match extract_cbor_path_status(raw, &[], false) {
+                            Ok(CborPathResult::Present(_)) => true,
+                            Ok(CborPathResult::Absent | CborPathResult::PresentEmpty) => false,
+                            Err(_) => {
+                                err_word |= 1u64 << bit_idx;
+                                false
+                            }
+                        },
+                        None => false,
+                    }
+                }
                 Ok(AttributeValueType::Empty) | Err(_) => false,
             };
             if present {
@@ -646,6 +653,11 @@ pub(crate) fn eval_anyval_body_exists_mask(
         }
         if word != 0 {
             out.or_word_with_pool(wi, word, max_words, pool);
+        }
+        if err_word != 0
+            && let Some(err_bs) = cbor_error_rows.as_deref_mut()
+        {
+            err_bs.or_word_with_pool(wi, err_word, max_words, pool);
         }
     }
     out

@@ -631,25 +631,35 @@ impl<'a> CborCursor<'a> {
         mode: CborDecodeMode,
     ) -> Result<CborPathResult<'a>, ()> {
         let Some((seg, rest)) = segments.split_first() else {
-            if self.peek_byte() == Some(0xf6) {
+            let res = if self.peek_byte() == Some(0xf6) {
                 if depth >= MAX_CBOR_DEPTH {
                     return Err(());
                 }
                 let _ = self.read_byte()?;
-                return Ok(CborPathResult::PresentEmpty);
+                CborPathResult::PresentEmpty
+            } else {
+                match self.decode_value(depth, mode)? {
+                    Some(v) => CborPathResult::Present(v),
+                    None => CborPathResult::Absent,
+                }
+            };
+            if depth == 0 && self.pos != self.bytes.len() {
+                return Err(());
             }
-            return Ok(match self.decode_value(depth, mode)? {
-                Some(v) => CborPathResult::Present(v),
-                None => CborPathResult::Absent,
-            });
+            return Ok(res);
         };
         if depth >= MAX_CBOR_DEPTH {
             return Err(());
         }
-        let ib = self.read_byte()?;
+        let ib = self.peek_byte().ok_or(())?;
         if (ib >> 5) != 5 {
+            self.skip_value(depth)?;
+            if depth == 0 && self.pos != self.bytes.len() {
+                return Err(());
+            }
             return Ok(CborPathResult::Absent);
         }
+        let _ = self.read_byte()?;
         match self.read_arg(ib & 0x1f)? {
             CborArg::Val(pairs) => {
                 let pairs = usize::try_from(pairs).map_err(|_| ())?;
@@ -662,12 +672,18 @@ impl<'a> CborCursor<'a> {
                     }
                     self.skip_value(depth + 1)?;
                 }
+                if depth == 0 && self.pos != self.bytes.len() {
+                    return Err(());
+                }
                 Ok(CborPathResult::Absent)
             }
             CborArg::Indefinite => loop {
                 match self.peek_byte() {
                     Some(0xff) => {
                         self.pos += 1;
+                        if depth == 0 && self.pos != self.bytes.len() {
+                            return Err(());
+                        }
                         return Ok(CborPathResult::Absent);
                     }
                     Some(_) => {
@@ -683,13 +699,22 @@ impl<'a> CborCursor<'a> {
     }
 }
 
-/// Result of resolving a path inside a CBOR `ATTRIBUTE_SER` payload.
+/// Error returned when an RFC 8949 CBOR payload is truncated, malformed, exceeds
+/// [`MAX_CBOR_DEPTH`], or contains trailing bytes after a fully consumed top-level item.
+///
+/// Kept distinct from [`CborPathResult::Absent`] so negated matchers (`negate: true`) never
+/// treat a CBOR read error as a confirmed missing key (`policy.md` "Runtime Errors").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CborReadError;
+
+/// Result of resolving a path inside a well-formed CBOR `ATTRIBUTE_SER` payload.
 ///
 /// Distinguishes a present CBOR `null` (`0xf6`, OTLP empty `AnyValue`) from an absent key so
 /// nested `Predicate::Exists` matches empty attributes per `policy.md` ("exists").
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CborPathResult<'a> {
-    /// Path does not exist, intermediate is not a map, or CBOR is invalid/unsupported.
+    /// Path does not exist, intermediate is a valid non-map item, or leaf is a valid unsupported
+    /// CBOR item (tag, unassigned simple value, or integer outside `i64`).
     Absent,
     /// Key exists and holds CBOR `null` (`0xf6`, OTLP empty `AnyValue`).
     PresentEmpty,
@@ -739,7 +764,8 @@ pub(crate) fn decode_cbor_value(bytes: &[u8]) -> Option<ExtractedValue<'_>> {
 /// Streams a CBOR byte slice (`ATTRIBUTE_SER`) along `segments` without allocating skipped
 /// sibling keys, values, or subtrees, returning the decoded leaf value.
 ///
-/// When `segments` is empty, trailing bytes after the single top-level item are rejected.
+/// When the full top-level CBOR item is consumed (e.g., when `segments` is empty), trailing bytes
+/// are rejected.
 #[must_use]
 pub(crate) fn extract_cbor_path<'a>(
     bytes: &'a [u8],
@@ -749,9 +775,6 @@ pub(crate) fn extract_cbor_path<'a>(
     let result = cursor
         .extract_path_status(segments, 0, CborDecodeMode::Full)
         .ok()?;
-    if segments.is_empty() && cursor.pos != bytes.len() {
-        return None;
-    }
     match result {
         CborPathResult::Present(v) => Some(v),
         CborPathResult::Absent | CborPathResult::PresentEmpty => None,
@@ -760,40 +783,34 @@ pub(crate) fn extract_cbor_path<'a>(
 
 /// Streams a CBOR byte slice along `segments` for predicate evaluation, skipping map interiors
 /// and (when `decode_array_elements` is `false`) array interiors without allocating, while
-/// distinguishing CBOR `null` (`0xf6`) from an absent key.
-///
-/// When `segments` is empty, trailing bytes after the single top-level item are rejected.
-#[must_use]
+/// distinguishing CBOR `null` (`0xf6`) from an absent key and returning `Err(CborReadError)` on
+/// malformed, truncated, over-deep, or trailing-byte payloads.
 pub(crate) fn extract_cbor_path_status<'a>(
     bytes: &'a [u8],
     segments: &[String],
     decode_array_elements: bool,
-) -> CborPathResult<'a> {
+) -> Result<CborPathResult<'a>, CborReadError> {
     let mode = if decode_array_elements {
         CborDecodeMode::EvalWithArrays
     } else {
         CborDecodeMode::EvalScalarsOnly
     };
     let mut cursor = CborCursor::new(bytes);
-    let Ok(result) = cursor.extract_path_status(segments, 0, mode) else {
-        return CborPathResult::Absent;
-    };
-    if segments.is_empty() && cursor.pos != bytes.len() {
-        return CborPathResult::Absent;
-    }
-    result
+    cursor
+        .extract_path_status(segments, 0, mode)
+        .map_err(|()| CborReadError)
 }
 
-/// Streams a CBOR byte slice along `segments` for predicate evaluation, returning only typed values.
-#[must_use]
+/// Streams a CBOR byte slice along `segments` for predicate evaluation, returning typed values
+/// separately from [`CborReadError`].
 pub(crate) fn extract_cbor_path_for_eval<'a>(
     bytes: &'a [u8],
     segments: &[String],
     decode_array_elements: bool,
-) -> Option<ExtractedValue<'a>> {
-    match extract_cbor_path_status(bytes, segments, decode_array_elements) {
-        CborPathResult::Present(v) => Some(v),
-        CborPathResult::Absent | CborPathResult::PresentEmpty => None,
+) -> Result<Option<ExtractedValue<'a>>, CborReadError> {
+    match extract_cbor_path_status(bytes, segments, decode_array_elements)? {
+        CborPathResult::Present(v) => Ok(Some(v)),
+        CborPathResult::Absent | CborPathResult::PresentEmpty => Ok(None),
     }
 }
 
