@@ -86,7 +86,12 @@ automatically.
 
 During graceful shutdown, Filelog stops new reads and admissions, settles any
 outstanding registration write, and finishes processable buffered records from
-all admitted files. Already-owned data may drain within its existing memory
+all admitted files. Buffered data requiring a file reopen or continuity
+revalidation is left for source-byte replay from its saved checkpoint after
+restart. Replay requires the source bytes to remain available and pass the
+normal identity and continuity checks.
+
+Processable already-owned data may drain within its existing memory
 reservations even under hard process pressure. It waits until the earlier of the
 engine's shutdown deadline and `drain_timeout`. If that time expires,
 unacknowledged bytes remain available for replay after restart. A Nack during
