@@ -691,4 +691,33 @@ fn mysql_unnamed_projections_and_unicode_metadata_cannot_shadow_order() {
     );
     leading_space_alias["watermark"]["column"] = json!("cursor_id");
     assert!(prepare(leading_space_alias).is_err());
+
+    let mut leading_vtab_alias = config(
+        "SELECT -id AS `\u{000b}id`, id AS cursor_id FROM events WHERE id > :last_id ORDER BY id",
+        "scalar",
+    );
+    leading_vtab_alias["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(leading_vtab_alias).is_err());
+
+    let mut false_space_order = config(
+        "SELECT e.real_id AS cursor_id, e.real_id AS ` id` FROM events e WHERE e.real_id > :last_id ORDER BY ` id`",
+        "scalar",
+    );
+    false_space_order["watermark"]["column"] = json!("cursor_id");
+    assert!(prepare(false_space_order).is_err());
+
+    let nbsp_ident = "SELECT 1 FROM events WHERE flag\u{00a0}";
+    let nbsp_with_semi = "SELECT 1 FROM events WHERE flag\u{00a0};";
+    assert_eq!(
+        prepare(config(nbsp_ident, "snapshot"))
+            .unwrap()
+            .driver_sql(),
+        nbsp_ident
+    );
+    assert_eq!(
+        prepare(config(nbsp_with_semi, "snapshot"))
+            .unwrap()
+            .driver_sql(),
+        nbsp_ident
+    );
 }

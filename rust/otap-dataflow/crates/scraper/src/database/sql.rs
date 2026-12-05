@@ -54,18 +54,38 @@ impl fmt::Debug for SourceQuery {
     }
 }
 
+fn is_mysql_whitespace(ch: char) -> bool {
+    ch.is_ascii_whitespace() || ch == '\u{000b}'
+}
+
+fn trim_sql(sql: &str, system: DatabaseSystem) -> &str {
+    if system == DatabaseSystem::MySql {
+        sql.trim_matches(is_mysql_whitespace)
+    } else {
+        sql.trim()
+    }
+}
+
+fn trim_sql_end(sql: &str, system: DatabaseSystem) -> &str {
+    if system == DatabaseSystem::MySql {
+        sql.trim_end_matches(is_mysql_whitespace)
+    } else {
+        sql.trim_end()
+    }
+}
+
 impl SourceQuery {
     /// Removes one real final statement terminator before applying an adapter's
     /// legacy trimmed-input bound, without stripping semicolons inside literals.
     pub fn trim_statement(sql: &str, system: DatabaseSystem) -> Result<String, SourceQueryError> {
-        let sql = sql.trim();
+        let sql = trim_sql(sql, system);
         let Some(before_terminator) = sql.strip_suffix(';') else {
             if sql.is_empty() || sql.len() > MAX_QUERY_BYTES {
                 return Err(SourceQueryError::Size);
             }
             return Ok(sql.to_owned());
         };
-        let body = before_terminator.trim_end();
+        let body = trim_sql_end(before_terminator, system);
         if body.is_empty() || body.len() > MAX_QUERY_BYTES {
             return Err(SourceQueryError::Size);
         }
@@ -567,7 +587,7 @@ fn compile_parameters(
     if named && positional {
         return Err(SourceQueryError::Parameters);
     }
-    edit_sql(sql, edits).map(|sql| (sql.trim().to_owned(), order))
+    edit_sql(sql, edits).map(|sql| (trim_sql(&sql, system).to_owned(), order))
 }
 
 fn unnest(mut expr: &Expr) -> &Expr {
@@ -728,18 +748,24 @@ fn order_matches_cursor(order: &Expr, key: &Expr, select: &Select, system: Datab
                 }
                 continue;
             };
-            let definite = same_ident(id, name, system);
-            // MySQL resolves ORDER BY aliases using utf8mb3_general_ci (which can fold
-            // non-ASCII characters onto ASCII or other Unicode names) and strips leading
-            // spaces from aliases in Name_string::copy.
+            // MySQL's Name_string::copy strips leading non-graphic ASCII bytes (`<= 0x20`
+            // and `0x7F`) on explicit AS aliases, and resolves ORDER BY aliases using
+            // utf8mb3_general_ci (which can fold non-ASCII onto ASCII/Unicode names).
+            let effective_name = if system == DatabaseSystem::MySql
+                && matches!(item, SelectItem::ExprWithAlias { .. })
+            {
+                Ident::new(
+                    name.value
+                        .trim_start_matches(|ch: char| ch == ' ' || ch.is_ascii_control()),
+                )
+            } else {
+                name.clone()
+            };
+            let definite =
+                !effective_name.value.is_empty() && same_ident(id, &effective_name, system);
             let possible = definite
                 || (system == DatabaseSystem::MySql
-                    && (!id.value.is_ascii()
-                        || !name.value.is_ascii()
-                        || name
-                            .value
-                            .trim_start_matches(|ch: char| ch.is_ascii_whitespace())
-                            .eq_ignore_ascii_case(&id.value)));
+                    && (!id.value.is_ascii() || !effective_name.value.is_ascii()));
             if possible {
                 if definite {
                     output_match = true;
