@@ -49,8 +49,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -72,8 +70,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -95,8 +91,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -116,8 +110,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -137,8 +129,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -155,8 +145,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -176,8 +164,6 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
-      scope_entities:
-      - otap.extension
       wire:
         scope_names:
         - otel.controller.main
@@ -432,6 +418,8 @@ events:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: http_admin_enabled
+    requirement_level: required
   - ref: num_pipeline_groups
     requirement_level: required
   - ref: num_pipelines
