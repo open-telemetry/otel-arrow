@@ -954,6 +954,12 @@ mod tests {
         assert_eq!("c", accessor.value_at(3).unwrap());
     }
 
+    /// Scenario: UInt8 and UInt16 dictionary arrays contain a valid key pointing to a null
+    /// BinaryArray, FixedSizeBinaryArray, or StringArray value with nonempty backing bytes,
+    /// alongside a valid key pointing to a valid value and a null key.
+    /// Guarantees: Borrowed accessors (`slice_at`, `str_at`) return `None` for both the null
+    /// dictionary value (matching `value_at`) and the null key, while returning the exact
+    /// borrowed slice or str for the valid entry.
     #[test]
     fn test_dictionary_borrowed_accessors_check_value_validity() {
         let nulls = Some(NullBuffer::from(vec![false, true]));
