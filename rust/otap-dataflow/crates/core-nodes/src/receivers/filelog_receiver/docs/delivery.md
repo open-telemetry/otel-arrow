@@ -1,8 +1,9 @@
 # Retained-batch delivery
 
 The [delivery module](../delivery/mod.rs) coordinates delivery and checkpointing
-for one batch at a time. The receiver remains disabled until worker hosting,
-topology checks and lifecycle handling are integrated.
+for a bounded ordered window of up to `batch.max_in_flight` sealed batches
+(default `1`). The receiver remains disabled until worker hosting, topology
+checks and lifecycle handling are integrated.
 
 The main flow is:
 
@@ -21,11 +22,14 @@ The read/checkpoint worker owns delivery, the batch builder, the scheduler and
 
 - Use `builder_mut(now)` to check whether source/builder work is allowed. The
   host must also check independent permissions, such as memory pressure.
-- Keep at most one send in flight through a bounded handoff slot. Sending uses
-  a shared-buffer clone; the builder retains ownership of the batch.
-- Use `RetainedBatch` to borrow records and progress and release them after
-  application. The adapter must preserve the builder's exact carry-over and
-  must not reconstruct records from source files.
+- Keep up to `batch.max_in_flight` batches in flight through a bounded handoff
+  channel. Sending uses a shared-buffer clone; the builder retains ownership of
+  each batch until its checkpoint is applied, dropping Arrow records and
+  provenance immediately upon Ack.
+- Use `RetainedBatch` to borrow records and progress, drop payload buffers on
+  Ack, and release applied batches in strict window order. The adapter must
+  preserve the builder's exact carry-over and must not reconstruct records from
+  source files.
 
 ## Sending and completion
 
@@ -47,8 +51,11 @@ Nack.
 ## Checkpointing and worker wakeups
 
 Run checkpoint I/O on the blocking read/checkpoint worker through
-`IdentityOwner`. Apply the entire batch's progress atomically. An Ack authorizes
-this operation; it does not release the batch itself.
+`IdentityOwner`. Apply each batch's progress atomically and strictly in window
+order from the contiguous Acked prefix at the head of the window. Out-of-order
+Acks release their Arrow payload buffers immediately while waiting for earlier
+batches to commit. An Ack authorizes checkpointing; it does not release the
+batch's progress itself.
 
 A pending write must be resolved by the component that started it:
 
@@ -82,10 +89,11 @@ A release failure stops delivery without retrying the applied transaction.
 
 ## Retry and shutdown policy
 
-Nacks and retryable publication failures retain the exact batch and use bounded
-exponential backoff. On exhaustion, the default pause policy keeps retrying at
-maximum backoff; `fail` stops without advancing progress. `drop_and_continue` is
-unsupported until explicit-loss reporting is integrated.
+Nacks and retryable publication failures retain the exact batch, pause new
+source intake and new-slot dispatch until the retried batch commits, and use
+bounded exponential backoff. On exhaustion, the default pause policy keeps
+retrying at maximum backoff; `fail` stops without advancing progress.
+`drop_and_continue` is unsupported until explicit-loss reporting is integrated.
 
 Cancellation stops attempts and timers without releasing retained work. The host
 must wait until worker access ends before dropping it. Uncommitted progress is

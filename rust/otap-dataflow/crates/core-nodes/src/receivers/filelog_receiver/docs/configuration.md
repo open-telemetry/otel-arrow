@@ -68,13 +68,15 @@ records retain their own framing state when a handle is closed and reopened.
 EOF reprobes are independent of directory discovery. Pending candidates and
 tracked identities remain bounded by their configured limits.
 
-There is still **one receiver-wide in-flight batch**, which may contain records
-from several files. Filelog waits for the destination's reply before reading the
-next batch:
+Filelog keeps up to `batch.max_in_flight` receiver-wide sealed batches in flight
+at once (default `1`, range `1..=64`), and each batch may contain records from
+several files:
 
-- **Ack:** the delivered bytes can be checkpointed.
-- **Nack:** the retained batch is retried during normal operation.
-- **No reply yet:** further reads remain paused.
+- **Ack:** releases the batch's payload buffers immediately and authorizes
+  checkpointing once every earlier in-flight batch has been checkpointed.
+- **Nack:** pauses new reads and new-batch dispatch while retrying the retained
+  batch during normal operation.
+- **Window full:** further reads remain paused until the oldest batch commits.
 
 Ack applies the batch's per-file progress together; a Nack advances none of those
 offsets. Retried batches are not reread or reframed. Slow downstream delivery
