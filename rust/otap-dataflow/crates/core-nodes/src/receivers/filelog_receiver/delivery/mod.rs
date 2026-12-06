@@ -183,6 +183,9 @@ struct Slot {
     correlation: Correlation,
     used: u64,
     delay: Duration,
+    /// Latched once this slot enters retry backoff so no new reads or slots are admitted
+    /// until the retried batch is Acked and checkpointed.
+    retrying: bool,
 }
 
 /// Worker-local state; all checkpoint methods execute on the read/checkpoint worker.
@@ -261,17 +264,24 @@ impl<B: RetainedBatch> Delivery<B> {
             .is_some_and(|slot| matches!(slot.phase, SlotPhase::Resolving(_)))
     }
 
+    /// True while any in-flight slot has entered retry backoff (including `DeliveryPaused`)
+    /// and has not yet been applied and released.
+    fn has_retrying_slot(&self) -> bool {
+        self.slots.iter().any(|slot| slot.retrying)
+    }
+
     /// Inspect unresolved builder state for scheduler pins without permitting source work.
     pub fn builder(&self) -> &B {
         &self.builder
     }
 
     /// Permit source/builder work only while the in-flight window has capacity and no
-    /// store block, pending checkpoint resolution, or overdue sync requires attention.
+    /// store block, pending checkpoint resolution, active retry/pause, or overdue sync requires attention.
     pub fn builder_mut(&mut self, now: Instant) -> Option<&mut B> {
         (!self.stopped
             && self.store_block.is_none()
             && !self.is_resolving_batch()
+            && !self.has_retrying_slot()
             && self.builder.failure().is_none()
             && self.builder.retained_len() < self.max_in_flight
             && self.sync_due.is_none_or(|at| now < at))
@@ -339,7 +349,8 @@ impl<B: RetainedBatch> Delivery<B> {
                 .position(|slot| matches!(slot.phase, SlotPhase::Backoff(at) if now >= at))
         {
             idx
-        } else if self.slots.len() < self.max_in_flight
+        } else if !self.has_retrying_slot()
+            && self.slots.len() < self.max_in_flight
             && self.slots.len() < self.builder.retained_len()
         {
             let Some(batch) = self.next_batch_id.checked_add(1) else {
@@ -351,6 +362,7 @@ impl<B: RetainedBatch> Delivery<B> {
                 correlation: Correlation { batch, attempt: 0 },
                 used: 0,
                 delay: self.initial_backoff,
+                retrying: false,
             });
             self.slots.len() - 1
         } else {
@@ -453,6 +465,7 @@ impl<B: RetainedBatch> Delivery<B> {
             .unwrap_or(self.max_backoff)
             .min(self.max_backoff);
         slot.phase = SlotPhase::Backoff(at);
+        slot.retrying = true;
         Ok(())
     }
 
