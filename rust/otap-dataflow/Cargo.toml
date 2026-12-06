@@ -241,7 +241,7 @@ tracing-subscriber = { version = "0.3", default-features = false }
 tokio = { version = "1.54.1", features = ["rt", "time", "net", "io-util", "sync", "macros", "rt-multi-thread", "fs", "io-std", "process", "signal"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 tokio-stream = "0.1.17"
-tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime", "with-chrono-0_4"] }
+tokio-postgres = { version = "=0.7.19", default-features = false, features = ["runtime", "with-chrono-0_4"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std", "recursive-protection"] }
 tokio-util = { version = "0.7.17" }
