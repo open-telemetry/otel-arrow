@@ -9,7 +9,10 @@ use std::{
     hint::black_box,
     path::Path,
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -26,6 +29,7 @@ use otel_arrow_dfe_filelog_checkpoint::{AdvisoryPath, CommittedFrontierGuard, Fi
 static ALLOC: ScopedAlloc = ScopedAlloc;
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static MEASURING: Cell<bool> = const { Cell::new(false) };
 }
@@ -89,6 +93,7 @@ fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize) {
 /// Guarantees: Append and seal allocation budgets hold, and omitted-column prefixes do not accumulate retained memory.
 #[test]
 fn append_and_seal_have_no_per_record_staging_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = Config {
         include: vec![
             if cfg!(windows) {
@@ -189,6 +194,132 @@ fn append_and_seal_have_no_per_record_staging_allocations() {
         maximum <= baseline + 1024,
         "released batch memory grew from {baseline} to {maximum} bytes"
     );
+    drop(builder);
+    assert_eq!(LIVE_BYTES.load(Ordering::Relaxed), 0);
+}
+
+/// Scenario: A multi-in-flight builder seals concurrent batches, drops payload on out-of-order Ack, and runs steady-state pipelined cycles with an active open batch.
+/// Guarantees: `release_records` immediately frees Arrow payload and provenance bytes before checkpoint release, and pipelined cycles keep live memory bounded and return to zero on drop.
+#[test]
+fn multi_in_flight_release_records_frees_memory_and_pipelining_stays_bounded() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = Config {
+        include: vec![
+            if cfg!(windows) {
+                "C:\\logs\\*.log"
+            } else {
+                "/logs/*.log"
+            }
+            .into(),
+        ],
+        ..Config::default()
+    };
+    config.framing.max_line_bytes = 512;
+    config.framing.max_record_bytes = 512;
+    config.batch.max_in_flight = 4;
+    config.include_file_metadata = FileMetadata::Name;
+    let inputs = config
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let now = Instant::now();
+    let metadata = Rc::new(FileMetadataAttributes::project(
+        FileMetadata::Name,
+        &AdvisoryPath::from_unix_bytes(b"/logs/app.log").unwrap(),
+    ));
+    let make_record = |row: u64| {
+        let start = row * 257;
+        let end = start + 257;
+        Record {
+            file_id: FileId::from_bytes([2; 16]),
+            epoch: 1,
+            frame: Frame::Line(LineFrame {
+                body: LineBody::Text("y".repeat(256)),
+                source_body: None,
+                body_range: SourceRange {
+                    start,
+                    end: end - 1,
+                },
+                frame_range: SourceRange { start, end },
+                ending: LineEnding::Lf,
+                fragment: None,
+                continuation: None,
+                truncated: false,
+                discarded_source_bytes: 0,
+                malformed_units: 0,
+            }),
+            guard: CommittedFrontierGuard::compute(end, &[0; 64]).unwrap(),
+            observed_time_unix_nano: 123,
+            metadata: Rc::clone(&metadata),
+        }
+    };
+
+    let (mut builder, _) = measure(|| BatchBuilder::new(&inputs));
+    let mut next_row = 0u64;
+    // Fill two retained batches of 128 records each (~32 KiB body payload per batch).
+    for _ in 0..2 {
+        let _ = measure(|| {
+            for _ in 0..128 {
+                let _ = black_box(builder.offer(make_record(next_row), now).unwrap());
+                next_row += 1;
+            }
+            builder.seal().unwrap();
+        });
+    }
+    let before_release = LIVE_BYTES.load(Ordering::Relaxed);
+    let _ = measure(|| builder.release_records(1));
+    let after_release = LIVE_BYTES.load(Ordering::Relaxed);
+    assert!(
+        before_release.saturating_sub(after_release) >= 32 * 1024,
+        "expected release_records to free >= 32 KiB immediately, dropped from {before_release} to {after_release}"
+    );
+    for _ in 0..2 {
+        let applied = builder.retained().unwrap().progress.clone();
+        let _ = measure(|| builder.release_applied(&applied, now).unwrap());
+    }
+
+    // Prime a 2-in-flight pipeline with an active open batch and run 64 steady-state cycles.
+    let mut baseline = 0;
+    let mut maximum = 0;
+    for cycle in 0..64 {
+        let _ = measure(|| {
+            for _ in 0..64 {
+                let _ = black_box(builder.offer(make_record(next_row), now).unwrap());
+                next_row += 1;
+            }
+            if builder.retained_len() >= 2 {
+                // Release oldest while an open batch (count == 64) is populated.
+                builder.release_records(0);
+                let applied = builder.retained().unwrap().progress.clone();
+                builder.release_applied(&applied, now).unwrap();
+            }
+            for _ in 0..64 {
+                let _ = black_box(builder.offer(make_record(next_row), now).unwrap());
+                next_row += 1;
+            }
+            builder.seal().unwrap();
+        });
+        let live = LIVE_BYTES.load(Ordering::Relaxed);
+        if cycle == 3 {
+            baseline = live;
+        } else if cycle > 3 {
+            maximum = maximum.max(live);
+        }
+    }
+    assert!(
+        maximum <= baseline + 4096,
+        "pipelined batch memory grew from {baseline} to {maximum} bytes"
+    );
+    while let Some(batch) = builder.retained() {
+        let applied = batch.progress.clone();
+        builder.release_applied(&applied, now).unwrap();
+    }
     drop(builder);
     assert_eq!(LIVE_BYTES.load(Ordering::Relaxed), 0);
 }

@@ -314,11 +314,19 @@ impl<C: Fn() -> Instant> RetainedBatch for Batcher<C> {
         Batcher::failure(self).cloned()
     }
 
-    fn retained(&self) -> Option<BatchView<'_>> {
-        self.builder.retained().map(|batch| BatchView {
+    fn retained_len(&self) -> usize {
+        self.builder.retained_len()
+    }
+
+    fn retained_at(&self, index: usize) -> Option<BatchView<'_>> {
+        self.builder.retained_at(index).map(|batch| BatchView {
             records: &batch.records,
             progress: &batch.progress,
         })
+    }
+
+    fn release_records(&mut self, index: usize) {
+        self.builder.release_records(index);
     }
 
     fn release_applied(

@@ -12,7 +12,7 @@ use super::{
     scheduler::{Permission, Reason, Scheduler, batch::Batcher, io::LinuxIo},
     source::{FileAccessError, FileLocator, PinnedSource, SourceFile, SymlinkPolicy},
     startup::WorkerInputs,
-    workers::{Cancellation, Discovery, Input, ReadCheckpoint},
+    workers::{Cancellation, Discovery, Input, Publish, ReadCheckpoint},
 };
 use otel_arrow_dfe_engine::control::CallData;
 use std::{
@@ -419,7 +419,9 @@ pub(super) fn run(
                 .expect("report live sync");
         }
         let _ = sync;
-        if let CheckpointOutcome::Applied(_) = delivery.checkpoint(&mut owner, now)? {
+        while !cancel.is_cancelled()
+            && let CheckpointOutcome::Applied(_) = delivery.checkpoint(&mut owner, now)?
+        {
             scheduler
                 .observe_applied(key, owner.state()?.get(&id).ok_or("missing checkpoint")?)
                 .map_err(|e| format!("apply progress: {e:?}"))?;
@@ -464,27 +466,47 @@ pub(super) fn run(
             };
         }
         // A drain never waits out a retry backoff to start another attempt.
-        if let Some(attempt) = delivery.next_attempt(now)? {
-            let mut command_error = None;
-            endpoint.publish(attempt, |command| {
-                if matches!(command, Command::Drain) {
-                    scheduler.stop_source_reads();
-                    delivery.begin_drain();
-                    #[cfg(test)]
-                    if let Some(probe) = &probe {
-                        probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
+        let mut handled_command = false;
+        while let Some(attempt) = delivery.next_attempt(now)? {
+            let mut pending = attempt;
+            loop {
+                match endpoint.publish_until(pending, None)? {
+                    Publish::Sent => break,
+                    Publish::Command { batch, command } => {
+                        handled_command = true;
+                        apply_command(
+                            command,
+                            &mut delivery,
+                            &mut scheduler,
+                            worker_now(),
+                            #[cfg(test)]
+                            &owner,
+                            #[cfg(test)]
+                            id,
+                            #[cfg(test)]
+                            key,
+                            #[cfg(test)]
+                            &intake,
+                            #[cfg(test)]
+                            &open,
+                            #[cfg(test)]
+                            probe.as_ref(),
+                        )?;
+                        if delivery.is_stopped() {
+                            break;
+                        }
+                        pending = batch;
                     }
-                } else if let Command::Completion(data, ack) = command {
-                    if let Err(e) = delivery.complete(&data, ack, worker_now()) {
-                        command_error = Some(e);
-                    }
-                } else {
-                    command_error = Some(super::delivery::DeliveryError::Invariant);
+                    Publish::Deadline(_) => unreachable!("untimed publish has no deadline"),
                 }
-            })?;
-            if let Some(error) = command_error {
-                return Err(error.into());
             }
+            if delivery.is_stopped() {
+                break;
+            }
+        }
+        if handled_command {
+            // Re-enter the loop immediately so newly received Acks, retries, or Drain are serviced.
+            continue;
         }
         #[cfg(test)]
         if delivery.is_draining()
@@ -502,39 +524,24 @@ pub(super) fn run(
             Err(error) => Err(error),
         };
         match next_input {
-            Ok(Input::Command(Command::Sent(id, result))) => {
-                delivery.sent(id, result, worker_now())?
-            }
-            Ok(Input::Command(Command::Completion(data, ack))) => {
-                let _ = delivery.complete(&data, ack, worker_now())?;
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::Evict)) => {
-                scheduler
-                    .evict_for_test(key, delivery.builder())
-                    .map_err(|e| format!("eviction failed: {e:?}"))?;
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::CheckReopen(reply))) => {
-                let _reservation = intake
-                    .budget
-                    .try_reserve()
-                    .ok_or("unexpected reopen probe contention")?;
-                let _ = reply.try_send(open().map(drop));
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::Inspect(reply))) => {
-                let record = owner.state()?.get(&id).ok_or("missing checkpoint")?;
-                let _ = reply.try_send((record.committed_offset, delivery.builder().frames));
-            }
-            Ok(Input::Command(Command::Drain)) => {
-                scheduler.stop_source_reads();
-                delivery.begin_drain();
+            Ok(Input::Command(command)) => apply_command(
+                command,
+                &mut delivery,
+                &mut scheduler,
+                worker_now(),
                 #[cfg(test)]
-                if let Some(probe) = &probe {
-                    probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
-                }
-            }
+                &owner,
+                #[cfg(test)]
+                id,
+                #[cfg(test)]
+                key,
+                #[cfg(test)]
+                &intake,
+                #[cfg(test)]
+                &open,
+                #[cfg(test)]
+                probe.as_ref(),
+            )?,
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(_)) => unreachable!("intake is disabled"),
             Err(_) if cancel.is_cancelled() => break,
@@ -543,6 +550,63 @@ pub(super) fn run(
     }
     let _ = owner.sync_checkpoint()?;
     Ok(WorkerExit::Stopped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_command<I, C>(
+    command: Command,
+    delivery: &mut Delivery<Batcher<C>>,
+    scheduler: &mut Scheduler<I>,
+    now: Instant,
+    #[cfg(test)] owner: &IdentityOwner,
+    #[cfg(test)] id: otel_arrow_dfe_filelog_checkpoint::FileId,
+    #[cfg(test)] key: super::scheduler::ReaderKey,
+    #[cfg(test)] intake: &Intake,
+    #[cfg(test)] open: &impl Fn() -> Result<SourceFile, FileAccessError>,
+    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+) -> Result<(), Failure>
+where
+    I: super::scheduler::ReaderIo,
+    C: Fn() -> Instant,
+{
+    match command {
+        Command::Sent(id, result) => delivery.sent(id, result, now)?,
+        Command::Completion(data, ack) => {
+            let _applied = delivery.complete(&data, ack, now)?;
+            #[cfg(test)]
+            if _applied && let Some(probe) = probe {
+                probe.completed(&data, ack);
+            }
+        }
+        #[cfg(test)]
+        Command::Evict => {
+            scheduler
+                .evict_for_test(key, delivery.builder())
+                .map_err(|e| format!("eviction failed: {e:?}"))?;
+        }
+        #[cfg(test)]
+        Command::CheckReopen(reply) => {
+            let _reservation = intake
+                .budget
+                .try_reserve()
+                .ok_or("unexpected reopen probe contention")?;
+            let _ = reply.try_send(open().map(drop));
+        }
+        #[cfg(test)]
+        Command::Inspect(reply) => {
+            let record = owner.state()?.get(&id).ok_or("missing checkpoint")?;
+            let _ = reply.try_send((record.committed_offset, delivery.builder().frames));
+        }
+        Command::Drain => {
+            scheduler.stop_source_reads();
+            delivery.begin_drain();
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.drain_event(super::runtime_tests::DrainEvent::IntakeStopped);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Between preparation, each bounded association step, and commit, service worker control.
@@ -738,6 +802,7 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     let workers = Workers::new(Duration::from_secs(5)).unwrap();
     let cancel = workers.cancellation();
     let (out, mut input, _pipeline) = super::workers::channels::<Offer, (), ()>(
+        std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         cancel.clone(),
