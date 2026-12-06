@@ -572,9 +572,9 @@ where
     match command {
         Command::Sent(id, result) => delivery.sent(id, result, now)?,
         Command::Completion(data, ack) => {
-            let applied = delivery.complete(&data, ack, now)?;
+            let _applied = delivery.complete(&data, ack, now)?;
             #[cfg(test)]
-            if applied && let Some(probe) = probe {
+            if _applied && let Some(probe) = probe {
                 probe.completed(&data, ack);
             }
         }
