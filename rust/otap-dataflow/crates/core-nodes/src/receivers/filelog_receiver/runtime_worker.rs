@@ -419,7 +419,9 @@ pub(super) fn run(
                 .expect("report live sync");
         }
         let _ = sync;
-        while let CheckpointOutcome::Applied(_) = delivery.checkpoint(&mut owner, now)? {
+        while !cancel.is_cancelled()
+            && let CheckpointOutcome::Applied(_) = delivery.checkpoint(&mut owner, now)?
+        {
             scheduler
                 .observe_applied(key, owner.state()?.get(&id).ok_or("missing checkpoint")?)
                 .map_err(|e| format!("apply progress: {e:?}"))?;
