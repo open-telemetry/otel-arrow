@@ -1228,6 +1228,11 @@ mod tests {
                         "{mode} row {row} body must live in the contiguous staging arena"
                     );
                 }
+                assert_eq!(
+                    staged.candidates[row].timestamp,
+                    Some(2_000_000_000),
+                    "{mode} row {row}"
+                );
                 let (sev_text, sev_num) = staged.candidates[row].severity.unwrap();
                 let expected_sev = if row % 2 == 0 {
                     ("INFO", 9)
@@ -1267,8 +1272,30 @@ mod tests {
                 out_body.column_by_name(consts::ATTRIBUTE_STR).unwrap(),
             )
             .unwrap();
+            let out_times = root
+                .column_by_name(consts::TIME_UNIX_NANO)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
+            let out_sev_text = MaybeDictArrayAccessor::<StringArray>::try_new(
+                root.column_by_name(consts::SEVERITY_TEXT).unwrap(),
+            )
+            .unwrap();
+            let out_sev_num = MaybeDictArrayAccessor::<Int32Array>::try_new(
+                root.column_by_name(consts::SEVERITY_NUMBER).unwrap(),
+            )
+            .unwrap();
             for (row, expected_body) in expected_bodies.iter().enumerate() {
+                let (expected_sev, expected_num) = if row % 2 == 0 {
+                    ("INFO", 9)
+                } else {
+                    ("ERROR", 17)
+                };
                 assert_eq!(out_strings.str_at(row), Some(expected_body.as_str()));
+                assert_eq!(out_times.value(row), 2_000_000_000);
+                assert_eq!(out_sev_text.str_at(row), Some(expected_sev));
+                assert_eq!(out_sev_num.value_at(row), Some(expected_num));
             }
         }
     }
