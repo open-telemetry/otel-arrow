@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796521723370,
+  "lastUpdate": 1796578835302,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -4636,6 +4636,82 @@ window.BENCHMARK_DATA = {
             "value": 40.4,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.5 MiB, error=0.3%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Laurent Quérel",
+            "username": "lquerel",
+            "email": "l.querel@f5.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "f1fe383a11d7142dd6b20f2072bca329cac56f8c",
+          "message": "chore(semconv): check registry drift against engine instrumentation (#4977)\n\nAdds `cargo xtask semconv-check` to CI to compare the Weaver v2 registry\nfrom #4967 with production Rust declarations. It checks events, metrics,\nmetric-set membership, and resource vs. instrumentation-scope\nattributes. Use `cargo xtask semconv-inventory` to inspect the source\ninventory as JSON.\n\nThe first run caught the host-metrics migration in #4353. This PR\nupdates the registry and its Rust metric-set mapping to match those\ndeclarations; it does not change what the engine emits.\n\n**Stack:** review this against `main` first. #4978 adds the entity map\non top.\n\n**Review guide:** Start with `Inventory::discover` (what Rust emits),\nthen `Registry::check` (what is compared), and finally the regression\ntests in `xtask/src/semconv.rs`. `semconv-codegen/metric-sets.yaml` is\nthe declarative Rust mapping, not another implementation of the checker.\n\n---------\n\nSigned-off-by: Laurent Querel <l.querel@f5.com>",
+          "timestamp": "2026-12-04T23:53:08Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/f1fe383a11d7142dd6b20f2072bca329cac56f8c"
+        },
+        "date": 1796578834357,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.66,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.83,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9983,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.68,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.5 MiB, error=1.3%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 14.84,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.3 MiB, error=3.3%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.32,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.0 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 19.99,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.3 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.56,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.0 MiB, error=1.9%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.18,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.4 MiB, error=0.5%"
           }
         ]
       }
