@@ -1,0 +1,18 @@
+{# Fan out the static map's ports. The browser reroutes these when it resizes the cards. #}
+{% macro path(edge, w, h) -%}
+{% set side = 1 if edge.delta > 0 else (-1 if edge.delta < 0 else 0) %}
+{% set x = edge.parent.x + w // 2 + side * ([18 * edge.rank, w // 3, edge.delta | abs] | min) %}
+{% set y = edge.parent.y + h %}
+{% set end_x = edge.child.x + w // 2 %}
+{% set end_y = edge.child.y - 2 %}
+{% if end_x == x %}
+M{{ x }} {{ y }} V{{ end_y }}
+{%- else %}
+{% set dx = end_x - x %}
+{% set gap = end_y - y %}
+{% set lane = y + gap * 2 // 3 - gap * ([dx | abs, 2 * w] | min) // (6 * w) %}
+{% set radius = [0, ([9, (dx | abs) // 2, lane - y, end_y - lane - 2] | min)] | max %}
+{% set bend = radius if dx > 0 else -radius %}
+M{{ x }} {{ y }} V{{ lane - radius }} Q{{ x }} {{ lane }} {{ x + bend }} {{ lane }} H{{ end_x - bend }} Q{{ end_x }} {{ lane }} {{ end_x }} {{ lane + radius }} V{{ end_y }}
+{%- endif %}
+{%- endmacro %}

@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: "Allow the Geneva exporter to add identity components, such as Region, to each upload's identity so Geneva can scope by them."
+issues: [5036]
+subtext: "Set the ordered `extra_identity_components` list of name/value pairs. Components are appended after Tenant, Role, and RoleInstance in the source identity and blob metadata, not added to rows. Requires geneva-uploader 0.10.0."
