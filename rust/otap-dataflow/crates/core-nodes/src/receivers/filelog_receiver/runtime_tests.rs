@@ -1464,3 +1464,72 @@ fn multi_in_flight_drain_commits_all_in_flight_batches() {
     restarted.join();
     assert_eq!(fixture.saved_offset(), 14);
 }
+
+/// Scenario: Shutdown arrives while two batches are in flight; batch 1 Acks while batch 2 Nacks during drain.
+/// Guarantees: Batch 1's Acked prefix persists durably, batch 2 is not retried during drain, drain times out cleanly, and restart replays batch 2.
+#[test]
+fn multi_in_flight_drain_mixed_ack_and_nack_commits_prefix_and_suppresses_retry() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+    let received = pipeline.received.clone();
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+
+    b2.reply.send(false).unwrap();
+    pipeline.expect_completed(&b2.route, false);
+    let err = pipeline
+        .join_result()
+        .expect_err("nacked batch during drain must time out without resending");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(received.is_empty());
+    assert_eq!(fixture.saved_offset(), 4);
+
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("two").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 8);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Hard memory pressure activates while a multi-in-flight window is partially full and more records are appended.
+/// Guarantees: Source reads stay paused even though window capacity remains, the in-flight batch still commits on Ack, and lifting pressure resumes concurrent pipelining.
+#[test]
+fn multi_in_flight_hard_pressure_pauses_reads_with_partial_window() {
+    let mut fixture = Fixture::new(b"one\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let mut pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"two\nthree\n");
+
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.snapshot(), (4, 1));
+    assert!(pipeline.received.is_empty());
+
+    pipeline.set_pressure(MemoryPressureLevel::Soft);
+    let b2 = pipeline.next("two");
+    let b3 = pipeline.next("three");
+    b2.reply.send(true).unwrap();
+    b3.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 14);
+}
