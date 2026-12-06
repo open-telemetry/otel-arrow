@@ -392,6 +392,8 @@ pub struct BatchBuilder {
     attrs: StrKeysAttributesRecordBatchBuilder<u16, KnownKeyArrayBuilder<14>>,
     progress: Vec<cp::UpdateProgress>,
     provenance: Vec<Provenance>,
+    spare_progress: Vec<cp::UpdateProgress>,
+    spare_provenance: Vec<Provenance>,
     indices: HashMap<cp::FileId, usize>,
     count: usize,
     bytes: u64,
@@ -425,6 +427,8 @@ impl BatchBuilder {
             attrs: StrKeysAttributesRecordBatchBuilder::new_with_known_keys(&ATTRIBUTE_KEYS),
             progress: Vec::new(),
             provenance: Vec::new(),
+            spare_progress: Vec::new(),
+            spare_provenance: Vec::new(),
             indices: HashMap::new(),
             count: 0,
             bytes: 0,
@@ -472,11 +476,13 @@ impl BatchBuilder {
         self.retained.len() >= self.max_in_flight
     }
 
-    /// Drops Arrow payload buffers for an already-acknowledged retained batch
-    /// while preserving its progress for ordered checkpointing and eviction vetoes.
+    /// Drops Arrow payload buffers and per-row provenance for an already-acknowledged
+    /// retained batch while preserving its progress for ordered checkpointing and eviction vetoes.
     pub fn release_records(&mut self, index: usize) {
         if let Some(batch) = self.retained.get_mut(index) {
             batch.records = OtapArrowRecords::Logs(Logs::default());
+            let provenance = std::mem::take(&mut batch.provenance);
+            self.recycle_provenance(provenance);
         }
     }
 
@@ -653,8 +659,12 @@ impl BatchBuilder {
             Ok(records) => records,
             Err(error) => return self.fail(BatchError::Encoding(error.to_string())),
         };
-        let progress = std::mem::take(&mut self.progress);
-        let provenance = std::mem::take(&mut self.provenance);
+        let progress =
+            std::mem::replace(&mut self.progress, std::mem::take(&mut self.spare_progress));
+        let provenance = std::mem::replace(
+            &mut self.provenance,
+            std::mem::take(&mut self.spare_provenance),
+        );
         self.indices.clear();
         for p in &progress {
             match self.retained_files.entry(p.file_id) {
@@ -711,13 +721,10 @@ impl BatchBuilder {
                 }
             }
         }
-        // Only recycle progress/provenance storage when no open batch is currently populated.
-        if self.count == 0 {
-            batch.progress.clear();
-            self.progress = std::mem::take(&mut batch.progress);
-            batch.provenance.clear();
-            self.provenance = std::mem::take(&mut batch.provenance);
-        }
+        let progress = std::mem::take(&mut batch.progress);
+        let provenance = std::mem::take(&mut batch.provenance);
+        self.recycle_progress(progress);
+        self.recycle_provenance(provenance);
         drop(batch);
         if let Some(record) = self.carry.take() {
             let size = record.logical_size()?;
@@ -748,6 +755,30 @@ impl BatchBuilder {
     fn fail<T>(&mut self, error: BatchError) -> Result<T, BatchError> {
         self.failure = Some(error.clone());
         Err(error)
+    }
+
+    fn recycle_progress(&mut self, mut buf: Vec<cp::UpdateProgress>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        if self.count == 0 && self.progress.capacity() < buf.capacity() {
+            self.progress = buf;
+        } else if self.spare_progress.capacity() < buf.capacity() {
+            self.spare_progress = buf;
+        }
+    }
+
+    fn recycle_provenance(&mut self, mut buf: Vec<Provenance>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        if self.count == 0 && self.provenance.capacity() < buf.capacity() {
+            self.provenance = buf;
+        } else if self.spare_provenance.capacity() < buf.capacity() {
+            self.spare_provenance = buf;
+        }
     }
 
     fn append(&mut self, record: &Record, size: u64, now: Instant) {
