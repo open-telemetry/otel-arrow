@@ -704,8 +704,22 @@ mod tests {
             "limits":{"max_input_bytes":1024,"max_scratch_bytes":8192,"max_pattern_bytes":100,
                 "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let event = TimestampNanosecondArray::from(vec![11, 0, 0, 0, 0, 0]);
-        let observed = TimestampNanosecondArray::from(vec![101, 202, 0, 404, 505, 606]);
+        let event = TimestampNanosecondArray::from(vec![
+            Some(11),
+            None,
+            None,
+            Some(0),
+            Some(0),
+            Some(0),
+        ]);
+        let observed = TimestampNanosecondArray::from(vec![
+            Some(101),
+            Some(202),
+            None,
+            Some(404),
+            Some(505),
+            Some(606),
+        ]);
         let (staged, counts, _) = parser
             .stage_candidates(
                 &body,
@@ -1300,16 +1314,73 @@ mod tests {
         }
     }
 
-    /// Scenario: A cached dictionary entry has a missing timestamp (observed fallback), an escaped
-    /// body, and an unmapped severity.
-    /// Guarantees: Rows with zero event and observed times report `Timestamp` before `Severity`,
-    /// other rows report `Severity`, and no body bytes are written to the staging arena.
+    /// Scenario: Cached dictionary entries have a missing timestamp (observed fallback) with an
+    /// escaped body and either failing severity (unmapped, missing, null, non-string) or valid
+    /// severity where the first row lacks both timestamps.
+    /// Guarantees: Failing severity rows with zero/null times report `Timestamp` before `Severity`
+    /// with zero arena writes and zero fallback counts; a valid dictionary key whose first row
+    /// fails `Timestamp` still succeeds on later rows with one shared arena entry.
     #[tokio::test(flavor = "current_thread")]
     async fn dictionary_cache_preserves_error_priority_without_arena_writes() {
+        let config = serde_json::json!({
+            "format": "json",
+            "body": {"source": "/body"},
+            "timestamp": {"source": "/ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 1024, "max_scratch_bytes": 8192, "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024, "max_json_depth": 4, "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let event = TimestampNanosecondArray::from(vec![Some(0), None, Some(50)]);
+        let observed = TimestampNanosecondArray::from(vec![None, Some(100), Some(0)]);
+        for bad_record in [
+            r#"{"body":"escaped\nline","sev":"UNKNOWN"}"#,
+            r#"{"body":"escaped\nline"}"#,
+            r#"{"body":"escaped\nline","sev":null}"#,
+            r#"{"body":"escaped\nline","sev":42}"#,
+        ] {
+            let strings = DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 0]),
+                Arc::new(StringArray::from(vec![bad_record])),
+            )
+            .unwrap();
+            let body = StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1, 1, 1])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(
+                        consts::ATTRIBUTE_STR,
+                        strings.data_type().clone(),
+                        true,
+                    )),
+                    Arc::new(strings) as ArrayRef,
+                ),
+            ]);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &event,
+                    &observed,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 1, 2, 0, 0], "{bad_record}");
+            assert!(!updated.body && !updated.timestamp && !updated.severity);
+            assert_eq!(staged.arena.capacity(), 0, "{bad_record}");
+        }
+
+        // First row fails `ObservedFallback` `(0, 0)`, second and third succeed on the same key.
         let strings = DictionaryArray::<UInt16Type>::try_new(
             UInt16Array::from(vec![0, 0, 0]),
             Arc::new(StringArray::from(vec![
-                r#"{"body":"escaped\nline","sev":"UNKNOWN"}"#,
+                r#"{"body":"escaped\nline","sev":"INFO"}"#,
             ])),
         )
         .unwrap();
@@ -1327,20 +1398,6 @@ mod tests {
                 Arc::new(strings) as ArrayRef,
             ),
         ]);
-        let config = serde_json::json!({
-            "format": "json",
-            "body": {"source": "/body"},
-            "timestamp": {"source": "/ts", "format": "rfc3339", "on_missing": "observed"},
-            "severity": {"source": "/sev", "mapping": {"INFO": 9}},
-            "on_error": "preserve",
-            "limits": {
-                "max_input_bytes": 1024, "max_scratch_bytes": 8192, "max_pattern_bytes": 100,
-                "max_compiled_regex_bytes": 1024, "max_json_depth": 4, "max_entries": 10
-            }
-        });
-        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let event = TimestampNanosecondArray::from(vec![0, 0, 50]);
-        let observed = TimestampNanosecondArray::from(vec![0, 100, 0]);
         let (staged, counts, updated) = parser
             .stage_candidates(
                 &body,
@@ -1351,10 +1408,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(counts.0[DataError::Timestamp as usize], 1);
-        assert_eq!(counts.0[DataError::Severity as usize], 2);
-        assert!(!updated.body && !updated.timestamp && !updated.severity);
-        assert_eq!(staged.arena.capacity(), 0);
+        assert_eq!(counts.0, [0, 0, 0, 1, 0, 0, 1]);
+        assert!(updated.body && updated.timestamp && updated.severity);
+        assert!(staged.body_str(0).is_none());
+        assert_eq!(staged.candidates[1].timestamp, Some(100));
+        assert_eq!(staged.candidates[2].timestamp, None);
+        let row1 = staged.body_str(1).unwrap();
+        let row2 = staged.body_str(2).unwrap();
+        assert_eq!(row1, "escaped\nline");
+        assert!(std::ptr::eq(row1, row2));
+        assert_eq!(staged.arena.len(), "escaped\nline".len());
     }
 
     /// Scenario: Sliced UInt8 dictionaries contain repeated CSV rows, null keys, null dictionary
