@@ -144,11 +144,14 @@ pub static TOPIC_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
                     ),
                 })?;
             let ack_propagation_mode = topic_binding.default_ack_propagation_mode();
-            let broadcast_on_lag =
-                matches!(&config.subscription, TopicSubscriptionConfig::Broadcast {})
-                    .then(|| topic_binding.broadcast_on_lag_policy());
-            let metrics =
-                TopicReceiverMetrics::register(&pipeline, topic_binding.name().to_string());
+            let is_broadcast =
+                matches!(&config.subscription, TopicSubscriptionConfig::Broadcast {});
+            let broadcast_on_lag = is_broadcast.then(|| topic_binding.broadcast_on_lag_policy());
+            let metrics = TopicReceiverMetrics::register_for_subscription(
+                &pipeline,
+                topic_binding.name().to_string(),
+                is_broadcast,
+            );
             Ok(ReceiverWrapper::local(
                 TopicReceiver {
                     config,
@@ -177,6 +180,27 @@ impl TopicReceiver {
 
     fn decode_topic_message_id(calldata: &CallData) -> Option<u64> {
         calldata.first().map(|value| u64::from(*value))
+    }
+
+    fn report_metrics(
+        metrics: &mut TopicReceiverMetrics,
+        subscription: &Subscription<OtapPdata>,
+        metrics_reporter: &mut otel_arrow_dfe_telemetry::reporter::MetricsReporter,
+    ) {
+        if let Some(unread) = subscription.broadcast_unread_messages() {
+            metrics.set_broadcast_unread_messages(unread);
+        }
+        _ = metrics.report(metrics_reporter);
+    }
+
+    fn terminal_snapshots(
+        metrics: &mut TopicReceiverMetrics,
+        subscription: &Subscription<OtapPdata>,
+    ) -> Vec<otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot> {
+        if let Some(unread) = subscription.broadcast_unread_messages() {
+            metrics.set_broadcast_unread_messages(unread);
+        }
+        metrics.terminal_snapshots()
     }
 }
 
@@ -255,7 +279,10 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
 
                     if pending_tracked_message_ids.is_empty() {
                         effect_handler.notify_receiver_drained().await?;
-                        return Ok(TerminalState::new(deadline, metrics.terminal_snapshots()));
+                        return Ok(TerminalState::new(
+                            deadline,
+                            Self::terminal_snapshots(&mut metrics, &subscription),
+                        ));
                     }
 
                     if Instant::now() >= deadline {
@@ -287,7 +314,10 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                             }
                         }
                         effect_handler.notify_receiver_drained().await?;
-                        return Ok(TerminalState::new(deadline, metrics.terminal_snapshots()));
+                        return Ok(TerminalState::new(
+                            deadline,
+                            Self::terminal_snapshots(&mut metrics, &subscription),
+                        ));
                     }
                 }
 
@@ -310,7 +340,11 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                 Ok(NodeControlMsg::CollectTelemetry {
                                     mut metrics_reporter,
                                 }) => {
-                                    _ = metrics.report(&mut metrics_reporter);
+                                    Self::report_metrics(
+                                        &mut metrics,
+                                        &subscription,
+                                        &mut metrics_reporter,
+                                    );
                                 }
                                 Ok(NodeControlMsg::Ack(ack)) => {
                                     if ack_propagation_mode != TopicAckPropagationMode::Auto {
@@ -404,7 +438,10 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                     }
                                 }
                                 Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
-                                    return Ok(TerminalState::new(deadline, metrics.terminal_snapshots()));
+                                    return Ok(TerminalState::new(
+                                        deadline,
+                                        Self::terminal_snapshots(&mut metrics, &subscription),
+                                    ));
                                 }
                                 Ok(_) => {}
                                 Err(e) => return Err(Error::ChannelRecvError(e)),
@@ -468,7 +505,11 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                             Ok(NodeControlMsg::CollectTelemetry {
                                 mut metrics_reporter,
                             }) => {
-                                _ = metrics.report(&mut metrics_reporter);
+                                Self::report_metrics(
+                                    &mut metrics,
+                                    &subscription,
+                                    &mut metrics_reporter,
+                                );
                             }
                             Ok(NodeControlMsg::Ack(ack)) => {
                                 if ack_propagation_mode != TopicAckPropagationMode::Auto {
@@ -562,7 +603,10 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                 }
                             }
                             Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
-                                return Ok(TerminalState::new(deadline, metrics.terminal_snapshots()));
+                                return Ok(TerminalState::new(
+                                    deadline,
+                                    Self::terminal_snapshots(&mut metrics, &subscription),
+                                ));
                             }
                             Ok(_) => {}
                             Err(e) => return Err(Error::ChannelRecvError(e)),
@@ -670,7 +714,11 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                     _ = &mut drain_sleep => {}
                 }
             }
-            Ok(TerminalState::default())
+            Ok(TerminalState::new(
+                draining_deadline
+                    .unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(1)),
+                Self::terminal_snapshots(&mut metrics, &subscription),
+            ))
         }
         .await;
 
@@ -1277,6 +1325,248 @@ mod tests {
                 .expect("receiver should exit promptly after interrupting a blocked forward")
                 .expect("receiver task should join");
             assert!(receiver_result.is_ok(), "receiver should stop cleanly");
+        });
+    }
+
+    #[test]
+    fn broadcast_receiver_reports_unread_messages_on_collect_telemetry() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let broker = TopicBroker::<OtapPdata>::new();
+            let topic_name = otel_arrow_dfe_config::TopicName::parse("broadcast_metrics")
+                .expect("topic name should parse");
+            let handle = broker
+                .create_in_memory_topic(
+                    topic_name.clone(),
+                    TopicOptions::BroadcastOnly {
+                        capacity: 8,
+                        on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                        ack_mode: TopicBroadcastAckMode::First,
+                    },
+                )
+                .expect("topic should be created");
+
+            let receiver_set = TopicSet::new("receiver-set");
+            _ = receiver_set.insert(
+                topic_name.clone(),
+                PipelineTopicBinding::from(handle.clone()),
+            );
+
+            let mut receiver_ctx = create_test_pipeline_context();
+            receiver_ctx.set_topic_set(receiver_set);
+
+            let receiver_node = test_node("topic_receiver");
+            let mut receiver_user_cfg = NodeUserConfig::new_receiver_config(TOPIC_RECEIVER_URN);
+            receiver_user_cfg.config = json!({
+                "topic": "broadcast_metrics",
+                "subscription": { "mode": "broadcast" }
+            });
+
+            let mut receiver = (TOPIC_RECEIVER.create)(
+                receiver_ctx,
+                receiver_node.clone(),
+                Arc::new(receiver_user_cfg),
+                &ReceiverConfig::new("topic_receiver"),
+                &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+            )
+            .expect("topic receiver should be created");
+
+            // Capacity 1 downstream channel without draining it: message 1 fills the
+            // downstream channel, message 2 blocks in pending_forward, and messages 3-4
+            // remain unread in the ring.
+            let (receiver_output_tx, receiver_output_rx) = create_not_send_channel::<OtapPdata>(1);
+            receiver
+                .set_pdata_sender(
+                    receiver_node,
+                    "".into(),
+                    PDataSender::Local(LocalSender::mpsc(receiver_output_tx)),
+                )
+                .expect("receiver output channel should be wired");
+
+            let receiver_ctrl = receiver.control_sender();
+            let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel::<OtapPdata>(32);
+            let (pipeline_completion_tx, _pipeline_completion_rx) =
+                pipeline_completion_msg_channel::<OtapPdata>(32);
+            let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(64);
+            let receiver_task = tokio::task::spawn_local(async move {
+                receiver
+                    .start(
+                        runtime_ctrl_tx,
+                        pipeline_completion_tx,
+                        metrics_reporter,
+                        otel_arrow_dfe_engine::Interests::empty(),
+                        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                    )
+                    .await
+            });
+
+            async fn collect_unread_messages(
+                receiver_ctrl: &otel_arrow_dfe_engine::message::Sender<NodeControlMsg<OtapPdata>>,
+            ) -> u64 {
+                let (flush_tx, flush_rx) = MetricsReporter::create_new_and_receiver(64);
+                receiver_ctrl
+                    .send(NodeControlMsg::CollectTelemetry {
+                        metrics_reporter: flush_rx,
+                    })
+                    .await
+                    .expect("CollectTelemetry should send");
+                let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let s = flush_tx.recv_async().await.expect("metric snapshot");
+                        if s.descriptor().name == "topic.broadcast.subscriber" {
+                            break s;
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for topic.broadcast.subscriber snapshot");
+                let metric_idx = snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|m| m.name == "unread.messages")
+                    .expect("unread.messages metric exists");
+                snapshot.get_metrics()[metric_idx].to_u64_lossy()
+            }
+
+            // Publish message 1 and wait until it occupies the capacity-1 downstream channel.
+            handle
+                .publish(Arc::new(create_test_pdata()))
+                .await
+                .expect("first publish should succeed");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while receiver_output_rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first message should fill downstream channel");
+
+            // Publish message 2 and wait until the receiver dequeues it into pending_forward
+            // (leaving zero unread messages in the ring and halting ring reads).
+            handle
+                .publish(Arc::new(create_test_pdata()))
+                .await
+                .expect("second publish should succeed");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while collect_unread_messages(&receiver_ctrl).await != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("second message should enter pending_forward");
+
+            // Publish 2 more messages while the receiver is blocked in pending_forward.
+            for _ in 0..2 {
+                handle
+                    .publish(Arc::new(create_test_pdata()))
+                    .await
+                    .expect("queued publish should succeed");
+            }
+
+            assert_eq!(collect_unread_messages(&receiver_ctrl).await, 2);
+
+            drop(metrics_rx);
+            receiver_ctrl
+                .send(NodeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .expect("shutdown should send");
+            let _ = receiver_task.await;
+        });
+    }
+
+    #[test]
+    fn broadcast_receiver_emits_zero_unread_terminal_snapshot_on_disconnect() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let broker = TopicBroker::<OtapPdata>::new();
+            let topic_name = otel_arrow_dfe_config::TopicName::parse("broadcast_disconnect")
+                .expect("topic name should parse");
+            let handle = broker
+                .create_in_memory_topic(
+                    topic_name.clone(),
+                    TopicOptions::BroadcastOnly {
+                        capacity: 2,
+                        on_lag: TopicBroadcastOnLagPolicy::Disconnect,
+                        ack_mode: TopicBroadcastAckMode::First,
+                    },
+                )
+                .expect("topic should be created");
+
+            let receiver_set = TopicSet::new("receiver-set");
+            _ = receiver_set.insert(topic_name, PipelineTopicBinding::from(handle.clone()));
+
+            let mut receiver_ctx = create_test_pipeline_context();
+            receiver_ctx.set_topic_set(receiver_set);
+
+            let receiver_node = test_node("topic_receiver");
+            let mut receiver_user_cfg = NodeUserConfig::new_receiver_config(TOPIC_RECEIVER_URN);
+            receiver_user_cfg.config = json!({
+                "topic": "broadcast_disconnect",
+                "subscription": { "mode": "broadcast" }
+            });
+
+            let mut receiver = (TOPIC_RECEIVER.create)(
+                receiver_ctx,
+                receiver_node.clone(),
+                Arc::new(receiver_user_cfg),
+                &ReceiverConfig::new("topic_receiver"),
+                &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+            )
+            .expect("topic receiver should be created");
+
+            let (receiver_output_tx, _receiver_output_rx) = create_not_send_channel::<OtapPdata>(4);
+            receiver
+                .set_pdata_sender(
+                    receiver_node,
+                    "".into(),
+                    PDataSender::Local(LocalSender::mpsc(receiver_output_tx)),
+                )
+                .expect("receiver output channel should be wired");
+
+            // Overwrite the 2-slot ring before the receiver starts polling so its
+            // subscription observes Lagged + Disconnect and closes naturally.
+            for _ in 0..4 {
+                handle
+                    .publish(Arc::new(create_test_pdata()))
+                    .await
+                    .expect("publish should succeed");
+            }
+
+            let _receiver_ctrl = receiver.control_sender();
+            let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel::<OtapPdata>(32);
+            let (pipeline_completion_tx, _pipeline_completion_rx) =
+                pipeline_completion_msg_channel::<OtapPdata>(32);
+            let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(64);
+            let terminal = tokio::time::timeout(
+                Duration::from_secs(2),
+                receiver.start(
+                    runtime_ctrl_tx,
+                    pipeline_completion_tx,
+                    metrics_reporter,
+                    otel_arrow_dfe_engine::Interests::empty(),
+                    otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                ),
+            )
+            .await
+            .expect("receiver should exit after lag disconnect")
+            .expect("receiver should exit cleanly on disconnect");
+
+            let snapshots = terminal.into_metrics();
+            let subscriber_snap = snapshots
+                .iter()
+                .find(|s| s.descriptor().name == "topic.broadcast.subscriber")
+                .expect("terminal snapshots must include topic.broadcast.subscriber");
+            let unread_idx = subscriber_snap
+                .descriptor()
+                .metrics
+                .iter()
+                .position(|m| m.name == "unread.messages")
+                .expect("unread.messages metric exists");
+            assert_eq!(subscriber_snap.get_metrics()[unread_idx].to_u64_lossy(), 0);
         });
     }
 }

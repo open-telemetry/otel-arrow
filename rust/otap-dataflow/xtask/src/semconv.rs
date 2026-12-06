@@ -2363,6 +2363,18 @@ const ENTITY_SPECS: &[EntitySpec] = &[
         relation: ScopeRelation::Parent("otap.engine"),
         dynamic_identity: false,
     },
+    EntitySpec {
+        r#type: "otap.topic",
+        descriptor: "topic.attrs",
+        relation: ScopeRelation::Parent("otap.engine"),
+        dynamic_identity: false,
+    },
+    EntitySpec {
+        r#type: "otap.topic.balanced.group",
+        descriptor: "topic.balanced.group.attrs",
+        relation: ScopeRelation::Parent("otap.topic"),
+        dynamic_identity: false,
+    },
 ];
 
 impl Registry {
@@ -3178,6 +3190,9 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
         name if name.starts_with("receiver.topic") || name.starts_with("exporter.topic") => {
             &["otap.node.topic", "otap.node.custom.topic"]
         }
+        "topic.balanced" => &["otap.topic.balanced.group"],
+        "topic.broadcast" => &["otap.topic"],
+        "topic.broadcast.subscriber" => &["otap.node.topic", "otap.node.custom.topic"],
         "receiver.received" | "receiver.processing" => &[
             "otap.node",
             "otap.node.custom",
@@ -3210,6 +3225,8 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
             ]
         } else if name.starts_with("flow.") {
             &["otap.flow"]
+        } else if name.starts_with("topic.metrics.") {
+            &["otap.engine"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
             &["otap.node.topic", "otap.node.custom.topic"]
         } else if name.starts_with("extension.")
