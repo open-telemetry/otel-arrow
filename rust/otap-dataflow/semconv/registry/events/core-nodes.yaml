@@ -1370,29 +1370,6 @@ events:
         - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
         availability:
         - all (target_os = "linux" , feature = "experimental-filelog")
-- name: filelog_receiver.observation_channel_closed
-  brief: The filelog discovery worker could not hand off a verified observation.
-  stability: development
-  requirement_level: recommended
-  attributes:
-  - ref: error
-    requirement_level: required
-  entity_associations:
-  - otap.engine
-  annotations:
-    otap_dataflow:
-      scope_entities:
-      - otap.node
-      - otap.node.custom
-      wire:
-        scope_names:
-        - otel.receiver.filelog
-        severity_levels:
-        - warn
-        sources:
-        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
-        availability:
-        - all (target_os = "linux" , feature = "experimental-filelog")
 - name: host_metrics.dropped_backpressure
   brief: The host_metrics.dropped_backpressure internal telemetry event occurred.
   stability: development
