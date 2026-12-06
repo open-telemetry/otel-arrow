@@ -2097,9 +2097,9 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
@@ -4088,9 +4088,9 @@ dependencies = [
 
 [[package]]
 name = "geneva-uploader"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "055717a557b5bb391e7c8cd3c71f2ec3a5ebc1f6e2ebc15f64b8dde66d11dceb"
+checksum = "a724845d928c18ff7b826aabaf1fe5aa7a77cfaa493ee95520a7a55ae9fc70c2"
 dependencies = [
  "azure_core 0.29.1",
  "azure_identity 0.29.0",
@@ -13742,13 +13742,16 @@ name = "xtask"
 version = "0.68.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "otel-arrow-dfe-component-inventory-syntax",
  "otel-arrow-dfe-pdata-otlp-model",
  "proc-macro2",
  "prost-build 0.14.6",
+ "quote",
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.11.1",
  "syn 2.0.119",
  "toml",
@@ -13904,7 +13907,7 @@ checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
  "aes 0.9.4",
  "bzip2",
- "constant_time_eq 0.6.1",
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "deflate64",
  "flate2",

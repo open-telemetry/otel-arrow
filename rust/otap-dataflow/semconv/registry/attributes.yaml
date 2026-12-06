@@ -160,6 +160,10 @@ attributes:
   type: string
   stability: development
   brief: The bucket.range.us value recorded by OTAP Dataflow internal telemetry.
+- key: budget
+  type: int
+  stability: development
+  brief: Number of file descriptors the filelog receiver budgets for its configured workload.
 - key: budget_cap
   type: int
   stability: development
@@ -602,6 +606,10 @@ attributes:
   type: double
   stability: development
   brief: The episode_seconds value recorded by OTAP Dataflow internal telemetry.
+- key: errno
+  type: int
+  stability: development
+  brief: Operating system error number reported by file discovery, or zero if none was available.
 - key: error
   type: string
   stability: development
@@ -742,6 +750,10 @@ attributes:
     - id: output_send
       value: output_send
       stability: development
+    - id: partial_error
+      value: partial_error
+      brief: Source read error skipped because other families succeeded.
+      stability: development
     - id: partial_rejection
       value: partial_rejection
       brief: The destination accepted only part of the export request.
@@ -800,6 +812,14 @@ attributes:
     - id: sanitization
       value: sanitization
       stability: development
+    - id: scraper_failure
+      value: scraper_failure
+      brief: Scraper background worker stopped or failed.
+      stability: development
+    - id: send_failure
+      value: send_failure
+      brief: Downstream send error or channel failure.
+      stability: development
     - id: server
       value: server
       brief: Geneva failed the upload with a server error.
@@ -811,6 +831,10 @@ attributes:
     - id: shutdown
       value: shutdown
       brief: The export was abandoned during exporter shutdown.
+      stability: development
+    - id: source_read_error
+      value: source_read_error
+      brief: Source read error seen during scrapes.
       stability: development
     - id: stream_cardinality_exceeded
       value: stream_cardinality_exceeded
@@ -2305,6 +2329,10 @@ attributes:
   type: int
   stability: development
   brief: The slot_id value recorded by OTAP Dataflow internal telemetry.
+- key: soft_limit
+  type: int
+  stability: development
+  brief: Process soft limit on the number of open file descriptors.
 - key: soft_limit_bytes
   type: int
   stability: development
