@@ -47,8 +47,12 @@ impl<'a> StringInput<'a> {
     fn dict_len(&self) -> Option<usize> {
         match &self.0 {
             MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(dict) => Some(dict.values().len()),
-            MaybeDictArrayAccessor::Dictionary16(dict) => Some(dict.values().len()),
+            MaybeDictArrayAccessor::Dictionary8(dict) => {
+                Some(dict.values().len().min(usize::from(u8::MAX) + 1))
+            }
+            MaybeDictArrayAccessor::Dictionary16(dict) => {
+                Some(dict.values().len().min(usize::from(u16::MAX) + 1))
+            }
         }
     }
 
@@ -72,6 +76,52 @@ impl<'a> StringInput<'a> {
 
     fn str_at(&self, row: usize) -> Option<&'a str> {
         self.key_and_str_at(row).map(|(_, value)| value)
+    }
+}
+
+type DictCacheEntry<'parser> =
+    std::result::Result<ParsedTemplate<'parser, StagedBody>, DataError>;
+
+enum DictCache<'parser> {
+    Disabled,
+    Dense(Vec<Option<DictCacheEntry<'parser>>>),
+    Sparse(HashMap<usize, DictCacheEntry<'parser>>),
+}
+
+impl<'parser> DictCache<'parser> {
+    async fn new(
+        dict_len: Option<usize>,
+        rows: usize,
+        has_types: bool,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some(len) = dict_len.filter(|&len| has_types && rows > 1 && len > 0) else {
+            return Self::Disabled;
+        };
+        if len <= rows {
+            budget
+                .consume(len, len * size_of::<Option<DictCacheEntry<'parser>>>())
+                .await;
+            Self::Dense(vec![None; len])
+        } else {
+            Self::Sparse(HashMap::new())
+        }
+    }
+
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: usize,
+        parse: impl FnOnce() -> DictCacheEntry<'parser>,
+    ) -> DictCacheEntry<'parser> {
+        match self {
+            Self::Disabled => parse(),
+            Self::Dense(slots) => *slots[key].get_or_insert_with(parse),
+            Self::Sparse(map) => *map.entry(key).or_insert_with(parse),
+        }
     }
 }
 
@@ -288,13 +338,15 @@ impl Parser {
         let mut updated = UpdatedFields::default();
         let mut arena = String::new();
         // Cache parsed templates per dictionary key so repeated dictionary values are parsed
-        // and staged in `arena` at most once per distinct key, not per row.
-        let mut dict_cache: Vec<
-            Option<std::result::Result<ParsedTemplate<'parser, StagedBody>, DataError>>,
-        > = strings
-            .as_ref()
-            .and_then(StringInput::dict_len)
-            .map_or_else(Vec::new, |len| vec![None; len]);
+        // and staged in `arena` at most once per distinct key, while bounding cache memory to
+        // O(min(rows, distinct_keys)) on sliced or unsanitized dictionaries.
+        let mut dict_cache = DictCache::new(
+            strings.as_ref().and_then(StringInput::dict_len),
+            body.len(),
+            types.is_some(),
+            budget,
+        )
+        .await;
         let mut candidates = Vec::with_capacity(body.len());
         for row in 0..body.len() {
             if fail_after == Some(row) {
@@ -322,13 +374,13 @@ impl Parser {
             };
             let outcome = match input {
                 None => Err(DataError::UnsupportedBody),
-                Some((Some(dict_key), text)) => {
-                    let template = *dict_cache[dict_key].get_or_insert_with(|| {
+                Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
+                    let template = dict_cache.get_or_insert_with(dict_key, || {
                         self.parse_with(text, None, |extracted| stage_body(extracted, &mut arena))
                     });
                     template.and_then(|template| template.resolve(event_ts, observed_ts))
                 }
-                Some((None, text)) => self
+                Some((_, text)) => self
                     .parse_with(text, Some((event_ts, observed_ts)), |extracted| {
                         stage_body(extracted, &mut arena)
                     })
