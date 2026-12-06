@@ -1401,9 +1401,7 @@ mod tests {
             });
 
             async fn collect_unread_messages(
-                receiver_ctrl: &otel_arrow_dfe_engine::message::Sender<
-                    NodeControlMsg<OtapPdata>,
-                >,
+                receiver_ctrl: &otel_arrow_dfe_engine::message::Sender<NodeControlMsg<OtapPdata>>,
             ) -> u64 {
                 let (flush_tx, flush_rx) = MetricsReporter::create_new_and_receiver(64);
                 receiver_ctrl
