@@ -43,6 +43,7 @@ use tokio::sync::oneshot;
 
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 const SCHEDULER_STEPS_PER_TURN: usize = 64;
+const ADMISSION_STALE_LIMIT: u8 = 2;
 const DISCOVERY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
@@ -669,6 +670,7 @@ pub(super) fn run(
     let mut readers = HashMap::<FileId, ReaderKey>::new();
     let mut next_tracked = 0u64;
     let mut pending: Option<(Offer, Option<Admission>, Instant)> = None;
+    let mut stale_admissions = 0u8;
     let probe_wake = Arc::new(ReaderWake(tokio::sync::Notify::new()));
     let waker = Waker::from(Arc::clone(&probe_wake));
     let mut discovery_blocked = false;
@@ -717,7 +719,7 @@ pub(super) fn run(
                     .map_err(|e| format!("apply progress: {e:?}"))?;
                 #[cfg(test)]
                 if let Some(probe) = &probe {
-                    probe.applied(record.committed_offset);
+                    probe.applied(record.committed_offset, owner.state()?.generation());
                 }
             }
             scheduler.resume_sink();
@@ -733,16 +735,19 @@ pub(super) fn run(
             && let Some(offer) = endpoint.try_observation()
         {
             pending = Some((offer, None, now));
+            stale_admissions = 0;
         }
         if intake_allowed
             && pending.as_ref().is_some_and(|(_, _, at)| *at <= now)
             && let Some(sink) = delivery.builder_mut(now)
         {
-            // Only registration must wait for existing delivery to settle.
-            // Association scans explicitly allow ordinary progress between steps.
-            if pending
-                .as_ref()
-                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))))
+            // Normally interleave scans with readers. Repeated compaction can
+            // invalidate every scan, so settle delivery and briefly prioritize
+            // this offer without removing bounded steps or control handling.
+            if stale_admissions >= ADMISSION_STALE_LIMIT
+                || pending
+                    .as_ref()
+                    .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))))
             {
                 sink.builder.seal()?;
             }
@@ -781,7 +786,14 @@ pub(super) fn run(
                                 }
                                 pending = Some((offer, Some(Admission::Scanning(scan)), now));
                             }
-                            Err(IdentityError::StalePlan) => pending = Some((offer, None, now)),
+                            Err(IdentityError::StalePlan) => {
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.stale_plan(super::runtime_tests::AdmissionStage::Advance);
+                                }
+                                stale_admissions = stale_admissions.saturating_add(1);
+                                pending = Some((offer, None, now));
+                            }
                             Err(error) => return Err(error.into()),
                         }
                     }
@@ -795,7 +807,14 @@ pub(super) fn run(
                         ));
                         let admission = match admission {
                             Ok(admission) => Some(admission),
-                            Err(IdentityError::StalePlan) => None,
+                            Err(IdentityError::StalePlan) => {
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.stale_plan(super::runtime_tests::AdmissionStage::Finish);
+                                }
+                                stale_admissions = stale_admissions.saturating_add(1);
+                                None
+                            }
                             Err(error) => return Err(error.into()),
                         };
                         let at = if matches!(admission, Some(Admission::Scanning(_))) {
@@ -852,6 +871,11 @@ pub(super) fn run(
                         if matches!(&committed, Err(AdmissionError::Commit(error))
                             if matches!(error.downcast_ref::<IdentityError>(), Some(IdentityError::StalePlan)))
                         {
+                            #[cfg(test)]
+                            if let Some(probe) = &probe {
+                                probe.stale_plan(super::runtime_tests::AdmissionStage::Commit);
+                            }
+                            stale_admissions = stale_admissions.saturating_add(1);
                             pending = Some((offer, None, now));
                         } else {
                             let _ = committed.map_err(|error| match error {
@@ -909,15 +933,13 @@ pub(super) fn run(
         let mut deadline = None;
         let draining = delivery.is_draining();
         if let Some(sink) = delivery.builder_mut(now) {
+            let admission_priority = pending.as_ref().is_some_and(|(_, admission, _)| {
+                stale_admissions >= ADMISSION_STALE_LIMIT
+                    || matches!(admission, Some(Admission::Ready(_)))
+            });
             let scheduling = Permission {
-                read: permission.read
-                    && !pending.as_ref().is_some_and(|(_, admission, _)| {
-                        matches!(admission, Some(Admission::Ready(_)))
-                    }),
-                process: permission.process
-                    && !pending.as_ref().is_some_and(|(_, admission, _)| {
-                        matches!(admission, Some(Admission::Ready(_)))
-                    }),
+                read: permission.read && !admission_priority,
+                process: permission.process && !admission_priority,
                 // Intake is already closed during drain. Complete owned data
                 // within its existing reservations even under hard pressure.
                 memory: permission.memory || draining,
@@ -1104,7 +1126,10 @@ pub(super) fn run(
                 );
             }
             Ok(Input::Deadline) => {}
-            Ok(Input::Observation(offer)) => pending = Some((offer, None, worker_now())),
+            Ok(Input::Observation(offer)) => {
+                pending = Some((offer, None, worker_now()));
+                stale_admissions = 0;
+            }
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => return Err(e.into()),
         }

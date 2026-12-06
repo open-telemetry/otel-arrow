@@ -52,6 +52,12 @@ use tokio::sync::oneshot;
 
 const LIMIT: Duration = Duration::from_secs(60);
 type AdmissionGate = flume::Sender<flume::Sender<()>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmissionStage {
+    Advance,
+    Finish,
+    Commit,
+}
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveryEvent {
     Pass,
@@ -103,6 +109,8 @@ pub(super) struct Probe {
     saw_eof: Arc<AtomicBool>,
     commands: flume::Sender<tokio::sync::mpsc::Sender<super::runtime_worker::Command>>,
     applied: flume::Sender<u64>,
+    checkpoint_generations: Option<flume::Sender<u64>>,
+    stale_plans: Option<flume::Sender<AdmissionStage>>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
     publication_gate: Option<AdmissionGate>,
@@ -204,10 +212,22 @@ impl Probe {
             .try_send(commands)
             .expect("register read worker");
     }
-    pub(super) fn applied(&self, offset: u64) {
+    pub(super) fn applied(&self, offset: u64, generation: u64) {
         self.applied
             .try_send(offset)
             .expect("publish committed offset");
+        if let Some(generations) = &self.checkpoint_generations {
+            generations
+                .try_send(generation)
+                .expect("publish checkpoint generation");
+        }
+    }
+    pub(super) fn stale_plan(&self, stage: AdmissionStage) {
+        if let Some(stale) = &self.stale_plans {
+            stale
+                .try_send(stage)
+                .expect("publish stale admission stage");
+        }
     }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
@@ -323,6 +343,8 @@ struct Fixture {
     registration_fault: Option<RegistrationFault>,
     publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
+    checkpoint_generations: Option<flume::Sender<u64>>,
+    stale_plans: Option<flume::Sender<AdmissionStage>>,
     temp: tempfile::TempDir,
     path: std::path::PathBuf,
     root: StateDirectory,
@@ -352,6 +374,8 @@ impl Fixture {
             registration_fault: None,
             publication_gate: None,
             sync_clock: None,
+            checkpoint_generations: None,
+            stale_plans: None,
             temp,
             path,
             root,
@@ -529,6 +553,8 @@ impl Pipeline {
             saw_eof: Arc::default(),
             commands,
             applied,
+            checkpoint_generations: fixture.checkpoint_generations.clone(),
+            stale_plans: fixture.stale_plans.clone(),
             admission,
             publication_gate: fixture.publication_gate.clone(),
             publication_drain,
@@ -1440,6 +1466,187 @@ fn multi_file_reads_interleave_with_association_and_compaction() {
     let saved = fixture.saved_offsets();
     assert_eq!(saved[fixture.path.to_str().unwrap()], 9);
     assert_eq!(saved[peer.to_str().unwrap()], 4);
+}
+
+/// Scenario: a busy reader compacts after every Ack while a new file needs a multi-step identity scan.
+/// Guarantees: the new file delivers before the busy backlog is exhausted, and both acknowledged offsets survive reopening.
+#[test]
+fn multi_file_admission_progress_under_repeated_compaction() {
+    admission_progress_under_compaction(1000, 1, AdmissionStage::Advance);
+}
+
+/// Scenario: the first association step completes just before an existing reader's Ack compacts the store.
+/// Guarantees: invalidation at preparation completion contributes to admission priority and cannot starve the new file.
+#[test]
+fn multi_file_admission_progress_after_completed_scan_invalidation() {
+    admission_progress_under_compaction(0, 1, AdmissionStage::Finish);
+}
+
+/// Scenario: sealing an existing partial batch before registration repeatedly invalidates the prepared plan.
+/// Guarantees: registration retries eventually admit and deliver the new file while preserving both acknowledged offsets.
+#[test]
+fn multi_file_admission_progress_after_registration_invalidation() {
+    admission_progress_under_compaction(1000, 128, AdmissionStage::Commit);
+}
+
+fn admission_progress_under_compaction(
+    retained: usize,
+    batch_records: usize,
+    expected_stale: AdmissionStage,
+) {
+    const BACKLOG: usize = 4096;
+    const ACK_LIMIT: usize = 32;
+    let mut fixture = Fixture::new(b"old\n");
+    fixture.multifile();
+    let first = Pipeline::start(&fixture, None);
+    first.next("old").reply.send(true).expect("initial Ack");
+    assert_eq!(
+        first
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("initial checkpoint"),
+        4
+    );
+    first.shutdown();
+    first.join();
+    fixture.retain_unrelated(retained);
+    fixture.config["batch"]["max_records"] = batch_records.into();
+    fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
+    fixture.config["limits"]["max_read_bytes_per_turn"] = 4.into();
+    let (generations, observed_generations) = flume::bounded(BACKLOG + 2);
+    fixture.checkpoint_generations = Some(generations);
+    let (stale_plans, observed_stale) = flume::bounded(ACK_LIMIT + 2);
+    fixture.stale_plans = Some(stale_plans);
+    let clock = fixture.clock();
+    let (gate, steps) = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(gate));
+    steps
+        .recv_timeout(LIMIT)
+        .expect("known file preparation")
+        .send(())
+        .expect("resume known file admission");
+    pipeline.wait_for_file_eofs(1);
+    let peer = fixture.temp.path().join("new.log");
+    std::fs::write(&peer, b"new\n").expect("new file");
+    let resume = steps.recv_timeout(LIMIT).expect("new file preparation");
+    fixture.append(&b"hot\n".repeat(BACKLOG));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let (stop_releases, stopping) = flume::bounded::<()>(1);
+    let releases = std::thread::spawn(move || {
+        futures::executor::block_on(async {
+            loop {
+                tokio::select! {
+                    step = steps.recv_async() => match step {
+                        Ok(step) => step.send(()).expect("continue bounded admission"),
+                        Err(_) => break,
+                    },
+                    _ = stopping.recv_async() => break,
+                    _ = futures_timer::Delay::new(LIMIT) => panic!("admission gate deadline"),
+                }
+            }
+        });
+    });
+    resume.send(()).expect("resume new file admission");
+    let mut hot_acks = 0;
+    let mut new_acks = 0;
+    let applied = &pipeline.applied;
+    let hot_path = fixture.path.to_str().expect("UTF-8 hot file path");
+    let new_path = peer.to_str().expect("UTF-8 new file path");
+    let acknowledge = |batch: Received, hot: &mut usize, new: &mut usize| {
+        let mut hot_batch = false;
+        let mut new_batch = false;
+        for (body, path) in &batch.rows {
+            match body.as_str() {
+                "hot" => {
+                    assert_eq!(path, hot_path);
+                    *hot += 1;
+                    hot_batch = true;
+                }
+                "new" => {
+                    assert_eq!(path, new_path);
+                    *new += 1;
+                    new_batch = true;
+                }
+                other => panic!("unexpected record {other}"),
+            }
+        }
+        batch.reply.send(true).expect("acknowledge delivered batch");
+        for _ in 0..usize::from(hot_batch) + usize::from(new_batch) {
+            let _ = applied
+                .recv_timeout(LIMIT)
+                .expect("acknowledged file offset");
+        }
+    };
+    for _ in 0..ACK_LIMIT {
+        acknowledge(
+            pipeline
+                .received
+                .recv_timeout(LIMIT)
+                .expect("next live batch"),
+            &mut hot_acks,
+            &mut new_acks,
+        );
+        clock.send_modify(|now| *now += Duration::from_secs(1));
+        if new_acks != 0 {
+            break;
+        }
+    }
+    let admitted_before_cutoff = new_acks == 1;
+    let hot_acks_before_drain = hot_acks;
+    pipeline.shutdown();
+    drop(pipeline.stop);
+    // Finish any already-owned frame before asserting, including on the red path.
+    loop {
+        let next = futures::executor::block_on(async {
+            tokio::select! {
+                batch = pipeline.received.recv_async() => batch.map(Some),
+                result = pipeline.finished.recv_async() => result.map(|result| {
+                    result.expect("clean pipeline shutdown");
+                    None
+                }),
+                _ = futures_timer::Delay::new(LIMIT) => panic!("drain response deadline"),
+            }
+        });
+        let batch = match next {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(_) => {
+                pipeline
+                    .finished
+                    .recv_timeout(LIMIT)
+                    .expect("pipeline shutdown deadline")
+                    .expect("clean pipeline shutdown");
+                break;
+            }
+        };
+        acknowledge(batch, &mut hot_acks, &mut new_acks);
+    }
+    pipeline.thread.join().expect("pipeline thread");
+    let _ = stop_releases.try_send(());
+    releases.join().expect("admission gates");
+    let mut generations: Vec<_> = observed_generations.try_iter().collect();
+    generations.dedup();
+    assert!(generations.len() >= 2, "multiple acknowledged transactions");
+    assert!(
+        generations.windows(2).all(|pair| pair[1] > pair[0]),
+        "each Ack must compact: {generations:?}"
+    );
+    let saved = fixture.saved_offsets();
+    assert_eq!(saved[hot_path], 4 + hot_acks as u64 * 4);
+    let stale: Vec<_> = observed_stale.try_iter().collect();
+    assert!(stale.contains(&expected_stale), "stale stages: {stale:?}");
+    assert!(stale.len() >= 2, "exercise sustained invalidation");
+    assert!(
+        admitted_before_cutoff,
+        "new file starved after {ACK_LIMIT} Acks/compactions with {} hot records still available",
+        BACKLOG - hot_acks_before_drain
+    );
+    assert!(
+        hot_acks < BACKLOG,
+        "admission cannot require an idle reader"
+    );
+    assert_eq!(new_acks, 1);
+    assert_eq!(saved[new_path], 4);
 }
 
 /// Scenario: a stable file reaches temporary EOF mid-line and the destination Nacks then Acks.

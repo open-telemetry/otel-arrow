@@ -831,7 +831,7 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
             }
             Reason::Paused => {
-                self.ready.push_front(id);
+                self.ready.push_back(id);
                 self.sink_stopped = true;
             }
             Reason::Capacity => self.waiting.push_back(id),
