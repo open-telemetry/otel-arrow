@@ -91,6 +91,7 @@ pub(super) struct Probe {
     saw_eof: Arc<AtomicBool>,
     commands: flume::Sender<tokio::sync::mpsc::Sender<super::runtime_worker::Command>>,
     applied: flume::Sender<u64>,
+    completed: flume::Sender<(Vec<u64>, bool)>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
     paused: tokio::sync::watch::Sender<bool>,
@@ -155,6 +156,14 @@ impl Probe {
         self.applied
             .try_send(offset)
             .expect("publish committed offset");
+    }
+    pub(super) fn completed(
+        &self,
+        data: &otel_arrow_dfe_engine::control::CallData,
+        ack: bool,
+    ) {
+        let route = data.iter().copied().map(u64::from).collect();
+        let _ = self.completed.try_send((route, ack));
     }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
@@ -350,6 +359,7 @@ struct Pipeline {
     commands: tokio::sync::mpsc::Sender<super::runtime_worker::Command>,
     received: flume::Receiver<Received>,
     applied: flume::Receiver<u64>,
+    completed: flume::Receiver<(Vec<u64>, bool)>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -371,6 +381,7 @@ impl Pipeline {
         let (commands, endpoints) = flume::bounded(1);
         let (downstream, received) = flume::bounded(64);
         let (applied, offset_rx) = flume::bounded(64);
+        let (completed, completed_rx) = flume::bounded(64);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -378,6 +389,7 @@ impl Pipeline {
             saw_eof: Arc::default(),
             commands,
             applied,
+            completed,
             admission,
             rescan,
             drain,
@@ -482,7 +494,16 @@ impl Pipeline {
             commands,
             received,
             applied: offset_rx,
+            completed: completed_rx,
         }
+    }
+    fn expect_completed(&self, expected_route: &[u64], expected_ack: bool) {
+        let (route, ack) = self
+            .completed
+            .recv_timeout(LIMIT)
+            .expect("worker processed completion");
+        assert_eq!(route, expected_route);
+        assert_eq!(ack, expected_ack);
     }
     fn wait_for_drain_event(&self, predicate: impl FnMut(&DrainEvent) -> bool) -> DrainEvent {
         let mut events = self.drain.clone();
@@ -1369,11 +1390,13 @@ fn multi_in_flight_out_of_order_ack_commits_strictly_in_order() {
 
     // Ack batch 2 while batch 1 is still pending; checkpoint must not advance.
     b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
     assert_eq!(pipeline.snapshot(), (0, 2));
     assert!(pipeline.applied.is_empty());
 
     // Ack batch 1; contiguous Acked prefix commits batch 1 then batch 2.
     b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
 
@@ -1394,13 +1417,16 @@ fn multi_in_flight_nack_head_retries_while_tail_acked() {
     let b2 = pipeline.next("two");
 
     b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
     b1.reply.send(false).unwrap();
+    pipeline.expect_completed(&b1.route, false);
     let retry = pipeline.next("one");
     assert_eq!(retry.route, [b1.route[0], b1.route[1] + 1]);
     assert_eq!(pipeline.snapshot(), (0, 2));
     assert!(pipeline.applied.is_empty());
 
     retry.reply.send(true).unwrap();
+    pipeline.expect_completed(&retry.route, true);
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
 
@@ -1424,8 +1450,10 @@ fn multi_in_flight_drain_commits_all_in_flight_batches() {
     fixture.append(b"three\n");
 
     b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
     assert_eq!(pipeline.snapshot(), (0, 2));
     b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 8);
 
