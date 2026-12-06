@@ -1362,7 +1362,9 @@ mod tests {
             .await
             .expect("second pdata should enqueue");
 
-        let requested_deadline = Instant::now() + Duration::from_millis(150);
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
         let requested_reason = "graceful-150ms";
         control_tx
             .send_async(NodeControlMsg::Shutdown {
@@ -1412,7 +1414,9 @@ mod tests {
             Interests::empty(),
         );
 
-        let requested_deadline = Instant::now() + Duration::from_millis(150);
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
         let requested_reason = "queued-shutdown";
         control_tx
             .send_async(NodeControlMsg::Shutdown {
