@@ -1308,7 +1308,10 @@ fn multi_in_flight_non_head_nack_shifts_index_and_gates_intake() {
     // Batch 2 retries from its new index 0; intake stays gated while retry is in flight.
     let retry_at = d.next_deadline().unwrap();
     let retry2 = d.next_attempt(retry_at).unwrap().unwrap();
-    assert_eq!(retry2.correlation.calldata()[0], second.correlation.calldata()[0]);
+    assert_eq!(
+        retry2.correlation.calldata()[0],
+        second.correlation.calldata()[0]
+    );
     assert_eq!(u64::from(retry2.correlation.calldata()[1]), 2);
     assert!(d.builder_mut(retry_at).is_none());
     d.sent(retry2.correlation, SendOutcome::Accepted, retry_at)
@@ -1451,7 +1454,16 @@ fn multi_in_flight_dual_backoff_priority_and_per_slot_exhaustion() {
         Err(DeliveryError::RetryExhausted)
     ));
     assert!(d2.is_stopped());
-    assert_eq!(owner2.state().unwrap().records().next().unwrap().committed_offset, 0);
+    assert_eq!(
+        owner2
+            .state()
+            .unwrap()
+            .records()
+            .next()
+            .unwrap()
+            .committed_offset,
+        0
+    );
 }
 
 /// Scenario: Slot 0 hits a partial WAL append (`SlotPhase::Resolving`) while slot 1 is awaiting and then Acks out of order.
