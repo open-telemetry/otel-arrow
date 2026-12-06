@@ -474,7 +474,7 @@ impl BatchBuilder {
 
     /// Drops Arrow payload buffers for an already-acknowledged retained batch
     /// while preserving its progress for ordered checkpointing and eviction vetoes.
-    pub(crate) fn release_records(&mut self, index: usize) {
+    pub fn release_records(&mut self, index: usize) {
         if let Some(batch) = self.retained.get_mut(index) {
             batch.records = OtapArrowRecords::Logs(Logs::default());
         }
