@@ -10,15 +10,17 @@ use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot}
 use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
-#[cfg(test)]
-use crate::common::background_refresh::new_test_auth_extension_metrics;
 use crate::common::background_refresh::{
     AuthExtensionAcquisitionMetrics, BackgroundProviderMetrics, register_auth_extension_metrics,
+};
+#[cfg(test)]
+use crate::common::background_refresh::{
+    assert_auth_extension_metrics, new_test_auth_extension_metrics,
 };
 
 /// Telemetry metrics for the flat file SASL authentication extension.
 pub struct FlatFileSaslAuthMetrics {
-    pub(crate) acquisition_metrics: MeasurementMetricSet<AuthExtensionAcquisitionMetrics>,
+    acquisition_metrics: MeasurementMetricSet<AuthExtensionAcquisitionMetrics>,
 }
 
 impl std::fmt::Debug for FlatFileSaslAuthMetrics {
@@ -77,73 +79,12 @@ impl BackgroundProviderMetrics for FlatFileSaslAuthMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 
     #[test]
-    fn acquisitions_are_partitioned_by_outcome() {
+    fn records_extension_type_and_outcomes() {
         let registry = TelemetryRegistryHandle::new();
-        let mut metrics = FlatFileSaslAuthMetrics::new_test(&registry);
-
-        metrics.record_acquisition(Outcome::Success, 0.015);
-        metrics.record_acquisition(Outcome::Failure, 0.005);
-        metrics.record_acquisition(Outcome::Failure, 0.005);
-
-        assert_eq!(
-            metrics
-                .acquisition_metrics
-                .get(OutcomeAttributes {
-                    outcome: Outcome::Success,
-                })
-                .acquisitions
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .acquisition_metrics
-                .get(OutcomeAttributes {
-                    outcome: Outcome::Failure,
-                })
-                .acquisitions
-                .get(),
-            2
-        );
-    }
-
-    #[test]
-    fn shared_metrics_record_publish_and_duration() {
-        let registry = TelemetryRegistryHandle::new();
-        let mut metrics = FlatFileSaslAuthMetrics::new_test(&registry);
-
-        metrics.record_publish();
-        metrics.record_publish();
-        metrics.record_acquisition(Outcome::Success, 0.015);
-
-        let success = metrics.acquisition_metrics.get(OutcomeAttributes {
-            outcome: Outcome::Success,
-        });
-        assert_eq!(success.publishes.get(), 2);
-        assert_eq!(success.duration.count, 1);
-        assert_eq!(success.duration.sum, 0.015);
-    }
-
-    #[test]
-    fn terminal_snapshots_and_reporting() {
-        let registry = TelemetryRegistryHandle::new();
-        let mut metrics = FlatFileSaslAuthMetrics::new_test(&registry);
-
-        metrics.record_acquisition(Outcome::Success, 0.01);
-        metrics.record_publish();
-
-        let snapshots = metrics.terminal_snapshots();
-        assert_eq!(snapshots.len(), 1);
-
-        let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(4);
-        metrics.record_acquisition(Outcome::Failure, 0.005);
-        metrics.record_publish();
-        metrics.report(&mut reporter).expect("report succeeds");
-
-        assert_eq!(rx.try_iter().count(), 2);
+        let metrics = FlatFileSaslAuthMetrics::new_test(&registry);
+        assert_auth_extension_metrics(metrics, &registry, super::super::FLAT_FILE_SASL_AUTH_URN);
     }
 }

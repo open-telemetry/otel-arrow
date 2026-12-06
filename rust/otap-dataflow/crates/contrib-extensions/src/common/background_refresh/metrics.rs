@@ -9,6 +9,8 @@ use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
+#[cfg(test)]
+use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
@@ -70,6 +72,84 @@ pub fn new_test_auth_extension_metrics(
             extension_type: Cow::Borrowed(extension_type),
         },
     )
+}
+
+/// Exercises recording, terminal snapshots, and reporting for an extension metrics wrapper,
+/// asserting that datapoints carry `extension.type` and `outcome`.
+#[cfg(test)]
+pub fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
+    mut metrics: M,
+    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    expected_type: &str,
+) {
+    metrics.record_acquisition(Outcome::Success, 0.015);
+    metrics.record_publish();
+    metrics.record_acquisition(Outcome::Failure, 0.005);
+
+    assert_eq!(metrics.terminal_snapshots().len(), 2);
+
+    let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(4);
+    metrics.record_acquisition(Outcome::Success, 0.01);
+    metrics.record_publish();
+    metrics.record_acquisition(Outcome::Failure, 0.005);
+    metrics.report(&mut reporter).expect("report succeeds");
+
+    let reported: Vec<_> = rx.try_iter().collect();
+    assert_eq!(reported.len(), 2);
+    assert_reported_auth_metrics(registry, reported, expected_type);
+}
+
+#[cfg(test)]
+fn assert_reported_auth_metrics(
+    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    reported: Vec<MetricSetSnapshot>,
+    expected_type: &str,
+) {
+    for snapshot in reported {
+        registry.accumulate_metric_set_snapshot(
+            snapshot.key(),
+            snapshot.bucket(),
+            snapshot.get_metrics(),
+        );
+    }
+
+    let mut seen = Vec::new();
+    registry.visit_metrics_and_reset_with_item_attrs(
+        |_desc, _scope, dp_attrs, iter| {
+            let attrs = dp_attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<Vec<_>>();
+            let values = iter
+                .map(|(field, value)| (field.name.to_string(), value.clone()))
+                .collect::<Vec<_>>();
+            seen.push((attrs, values));
+        },
+        false,
+    );
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().any(|(attrs, values)| {
+        attrs.contains(&("extension.type".to_string(), expected_type.to_string()))
+            && attrs.contains(&("outcome".to_string(), "success".to_string()))
+            && values
+                .iter()
+                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(c) if *c >= 1))
+            && values
+                .iter()
+                .any(|(n, v)| n == "publishes" && matches!(v, MetricValue::U64(c) if *c >= 1))
+            && values.iter().any(|(n, v)| n == "duration" && !v.is_zero())
+    }));
+    assert!(seen.iter().any(|(attrs, values)| {
+        attrs.contains(&("extension.type".to_string(), expected_type.to_string()))
+            && attrs.contains(&("outcome".to_string(), "failure".to_string()))
+            && values
+                .iter()
+                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(c) if *c >= 1))
+            && values
+                .iter()
+                .any(|(n, v)| n == "publishes" && matches!(v, MetricValue::U64(0)))
+            && values.iter().any(|(n, v)| n == "duration" && !v.is_zero())
+    }));
 }
 
 /// The metrics operations a background provider metric set must expose.
@@ -216,38 +296,6 @@ mod tests {
         tracker.report(&mut reporter).expect("report succeeds");
         let reported: Vec<_> = rx.try_iter().collect();
         assert_eq!(reported.len(), 2);
-
-        for snapshot in reported {
-            registry.accumulate_metric_set_snapshot(
-                snapshot.key(),
-                snapshot.bucket(),
-                snapshot.get_metrics(),
-            );
-        }
-
-        let mut seen = Vec::new();
-        registry.visit_metrics_and_reset_with_item_attrs(
-            |_desc, _scope, dp_attrs, _iter| {
-                let attrs = dp_attrs
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect::<Vec<_>>();
-                seen.push(attrs);
-            },
-            false,
-        );
-        assert_eq!(seen.len(), 2);
-        assert!(seen.iter().any(|attrs| {
-            attrs.contains(&(
-                "extension.type".to_string(),
-                "urn:otel:extension:test_auth".to_string(),
-            )) && attrs.contains(&("outcome".to_string(), "success".to_string()))
-        }));
-        assert!(seen.iter().any(|attrs| {
-            attrs.contains(&(
-                "extension.type".to_string(),
-                "urn:otel:extension:test_auth".to_string(),
-            )) && attrs.contains(&("outcome".to_string(), "failure".to_string()))
-        }));
+        assert_reported_auth_metrics(&registry, reported, "urn:otel:extension:test_auth");
     }
 }
