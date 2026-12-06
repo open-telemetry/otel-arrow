@@ -1,45 +1,94 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Startup acquisition/publication telemetry, separate from database login.
+//! Lifecycle metrics for startup-only Basic Auth credential publication.
 
-use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
-use otel_arrow_dfe_telemetry_macros::metric_set;
+use otel_arrow_dfe_engine::context::ExtensionContext;
+use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
+use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::registry::EntityKey;
+use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
-use crate::common::background_refresh::BackgroundProviderMetrics;
+use crate::common::background_refresh::{
+    AuthExtensionAcquisitionMetrics, BackgroundProviderMetrics, register_auth_extension_metrics,
+};
+#[cfg(test)]
+use crate::common::background_refresh::{
+    assert_auth_extension_metrics, new_test_auth_extension_metrics,
+};
 
 /// Lifecycle metrics recorded by the shared background provider.
-#[metric_set(name = "extension.azure_key_vault_user_pass_auth")]
-#[derive(Debug, Default, Clone)]
 pub struct AzureKeyVaultUserPassAuthMetrics {
-    /// Successful complete username/password acquisitions.
-    #[metric(unit = "{acquisition}")]
-    pub acquisition_successes: Counter<u64>,
-    /// Failed acquisitions, without partial credential publication.
-    #[metric(unit = "{acquisition}")]
-    pub acquisition_failures: Counter<u64>,
-    /// Complete credentials published to consumers.
-    #[metric(unit = "{credential}")]
-    pub credential_publishes: Counter<u64>,
-    /// Successful complete acquisition duration.
-    #[metric(unit = "ms")]
-    pub acquisition_success_latency: Mmsc,
+    acquisition_metrics: MeasurementMetricSet<AuthExtensionAcquisitionMetrics>,
+}
+
+impl std::fmt::Debug for AzureKeyVaultUserPassAuthMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureKeyVaultUserPassAuthMetrics").finish()
+    }
+}
+
+impl AzureKeyVaultUserPassAuthMetrics {
+    /// Registers the extension's metric sets with the engine extension context.
+    #[must_use]
+    pub fn register(ext_ctx: &ExtensionContext, entity_key: EntityKey) -> Self {
+        Self {
+            acquisition_metrics: register_auth_extension_metrics(
+                ext_ctx,
+                entity_key,
+                super::AZURE_KEY_VAULT_USER_PASS_AUTH_URN,
+            ),
+        }
+    }
+
+    /// Registers the extension's metric sets with a test registry handle.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new_test(
+        registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    ) -> Self {
+        Self {
+            acquisition_metrics: new_test_auth_extension_metrics(
+                registry,
+                super::AZURE_KEY_VAULT_USER_PASS_AUTH_URN,
+            ),
+        }
+    }
 }
 
 impl BackgroundProviderMetrics for AzureKeyVaultUserPassAuthMetrics {
-    fn successes(&mut self) -> &mut Counter<u64> {
-        &mut self.acquisition_successes
+    fn record_acquisition(&mut self, outcome: Outcome, duration_secs: f64) {
+        self.acquisition_metrics
+            .record_acquisition(outcome, duration_secs);
     }
 
-    fn failures(&mut self) -> &mut Counter<u64> {
-        &mut self.acquisition_failures
+    fn record_publish(&mut self) {
+        self.acquisition_metrics.record_publish();
     }
 
-    fn publishes(&mut self) -> &mut Counter<u64> {
-        &mut self.credential_publishes
+    fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
+        self.acquisition_metrics.report(reporter)
     }
 
-    fn success_latency(&mut self) -> &mut Mmsc {
-        &mut self.acquisition_success_latency
+    fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
+        self.acquisition_metrics.terminal_snapshots()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+
+    #[test]
+    fn records_extension_type_and_outcomes() {
+        let registry = TelemetryRegistryHandle::new();
+        let metrics = AzureKeyVaultUserPassAuthMetrics::new_test(&registry);
+        assert_auth_extension_metrics(
+            metrics,
+            &registry,
+            super::super::AZURE_KEY_VAULT_USER_PASS_AUTH_URN,
+        );
     }
 }

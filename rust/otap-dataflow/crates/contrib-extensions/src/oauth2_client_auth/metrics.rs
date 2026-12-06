@@ -1,45 +1,90 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Telemetry for the OAuth 2.0 Client Auth extension.
+//! Telemetry for the OAuth2 Client Auth extension.
 
-use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
-use otel_arrow_dfe_telemetry_macros::metric_set;
+use otel_arrow_dfe_engine::context::ExtensionContext;
+use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
+use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::registry::EntityKey;
+use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
-use crate::common::background_refresh::BackgroundProviderMetrics;
+use crate::common::background_refresh::{
+    AuthExtensionAcquisitionMetrics, BackgroundProviderMetrics, register_auth_extension_metrics,
+};
+#[cfg(test)]
+use crate::common::background_refresh::{
+    assert_auth_extension_metrics, new_test_auth_extension_metrics,
+};
 
-/// Telemetry metrics for the OAuth 2.0 Client Auth extension.
-#[metric_set(name = "extension.oauth2_client_auth")]
-#[derive(Debug, Default, Clone)]
+/// Telemetry metrics for the OAuth2 Client Auth extension.
 pub struct OAuth2ClientAuthMetrics {
-    /// Number of successful token acquisitions.
-    #[metric(unit = "{acquisition}")]
-    pub auth_successes: Counter<u64>,
-    /// Number of failed token acquisitions.
-    #[metric(unit = "{acquisition}")]
-    pub auth_failures: Counter<u64>,
-    /// Number of tokens published to consumers via the watch channel.
-    #[metric(unit = "{token}")]
-    pub auth_token_publish: Counter<u64>,
-    /// Latency of successful acquisitions in milliseconds (min/max/sum/count).
-    #[metric(unit = "ms")]
-    pub auth_success_latency: Mmsc,
+    acquisition_metrics: MeasurementMetricSet<AuthExtensionAcquisitionMetrics>,
+}
+
+impl std::fmt::Debug for OAuth2ClientAuthMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuth2ClientAuthMetrics").finish()
+    }
+}
+
+impl OAuth2ClientAuthMetrics {
+    /// Registers the extension's metric sets with the engine extension context.
+    #[must_use]
+    pub fn register(ext_ctx: &ExtensionContext, entity_key: EntityKey) -> Self {
+        Self {
+            acquisition_metrics: register_auth_extension_metrics(
+                ext_ctx,
+                entity_key,
+                super::OAUTH2_CLIENT_AUTH_URN,
+            ),
+        }
+    }
+
+    /// Registers the extension's metric sets with a test registry handle.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new_test(
+        registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    ) -> Self {
+        Self {
+            acquisition_metrics: new_test_auth_extension_metrics(
+                registry,
+                super::OAUTH2_CLIENT_AUTH_URN,
+            ),
+        }
+    }
 }
 
 impl BackgroundProviderMetrics for OAuth2ClientAuthMetrics {
-    fn successes(&mut self) -> &mut Counter<u64> {
-        &mut self.auth_successes
+    fn record_acquisition(&mut self, outcome: Outcome, duration_secs: f64) {
+        self.acquisition_metrics
+            .record_acquisition(outcome, duration_secs);
     }
 
-    fn failures(&mut self) -> &mut Counter<u64> {
-        &mut self.auth_failures
+    fn record_publish(&mut self) {
+        self.acquisition_metrics.record_publish();
     }
 
-    fn publishes(&mut self) -> &mut Counter<u64> {
-        &mut self.auth_token_publish
+    fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
+        self.acquisition_metrics.report(reporter)
     }
 
-    fn success_latency(&mut self) -> &mut Mmsc {
-        &mut self.auth_success_latency
+    fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
+        self.acquisition_metrics.terminal_snapshots()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+
+    #[test]
+    fn records_extension_type_and_outcomes() {
+        let registry = TelemetryRegistryHandle::new();
+        let metrics = OAuth2ClientAuthMetrics::new_test(&registry);
+        assert_auth_extension_metrics(metrics, &registry, super::super::OAUTH2_CLIENT_AUTH_URN);
     }
 }

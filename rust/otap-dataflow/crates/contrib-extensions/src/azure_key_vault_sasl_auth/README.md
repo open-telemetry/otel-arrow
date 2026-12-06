@@ -145,9 +145,9 @@ slow cold-start identity acquisition; it does not repair permanent failures.
 
 ## Telemetry
 
-The component metric set `extension.azure_key_vault_sasl_auth` records complete
-acquisition successes/failures, credential publications, and successful
-acquisition latency in milliseconds. Shared acquisition events identify only
+The shared `extension.auth` metric set records credential acquisitions,
+credential publications, and acquisition duration in seconds (see
+[Metrics](#metrics)). Shared acquisition events identify only
 the stage (`identity`, `client`, `username`, `password`, or `acquisition`) and a
 bounded error category, never secret values or raw SDK diagnostics.
 Credential construction and token-acquisition failures use `identity`; vault
@@ -191,3 +191,15 @@ desired.
 
 Automated tests inject deterministic SDK transports/credentials and use no
 real Azure resources, accounts, or secrets.
+
+## Metrics
+
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:azure_key_vault_sasl_auth"`):
+
+- `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
+  unit `{acquisition}`.
+- `publishes`: Counter of complete credentials published partitioned by
+  `outcome`, unit `{publication}`.
+- `duration`: Acquisition duration in seconds partitioned by `outcome`
+  (`s`, min/max/sum/count).
