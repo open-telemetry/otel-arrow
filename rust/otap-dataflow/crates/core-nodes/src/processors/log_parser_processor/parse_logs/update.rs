@@ -1329,4 +1329,106 @@ mod tests {
         assert!(!updated.body && !updated.timestamp && !updated.severity);
         assert_eq!(staged.arena.capacity(), 0);
     }
+
+    /// Scenario: Sliced UInt8 dictionaries contain repeated CSV rows, null keys, null dictionary
+    /// values, and more dictionary entries than batch rows (plus a single-row dictionary batch).
+    /// Guarantees: Dict8 slicing, null handling, sparse/disabled dictionary caches, and single-copy
+    /// CSV arena staging all produce exact staged bodies and error counts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sliced_dict8_csv_staging_handles_nulls_and_sparse_cache() {
+        // 5 dictionary values > 4 sliced rows -> exercises DictCache::Sparse and Dict8.
+        let values = Arc::new(StringArray::from(vec![
+            Some("1970-01-01T00:00:02Z,INFO,\"unused\""),
+            Some("1970-01-01T00:00:02Z,INFO,\"hello, \"\"world\"\"\""),
+            None,
+            Some("1970-01-01T00:00:02Z,ERROR,\"other\""),
+            Some("1970-01-01T00:00:02Z,INFO,\"extra\""),
+        ]));
+        let full_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![Some(0), Some(1), None, Some(2), Some(1)]),
+            values,
+        )
+        .unwrap();
+        let sliced: ArrayRef = Arc::new(full_dict.slice(1, 4));
+        let body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1, 1, 1, 1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    sliced.data_type().clone(),
+                    true,
+                )),
+                sliced,
+            ),
+        ]);
+        let config = serde_json::json!({
+            "format": "csv",
+            "columns": ["ts", "sev", "body"],
+            "delimiter": ",",
+            "header": "none",
+            "body": {"source": "body"},
+            "timestamp": {"source": "ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "sev", "mapping": {"INFO": 9, "ERROR": 17}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 1024, "max_scratch_bytes": 8192, "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024, "max_json_depth": 4, "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let times = TimestampNanosecondArray::from(vec![0; 4]);
+        let (staged, counts, updated) = parser
+            .stage_candidates(
+                &body,
+                &times,
+                &times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.0, [0, 0, 0, 0, 0, 2, 0]);
+        assert!(updated.body && updated.timestamp && updated.severity);
+        let expected_body = "hello, \"world\"";
+        assert_eq!(staged.arena.len(), expected_body.len());
+        let first = staged.body_str(0).unwrap();
+        let last = staged.body_str(3).unwrap();
+        assert_eq!(first, expected_body);
+        assert!(std::ptr::eq(first, last));
+        assert!(staged.body_str(1).is_none());
+        assert!(staged.body_str(2).is_none());
+
+        // Single-row Dict8 batch exercises DictCache::Disabled without arena allocation on failure.
+        let single_dict: ArrayRef = Arc::new(full_dict.slice(1, 1));
+        let single_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    single_dict.data_type().clone(),
+                    true,
+                )),
+                single_dict,
+            ),
+        ]);
+        let single_time = TimestampNanosecondArray::from(vec![0]);
+        let (single_staged, single_counts, _) = parser
+            .stage_candidates(
+                &single_body,
+                &single_time,
+                &single_time,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_counts.0, [0; 7]);
+        assert_eq!(single_staged.body_str(0), Some(expected_body));
+    }
 }
