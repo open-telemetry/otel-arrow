@@ -132,7 +132,7 @@ async fn short_ascii_checkpoint_resumes_at_next_record() {
         let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
         let (file_id, epoch, offset, resume) = (seed.file_id, seed.epoch, seed.offset, seed.resume);
         let key = scheduler.admit(seed).unwrap();
-        let mut sink = Batcher::new(&inputs, || now, || 123);
+        let mut sink = Batcher::new(&inputs, move || now, || 123);
         sink.register(
             key,
             file_id,
@@ -1214,6 +1214,357 @@ fn multi_in_flight_out_of_order_ack_and_head_retry_commit_in_order() {
         d.checkpoint(&mut owner, retry_at).unwrap(),
         CheckpointOutcome::NotReady
     ));
+    assert_eq!(
+        owner
+            .state()
+            .unwrap()
+            .get(&file_id)
+            .unwrap()
+            .committed_offset,
+        8
+    );
+}
+
+/// Scenario: Slot 1 (non-head) Nacks while slot 0 is awaiting; slot 0 then Acks and commits before slot 1 retries.
+/// Guarantees: Retrying on slot 1 gates `builder_mut` and new-slot dispatch, committing slot 0 shifts slot 1 to index 0 cleanly, and slot 1 retries and commits in order before intake resumes.
+#[test]
+fn multi_in_flight_non_head_nack_shifts_index_and_gates_intake() {
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use std::task::Waker;
+
+    let f = Fixture::new();
+    let path = f.write("app", b"one\ntwo\nthree\n");
+    let inputs = f.inputs(|c| {
+        c.batch.max_records = 1;
+        c.batch.max_in_flight = 3;
+        c.retry.initial_backoff = Duration::from_millis(10);
+    });
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let file_id = seed.file_id;
+    let now = Instant::now();
+
+    let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+        open(&path).map_err(AccessFailure::from)
+    });
+    let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+    let (epoch, offset, resume) = (seed.epoch, seed.offset, seed.resume);
+    let key = scheduler.admit(seed).unwrap();
+    let mut sink = Batcher::new(&inputs, || now, || 123);
+    sink.register(
+        key,
+        file_id,
+        epoch,
+        offset,
+        resume,
+        &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+    )
+    .unwrap();
+    let _ = scheduler.turn(
+        now,
+        Permission {
+            read: true,
+            process: true,
+            memory: true,
+        },
+        &mut sink,
+        Waker::noop(),
+        || false,
+    );
+    assert_eq!(sink.builder.retained_len(), 3);
+
+    let mut d = Delivery::new(sink, &inputs).unwrap();
+    let first = d.next_attempt(now).unwrap().unwrap();
+    let second = d.next_attempt(now).unwrap().unwrap();
+    d.sent(first.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+    d.sent(second.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+
+    // Non-head Nack on batch 2 blocks new source intake and prevents batch 3 from starting.
+    assert!(
+        d.complete(&second.correlation.calldata(), false, now)
+            .unwrap()
+    );
+    assert!(d.builder_mut(now).is_none());
+    assert!(d.next_attempt(now).unwrap().is_none());
+
+    // Batch 1 Acks and commits, shifting batch 2 from slot index 1 to index 0.
+    assert!(
+        d.complete(&first.correlation.calldata(), true, now)
+            .unwrap()
+    );
+    let CheckpointOutcome::Applied(p1) = d.checkpoint(&mut owner, now).unwrap() else {
+        panic!("expected batch 1 checkpoint");
+    };
+    assert_eq!(p1[0].new_committed_offset, 4);
+    assert!(d.builder_mut(now).is_none());
+    assert!(d.next_attempt(now).unwrap().is_none());
+
+    // Batch 2 retries from its new index 0; intake stays gated while retry is in flight.
+    let retry_at = d.next_deadline().unwrap();
+    let retry2 = d.next_attempt(retry_at).unwrap().unwrap();
+    assert_eq!(retry2.correlation.calldata()[0], second.correlation.calldata()[0]);
+    assert_eq!(u64::from(retry2.correlation.calldata()[1]), 2);
+    assert!(d.builder_mut(retry_at).is_none());
+    d.sent(retry2.correlation, SendOutcome::Accepted, retry_at)
+        .unwrap();
+    assert!(d.builder_mut(retry_at).is_none());
+    assert!(
+        d.complete(&retry2.correlation.calldata(), true, retry_at)
+            .unwrap()
+    );
+    let CheckpointOutcome::Applied(p2) = d.checkpoint(&mut owner, retry_at).unwrap() else {
+        panic!("expected batch 2 checkpoint");
+    };
+    assert_eq!(p2[0].new_committed_offset, 8);
+
+    // Once the retrying slot is applied and released, batch 3 can dispatch and intake resumes.
+    assert!(d.builder_mut(retry_at).is_some());
+    let third = d.next_attempt(retry_at).unwrap().unwrap();
+    d.sent(third.correlation, SendOutcome::Accepted, retry_at)
+        .unwrap();
+    assert!(
+        d.complete(&third.correlation.calldata(), true, retry_at)
+            .unwrap()
+    );
+    let CheckpointOutcome::Applied(p3) = d.checkpoint(&mut owner, retry_at).unwrap() else {
+        panic!("expected batch 3 checkpoint");
+    };
+    assert_eq!(p3[0].new_committed_offset, 14);
+}
+
+/// Scenario: Two slots enter backoff with different due times, then both become due; a second test exhausts retries under `RetryExhaustion::Fail`.
+/// Guarantees: `next_attempt` prioritizes slot 0 (head) over slot 1 when both are due, gates new slots during `DeliveryPaused`, and `Fail` stops closed on per-slot exhaustion.
+#[test]
+fn multi_in_flight_dual_backoff_priority_and_per_slot_exhaustion() {
+    use crate::receivers::filelog_receiver::config::RetryExhaustion;
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use std::task::Waker;
+
+    let setup = |exhaustion: RetryExhaustion| {
+        let f = Fixture::new();
+        let path = f.write("app", b"one\ntwo\nthree\n");
+        let inputs = f.inputs(|c| {
+            c.batch.max_records = 1;
+            c.batch.max_in_flight = 3;
+            c.retry.max_attempts = 2;
+            c.retry.initial_backoff = Duration::from_millis(10);
+            c.retry.max_backoff = Duration::from_millis(40);
+            c.on_retry_exhaustion = exhaustion;
+        });
+        let mut owner = f.owner(&inputs);
+        let seed = commit(&mut owner, &path, Context::Unrelated);
+        let file_id = seed.file_id;
+        let now = Instant::now();
+        let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+            open(&path).map_err(AccessFailure::from)
+        });
+        let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+        let (epoch, offset, resume) = (seed.epoch, seed.offset, seed.resume);
+        let key = scheduler.admit(seed).unwrap();
+        let mut sink = Batcher::new(&inputs, move || now, || 123);
+        sink.register(
+            key,
+            file_id,
+            epoch,
+            offset,
+            resume,
+            &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+        )
+        .unwrap();
+        let _ = scheduler.turn(
+            now,
+            Permission {
+                read: true,
+                process: true,
+                memory: true,
+            },
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        let d = Delivery::new(sink, &inputs).unwrap();
+        (f, owner, d, now)
+    };
+
+    // Pause policy: slot 1 Nacks earlier, slot 0 Nacks later; when both are due, slot 0 goes first.
+    let (_f, _owner, mut d, now) = setup(RetryExhaustion::Pause);
+    let b1 = d.next_attempt(now).unwrap().unwrap();
+    let b2 = d.next_attempt(now).unwrap().unwrap();
+    d.sent(b1.correlation, SendOutcome::Accepted, now).unwrap();
+    d.sent(b2.correlation, SendOutcome::Accepted, now).unwrap();
+
+    assert!(d.complete(&b2.correlation.calldata(), false, now).unwrap());
+    let t_later = now + Duration::from_millis(5);
+    assert!(
+        d.complete(&b1.correlation.calldata(), false, t_later)
+            .unwrap()
+    );
+    assert_eq!(d.next_deadline(), Some(now + Duration::from_millis(10)));
+
+    // At t_both, both slots are due: slot 0 (head) must be chosen before slot 1.
+    let t_both = t_later + Duration::from_millis(10);
+    let r1 = d.next_attempt(t_both).unwrap().unwrap();
+    assert_eq!(r1.correlation.calldata()[0], b1.correlation.calldata()[0]);
+    let r2 = d.next_attempt(t_both).unwrap().unwrap();
+    assert_eq!(r2.correlation.calldata()[0], b2.correlation.calldata()[0]);
+    // Third retained batch remains gated while existing slots are retrying.
+    assert!(d.next_attempt(t_both).unwrap().is_none());
+
+    // Exhaust slot 0 into DeliveryPaused (used == max_attempts == 2 -> max_backoff = 40ms).
+    d.sent(r1.correlation, SendOutcome::Accepted, t_both)
+        .unwrap();
+    assert!(
+        d.complete(&r1.correlation.calldata(), false, t_both)
+            .unwrap()
+    );
+    assert_eq!(d.next_deadline(), Some(t_both + Duration::from_millis(40)));
+    assert!(d.builder_mut(t_both).is_none());
+
+    // Fail policy: exhausting slot 1 fails closed without advancing checkpoint.
+    let (_f2, owner2, mut d2, now2) = setup(RetryExhaustion::Fail);
+    let a1 = d2.next_attempt(now2).unwrap().unwrap();
+    let a2 = d2.next_attempt(now2).unwrap().unwrap();
+    d2.sent(a1.correlation, SendOutcome::Accepted, now2)
+        .unwrap();
+    d2.sent(a2.correlation, SendOutcome::Accepted, now2)
+        .unwrap();
+    assert!(
+        d2.complete(&a2.correlation.calldata(), false, now2)
+            .unwrap()
+    );
+    let retry_at = d2.next_deadline().unwrap();
+    let a2_retry = d2.next_attempt(retry_at).unwrap().unwrap();
+    d2.sent(a2_retry.correlation, SendOutcome::Accepted, retry_at)
+        .unwrap();
+    assert!(matches!(
+        d2.complete(&a2_retry.correlation.calldata(), false, retry_at),
+        Err(DeliveryError::RetryExhausted)
+    ));
+    assert!(d2.is_stopped());
+    assert_eq!(owner2.state().unwrap().records().next().unwrap().committed_offset, 0);
+}
+
+/// Scenario: Slot 0 hits a partial WAL append (`SlotPhase::Resolving`) while slot 1 is awaiting and then Acks out of order.
+/// Guarantees: `Resolving` blocks `builder_mut` and `next_attempt` and dominates `next_deadline`, slot 1's Ack still releases its Arrow payload immediately, and both batches commit in order once slot 0 resolves.
+#[test]
+fn multi_in_flight_head_resolving_allows_tail_ack_and_payload_release() {
+    use crate::receivers::filelog_receiver::scheduler::{
+        Permission, ReaderKey, Scheduler,
+        batch::Batcher,
+        io::{AccessFailure, LinuxIo},
+    };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+    use std::task::Waker;
+
+    let f = Fixture::new();
+    let path = f.write("app", b"one\ntwo\n");
+    let inputs = f.inputs(|c| {
+        c.batch.max_records = 1;
+        c.batch.max_in_flight = 3;
+        c.retry.initial_backoff = Duration::from_millis(10);
+        c.retry.max_backoff = Duration::from_millis(25);
+    });
+    let mut owner = f.owner(&inputs);
+    let seed = commit(&mut owner, &path, Context::Unrelated);
+    let file_id = seed.file_id;
+    let now = Instant::now();
+
+    let io = LinuxIo(|_: ReaderKey, _: &mut dyn FnMut() -> bool| {
+        open(&path).map_err(AccessFailure::from)
+    });
+    let mut scheduler = Scheduler::from_inputs(io, &inputs, 32, Arc::default(), now).unwrap();
+    let (epoch, offset, resume) = (seed.epoch, seed.offset, seed.resume);
+    let key = scheduler.admit(seed).unwrap();
+    let mut sink = Batcher::new(&inputs, || now, || 123);
+    sink.register(
+        key,
+        file_id,
+        epoch,
+        offset,
+        resume,
+        &cp::AdvisoryPath::from_unix_bytes(b"app").unwrap(),
+    )
+    .unwrap();
+    let _ = scheduler.turn(
+        now,
+        Permission {
+            read: true,
+            process: true,
+            memory: true,
+        },
+        &mut sink,
+        Waker::noop(),
+        || false,
+    );
+    assert_eq!(sink.builder.retained_len(), 2);
+
+    let mut d = Delivery::new(sink, &inputs).unwrap();
+    let first = d.next_attempt(now).unwrap().unwrap();
+    let second = d.next_attempt(now).unwrap().unwrap();
+    d.sent(first.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+    d.sent(second.correlation, SendOutcome::Accepted, now)
+        .unwrap();
+
+    // Ack slot 0 and inject a partial WAL write so slot 0 enters Resolving.
+    assert!(
+        d.complete(&first.correlation.calldata(), true, now)
+            .unwrap()
+    );
+    owner.store.inject_write_failure_after(0);
+    assert!(matches!(
+        d.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Blocked(Blocked {
+            owner: PendingOwner::Batch,
+            cause: Some(_),
+        })
+    ));
+    let resolve_at = now + Duration::from_millis(25);
+    assert_eq!(d.next_deadline(), Some(resolve_at));
+    assert!(d.builder_mut(now).is_none());
+    assert!(d.next_attempt(now).unwrap().is_none());
+
+    // While slot 0 is Resolving, slot 1 Acks out of order and releases its Arrow payload immediately.
+    assert!(
+        d.complete(&second.correlation.calldata(), true, now)
+            .unwrap()
+    );
+    assert!(
+        d.builder()
+            .builder
+            .retained_at(1)
+            .unwrap()
+            .records
+            .get(ArrowPayloadType::Logs)
+            .is_none()
+    );
+    assert!(matches!(
+        d.checkpoint(&mut owner, now).unwrap(),
+        CheckpointOutcome::Blocked(Blocked {
+            owner: PendingOwner::Batch,
+            cause: None,
+        })
+    ));
+
+    // At resolve_at, slot 0 resolves and commits, then slot 1 commits in order.
+    let CheckpointOutcome::Applied(p1) = d.checkpoint(&mut owner, resolve_at).unwrap() else {
+        panic!("expected resolved batch 1 checkpoint");
+    };
+    assert_eq!(p1[0].new_committed_offset, 4);
+    let CheckpointOutcome::Applied(p2) = d.checkpoint(&mut owner, resolve_at).unwrap() else {
+        panic!("expected batch 2 checkpoint");
+    };
+    assert_eq!(p2[0].new_committed_offset, 8);
     assert_eq!(
         owner
             .state()
