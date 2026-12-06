@@ -157,11 +157,7 @@ impl Probe {
             .try_send(offset)
             .expect("publish committed offset");
     }
-    pub(super) fn completed(
-        &self,
-        data: &otel_arrow_dfe_engine::control::CallData,
-        ack: bool,
-    ) {
+    pub(super) fn completed(&self, data: &otel_arrow_dfe_engine::control::CallData, ack: bool) {
         let route = data.iter().copied().map(u64::from).collect();
         let _ = self.completed.try_send((route, ack));
     }
