@@ -37,54 +37,36 @@ struct StagedCandidate<'parser> {
     severity: Option<(&'parser str, u8)>,
 }
 
-enum StringInput<'a> {
-    Native(&'a StringArray),
-    Dict8(&'a DictionaryArray<UInt8Type>, &'a StringArray),
-    Dict16(&'a DictionaryArray<UInt16Type>, &'a StringArray),
-}
+struct StringInput<'a>(MaybeDictArrayAccessor<'a, StringArray>);
 
 impl<'a> StringInput<'a> {
     fn try_new(array: &'a ArrayRef) -> Result<Self> {
-        let _ = MaybeDictArrayAccessor::<StringArray>::try_new(array)?;
-        if let Some(native) = array.as_any().downcast_ref::<StringArray>() {
-            return Ok(Self::Native(native));
-        }
-        if let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-            let values = dict
-                .values()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("validated string dictionary");
-            return Ok(Self::Dict8(dict, values));
-        }
-        let dict = array
-            .as_any()
-            .downcast_ref::<DictionaryArray<UInt16Type>>()
-            .expect("validated string dictionary");
-        let values = dict
-            .values()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("validated string dictionary");
-        Ok(Self::Dict16(dict, values))
+        Ok(Self(MaybeDictArrayAccessor::<StringArray>::try_new(array)?))
     }
 
     fn dict_len(&self) -> Option<usize> {
-        match self {
-            Self::Native(_) => None,
-            Self::Dict8(_, values) | Self::Dict16(_, values) => Some(values.len()),
+        match &self.0 {
+            MaybeDictArrayAccessor::Native(_) => None,
+            MaybeDictArrayAccessor::Dictionary8(dict) => Some(dict.values().len()),
+            MaybeDictArrayAccessor::Dictionary16(dict) => Some(dict.values().len()),
         }
     }
 
     fn key_and_str_at(&self, row: usize) -> Option<(Option<usize>, &'a str)> {
-        match self {
-            Self::Native(array) => array.is_valid(row).then(|| (None, array.value(row))),
-            Self::Dict8(dict, values) => dict
-                .key(row)
-                .and_then(|key| values.is_valid(key).then(|| (Some(key), values.value(key)))),
-            Self::Dict16(dict, values) => dict
-                .key(row)
-                .and_then(|key| values.is_valid(key).then(|| (Some(key), values.value(key)))),
+        match &self.0 {
+            MaybeDictArrayAccessor::Native(array) => {
+                array.is_valid(row).then(|| (None, array.value(row)))
+            }
+            MaybeDictArrayAccessor::Dictionary8(dict) => dict.inner().key(row).and_then(|key| {
+                dict.values()
+                    .is_valid(key)
+                    .then(|| (Some(key), dict.values().value(key)))
+            }),
+            MaybeDictArrayAccessor::Dictionary16(dict) => dict.inner().key(row).and_then(|key| {
+                dict.values()
+                    .is_valid(key)
+                    .then(|| (Some(key), dict.values().value(key)))
+            }),
         }
     }
 
