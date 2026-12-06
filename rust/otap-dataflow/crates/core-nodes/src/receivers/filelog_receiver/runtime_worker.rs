@@ -708,7 +708,9 @@ pub(super) fn run(
                 .expect("report live sync");
         }
         let _ = sync;
-        while let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)? {
+        while !cancel.is_cancelled()
+            && let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)?
+        {
             for delta in progress {
                 let key = *readers
                     .get(&delta.file_id)
