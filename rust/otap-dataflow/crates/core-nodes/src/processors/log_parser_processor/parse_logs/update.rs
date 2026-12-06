@@ -79,8 +79,7 @@ impl<'a> StringInput<'a> {
     }
 }
 
-type DictCacheEntry<'parser> =
-    std::result::Result<ParsedTemplate<'parser, StagedBody>, DataError>;
+type DictCacheEntry<'parser> = std::result::Result<ParsedTemplate<'parser, StagedBody>, DataError>;
 
 enum DictCache<'parser> {
     Disabled,
@@ -704,14 +703,8 @@ mod tests {
             "limits":{"max_input_bytes":1024,"max_scratch_bytes":8192,"max_pattern_bytes":100,
                 "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let event = TimestampNanosecondArray::from(vec![
-            Some(11),
-            None,
-            None,
-            Some(0),
-            Some(0),
-            Some(0),
-        ]);
+        let event =
+            TimestampNanosecondArray::from(vec![Some(11), None, None, Some(0), Some(0), Some(0)]);
         let observed = TimestampNanosecondArray::from(vec![
             Some(101),
             Some(202),
@@ -1520,5 +1513,33 @@ mod tests {
             .unwrap();
         assert_eq!(single_counts.0, [0; 7]);
         assert_eq!(single_staged.body_str(0), Some(expected_body));
+    }
+
+    /// Scenario: `stage_body` receives input spans whose start or length exceeds `u32::MAX`.
+    /// Guarantees: Overflowing spans fail with `DataError::Limit` without touching the arena.
+    #[test]
+    fn stage_body_rejects_u32_span_overflow() {
+        let mut arena = String::new();
+        assert_eq!(
+            stage_body(
+                ExtractedStr::Input {
+                    start: (u32::MAX as usize) + 1,
+                    len: 0,
+                },
+                &mut arena,
+            ),
+            Err(DataError::Limit)
+        );
+        assert_eq!(
+            stage_body(
+                ExtractedStr::Input {
+                    start: 0,
+                    len: (u32::MAX as usize) + 1,
+                },
+                &mut arena,
+            ),
+            Err(DataError::Limit)
+        );
+        assert_eq!(arena.capacity(), 0);
     }
 }
