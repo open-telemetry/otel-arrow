@@ -527,6 +527,10 @@ mod test {
         }
     }
 
+    /// Scenario: `encode_any_value_field` encodes `Bytes`, `Str`, and `Map` rows whose valid
+    /// UInt8 dictionary keys point to null value entries with nonempty backing bytes.
+    /// Guarantees: None of the stale backing bytes are emitted; `Bytes` and `Str` encode as
+    /// typed empty values (empty bytes and `""`), while `Map` encodes as an unset `AnyValue`.
     #[test]
     fn test_null_dictionary_value_with_nonempty_backing_bytes_not_emitted() {
         use arrow::array::{ArrayRef, BinaryArray, DictionaryArray, StringArray, UInt8Array};
