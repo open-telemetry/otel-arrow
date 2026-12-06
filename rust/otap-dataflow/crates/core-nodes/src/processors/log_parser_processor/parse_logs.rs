@@ -399,16 +399,19 @@ impl Parser {
             ParsedTimestamp::None
         };
         let severity = if let Some(mapping) = &self.config.severity {
-            let text = lookup(index)
-                .map_err(|_| DataError::Severity)?
-                .ok_or(DataError::Severity)?
-                .as_str(input);
-            // Borrow the configured severity key directly to avoid per-record string allocations.
-            mapping
-                .mapping
-                .get_key_value(text)
-                .map(|(key, &number)| Some((key.as_str(), number)))
-                .ok_or(DataError::Severity)
+            // Defer lookup/mapping failures until `resolve()` so dictionary-cached records still
+            // report missing-timestamp (`ObservedFallback`) errors ahead of severity errors.
+            lookup(index)
+                .map_err(|_| DataError::Severity)
+                .and_then(|value| value.ok_or(DataError::Severity))
+                .and_then(|value| {
+                    // Borrow the configured severity key directly to avoid per-record allocations.
+                    mapping
+                        .mapping
+                        .get_key_value(value.as_str(input))
+                        .map(|(key, &number)| Some((key.as_str(), number)))
+                        .ok_or(DataError::Severity)
+                })
         } else {
             Ok(None)
         };
