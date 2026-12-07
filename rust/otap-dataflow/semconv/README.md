@@ -85,6 +85,58 @@ consumers, defaults, and validation limits.
 
 ## Validation
 
+The [entity type map](entity-signal-graph.svg) shows registry types.
+Solid arrows connect parent and enclosed scopes; dashed arrows connect base
+scopes and variants.
+
+The [Self-observability guide](../docs/self-observability.md#entity-map-and-signal-catalog)
+links to the interactive map published from `main`. GitHub's image preview is
+static. To explore this revision offline, download its SVG and open it in a
+browser. The **Publish semconv entity map** workflow republishes changed SVGs
+after merge; maintainers can also run it manually from `main`.
+
+- Select an entity to see its events and metric sets. Expand **Shared context**
+  for its identifying and descriptive attributes and the separate resource.
+- Press `E` for **Events** or `M` for **Metric sets** in the selected entity.
+  These shortcuts leave your filter intact and are inactive while typing.
+- The map's upper-left corner lists its keyboard shortcuts. The **Day/Night**
+  switch in the upper-right of the title band follows your system appearance
+  until you choose a theme. Night uses the embedded engine UI's dark blue palette.
+- Choose **Selected entity** to filter its signals, or **All entities** to
+  search the registry by entity, event, metric set, metric, or signal attribute
+  key. You can also start from **Search all entities** on the map. Each global
+  signal result appears once; expand it and choose a producing entity to open
+  the matching signal there. Switching search scopes keeps your query.
+- On wide screens the inspector takes one third of the window. Drag the
+  divider to resize it; double-click to reset. With a map card focused, use
+  Up/Down to follow a branch, Left/Right to move across a row, or `/` to search.
+- On narrow screens, Up/Down browse the outline and Left/Right go to the
+  parent or first child. Press Enter to inspect and Escape to return to the map.
+
+To regenerate the standalone SVG, install **Weaver v0.28.0** on your `PATH`
+and run `cargo xtask semconv-graph` from `rust/otap-dataflow`. The command is a
+thin wrapper around `weaver registry generate entity-map --v2`: it supplies
+the embedded UI logo and output path. Pass an optional filename to write a
+preview without replacing the checked-in diagram.
+
+Equivalently, to generate it without Rust:
+
+```bash
+logo=$(base64 < crates/admin/ui/opentelemetry-logo.svg | tr -d '\r\n')
+weaver registry generate entity-map semconv --v2 --registry semconv \
+  --templates semconv-codegen/templates \
+  --params semconv-codegen/entity-map-layout.yaml --param "logo_base64=$logo"
+```
+
+The [Weaver target](../semconv-codegen/templates/registry/entity-map/) derives
+the cards, relationships, signal lists and inspector metadata from the resolved
+registry. The [layout parameters](../semconv-codegen/entity-map-layout.yaml)
+hold only the card positions, accents and reading order. Add a layout entry
+when adding an entity; changing a signal needs no layout change. The template
+inlines the CSS and JavaScript, so the browser needs neither Weaver nor network
+access. Run `python3 semconv-codegen/tests/test_entity_map.py` to exercise the
+target against a small offline registry.
+
 Run the check from `rust/otap-dataflow`:
 
 ```bash
@@ -94,6 +146,20 @@ weaver registry check --v2 --registry semconv
 The command validates the v2 registry and imported references. CI pins Weaver
 to v0.28.0, runs the static check with `--v2`, and live-checks telemetry emitted
 by an exercised engine scenario against the same registry.
+
+Run `cargo xtask semconv-check` to compare the registry and the Rust type
+mapping in `semconv-codegen/metric-sets.yaml` against production Rust
+declarations. The checker verifies resource and instrumentation scope
+associations separately. When the Rust syntax does not determine an attribute
+type, it preserves the compiler-audited registry type. Use
+`cargo xtask semconv-inventory` to inspect the source inventory as JSON.
+
+A wire metric can have several Rust implementations. The inventory lists each
+under `declarations`, keyed by Rust type. The checker compares each one's
+description and concrete instrument with the canonical metric. If a mapping
+intentionally differs (for example, a normal-resolution histogram), record
+only that difference in the catalog's `rust.types[].overrides`, keyed by
+canonical metric name. This does not create a second wire metric.
 
 ## Updating the contract
 

@@ -1370,3 +1370,36 @@ impl<I: ReaderIo> Scheduler<I> {
 
 #[cfg(test)]
 mod tests;
+
+/// Drives the real standalone `Partial::next()` for the isolated allocation test.
+/// Each input must contain exactly one complete line.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub fn allocation_test_reader() -> impl FnMut(&[u8]) -> super::framer::LineFrame {
+    use super::{
+        decoder::{Encoding, OnDecodeError},
+        framer::{LineConfig, OversizeBehavior},
+    };
+    let cfg = FramingConfig::Line(LineConfig {
+        encoding: Encoding::Utf8,
+        on_decode_error: OnDecodeError::PreserveRaw,
+        max_line_bytes: 4096,
+        max_record_bytes: 4096,
+        oversize: OversizeBehavior::Split,
+    });
+    let mut partial = cfg
+        .create(0, false, &Window::empty(), cp::FramingResume::Clean)
+        .expect("valid standalone allocation-test reader");
+    move |input| {
+        let mut rest = input;
+        loop {
+            let step = partial.next(rest, &mut None);
+            assert!(step.advanced && step.error.is_none());
+            rest = &rest[step.consumed..];
+            if let Some(Frame::Line(frame)) = step.frame {
+                assert!(rest.is_empty());
+                return frame;
+            }
+        }
+    }
+}
