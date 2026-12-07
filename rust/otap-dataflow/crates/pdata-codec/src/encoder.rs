@@ -116,15 +116,16 @@ impl<'a> EncodeOutput<'a> {
                     bytes
                 } else if len > 0 && capacity > output.max_retained_capacity {
                     // The oversized scratch allocation will be discarded on drop anyway.
-                    // Detach and shrink it in place before allocating the capped
-                    // replacement so peak heap never holds oversized scratch, copied
-                    // bytes, and replacement buffer simultaneously.
-                    let (bytes, _) = output.buffer.take_into_bytes();
-                    let mut vec = Vec::from(bytes);
-                    vec.shrink_to_fit();
+                    // Copy first, then drop the oversized scratch before allocating the
+                    // capped replacement so peak heap never holds oversized scratch,
+                    // copied bytes, and replacement buffer simultaneously (and avoid
+                    // `Vec::shrink_to_fit`, which triggers costly `mremap` syscalls on
+                    // large allocations).
+                    let bytes = Bytes::copy_from_slice(output.buffer.as_ref());
                     let target = output.max_retained_capacity.min(output.buffer.limit());
+                    drop(output.buffer.take_into_bytes());
                     output.buffer.ensure_capacity(target);
-                    Bytes::from(vec)
+                    bytes
                 } else {
                     Bytes::copy_from_slice(output.buffer.as_ref())
                 }
