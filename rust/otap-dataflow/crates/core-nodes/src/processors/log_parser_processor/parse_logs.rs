@@ -6,7 +6,9 @@
 use chrono::{DateTime, Timelike};
 use regex_automata::{Anchored, Input, PatternID, meta, nfa::thompson, util::captures::Captures};
 use serde::Deserialize;
-use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
+#[cfg(any(test, feature = "bench"))]
+use std::borrow::Cow;
+use std::{cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
 
 mod json;
 mod update;
@@ -77,6 +79,7 @@ impl<'parser, B> ParsedTemplate<'parser, B> {
     }
 }
 
+#[cfg(any(test, feature = "bench"))]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Candidate<'parser, 'input> {
     pub body: Option<Cow<'input, str>>,
@@ -203,6 +206,7 @@ impl Parser {
         Ok(scratch)
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub(super) fn parse<'parser, 'input>(
         &'parser self,
         input: &'input str,
