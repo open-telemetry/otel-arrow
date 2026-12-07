@@ -22,6 +22,25 @@ events:
         sources:
         - crates/dev-nodes/src/exporters/perf_exporter/mod.rs
         availability: []
+- name: traffic_generator.annotations_enabled_but_none_found
+  brief: Emitted when traffic-generator annotations are enabled but the semantic-convention registry contains none.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/producer.rs
+        availability: []
 - name: traffic_generator.completion_drain.deadline_reached
   brief: Emitted by OTAP Dataflow as `traffic_generator.completion_drain.deadline_reached`.
   stability: development
