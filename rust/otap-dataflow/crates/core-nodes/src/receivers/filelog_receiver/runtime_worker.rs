@@ -68,6 +68,8 @@ pub(super) enum Command {
     #[cfg(test)]
     InspectProbeBudget(flume::Sender<Arc<ProbeBudget>>),
     #[cfg(test)]
+    InspectRetained(flume::Sender<Vec<usize>>),
+    #[cfg(test)]
     CheckReopen(flume::Sender<Result<(), FileAccessError>>),
     #[cfg(test)]
     Evict,
@@ -1259,6 +1261,21 @@ where
                 })
                 .collect::<Result<Vec<_>, Failure>>()?;
             let _ = reply.try_send((offsets, delivery.builder().frames));
+        }
+        #[cfg(test)]
+        Command::InspectRetained(reply) => {
+            use super::delivery::RetainedBatch;
+            let items = (0..delivery.builder().retained_len())
+                .map(|i| {
+                    delivery
+                        .builder()
+                        .retained_at(i)
+                        .expect("valid retained index")
+                        .records
+                        .num_items()
+                })
+                .collect();
+            let _ = reply.try_send(items);
         }
         Command::Drain => {
             #[cfg(test)]
