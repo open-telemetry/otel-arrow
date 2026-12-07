@@ -96,11 +96,10 @@ impl<'a> EncodeOutput<'a> {
     /// Produces owned bytes for an asynchronous send.
     ///
     /// Scratch-backed output detaches zero-copy when unused slack is at most
-    /// 12.5% (`capacity - len <= capacity / 8`), matching jemalloc's large
-    /// size-class step so detaching adds no retained memory. Otherwise it
-    /// copies into exact-sized [`Bytes`] and keeps the scratch buffer attached
-    /// so concurrent in-flight sends do not pin oversized slack and subsequent
-    /// encodes reuse the warm allocation.
+    /// 12.5% (`capacity - len <= capacity / 8`, roughly one `jemalloc` large
+    /// size-class step) to bound retained slack per in-flight send. Otherwise
+    /// it returns tightly sized [`Bytes`] while keeping reusable scratch
+    /// attached (or dropping oversized scratch before restoring the cap).
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
         match self.0 {
