@@ -25,6 +25,10 @@ mod linux {
             "one_owned_body_per_short_record",
             one_owned_body_per_short_record,
         );
+        allocation::run(
+            "one_owned_body_per_utf8_record",
+            one_owned_body_per_utf8_record,
+        );
     }
 
     /// Scenario: A warmed standalone UTF-8 reader emits equal-length lines under PreserveRaw.
@@ -53,5 +57,45 @@ mod linux {
         let bad = read(b"bad\xff\n");
         assert!(matches!(bad.body, LineBody::Bytes(ref b) if b == b"bad\xff"));
         assert!(matches!(clean.body, LineBody::Text(ref s) if s == "held"));
+    }
+
+    /// Scenario: Complete UTF-8 lines span the old ASCII limit and are interleaved with short records.
+    /// Guarantees: Each bounded complete line allocates only its exact text body, without retained raw capacity.
+    fn one_owned_body_per_utf8_record() {
+        let _profiler = allocation::profiler("filelog_shadow_allocations", "utf8_lines");
+        let mut read = allocation_test_reader();
+        let inputs: Vec<_> = [128, 511, 512, 513, 1024, 4096]
+            .into_iter()
+            .map(|len| {
+                let mut bytes = vec![b'x'; len];
+                bytes[0..4].copy_from_slice("\u{1f600}".as_bytes());
+                bytes[len - 1] = b'\n';
+                bytes
+            })
+            .collect();
+        drop(read(b"warm\n"));
+        let before = dhat::HeapStats::get();
+        for _ in 0..128 {
+            for input in &inputs {
+                let frame = read(std::hint::black_box(input));
+                assert!(
+                    matches!(&frame.body, LineBody::Text(s) if s.as_bytes() == &input[..input.len() - 1])
+                );
+                assert!(frame.source_body.is_none());
+            }
+        }
+        let after = dhat::HeapStats::get();
+        dhat::assert_eq!(
+            after.total_blocks - before.total_blocks,
+            128 * inputs.len() as u64
+        );
+        dhat::assert_eq!(
+            after.total_bytes - before.total_bytes,
+            128 * inputs
+                .iter()
+                .map(|input| input.len() as u64 - 1)
+                .sum::<u64>()
+        );
+        dhat::assert_eq!(after.curr_bytes, before.curr_bytes);
     }
 }

@@ -49,12 +49,21 @@ complete_partial(Idle | PermanentEof) -> Result<CompletionStep, LineFailure>
 | `CompletionStep.complete` | True ends this operation, not necessarily the split sequence. Otherwise repeat with the same reason. |
 
 Scalar `LineFramer::next()` accepts at most four fresh bytes per call. In
-standalone UTF-8 line mode, `scheduler_step()` can consume one complete eligible
-ASCII line of up to 512 bytes including LF. A 512-byte line qualifies when it
-meets the other eligibility conditions. A 513-byte line falls back to scalar
-steps. The configured body size limit still excludes LF. An eligible standalone
-line owns its exact ASCII bytes as text and has `source_body: None`, including
-under `PreserveRaw`. Scalar text frames retain their usual source shadow.
+standalone UTF-8 line mode, `scheduler_step()` scans at most 4 KiB and consumes
+the valid prefix through at most one LF. Longer lines continue across steps and
+source reads rather than falling back to per-character decoding. Validation
+stops before malformed or incomplete units; the scalar path handles them, BOM
+probing, pending decoder events, offset overflow and size-policy transitions.
+After a malformed unit, the rest of that frame or fragment uses scalar steps
+to avoid repeatedly scanning overlapping newline windows. Emission resets this
+eligibility; a later clean frame can use bulk processing again.
+The configured body size limit still excludes LF.
+
+A complete clean line validated in one step owns its exact UTF-8 bytes as text
+and has `source_body: None`, including under `PreserveRaw`. Partial lines retain
+their source shadow from the beginning, since later malformed input or splitting
+may require byte output. Scalar frames retain their usual shadow. Multiline
+continues to use scalar decoding and its existing source-ownership contract.
 
 `next` handles at most one decoded event or retained overflow unit. Empty input
 drains work without completing an incomplete line. On `Err(LineFailure)`, advance
@@ -178,8 +187,14 @@ raw mode uses one byte buffer. On first use, each buffer requests at least
 targets remain capped at `B` each. Combined retained body lengths are at most
 `2 * B`; memory accounting uses reported capacities, which may exceed requested
 targets. Decoder state and one retained event are inline. Truncate memory does
-not grow with the tail. There is no per-unit heap allocation, rescanning,
+not grow with the tail. There is no per-unit heap allocation, unbounded rescanning,
 synchronization or retained input borrow.
+
+Complete one-step UTF-8 lines request only their body length and no raw shadow.
+Bulk partial appends use the same capped geometric growth as scalar appends;
+they do not allocate a second source-read buffer or reserve `B` eagerly.
+The 4-KiB bound covers scanning, validation and newly appended bytes, not an
+allocator's possible relocation of existing bounded body storage.
 
 `retained_capacity()` reports owned heap capacities; add `size_of::<LineFramer>()`
 for inline storage. Caller scratch, transferred output, allocator overhead and
