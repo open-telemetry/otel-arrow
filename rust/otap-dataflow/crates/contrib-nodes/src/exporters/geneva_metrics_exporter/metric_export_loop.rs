@@ -3,8 +3,11 @@
 
 use super::encoder::{self, Packet};
 use super::otlp_to_geneva::{Config, MappingError};
-use super::publishing::{MetricsPublisher, PrepareError, PublishError, prepare_publication};
+use super::publishing::{
+    MetricsPublisher, PrepareError, PublicationPreparation, PublishError, prepare_publication,
+};
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -21,6 +24,7 @@ use otel_arrow_dfe_otap::http_client_auth::{
 use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use std::future::poll_fn;
+use std::rc::Rc;
 use std::time::Instant;
 
 const UNSUPPORTED_SIGNAL_MESSAGE: &str = "Geneva metrics exporter accepts metrics only";
@@ -40,6 +44,41 @@ const GENEVA_METRICS_AUTH_EVENTS: HttpClientAuthProviderEvents = HttpClientAuthP
         );
     },
 };
+
+/// Yielding work that prepares an input or encodes its next packet.
+struct InFlightWork<T> {
+    data: OtapPdata,
+    attempt: ExporterAttempt,
+    // Starts with preparation and carries into publication.
+    deadline: tokio::time::Instant,
+    future: LocalBoxFuture<'static, Result<T, PrepareError>>,
+}
+
+impl<T: 'static> InFlightWork<T> {
+    fn new(
+        data: OtapPdata,
+        attempt: ExporterAttempt,
+        deadline: tokio::time::Instant,
+        work: impl Future<Output = Result<T, PrepareError>> + 'static,
+    ) -> Box<Self> {
+        Box::new(Self {
+            data,
+            attempt,
+            deadline,
+            future: Box::pin(async move {
+                tokio::time::timeout_at(deadline, work)
+                    .await
+                    .unwrap_or(Err(PrepareError::DeadlineExceeded))
+            }),
+        })
+    }
+}
+
+/// An encoded packet and the input's remaining, unencoded packets.
+struct EncodedPacket {
+    bytes: Vec<u8>,
+    remaining: std::vec::IntoIter<Packet>,
+}
 
 struct InFlightPublication {
     data: OtapPdata,
@@ -86,17 +125,45 @@ type CompletionFuture = LocalBoxFuture<'static, Result<(), EngineError>>;
 enum WorkState {
     #[default]
     Idle,
+    Preparing(Box<InFlightWork<PublicationPreparation>>),
+    Encoding(Box<InFlightWork<EncodedPacket>>),
     Publishing(Box<InFlightPublication>),
     Notifying(CompletionFuture),
+}
+
+enum CompletedWork {
+    Preparation(
+        Box<InFlightWork<PublicationPreparation>>,
+        Result<PublicationPreparation, PrepareError>,
+    ),
+    Encoding(
+        Box<InFlightWork<EncodedPacket>>,
+        Result<EncodedPacket, PrepareError>,
+    ),
+    Publication(CompletedPublication),
 }
 
 impl WorkState {
     async fn wait(
         &mut self,
         metrics: &mut ExporterMetrics,
-    ) -> Result<Option<CompletedPublication>, EngineError> {
+    ) -> Result<Option<CompletedWork>, EngineError> {
         let result = match self {
             Self::Idle => return std::future::pending().await,
+            Self::Preparing(preparation) => {
+                let result = preparation.future.as_mut().await;
+                let Self::Preparing(preparation) = std::mem::take(self) else {
+                    unreachable!("waiting for preparation preserves the preparing state");
+                };
+                return Ok(Some(CompletedWork::Preparation(preparation, result)));
+            }
+            Self::Encoding(encoding) => {
+                let result = encoding.future.as_mut().await;
+                let Self::Encoding(encoding) = std::mem::take(self) else {
+                    unreachable!("waiting for encoding preserves the encoding state");
+                };
+                return Ok(Some(CompletedWork::Encoding(encoding, result)));
+            }
             Self::Publishing(publication) => publication.request.as_mut().await,
             Self::Notifying(completion) => {
                 let result = completion.as_mut().await;
@@ -108,13 +175,15 @@ impl WorkState {
         let Self::Publishing(publication) = std::mem::take(self) else {
             unreachable!("waiting for a request preserves the publishing state");
         };
-        Ok(Some(publication.complete(result, metrics)))
+        Ok(Some(CompletedWork::Publication(
+            publication.complete(result, metrics),
+        )))
     }
 }
 
 /// Pipeline exporter that converts OTLP or native OTAP metrics to Geneva packets.
 pub struct GenevaMetricsExporter {
-    mapping_config: Config,
+    mapping_config: Rc<Config>,
     publisher: MetricsPublisher,
     auth: Box<dyn HttpClientAuthProvider>,
     metrics: ExporterMetrics,
@@ -128,7 +197,7 @@ impl GenevaMetricsExporter {
         metrics: ExporterMetrics,
     ) -> Self {
         Self {
-            mapping_config,
+            mapping_config: Rc::new(mapping_config),
             publisher,
             metrics,
             auth: Box::new(new_http_client_auth_provider_from_bearer_token_provider(
@@ -164,6 +233,22 @@ impl GenevaMetricsExporter {
         Self::nack_completion(effect_handler, nack)
     }
 
+    fn abandon_at_shutdown(
+        &mut self,
+        attempt: ExporterAttempt,
+        nack: NackMsg<OtapPdata>,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let result = Err::<(), _>(attempt.failed(()));
+        _ = self.metrics.record(attempt.complete(result));
+        otel_warn!(
+            "geneva_metrics_exporter.shutdown.deadline_exceeded",
+            message = "work abandoned at the shutdown deadline",
+            reason = %nack.reason
+        );
+        WorkState::Notifying(Self::nack_completion(effect_handler, nack))
+    }
+
     fn start_publication(
         &mut self,
         mut data: OtapPdata,
@@ -188,10 +273,37 @@ impl GenevaMetricsExporter {
             return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
         }
 
-        // TODO: Use the pattern from #4509 to prepare large inputs in small chunks,
-        // letting other pipeline work run and checking shutdown and deadlines
-        // between chunks. Check final packet encoding separately.
-        let prepared = match prepare_publication(&data, &self.mapping_config) {
+        // Preparation and encoding yield periodically (#4509), so the
+        // start loop can handle other work, shutdown, and the input deadline.
+        // TODO: Chunk the remaining synchronous steps if they stall the pipeline:
+        // OTLP normalization, OTAP transport ID decoding (needs a cooperative
+        // `decode_transport_optimized_ids` in pdata), and dropping encoded metrics.
+        let deadline = tokio::time::Instant::now() + self.publisher.timeout();
+        let payload = data.payload_ref().clone();
+        let config = Rc::clone(&self.mapping_config);
+        let mut preparation = InFlightWork::new(data, attempt, deadline, async move {
+            prepare_publication(&payload, &config).await
+        });
+        // Small inputs finish without a start-loop round trip.
+        match preparation.future.as_mut().now_or_never() {
+            Some(result) => self.preparation_completion(preparation, result, effect_handler),
+            None => WorkState::Preparing(preparation),
+        }
+    }
+
+    fn preparation_completion(
+        &mut self,
+        preparation: Box<InFlightWork<PublicationPreparation>>,
+        result: Result<PublicationPreparation, PrepareError>,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let InFlightWork {
+            data,
+            attempt,
+            deadline,
+            ..
+        } = *preparation;
+        let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => {
                 return WorkState::Notifying(self.preparation_failure(
@@ -221,7 +333,7 @@ impl GenevaMetricsExporter {
         self.start_next_publication(
             data,
             prepared.publications.into_iter(),
-            tokio::time::Instant::now() + self.publisher.timeout(),
+            deadline,
             effect_handler,
         )
     }
@@ -235,6 +347,7 @@ impl GenevaMetricsExporter {
     ) -> CompletionFuture {
         let (permanent, cause) = match &error {
             PrepareError::SystemTime
+            | PrepareError::DeadlineExceeded
             | PrepareError::Mapping(MappingError::ReceiveTimeOverflow)
             | PrepareError::Encoding(encoder::EncodeError::TimestampOutOfRange {
                 field: "packet",
@@ -278,6 +391,46 @@ impl GenevaMetricsExporter {
             let nack = NackMsg::new(PublishError::DeadlineExceeded.to_string(), data);
             return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
         }
+        if !self.publisher.is_ready(self.auth.is_ready()) {
+            let nack = NackMsg::new(self.auth.not_ready_reason(), data);
+            return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
+        }
+
+        let mut encoding = InFlightWork::new(data, attempt, deadline, async move {
+            let bytes = encoder::encode(&packet).await?;
+            Ok(EncodedPacket { bytes, remaining })
+        });
+        // Small packets send without a start-loop round trip.
+        match encoding.future.as_mut().now_or_never() {
+            Some(result) => self.encoding_completion(encoding, result, effect_handler),
+            None => WorkState::Encoding(encoding),
+        }
+    }
+
+    fn encoding_completion(
+        &mut self,
+        encoding: Box<InFlightWork<EncodedPacket>>,
+        result: Result<EncodedPacket, PrepareError>,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let InFlightWork {
+            data,
+            mut attempt,
+            deadline,
+            ..
+        } = *encoding;
+        let EncodedPacket { bytes, remaining } = match result {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                return WorkState::Notifying(self.preparation_failure(
+                    attempt,
+                    error,
+                    data,
+                    effect_handler,
+                ));
+            }
+        };
+        // Credentials may change while encoding yields.
         let header = self.auth.header().filter(|_| self.auth.is_ready());
         if !self.publisher.is_ready(header.is_some()) {
             let nack = NackMsg::new(self.auth.not_ready_reason(), data);
@@ -286,17 +439,6 @@ impl GenevaMetricsExporter {
         let auth_generation = header.as_ref().map(|(_, _, generation)| *generation);
         let source_auth = header.map(|(name, value, _)| (name, value));
 
-        let bytes = match encoder::encode(&packet) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return WorkState::Notifying(self.preparation_failure(
-                    attempt,
-                    error.into(),
-                    data,
-                    effect_handler,
-                ));
-            }
-        };
         attempt.set_payload_size_with(|| bytes.len());
         let request = self.publisher.publish(bytes, source_auth);
         WorkState::Publishing(Box::new(InFlightPublication {
@@ -378,6 +520,37 @@ impl GenevaMetricsExporter {
         }
     }
 
+    /// Completes `work` before the shutdown `deadline`, or abandons it.
+    async fn finish_work<T>(
+        &mut self,
+        mut work: Box<InFlightWork<T>>,
+        deadline: tokio::time::Instant,
+        effect_handler: &EffectHandler<OtapPdata>,
+        complete: fn(
+            &mut Self,
+            Box<InFlightWork<T>>,
+            Result<T, PrepareError>,
+            &EffectHandler<OtapPdata>,
+        ) -> WorkState,
+    ) -> WorkState {
+        if tokio::time::Instant::now() < deadline {
+            let future = self.with_auth_refresh(work.future.as_mut());
+            if let Ok(result) = tokio::time::timeout_at(deadline, future).await {
+                // Credentials may expire while the work yields.
+                if result.is_ok() {
+                    self.wait_for_shutdown_auth(deadline.min(work.deadline))
+                        .await;
+                }
+                return complete(self, work, result, effect_handler);
+            }
+        }
+        let nack = NackMsg::new(
+            "Geneva metrics exporter shutdown deadline exhausted while preparing or encoding",
+            work.data,
+        );
+        self.abandon_at_shutdown(work.attempt, nack, effect_handler)
+    }
+
     async fn finish_shutdown_work(
         &mut self,
         mut work: WorkState,
@@ -403,6 +576,28 @@ impl GenevaMetricsExporter {
                     }
                     return Ok(());
                 }
+                WorkState::Preparing(preparation) => {
+                    work = self
+                        .finish_work(
+                            preparation,
+                            deadline,
+                            effect_handler,
+                            Self::preparation_completion,
+                        )
+                        .await;
+                    continue;
+                }
+                WorkState::Encoding(encoding) => {
+                    work = self
+                        .finish_work(
+                            encoding,
+                            deadline,
+                            effect_handler,
+                            Self::encoding_completion,
+                        )
+                        .await;
+                    continue;
+                }
                 WorkState::Publishing(publication) => publication,
             };
             let publication_deadline = deadline.min(publication.deadline);
@@ -420,17 +615,11 @@ impl GenevaMetricsExporter {
             let result = match result {
                 Some(Ok(result)) => result,
                 None | Some(Err(_)) => {
-                    let result = Err::<(), _>(publication.attempt.failed(()));
-                    _ = self.metrics.record(publication.attempt.complete(result));
-                    otel_warn!(
-                        "geneva_metrics_exporter.shutdown.deadline_exceeded",
-                        message = "publication work abandoned at the shutdown deadline"
-                    );
                     let nack = NackMsg::new(
                         "Geneva metrics exporter shutdown deadline exhausted during publication",
                         publication.data,
                     );
-                    work = WorkState::Notifying(Self::nack_completion(effect_handler, nack));
+                    work = self.abandon_at_shutdown(publication.attempt, nack, effect_handler);
                     continue;
                 }
             };
@@ -488,8 +677,17 @@ impl Exporter<OtapPdata> for GenevaMetricsExporter {
                 }
 
                 result = work.wait(&mut self.metrics) => {
-                    if let Some(completed) = result? {
-                        work = self.publication_completion(completed, &effect_handler);
+                    match result? {
+                        Some(CompletedWork::Preparation(preparation, result)) => {
+                            work = self.preparation_completion(preparation, result, &effect_handler);
+                        }
+                        Some(CompletedWork::Encoding(encoding, result)) => {
+                            work = self.encoding_completion(encoding, result, &effect_handler);
+                        }
+                        Some(CompletedWork::Publication(completed)) => {
+                            work = self.publication_completion(completed, &effect_handler);
+                        }
+                        None => {}
                     }
                     continue;
                 }
@@ -526,6 +724,10 @@ impl Exporter<OtapPdata> for GenevaMetricsExporter {
                         // completes, so share one local timeout across the drain.
                         let deadline =
                             *shutdown_drain_deadline.get_or_insert_with(|| match &work {
+                                WorkState::Preparing(preparation) => {
+                                    preparation.deadline.into_std()
+                                }
+                                WorkState::Encoding(encoding) => encoding.deadline.into_std(),
                                 WorkState::Publishing(publication) => {
                                     publication.deadline.into_std()
                                 }
@@ -860,26 +1062,28 @@ mod tests {
     }
 
     /// Starts the first packet of one input split into two packets.
-    fn start_two_packet_publication(
+    async fn start_two_packet_publication(
         exporter: &mut GenevaMetricsExporter,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> WorkState {
-        start_split_publication(exporter, effect_handler, 2)
+        start_split_publication(exporter, effect_handler, 2).await
     }
 
-    fn start_split_publication(
+    async fn start_split_publication(
         exporter: &mut GenevaMetricsExporter,
         effect_handler: &EffectHandler<OtapPdata>,
         count: usize,
     ) -> WorkState {
         let data = metrics_pdata(1);
-        let packets: Vec<_> = (0..count)
-            .flat_map(|_| {
-                prepare_publication(&data, &mapping_config())
+        let mut packets = Vec::new();
+        for _ in 0..count {
+            packets.extend(
+                prepare_publication(data.payload_ref(), &mapping_config())
+                    .await
                     .expect("prepare packet")
-                    .publications
-            })
-            .collect();
+                    .publications,
+            );
+        }
         exporter.start_next_publication(
             data,
             packets.into_iter(),
@@ -1041,7 +1245,7 @@ mod tests {
             assert!(!exporter.auth.is_ready());
             assert!(exporter.publisher.is_ready(false));
 
-            let mut work = start_two_packet_publication(&mut exporter, &effect_handler);
+            let mut work = start_two_packet_publication(&mut exporter, &effect_handler).await;
             if shutting_down {
                 exporter
                     .finish_shutdown_work(
@@ -1053,7 +1257,7 @@ mod tests {
                     .expect("shutdown should use cached credentials for both packets");
             } else {
                 while !matches!(work, WorkState::Idle) {
-                    if let Some(completed) = work
+                    if let Some(CompletedWork::Publication(completed)) = work
                         .wait(&mut exporter.metrics)
                         .await
                         .expect("publication should complete")
@@ -1395,6 +1599,281 @@ mod tests {
         }
     }
 
+    /// A 10,000-point gauge input, larger than one cooperative quantum.
+    fn large_input() -> OtapPdata {
+        use super::super::publishing::test_support::{gauge_point, gauge_request};
+
+        let request = gauge_request(vec![gauge_point(Vec::new(), 0); 10_000]);
+        subscribe(otlp_pdata(request), 1)
+    }
+
+    /// Sends a large input, then an empty one, so it returns once the exporter
+    /// has taken the large input.
+    async fn send_large_input(pdata_tx: &mpsc::Sender<OtapPdata>) {
+        use super::super::publishing::test_support::gauge_request;
+
+        pdata_tx
+            .send_async(large_input())
+            .await
+            .expect("large input should be queued");
+        pdata_tx
+            .send_async(subscribe(otlp_pdata(gauge_request(Vec::new())), 2))
+            .await
+            .expect("the exporter should take the large input");
+    }
+
+    /// Scenario: An already-expired shutdown arrives while a large input is being prepared.
+    /// Guarantees: The input is retryably NACKed and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_input_preparation() {
+        let (provider, _controller) = TestTokenProvider::new(Some("ready-token"));
+        let (exporter, mut requests) =
+            scripted_exporter(Duration::from_secs(10), provider, stalled_request);
+        let (effect_handler, mut completions) = completion_harness();
+        let (control_tx, pdata_tx, msg_chan) = message_channel(1);
+
+        let driver = async {
+            send_large_input(&pdata_tx).await;
+            // Paused time freezes the engine clock, so expire against tokio's clock.
+            send_shutdown(&control_tx, tokio::time::Instant::now().into_std()).await;
+            let nack = expect_nack(&mut completions).await;
+            assert!(!nack.permanent, "shutdown expiry should allow retry");
+            assert!(
+                nack.reason
+                    .contains("shutdown deadline exhausted while preparing or encoding"),
+                "unexpected NACK reason: {}",
+                nack.reason
+            );
+        };
+        let (terminal, ()) = run_exporter(
+            exporter,
+            msg_chan,
+            effect_handler,
+            Duration::from_secs(60),
+            driver,
+        )
+        .await;
+        assert_metric(terminal.metrics(), "failure", "messages", 1);
+        assert!(
+            requests.next().await.is_none(),
+            "an interrupted preparation must not publish"
+        );
+    }
+
+    /// Scenario: The input timeout elapses while a large input is being prepared.
+    /// Guarantees: The input is retryably NACKed with the between-packets deadline reason, and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn input_timeout_bounds_preparation() {
+        let timeout = Duration::from_secs(10);
+        let (provider, _controller) = TestTokenProvider::new(Some("ready-token"));
+        let (exporter, mut requests) = scripted_exporter(timeout, provider, stalled_request);
+        let (effect_handler, mut completions) = completion_harness();
+        let (control_tx, pdata_tx, msg_chan) = message_channel(1);
+
+        let driver = async {
+            send_large_input(&pdata_tx).await;
+            tokio::time::advance(timeout).await;
+            let nack = expect_nack(&mut completions).await;
+            assert!(!nack.permanent, "deadline expiry should allow retry");
+            assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+            expect_ack(&mut completions).await;
+            send_shutdown(&control_tx, Instant::now()).await;
+        };
+        let (terminal, ()) = run_exporter(
+            exporter,
+            msg_chan,
+            effect_handler,
+            Duration::from_secs(60),
+            driver,
+        )
+        .await;
+        assert_metric(terminal.metrics(), "failure", "messages", 1);
+        assert!(
+            requests.next().await.is_none(),
+            "an expired preparation must not publish"
+        );
+    }
+
+    /// A scripted exporter whose initial token is already consumed.
+    async fn ready_scripted_exporter(
+        timeout: Duration,
+        request: impl Fn() -> LocalBoxFuture<'static, Result<(), PublishError>> + 'static,
+    ) -> (
+        GenevaMetricsExporter,
+        UnboundedReceiver<()>,
+        TokenController,
+    ) {
+        let (provider, mut controller) = TestTokenProvider::new(Some("ready-token"));
+        let (mut exporter, requests) = scripted_exporter(timeout, provider, request);
+        poll_fn(|cx| exporter.auth.poll_refresh(cx, &GENEVA_METRICS_AUTH_EVENTS)).await;
+        controller.wait_until_observed().await;
+        (exporter, requests, controller)
+    }
+
+    async fn start_large_packet_publication(
+        exporter: &mut GenevaMetricsExporter,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let data = large_input();
+        let packets = prepare_publication(data.payload_ref(), &mapping_config())
+            .await
+            .expect("large input should prepare")
+            .publications;
+        assert_eq!(packets.len(), 1, "the input should fit one packet");
+        exporter.start_next_publication(
+            data,
+            packets.into_iter(),
+            tokio::time::Instant::now() + exporter.publisher.timeout(),
+            effect_handler,
+        )
+    }
+
+    /// Scenario: An already-expired shutdown arrives while a large packet is being encoded.
+    /// Guarantees: The input is retryably NACKed and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_packet_encoding() {
+        let (mut exporter, mut requests, _controller) =
+            ready_scripted_exporter(Duration::from_secs(10), stalled_request).await;
+        let (effect_handler, mut completions) = completion_harness();
+
+        let work = start_large_packet_publication(&mut exporter, &effect_handler).await;
+        assert!(
+            matches!(work, WorkState::Encoding(_)),
+            "a large packet should encode cooperatively"
+        );
+        // Paused time freezes the engine clock, so expire against tokio's clock.
+        exporter
+            .finish_shutdown_work(
+                work,
+                tokio::time::Instant::now().into_std(),
+                &effect_handler,
+            )
+            .await
+            .expect("shutdown should finish");
+
+        let nack = expect_nack(&mut completions).await;
+        assert!(!nack.permanent, "shutdown expiry should allow retry");
+        assert!(
+            nack.reason
+                .contains("shutdown deadline exhausted while preparing or encoding"),
+            "unexpected NACK reason: {}",
+            nack.reason
+        );
+        drop(exporter);
+        assert!(
+            requests.next().await.is_none(),
+            "an interrupted encoding must not publish"
+        );
+    }
+
+    /// Scenario: The input timeout elapses while a large packet is being encoded.
+    /// Guarantees: The input is retryably NACKed with the between-packets deadline reason, and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn input_timeout_bounds_packet_encoding() {
+        let timeout = Duration::from_secs(10);
+        let (mut exporter, mut requests, _controller) =
+            ready_scripted_exporter(timeout, stalled_request).await;
+        let (effect_handler, mut completions) = completion_harness();
+
+        let mut work = start_large_packet_publication(&mut exporter, &effect_handler).await;
+        assert!(
+            matches!(work, WorkState::Encoding(_)),
+            "a large packet should encode cooperatively"
+        );
+        tokio::time::advance(timeout).await;
+        let completed = work
+            .wait(&mut exporter.metrics)
+            .await
+            .expect("encoding should not fail the exporter");
+        let Some(CompletedWork::Encoding(encoding, result)) = completed else {
+            panic!("encoding should complete");
+        };
+        assert!(matches!(result, Err(PrepareError::DeadlineExceeded)));
+        let WorkState::Notifying(completion) =
+            exporter.encoding_completion(encoding, result, &effect_handler)
+        else {
+            panic!("an expired encoding should be NACKed");
+        };
+        completion.await.expect("NACK should be delivered");
+
+        let nack = expect_nack(&mut completions).await;
+        assert!(!nack.permanent, "deadline expiry should allow retry");
+        assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+        drop(exporter);
+        assert!(
+            requests.next().await.is_none(),
+            "an expired encoding must not publish"
+        );
+    }
+
+    /// Scenario: Auth becomes unusable while shutdown finishes preparing or encoding, and refreshes only after that work completes.
+    /// Guarantees: Shutdown waits for the refresh, then publishes and ACKs instead of NACKing.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_auth_lost_while_preparing_or_encoding() {
+        for preparing in [true, false] {
+            let (mut exporter, mut requests, controller) =
+                ready_scripted_exporter(Duration::from_secs(10), || Box::pin(async { Ok(()) }))
+                    .await;
+            let (effect_handler, mut completions) = completion_harness();
+            let work = if preparing {
+                let work = exporter.start_publication(large_input(), &effect_handler);
+                assert!(matches!(work, WorkState::Preparing(_)));
+                work
+            } else {
+                let work = start_large_packet_publication(&mut exporter, &effect_handler).await;
+                assert!(matches!(work, WorkState::Encoding(_)));
+                work
+            };
+            let (_, _, generation) = exporter.auth.header().expect("source token generation");
+            exporter.auth.invalidate(generation);
+            assert!(!exporter.auth.is_ready());
+
+            // The work never sleeps, so the refresh fires only after it completes.
+            let refresh = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                controller.publish("fresh-token");
+            };
+            let deadline = (tokio::time::Instant::now() + Duration::from_secs(30)).into_std();
+            let (result, ()) = tokio::join!(
+                exporter.finish_shutdown_work(work, deadline, &effect_handler),
+                refresh,
+            );
+            result.expect("shutdown should finish");
+
+            expect_ack(&mut completions).await;
+            assert!(
+                requests.next().await.is_some(),
+                "the packet should publish with refreshed credentials"
+            );
+        }
+    }
+
+    /// Scenario: Auth is unusable before a large packet is encoded.
+    /// Guarantees: The input is retryably NACKed before encoding, and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn unusable_auth_refuses_packet_before_encoding() {
+        let (provider, _controller) = TestTokenProvider::new(None);
+        let (mut exporter, mut requests) =
+            scripted_exporter(Duration::from_secs(10), provider, stalled_request);
+        let (effect_handler, mut completions) = completion_harness();
+
+        let WorkState::Notifying(completion) =
+            start_large_packet_publication(&mut exporter, &effect_handler).await
+        else {
+            panic!("unusable auth should refuse the packet before encoding");
+        };
+        completion.await.expect("NACK should be delivered");
+
+        let nack = expect_nack(&mut completions).await;
+        assert!(!nack.permanent, "missing auth should allow retry");
+        assert!(nack.reason.contains("bearer token unavailable"));
+        drop(exporter);
+        assert!(
+            requests.next().await.is_none(),
+            "a refused packet must not publish"
+        );
+    }
+
     /// Scenario: Cached authentication becomes unusable and a replacement arrives during or between shutdown publications.
     /// Guarantees: Shutdown consumes refreshes while awaiting HTTP, waits for credentials between packets, and ACKs the entire input after both packets succeed.
     #[tokio::test]
@@ -1407,7 +1886,7 @@ mod tests {
             let (mut exporter, mut controller) = ready_exporter(&server.uri()).await;
             let (effect_handler, mut completions) = completion_harness();
             let WorkState::Publishing(mut publication) =
-                start_two_packet_publication(&mut exporter, &effect_handler)
+                start_two_packet_publication(&mut exporter, &effect_handler).await
             else {
                 panic!("first publication should start with usable authentication");
             };
@@ -1511,7 +1990,7 @@ mod tests {
         let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
         let (effect_handler, mut completions) = completion_harness();
         let WorkState::Publishing(mut publication) =
-            start_two_packet_publication(&mut exporter, &effect_handler)
+            start_two_packet_publication(&mut exporter, &effect_handler).await
         else {
             panic!("first publication should start");
         };
@@ -1569,7 +2048,8 @@ mod tests {
             } else {
                 2
             };
-            let mut work = start_split_publication(&mut exporter, &effect_handler, packet_count);
+            let mut work =
+                start_split_publication(&mut exporter, &effect_handler, packet_count).await;
             for _ in 0..2 {
                 let WorkState::Publishing(mut publication) = work else {
                     panic!("each packet must be published before input completion");
@@ -1718,7 +2198,7 @@ mod tests {
             .into(),
         );
         let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
-        exporter.mapping_config.max_mapping_bytes = 4096;
+        Rc::make_mut(&mut exporter.mapping_config).max_mapping_bytes = 4096;
         let (effect_handler, mut completions) = completion_harness();
         for (index, data) in [otlp_pdata(request.clone()), otap_pdata(request), fragmented]
             .into_iter()

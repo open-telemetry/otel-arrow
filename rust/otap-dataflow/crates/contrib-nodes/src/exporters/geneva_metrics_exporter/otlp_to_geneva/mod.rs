@@ -13,6 +13,7 @@ mod normalization;
 use std::rc::Rc;
 use std::str::{self, Utf8Error};
 
+use otel_arrow_dfe_pdata::arrays::sanitize::CooperativeBudget;
 #[cfg(test)]
 use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
     Exemplar as OtlpExemplar, ExponentialHistogramDataPoint, HistogramDataPoint, NumberDataPoint,
@@ -139,7 +140,7 @@ impl MapPointResult {
 }
 
 /// Maps any OTLP or OTAP metrics view into a single packet for the configured monitoring account.
-pub fn map_metrics<M>(
+pub async fn map_metrics<M>(
     metrics: &M,
     config: &Config,
     receive_time_unix_nano: u64,
@@ -149,10 +150,10 @@ where
 {
     config.validate().map_err(MappingError::InvalidConfig)?;
     let memory = MappingMemory::new(config.max_mapping_bytes);
-    map_metrics_with_memory(metrics, config, receive_time_unix_nano, &memory)
+    map_metrics_with_memory(metrics, config, receive_time_unix_nano, &memory).await
 }
 
-pub(super) fn map_otlp_bytes(
+pub(super) async fn map_otlp_bytes(
     bytes: &[u8],
     config: &Config,
     receive_time_unix_nano: u64,
@@ -161,10 +162,10 @@ pub(super) fn map_otlp_bytes(
     let memory = MappingMemory::new(config.max_mapping_bytes);
     let normalized = normalization::normalize(bytes, &memory)?;
     let metrics = RawMetricsData::new(&normalized);
-    map_metrics_with_memory(&metrics, config, receive_time_unix_nano, &memory)
+    map_metrics_with_memory(&metrics, config, receive_time_unix_nano, &memory).await
 }
 
-fn map_metrics_with_memory<M>(
+async fn map_metrics_with_memory<M>(
     metrics: &M,
     config: &Config,
     receive_time_unix_nano: u64,
@@ -173,6 +174,7 @@ fn map_metrics_with_memory<M>(
 where
     M: MetricsView,
 {
+    let mut budget = CooperativeBudget::default();
     let current_time_bucket = unix_nanos_to_dotnet_seconds_floor(receive_time_unix_nano)
         .ok_or(MappingError::ReceiveTimeOverflow)?;
     let mut outcome = MappingOutcome {
@@ -185,13 +187,23 @@ where
     };
 
     for resource_metrics in metrics.resources() {
+        budget.consume(1, 0).await;
         let mut resource = match resource_metrics.resource() {
             Some(resource) => resource_context(resource.attributes(), config, memory)?,
             None => default_resource_context(config, memory)?,
         };
 
         for scope_metrics in resource_metrics.scopes() {
-            map_scope(&scope_metrics, &mut resource, config, memory, &mut outcome)?;
+            budget.consume(1, 0).await;
+            map_scope(
+                &scope_metrics,
+                &mut resource,
+                config,
+                memory,
+                &mut outcome,
+                &mut budget,
+            )
+            .await?;
         }
     }
 
@@ -208,12 +220,13 @@ struct ScopeContext<'a> {
     memory: &'a MappingMemory,
 }
 
-fn map_scope<S>(
+async fn map_scope<S>(
     scope_metrics: &S,
     resource: &mut ResourceContext,
     config: &Config,
     memory: &MappingMemory,
     outcome: &mut MappingOutcome,
+    budget: &mut CooperativeBudget,
 ) -> Result<(), MappingError>
 where
     S: ScopeMetricsView,
@@ -245,6 +258,7 @@ where
     };
 
     for otlp_metric in scope_metrics.metrics() {
+        budget.consume(1, 0).await;
         let name = str::from_utf8(otlp_metric.name())?;
         let Some(data) = otlp_metric.data() else {
             outcome.rejected_data_points += 1;
@@ -258,6 +272,7 @@ where
                     continue;
                 };
                 for point in gauge.data_points() {
+                    budget.consume(1, 0).await;
                     record_mapped_metric(
                         outcome,
                         map_number_point(name, &point, &scope, METRIC_TYPE_GAUGE)?,
@@ -276,6 +291,7 @@ where
                     continue;
                 };
                 for point in sum.data_points() {
+                    budget.consume(1, 0).await;
                     record_mapped_metric(
                         outcome,
                         map_number_point(name, &point, &scope, metric_type)?,
@@ -290,6 +306,7 @@ where
                 let metric_type =
                     explicit_histogram_metric_type(histogram.aggregation_temporality());
                 for point in histogram.data_points() {
+                    budget.consume(1, 0).await;
                     record_mapped_metric(
                         outcome,
                         map_histogram_point(name, &point, &scope, metric_type)?,
@@ -304,6 +321,7 @@ where
                 let metric_type =
                     exponential_histogram_metric_type(histogram.aggregation_temporality());
                 for point in histogram.data_points() {
+                    budget.consume(1, 0).await;
                     record_mapped_metric(
                         outcome,
                         map_exponential_histogram_point(name, &point, &scope, metric_type)?,
@@ -709,7 +727,7 @@ mod tests {
     }
 
     // Maps through the raw OTLP byte view used by the exporter runtime.
-    fn map_request(
+    async fn map_request(
         request: &ExportMetricsServiceRequest,
         config: &Config,
         receive_time_unix_nano: u64,
@@ -717,7 +735,7 @@ mod tests {
         let bytes = serialize(request);
         let metrics =
             RawMetricsData::try_new(&bytes).expect("serialized OTLP request should be framed");
-        map_metrics(&metrics, config, receive_time_unix_nano)
+        map_metrics(&metrics, config, receive_time_unix_nano).await
     }
 
     fn map_point_exemplars(
@@ -815,8 +833,8 @@ mod tests {
 
     /// Scenario: A caller passes whitespace-only required destinations to a public mapping entry point.
     /// Guarantees: Mapping enforces configuration validation instead of producing a packet from invalid defaults.
-    #[test]
-    fn rejects_invalid_config_at_mapping_boundary() {
+    #[tokio::test]
+    async fn rejects_invalid_config_at_mapping_boundary() {
         let mut invalid_account = config();
         invalid_account.monitoring_account = " ".to_string();
         let mut invalid_namespace = config();
@@ -828,7 +846,8 @@ mod tests {
                     &ExportMetricsServiceRequest::default(),
                     &mapping_config,
                     TEST_TIME_NANOS,
-                ),
+                )
+                .await,
                 Err(MappingError::InvalidConfig(_))
             ));
         }
@@ -836,8 +855,8 @@ mod tests {
 
     /// Scenario: A delta OTLP integer sum contains routing attributes and the SDK cardinality-overflow marker.
     /// Guarantees: Point routing wins, overflow metadata produces a diagnostic instead of a dimension, and the expected counter flags are selected.
-    #[test]
-    fn maps_delta_sum_with_attribute_precedence() {
+    #[tokio::test]
+    async fn maps_delta_sum_with_attribute_precedence() {
         let point = NumberDataPoint {
             attributes: vec![
                 int_attribute("z-dimension", 7),
@@ -888,8 +907,9 @@ mod tests {
             name: "meter".to_string(),
             keys: vec!["shared".to_string()],
         }];
-        let mapped =
-            map_request(&request, &mapping_config, TEST_TIME_NANOS).expect("request should map");
+        let mapped = map_request(&request, &mapping_config, TEST_TIME_NANOS)
+            .await
+            .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
         let metric = &mapped.packet.metrics[0];
@@ -928,6 +948,7 @@ mod tests {
         mapping_config.honor_resource_attributes = true;
         mapping_config.honor_scope_attributes = true;
         let honored = map_request(&request, &mapping_config, TEST_TIME_NANOS)
+            .await
             .expect("request should map with honored attributes");
         assert_eq!(
             honored.packet.metrics[0]
@@ -941,8 +962,8 @@ mod tests {
 
     /// Scenario: Many points inherit a resource namespace and large resource and scope dimension strings.
     /// Guarantees: Mapping shares the inherited namespace, dimension names, and dimension values across points instead of duplicating their storage.
-    #[test]
-    fn shares_inherited_dimension_strings() {
+    #[tokio::test]
+    async fn shares_inherited_dimension_strings() {
         let value = "x".repeat(MAX_DIMENSION_VALUE_UTF16_UNITS);
         let mut scope = scope_with_metrics(vec![otlp_metric(
             "temperature",
@@ -968,8 +989,9 @@ mod tests {
             name: "meter".to_string(),
             keys: vec!["*".to_string()],
         }];
-        let mapped =
-            map_request(&request, &mapping_config, TEST_TIME_NANOS).expect("request should map");
+        let mapped = map_request(&request, &mapping_config, TEST_TIME_NANOS)
+            .await
+            .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
         assert_eq!(mapped.packet.metrics.len(), 128);
@@ -991,8 +1013,8 @@ mod tests {
 
     /// Scenario: Many points each set the same point-level namespace attribute.
     /// Guarantees: Mapping allocates each distinct namespace once per request instead of once per point.
-    #[test]
-    fn shares_repeated_point_namespaces() {
+    #[tokio::test]
+    async fn shares_repeated_point_namespaces() {
         let point = gauge_point(vec![string_attribute(
             NAMESPACE_ATTRIBUTE,
             "point-namespace",
@@ -1004,6 +1026,7 @@ mod tests {
             }),
         )]);
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.packet.metrics.len(), 128);
@@ -1020,8 +1043,8 @@ mod tests {
 
     /// Scenario: Dictionary-encoded OTAP points repeatedly reference the same large dimension.
     /// Guarantees: Mapping preserves every point while sharing dimension names and values across the whole input.
-    #[test]
-    fn shares_dictionary_encoded_point_dimensions() {
+    #[tokio::test]
+    async fn shares_dictionary_encoded_point_dimensions() {
         use arrow::datatypes::DataType;
         use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 
@@ -1053,7 +1076,9 @@ mod tests {
             );
         }
         let view = OtapMetricsView::try_from(&records).expect("valid OTAP metrics");
-        let mapped = map_metrics(&view, &config(), TEST_TIME_NANOS).expect("mapping should fit");
+        let mapped = map_metrics(&view, &config(), TEST_TIME_NANOS)
+            .await
+            .expect("mapping should fit");
         assert_eq!(mapped.rejected_data_points, 0);
         assert_eq!(mapped.packet.metrics.len(), 256);
         let first = &mapped.packet.metrics[0].dimensions[0];
@@ -1067,8 +1092,8 @@ mod tests {
 
     /// Scenario: A single histogram or a point's exemplar candidates exceed a small mapping budget.
     /// Guarantees: Mapping refuses these intermediate collections instead of allocating them outside the input budget.
-    #[test]
-    fn bounds_histogram_and_exemplar_mapping_memory() {
+    #[tokio::test]
+    async fn bounds_histogram_and_exemplar_mapping_memory() {
         let histogram = metric::Data::Histogram(Histogram {
             data_points: vec![HistogramDataPoint {
                 explicit_bounds: (0..4096).map(f64::from).collect(),
@@ -1101,7 +1126,7 @@ mod tests {
             let mut config = config();
             config.max_mapping_bytes = 4096;
             assert!(matches!(
-                map_request(&request, &config, TEST_TIME_NANOS),
+                map_request(&request, &config, TEST_TIME_NANOS).await,
                 Err(MappingError::MemoryLimit { maximum: 4096 })
             ));
         }
@@ -1109,8 +1134,8 @@ mod tests {
 
     /// Scenario: Successive scopes override, omit, and clear one exact-case resource dimension.
     /// Guarantees: A sticky resource override survives omitted and case-variant scope keys until an exact empty value restores the resource value.
-    #[test]
-    fn preserves_resource_overrides_across_scopes() {
+    #[tokio::test]
+    async fn preserves_resource_overrides_across_scopes() {
         let scope =
             |attribute_name: Option<&str>, attribute_value: &str, metric_name: &str| ScopeMetrics {
                 scope: Some(InstrumentationScope {
@@ -1145,8 +1170,9 @@ mod tests {
             keys: vec!["region".to_string(), "REGION".to_string()],
         }];
 
-        let mapped =
-            map_request(&request, &mapping_config, TEST_TIME_NANOS).expect("request should map");
+        let mapped = map_request(&request, &mapping_config, TEST_TIME_NANOS)
+            .await
+            .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
         assert_eq!(
@@ -1179,8 +1205,8 @@ mod tests {
 
     /// Scenario: Monotonic and non-monotonic sums use an unrecognized aggregation temporality.
     /// Guarantees: Every non-delta value follows the expected cumulative counter and up-down-counter paths.
-    #[test]
-    fn maps_unknown_sum_temporalities_as_cumulative() {
+    #[tokio::test]
+    async fn maps_unknown_sum_temporalities_as_cumulative() {
         let unknown_temporality = i32::MAX;
         let sum = |is_monotonic| {
             metric::Data::Sum(Sum {
@@ -1195,6 +1221,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
@@ -1214,8 +1241,8 @@ mod tests {
     /// unsigned integer representation cannot hold.
     /// Guarantees: Points with no value are rejected; negative integers fall back to the `Double`
     /// representation instead of being dropped.
-    #[test]
-    fn rejects_missing_and_maps_negative_integer_number_values() {
+    #[tokio::test]
+    async fn rejects_missing_and_maps_negative_integer_number_values() {
         let scope = scope_with_metrics(vec![
             gauge_metric("valid", gauge_point(Vec::new())),
             gauge_metric(
@@ -1237,6 +1264,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 1);
@@ -1258,8 +1286,8 @@ mod tests {
 
     /// Scenario: OTLP explicit and exponential histograms contain valid distributions.
     /// Guarantees: Dense OTLP buckets become the expected histogram models, and absent optional extrema remain absent.
-    #[test]
-    fn maps_histogram_distributions() {
+    #[tokio::test]
+    async fn maps_histogram_distributions() {
         let explicit_point = HistogramDataPoint {
             attributes: Vec::new(),
             start_time_unix_nano: 0,
@@ -1322,6 +1350,7 @@ mod tests {
             schema_url: String::new(),
         };
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         let metrics = &mapped.packet.metrics;
@@ -1370,8 +1399,8 @@ mod tests {
 
     /// Scenario: Explicit and exponential OTLP histograms omit their optional sums.
     /// Guarantees: Both histogram types are published with a zero sum when no sum is supplied.
-    #[test]
-    fn defaults_missing_histogram_sums_to_zero() {
+    #[tokio::test]
+    async fn defaults_missing_histogram_sums_to_zero() {
         let scope = scope_with_metrics(vec![
             gauge_metric("valid", gauge_point(Vec::new())),
             otlp_metric(
@@ -1403,6 +1432,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
@@ -1418,8 +1448,8 @@ mod tests {
     /// Scenario: An exponential histogram data point sets a nonzero `zero_threshold`.
     /// Guarantees: The point is mapped using only `zero_count`, matching existing behavior of
     /// ignoring the zero threshold.
-    #[test]
-    fn ignores_nonzero_zero_threshold() {
+    #[tokio::test]
+    async fn ignores_nonzero_zero_threshold() {
         let scope = scope_with_metrics(vec![otlp_metric(
             "exponential",
             metric::Data::ExponentialHistogram(ExponentialHistogram {
@@ -1436,6 +1466,7 @@ mod tests {
         )]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
@@ -1450,8 +1481,8 @@ mod tests {
     }
     /// Scenario: Explicit and exponential histograms report scalar counts above the Geneva `u32` wire limit.
     /// Guarantees: Oversized counts are rejected instead of wrapping while other valid metrics remain publishable.
-    #[test]
-    fn rejects_large_histogram_scalar_counts() {
+    #[tokio::test]
+    async fn rejects_large_histogram_scalar_counts() {
         let count = u64::from(u32::MAX) + 1;
         let scope = scope_with_metrics(vec![
             gauge_metric("valid", gauge_point(Vec::new())),
@@ -1483,19 +1514,21 @@ mod tests {
             ),
         ]);
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 2);
         assert_eq!(mapped.packet.metrics.len(), 1);
         assert_eq!(mapped.packet.metrics[0].name, "valid");
         let _ = super::super::encoder::encode(&mapped.packet)
+            .await
             .expect("remaining mapped metrics should encode");
     }
 
     /// Scenario: Receive and datapoint timestamps share a fractional whole-second boundary.
     /// Guarantees: Protocol serialization time floors while datapoint bucketing rounds up at the same boundary.
-    #[test]
-    fn uses_distinct_receive_and_datapoint_timestamp_bucketing() {
+    #[tokio::test]
+    async fn uses_distinct_receive_and_datapoint_timestamp_bucketing() {
         let exact = 45 * NANOS_PER_SECOND;
         let fractional = exact + 120_000_000;
 
@@ -1519,6 +1552,7 @@ mod tests {
             },
         )]);
         let mapped = map_request(&request(Vec::new(), scope), &config(), fractional)
+            .await
             .expect("request should map");
 
         assert_eq!(
@@ -1535,8 +1569,8 @@ mod tests {
     /// unsigned wire format allows but OTAP's signed internal representation cannot hold.
     /// Guarantees: The point is still mapped to the correct bucket instead of being rejected,
     /// since converting to 100ns ticks keeps every value in range far below `u64::MAX`.
-    #[test]
-    fn maps_timestamps_beyond_signed_nanosecond_range() {
+    #[tokio::test]
+    async fn maps_timestamps_beyond_signed_nanosecond_range() {
         assert_eq!(
             unix_nanos_to_dotnet_seconds_floor(u64::MAX),
             Some(80_582_340_873)
@@ -1554,6 +1588,7 @@ mod tests {
             },
         )]);
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 0);
@@ -1562,8 +1597,8 @@ mod tests {
 
     /// Scenario: An explicit histogram reports only scalar count and sum without a bucket distribution.
     /// Guarantees: The mapped metric retains supplied scalar fields without inventing extrema and remains encodable.
-    #[test]
-    fn maps_distributionless_explicit_histogram_as_scalar_only() {
+    #[tokio::test]
+    async fn maps_distributionless_explicit_histogram_as_scalar_only() {
         let point = HistogramDataPoint {
             time_unix_nano: TEST_TIME_NANOS,
             count: 17,
@@ -1579,6 +1614,7 @@ mod tests {
         )]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
         let metric = &mapped.packet.metrics[0];
 
@@ -1597,15 +1633,16 @@ mod tests {
                 histogram: None,
             })
         );
-        let encoded =
-            super::super::encoder::encode(&mapped.packet).expect("empty histogram should encode");
+        let encoded = super::super::encoder::encode(&mapped.packet)
+            .await
+            .expect("empty histogram should encode");
         assert!(!encoded.is_empty());
     }
 
     /// Scenario: Overflow-marked points fail dimension and oversized metric-name validation after label processing.
     /// Guarantees: Both metrics are rejected, and an oversized name produces an unset diagnostic name.
-    #[test]
-    fn retains_overflow_diagnostics_for_rejected_metrics() {
+    #[tokio::test]
+    async fn retains_overflow_diagnostics_for_rejected_metrics() {
         let overflow_attribute = bool_attribute("otel.metric.overflow", true);
         let oversized_name = "x".repeat(513);
         let mut excessive_dimensions = (0..75)
@@ -1624,6 +1661,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 2);
@@ -1642,8 +1680,8 @@ mod tests {
 
     /// Scenario: Overflow-marked gauges encounter invalid resource dimensions, invalid scope dimensions, and an empty metric name.
     /// Guarantees: Parent validation rejects invalid dimensions while an empty metric name remains accepted and diagnosed.
-    #[test]
-    fn retains_overflow_diagnostics_across_parent_validation() {
+    #[tokio::test]
+    async fn retains_overflow_diagnostics_across_parent_validation() {
         let overflow_point = || gauge_point(vec![bool_attribute("otel.metric.overflow", true)]);
 
         let mut resource_config = config();
@@ -1661,6 +1699,7 @@ mod tests {
             &resource_config,
             TEST_TIME_NANOS,
         )
+        .await
         .expect("request should map");
 
         let mut scope_config = config();
@@ -1688,6 +1727,7 @@ mod tests {
             &scope_config,
             TEST_TIME_NANOS,
         )
+        .await
         .expect("request should map");
 
         let empty_name_scope = scope_with_metrics(vec![gauge_metric("", overflow_point())]);
@@ -1696,6 +1736,7 @@ mod tests {
             &config(),
             TEST_TIME_NANOS,
         )
+        .await
         .expect("request should map");
 
         assert_eq!(resource_mapped.rejected_data_points, 1);
@@ -1711,8 +1752,8 @@ mod tests {
 
     /// Scenario: Metric names are empty, exactly 512 UTF-16 units, or exceed the protocol limit.
     /// Guarantees: Empty and boundary names map while oversized names are rejected before publication.
-    #[test]
-    fn applies_metric_name_limits() {
+    #[tokio::test]
+    async fn applies_metric_name_limits() {
         let supplementary = "\u{1f600}";
         let accepted = supplementary.repeat(MAX_METRIC_NAME_UTF16_UNITS / 2);
         let rejected = supplementary.repeat(MAX_METRIC_NAME_UTF16_UNITS / 2 + 1);
@@ -1723,6 +1764,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 1);
@@ -1745,8 +1787,8 @@ mod tests {
 
     /// Scenario: Overflow-marked points target the banned Azure namespace and its case-only variant.
     /// Guarantees: A banned namespace is rejected after diagnostics are recorded while case-only variants remain publishable.
-    #[test]
-    fn rejects_banned_namespace_after_overflow_diagnostics() {
+    #[tokio::test]
+    async fn rejects_banned_namespace_after_overflow_diagnostics() {
         let point = |namespace: &str| {
             gauge_point(vec![
                 string_attribute(NAMESPACE_ATTRIBUTE, namespace),
@@ -1759,6 +1801,7 @@ mod tests {
         ]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 1);
@@ -1781,8 +1824,8 @@ mod tests {
 
     /// Scenario: A stale overflow-marked point is rejected before label processing.
     /// Guarantees: No cardinality-overflow diagnostic is emitted for intrinsically invalid datapoints.
-    #[test]
-    fn omits_overflow_diagnostic_for_stale_point() {
+    #[tokio::test]
+    async fn omits_overflow_diagnostic_for_stale_point() {
         let scope = scope_with_metrics(vec![gauge_metric(
             "stale",
             NumberDataPoint {
@@ -1792,6 +1835,7 @@ mod tests {
         )]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 1);
@@ -1800,8 +1844,8 @@ mod tests {
 
     /// Scenario: A minimum-scale exponential histogram exceeds the mapping bucket limit.
     /// Guarantees: Downscaling below the accepted OTLP input scale remains serializable by the Geneva encoder.
-    #[test]
-    fn encodes_exponential_histogram_after_downscaling_below_input_scale_limit() {
+    #[tokio::test]
+    async fn encodes_exponential_histogram_after_downscaling_below_input_scale_limit() {
         let bucket_counts = vec![1; 503];
         let point = ExponentialHistogramDataPoint {
             time_unix_nano: TEST_TIME_NANOS,
@@ -1824,6 +1868,7 @@ mod tests {
         )]);
 
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
         let metric = &mapped.packet.metrics[0];
         let MetricValues::Double(values) = &metric.values else {
@@ -1835,13 +1880,14 @@ mod tests {
 
         assert_eq!(histogram.scale, -12);
         let _ = super::super::encoder::encode(&mapped.packet)
+            .await
             .expect("downscaled histogram should encode");
     }
 
     /// Scenario: A point contains one oversized exemplar and enough valid exemplars to exceed 512 bytes.
     /// Guarantees: Oversized exemplars are discarded and sampling retains the maximum fitting valid payload.
-    #[test]
-    fn bounds_exemplars_without_rejecting_the_metric() {
+    #[tokio::test]
+    async fn bounds_exemplars_without_rejecting_the_metric() {
         let minimal_exemplar = OtlpExemplar {
             filtered_attributes: Vec::new(),
             time_unix_nano: TEST_TIME_NANOS,
@@ -1876,6 +1922,7 @@ mod tests {
             schema_url: String::new(),
         };
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
         let metric = &mapped.packet.metrics[0];
 
@@ -1888,8 +1935,9 @@ mod tests {
             super::super::encoder::exemplar::MAX_EXEMPLAR_PAYLOAD_SIZE / exemplar_size
         );
         assert_ne!(metric.sampling_type & EXEMPLAR, 0);
-        let _ =
-            super::super::encoder::encode(&mapped.packet).expect("bounded exemplars should encode");
+        let _ = super::super::encoder::encode(&mapped.packet)
+            .await
+            .expect("bounded exemplars should encode");
     }
 
     /// Scenario: Exemplar mapping is disabled while an OTLP point carries a valid exemplar.
@@ -1920,8 +1968,8 @@ mod tests {
 
     /// Scenario: A request contains stale, over-limit, and unsupported-temporality data points.
     /// Guarantees: Invalid data points are counted and omitted without producing malformed metrics.
-    #[test]
-    fn rejects_invalid_points_individually() {
+    #[tokio::test]
+    async fn rejects_invalid_points_individually() {
         let stale_point = NumberDataPoint {
             attributes: Vec::new(),
             start_time_unix_nano: 0,
@@ -1984,6 +2032,7 @@ mod tests {
             schema_url: String::new(),
         };
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
 
         assert_eq!(mapped.rejected_data_points, 3);
@@ -1992,8 +2041,8 @@ mod tests {
 
     /// Scenario: A serialized OTLP gauge request is read through the raw byte view, mapped, and serialized as protocol v6.
     /// Guarantees: The complete local OTLP-to-packet path produces a non-empty packet with one metric.
-    #[test]
-    fn decodes_and_encodes_otlp_request() {
+    #[tokio::test]
+    async fn decodes_and_encodes_otlp_request() {
         let scope = ScopeMetrics {
             scope: None,
             metrics: vec![OtlpMetric {
@@ -2015,8 +2064,11 @@ mod tests {
             schema_url: String::new(),
         };
         let mapped = map_request(&request(Vec::new(), scope), &config(), TEST_TIME_NANOS)
+            .await
             .expect("request should map");
-        let encoded = super::super::encoder::encode(&mapped.packet).expect("packet should encode");
+        let encoded = super::super::encoder::encode(&mapped.packet)
+            .await
+            .expect("packet should encode");
 
         assert_eq!(mapped.packet.metrics.len(), 1);
         assert!(!encoded.is_empty());
@@ -2024,8 +2076,8 @@ mod tests {
 
     /// Scenario: Equivalent metrics with all-zero exemplar IDs are mapped from owned OTLP, raw OTLP bytes, and OTAP records.
     /// Guarantees: All supported pdata views produce the same outcome while invalid zero identifiers are omitted.
-    #[test]
-    fn maps_all_metrics_view_representations_consistently() {
+    #[tokio::test]
+    async fn maps_all_metrics_view_representations_consistently() {
         let mut point = gauge_point(vec![string_attribute("region", "eastus")]);
         point.exemplars.push(OtlpExemplar {
             time_unix_nano: TEST_TIME_NANOS,
@@ -2038,16 +2090,19 @@ mod tests {
             vec![string_attribute("resource", "value")],
             scope_with_metrics(vec![gauge_metric("temperature", point)]),
         );
-        let raw =
-            map_request(&request, &config(), TEST_TIME_NANOS).expect("raw OTLP request should map");
+        let raw = map_request(&request, &config(), TEST_TIME_NANOS)
+            .await
+            .expect("raw OTLP request should map");
 
         let metrics = MetricsData::from(request);
         let owned = map_metrics(&metrics, &config(), TEST_TIME_NANOS)
+            .await
             .expect("owned OTLP metrics should map");
         let records = otlp_to_otap(&OtlpProtoMessage::Metrics(metrics));
         let view = OtapMetricsView::try_from(&records).expect("OTAP metrics view should build");
-        let otap =
-            map_metrics(&view, &config(), TEST_TIME_NANOS).expect("OTAP metrics view should map");
+        let otap = map_metrics(&view, &config(), TEST_TIME_NANOS)
+            .await
+            .expect("OTAP metrics view should map");
 
         assert_eq!(raw, owned);
         assert_eq!(otap, owned);

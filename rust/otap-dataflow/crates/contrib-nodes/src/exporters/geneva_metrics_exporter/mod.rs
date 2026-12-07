@@ -19,3 +19,15 @@ pub use component_registration::{GENEVA_METRICS_EXPORTER, GENEVA_METRICS_EXPORTE
 pub use config::{AuthConfig, Config as ExporterConfig};
 pub use metric_export_loop::GenevaMetricsExporter;
 pub use otlp_to_geneva::{Config, ScopeAttributes};
+
+#[cfg(test)]
+async fn count_polls<F: Future>(future: F) -> (F::Output, usize) {
+    let mut future = std::pin::pin!(future);
+    let mut polls = 0;
+    let output = std::future::poll_fn(|cx| {
+        polls += 1;
+        future.as_mut().poll(cx)
+    })
+    .await;
+    (output, polls)
+}
