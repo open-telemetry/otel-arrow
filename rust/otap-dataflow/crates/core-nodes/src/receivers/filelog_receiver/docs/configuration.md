@@ -65,12 +65,19 @@ Filelog keeps up to `batch.max_in_flight` sealed batches in flight at once
   batch during normal operation.
 - **Window full:** further reads remain paused until the oldest batch commits.
 
+With `batch.max_in_flight > 1`, checkpoint progress still advances strictly in
+window order, but retries can reorder downstream delivery across in-flight
+batches. A restart or drain timeout while an earlier batch is unacknowledged
+resumes from the last contiguous committed offset and can replay already-Acked
+later batches.
+
 During graceful shutdown, Filelog stops new reads and finishes delivery of
 records it has already read. It waits until the earlier of the engine's
 shutdown deadline and `drain_timeout`. If that time expires, unacknowledged
-bytes remain available for replay after restart. A Nack during shutdown does
-not trigger a resend. Previously acknowledged progress still follows its
-configured checkpoint sync deadline.
+bytes (and any already-Acked batches behind an unacknowledged earlier batch)
+remain available for replay after restart. A Nack during shutdown does not
+trigger a resend. Previously acknowledged progress still follows its configured
+checkpoint sync deadline.
 
 ### File and directory checks
 
