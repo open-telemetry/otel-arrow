@@ -1200,22 +1200,38 @@ mod tests {
                 < cri_parser.scratch_bound("").unwrap()
         );
 
-        // Tier 3: tight compiled limit below one-pass size falls back to NFA-only
-        // while still enforcing max_compiled_regex_bytes strictly.
+        // Tier 3: tight compiled limit below both one-pass and hybrid sizes falls back to
+        // NFA-only while still enforcing max_compiled_regex_bytes strictly.
         let onepass_bytes = glog_regex.memory_usage();
-        let tight_limit = onepass_bytes / 2;
-        if tight_limit > 0 {
-            let mut tight = glog.clone();
-            tight["limits"]["max_compiled_regex_bytes"] = tight_limit.into();
-            if let Ok(tight_parser) = Parser::new(serde_json::from_value(tight).unwrap()) {
-                assert!(tight_parser.regex.as_ref().unwrap().memory_usage() <= tight_limit);
-                let parsed = tight_parser
-                    .parse("I0412 10:15:30.123456 7 main.cc:1] ok", 0, 0)
-                    .unwrap();
-                assert_eq!(parsed.body.as_deref(), Some("ok"));
-                assert_eq!(parsed.severity, Some(("I".into(), 9)));
-            }
-        }
+        let glog_anchored = format!("\\A(?:{})\\z", glog["pattern"].as_str().unwrap());
+        let hybrid_bytes = meta::Regex::builder()
+            .configure(
+                meta::Config::new()
+                    .pool_capacity(0)
+                    .backtrack(false)
+                    .onepass(false)
+                    .dfa(false)
+                    .hybrid(true)
+                    .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+            )
+            .build(&glog_anchored)
+            .unwrap()
+            .memory_usage();
+        let tight_limit = onepass_bytes.min(hybrid_bytes) - 1;
+        let mut tight = glog.clone();
+        tight["limits"]["max_compiled_regex_bytes"] = tight_limit.into();
+        let tight_parser = Parser::new(serde_json::from_value(tight).unwrap()).unwrap();
+        let tight_regex = tight_parser.regex.as_ref().unwrap();
+        assert!(tight_regex.memory_usage() <= tight_limit);
+        assert!(!tight_regex.get_config().get_onepass());
+        assert!(!tight_regex.get_config().get_dfa());
+        assert!(!tight_regex.get_config().get_hybrid());
+        assert_eq!(tight_regex.create_cache().memory_usage(), 0);
+        let parsed = tight_parser
+            .parse("I0412 10:15:30.123456 7 main.cc:1] ok", 0, 0)
+            .unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("ok"));
+        assert_eq!(parsed.severity, Some(("I".into(), 9)));
         // Strictly reject limits too small for even the forward NFA.
         let mut tiny = glog;
         tiny["limits"]["max_compiled_regex_bytes"] = 64.into();
