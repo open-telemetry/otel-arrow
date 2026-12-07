@@ -89,6 +89,141 @@ mod tests {
         ])
     }
 
+    /// Scenario: A requested global variable is absent with warnings enabled or disabled.
+    /// Guarantees: The result is null, and only enabled warnings report the exact missing name on the variable expression.
+    #[test]
+    fn test_missing_variable_returns_null_with_diagnostics() {
+        let expression = ScalarExpression::Variable(VariableScalarExpression::new(
+            QueryLocation::new_fake(),
+            StringScalarExpression::new(QueryLocation::new_fake(), "missing"),
+            ValueAccessor::new(),
+        ));
+
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_global_variables(build_test_variables())
+                    .with_diagnostic_level(level),
+                &expression,
+                |result, diagnostics| {
+                    assert!(
+                        matches!(result, ResolvedScalarValue::Single(ValueOrRef::Null)),
+                        "{level:?}: {result:?}",
+                    );
+                    assert_eq!(
+                        usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                        diagnostics.len(),
+                        "{level:?}: {diagnostics:?}",
+                    );
+                    for diagnostic in diagnostics {
+                        assert_eq!(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            diagnostic.get_diagnostic_level(),
+                        );
+                        assert_eq!(
+                            "Variable matching name 'missing' could not be found",
+                            diagnostic.get_message(),
+                        );
+                        let ScalarExpression::Variable(variable) = &expression else {
+                            panic!("expected variable expression");
+                        };
+                        assert!(std::ptr::addr_eq(
+                            diagnostic.get_expression(),
+                            variable as &dyn Expression,
+                        ));
+                    }
+                },
+            );
+        }
+    }
+
+    /// Scenario: Global variables hold an integer or explicit null without any accessor selectors.
+    /// Guarantees: Both resolve as single values without warnings, so a present null is not treated as a missing variable.
+    #[test]
+    fn test_select_single_variable_without_accessors() {
+        for expected in [ValueOrRef::Integer(42), ValueOrRef::Null] {
+            let expression = ScalarExpression::Variable(VariableScalarExpression::new(
+                QueryLocation::new_fake(),
+                StringScalarExpression::new(QueryLocation::new_fake(), "value"),
+                ValueAccessor::new(),
+            ));
+
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_global_variables(AHashMap::from([(
+                        "value".into(),
+                        ResolvedSingleOrDictionaryValue::Single(expected.clone()),
+                    )]))
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Single(actual) = result else {
+                        panic!("expected single variable value, got {result:?}");
+                    };
+                    assert_eq!(expected, actual);
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
+            );
+        }
+    }
+
+    /// Scenario: A scalar map variable is accessed by key and a scalar array variable by a negative index.
+    /// Guarantees: Accessors select the expected single values without warnings or requiring source records.
+    #[test]
+    fn test_select_from_single_variable_using_accessors() {
+        for (value, selector, expected) in [
+            (
+                ValueOrRef::Map([("key".into(), ValueOrRef::Integer(18))].into()),
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    "key",
+                )),
+                ValueOrRef::Integer(18),
+            ),
+            (
+                ValueOrRef::Array(
+                    [
+                        ValueOrRef::Integer(0),
+                        ValueOrRef::Integer(1),
+                        ValueOrRef::Integer(2),
+                    ]
+                    .into(),
+                ),
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    -1,
+                )),
+                ValueOrRef::Integer(2),
+            ),
+        ] {
+            let expression = ScalarExpression::Variable(VariableScalarExpression::new(
+                QueryLocation::new_fake(),
+                StringScalarExpression::new(QueryLocation::new_fake(), "value"),
+                ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(selector)]),
+            ));
+
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_global_variables(AHashMap::from([(
+                        "value".into(),
+                        ResolvedSingleOrDictionaryValue::Single(value),
+                    )]))
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Single(actual) = result else {
+                        panic!("expected selected single value, got {result:?}");
+                    };
+                    assert_eq!(expected, actual);
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
+            );
+        }
+    }
+
     /// Scenario: String selectors read variable columns and nested map fields, including missing keys.
     /// Guarantees: Selected dictionaries retain their row values and nulls, and missing nested keys yield null rows.
     #[test]
@@ -107,20 +242,6 @@ mod tests {
                     assert_eq!(build_var1_values_dict(), actual)
                 }
                 _ => panic!("test failure"),
-            },
-        );
-
-        let select_invalid_var = VariableScalarExpression::new(
-            QueryLocation::new_fake(),
-            StringScalarExpression::new(QueryLocation::new_fake(), "invalid"),
-            ValueAccessor::new(),
-        );
-
-        run_scalar_expression_test_with_state(
-            ExecutionContextState::new().with_global_variables(build_test_variables()),
-            &ScalarExpression::Variable(select_invalid_var),
-            |r, _| {
-                matches!(r, ResolvedScalarValue::Single(ValueOrRef::Null));
             },
         );
 
