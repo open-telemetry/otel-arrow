@@ -157,3 +157,74 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
         self.global_variables.borrow()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: Local and global maps contain distinct names, and lookup also requests an unknown name.
+    /// Guarantees: Local values resolve, missing local names fall back to globals, and names absent from both scopes return None.
+    #[test]
+    fn test_variable_lookup_resolves_scopes_and_missing_names() {
+        let globals = RefCell::new(AHashMap::from([(
+            "global".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
+        )]));
+        let variables = ExecutionContextVariables::new(&globals);
+        variables.get_local_variables_mut().insert(
+            "local".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(42)),
+        );
+
+        assert!(matches!(
+            variables.get_global_or_local_variable("local").as_deref(),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(42)
+            )),
+        ));
+        assert!(matches!(
+            variables.get_global_or_local_variable("global").as_deref(),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(7)
+            )),
+        ));
+        assert!(variables.get_global_or_local_variable("missing").is_none());
+    }
+
+    /// Scenario: A local integer or null shadows a same-named global integer, then the local override is removed.
+    /// Guarantees: Present locals always win, including nulls, and removing the override reveals the unchanged global value.
+    #[test]
+    fn test_local_variables_shadow_globals() {
+        for local in [ValueOrRef::Integer(42), ValueOrRef::Null] {
+            let globals = RefCell::new(AHashMap::from([(
+                "shared".into(),
+                ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
+            )]));
+            let variables = ExecutionContextVariables::new(&globals);
+            variables.get_local_variables_mut().insert(
+                "shared".into(),
+                ResolvedSingleOrDictionaryValue::Single(local.clone()),
+            );
+
+            assert!(
+                matches!(
+                    variables.get_global_or_local_variable("shared").as_deref(),
+                    Some(ResolvedSingleOrDictionaryValue::Single(actual)) if actual == &local,
+                ),
+                "expected local override {local:?}",
+            );
+
+            variables
+                .get_local_variables_mut()
+                .remove("shared")
+                .expect("local override exists");
+
+            assert!(matches!(
+                variables.get_global_or_local_variable("shared").as_deref(),
+                Some(ResolvedSingleOrDictionaryValue::Single(
+                    ValueOrRef::Integer(7)
+                )),
+            ));
+        }
+    }
+}
