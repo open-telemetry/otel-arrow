@@ -20,18 +20,24 @@ filesystem synchronization governed by the configured checkpoint policy.
 
 Phase 1 establishes the single-instance correctness model. It uses one
 discovery OS thread, one read/checkpoint OS thread, and one async engine task,
-connected by bounded channels. It retains one receiver-wide in-flight batch
-plus at most one bounded already-framed carry-over record. This makes progress
-and retry behavior tractable, but intentionally couples all files to the same
-aggregate downstream Ack latency, checkpoint transaction, failure policy, and
-drain.
+connected by bounded channels. It retains a bounded ordered window of up to
+`batch.max_in_flight` receiver-wide in-flight batches (default `1`, range
+`1..=64`) plus at most one bounded already-framed carry-over record. At the
+default `1`, all files are coupled to one in-flight batch's aggregate
+downstream Ack latency. With `batch.max_in_flight > 1`, bounded pipelining
+overlaps downstream Ack latency while preserving strict window-order
+checkpointing, receiver-wide Nack intake gating, failure policy, and drain.
 
-The receiver preserves source order within each file during a run. In-process
-retries preserve the retained batch until matching completion or terminal
-policy. Crash recovery instead reprocesses surviving source bytes from recovered
-checkpoint progress; unpersisted framing boundaries, decoded bodies, body types,
-and metadata may change. Phase 1 therefore does not guarantee at-least-once
-replay of the same emitted records across a crash. Recovery requires valid
+The receiver preserves source order within each file for checkpointing and
+normal dispatch during a run. In-process retries preserve each retained batch
+until matching completion or terminal policy. With `batch.max_in_flight > 1`,
+retrying an earlier Nacked batch can reorder downstream delivery across
+in-flight batches, and a crash or drain timeout while an earlier batch is
+unacknowledged resumes from the last contiguous committed offset and can replay
+already-Acked later batches. Crash recovery instead reprocesses surviving
+source bytes from recovered checkpoint progress; unpersisted framing boundaries,
+decoded bodies, body types, and metadata may change. Phase 1 therefore does not
+guarantee at-least-once replay of the same emitted records across a crash. Recovery requires valid
 checkpoint state and source identity/continuity, surviving bytes, and successful
 processing under the configured policies. The receiver is not a durable
 telemetry spool. Ordinary move/create rotation is supported. Copytruncate
@@ -143,12 +149,12 @@ reading implementation detail first.
 | Area | Phase 1 contract |
 | --- | --- |
 | Capture | Reads eligible complete records while their source bytes remain available; unread bytes destroyed by rotation or retention are unrecoverable |
-| Delivery | Retains and retries one emitted receiver-wide batch until Ack or terminal policy |
-| Progress | A Nack never directly advances progress. Progress follows a matching aggregate Ack, or an explicit configured loss policy after terminal retry exhaustion, and is applied through one atomic WAL transaction |
+| Delivery | Retains and retries a bounded ordered window of up to `batch.max_in_flight` emitted receiver-wide batches (default `1`) until Ack or terminal policy; releases each batch's payload buffers immediately on Ack |
+| Progress | A Nack never directly advances progress. Progress follows a matching aggregate Ack, or an explicit configured loss policy after terminal retry exhaustion, and is applied strictly in window order through one atomic WAL transaction per batch |
 | Crash recovery | Reprocesses surviving source bytes from validated recovered progress; may reframe, change decoding outcomes, or stop under configured failure policy |
-| Ordering | Preserves ordering within each file; defines no cross-file ordering |
+| Ordering | Preserves checkpoint and normal dispatch ordering within each file; defines no cross-file ordering. With `batch.max_in_flight > 1`, retrying an earlier batch can reorder downstream delivery across in-flight batches |
 | Rotation | Supports move/create; a recognized replacement needing a new identity starts at zero, while its own existing durable state wins; copytruncate remains best-effort |
-| Delivery semantics | In-process retries preserve the retained batch; restart does not promise identical record replay and can produce overlapping or differently framed output |
+| Delivery semantics | In-process retries preserve each retained batch; with `batch.max_in_flight > 1`, retries can reorder delivery and restart can replay already-Acked batches waiting behind an unresolved earlier batch. Restart does not promise identical record replay and can produce overlapping or differently framed output |
 | Durability | Does not spool emitted OTAP batches to disk |
 | Resource behavior | Uses fixed workers, bounded state and turns; descriptor turnover preserves partial progress within the local byte budget, whose saturation parks new readers; accounting violations remain terminal |
 | Failure isolation | Most source failures are per-file; batch, ownership, runtime-lease integrity, and checkpoint failures can stop the receiver |
@@ -210,7 +216,7 @@ accepted compromises:
 | D10 | Emit raw OTAP logs with bounded source provenance in Phase 1 | A later optional encoded representation may carry complete framed bytes without moving file ownership or checkpointing out of the receiver |
 | D11 | Bound readers, descriptors, buffers, batches, channels, retries, maps, candidate populations, and scheduling turns | Overload and memory behavior must remain predictable |
 | D12 | Support move/create rotation and describe copytruncate as best-effort | Portable observation cannot guarantee copytruncate capture |
-| D13 | Retain one receiver-wide in-flight batch plus at most one bounded already-framed carry-over record | This preserves progress correctness without rereading a completed record from mutable source bytes |
+| D13 | Retain a bounded ordered window of up to `batch.max_in_flight` receiver-wide in-flight batches (default `1`, at most `64`) plus at most one bounded already-framed carry-over record | Preserves progress correctness without rereading completed records from mutable source bytes, keeps default single-slot behavior unchanged, and allows bounded pipelining under high downstream latency while advancing checkpoints strictly in window order |
 | D14 | Use periodic reconciliation as the Phase 1 correctness mechanism | Native notifications may reduce latency later but cannot be the sole source of truth |
 | D15 | Use a namespace lock plus process-local runtime leases for Phase 1 local ownership | The namespace lock serializes in-process and local cross-process writers sharing one effective checkpoint namespace; runtime leases prevent duplicate in-process readers; neither provides distributed fencing or readiness |
 | D16 | Fail closed on corrupt durable state and persist fail-policy quarantine | Ambiguous recovery never silently inherits progress, and restart cannot bypass failure |
@@ -510,8 +516,8 @@ Phase 3 still requires the explicit migration described above.
 
 | Phase | Deliverables | Principal limitation or gate |
 | --- | --- | --- |
-| Phase 1 | One receiver; bounded periodic discovery, reading, decoding, framing, and batching; durable identity and quarantine; one retained batch; Ack-gated progress; move/create rotation; operable quarantine administration | Receiver-wide head-of-line coupling; no distributed fencing or lossless rollout readiness; checkpoint-format approval and engine D18 support required |
-| Phase 2 | Native discovery hints, bounded read-ahead or local shards, multiple in-flight batches, additional reviewed source metadata, measured background compaction | Ownership remains local and single-instance; new contiguous-commit and failure-isolation contracts required |
+| Phase 1 | One receiver; bounded periodic discovery, reading, decoding, framing, and batching; durable identity and quarantine; bounded ordered window of up to `batch.max_in_flight` retained batches (default `1`); Ack-gated ordered progress; move/create rotation; operable quarantine administration | Receiver-wide head-of-line checkpoint and Nack coupling; no distributed fencing or lossless rollout readiness; checkpoint-format approval and engine D18 support required |
+| Phase 2 | Native discovery hints, bounded read-ahead or local shards, additional reviewed source metadata, measured background compaction | Ownership remains local and single-instance; any per-file or per-shard failure isolation requires its own contract |
 | Phase 3 | Shared identity resolution, fixed-virtual-partition assignment under the current epic target, fenced checkpoint persistence, revoke/assign and readiness coordination, explicit Phase 1 state migration | Requires shared coordination and storage semantics not provided by Phase 1; changing the assignment target requires separate maintainer agreement |
 
 Phase 1 satisfies the single-instance subset of #2844. It demonstrates
@@ -520,9 +526,10 @@ the epic's multi-instance assignment, live resize, fenced handoff, or source
 readiness criteria.
 
 Phase 2 optimizations cannot weaken periodic reconciliation, boundedness,
-ordering, or Ack-gated progress. Multiple in-flight batches require explicit
-contiguous commit, Nack-in-the-middle, read-ahead reconstruction, memory, drain,
-and failure-domain rules before adoption.
+ordering, or Ack-gated progress. Any Phase 2 move from the Phase 1
+receiver-wide ordered window to per-file or per-shard failure isolation
+requires explicit ordering, memory, drain, and failure-domain rules before
+adoption.
 
 Phase 3 preserves the source-side semantics approved here while replacing the
 ownership boundary. Shared identity must precede file assignment because a
@@ -588,17 +595,25 @@ implementation:
 
 ### Delivery and progress
 
-- At most one receiver-wide batch is in flight, plus one bounded already-framed
-  carry-over record that is never reconstructed from mutable source bytes.
+- At most `batch.max_in_flight` receiver-wide sealed batches (default `1`, at
+  most `64`) are retained in flight in one ordered window, with simultaneous
+  open plus retained batches bounded by `batch.max_in_flight` and at most one
+  bounded already-framed carry-over record that is never reconstructed from
+  mutable source bytes.
 - Filelog receives one aggregate completion for each `(batch_id, attempt)` and
   never implements per-destination completion aggregation.
 - A successful aggregate Ack requires a nonempty ready required-subscriber
   membership and all-required completion. This is an engine/topic dependency.
-- Source progress changes only after the matching aggregate Ack or an explicit
-  configured loss policy. One batch's file deltas are applied atomically.
-- Every aggregate Nack is retried within the Phase 1 attempt budget; exhaustion
-  applies `on_retry_exhaustion`, defaulting to an observable pause with periodic
-  retries of the same retained batch. Typed Nack fields already exist in the
+- Matching Ack releases the batch's Arrow payload buffers and per-row
+  provenance immediately while retaining its progress delta set until every
+  earlier batch in the window has committed. Source progress changes only after
+  matching aggregate Ack or an explicit configured loss policy, applied
+  strictly in window order with one atomic WAL transaction per batch.
+- Every aggregate Nack pauses new source intake and new-slot dispatch while
+  retrying the retained batch within the Phase 1 attempt budget (prioritizing
+  earlier window slots first); exhaustion applies `on_retry_exhaustion`,
+  defaulting to an observable pause with periodic retries of the same retained
+  batch. Typed Nack fields already exist in the
   engine but are lost at the tracked-topic boundary. The
   [engine follow-up](filelog-receiver-phase1-spec.md#engine-follow-up-preserve-typed-nack-metadata)
   must preserve them end to end before Filelog changes its uniform policy;
@@ -991,8 +1006,10 @@ contract is implemented. See the
 4. Do Phase 3 receivers access checkpoint storage directly or through the
    coordination service, and how is Phase 1 state migrated without mixed
    ownership, skipped data, or avoidable duplicate ingestion?
-5. What are the Phase 2 contiguous-Ack and Nack-in-the-middle rules for multiple
-   in-flight batches, and what failure domain is justified?
+5. Beyond Phase 1's receiver-wide bounded in-flight window (`batch.max_in_flight`,
+   contiguous head commit, and receiver-wide Nack intake gating), is per-file or
+   per-shard failure isolation justified in Phase 2, and what failure domain
+   should it use?
 6. Which public OTAP attributes, if any, represent body and frame source ranges,
    and what stable meaning should optional record numbers have?
 7. What integrated aggregate working-set admission model and representative
