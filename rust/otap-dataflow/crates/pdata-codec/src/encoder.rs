@@ -11,7 +11,7 @@
 
 use bytes::Bytes;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
-use otel_arrow_dfe_pdata::otlp::ProtoBuffer;
+use otel_arrow_dfe_pdata::otlp::{BoundedBuf, ProtoBuffer};
 
 use crate::CodecError;
 
@@ -109,10 +109,22 @@ impl<'a> EncodeOutput<'a> {
                 let capacity = output.buffer.capacity();
                 if len > 0 && capacity - len <= capacity / 8 {
                     let (bytes, capacity) = output.buffer.take_into_bytes();
-                    output
-                        .buffer
-                        .ensure_capacity(capacity.min(output.max_retained_capacity));
+                    let target = capacity
+                        .min(output.max_retained_capacity)
+                        .min(output.buffer.limit());
+                    output.buffer.ensure_capacity(target);
                     bytes
+                } else if len > 0 && capacity > output.max_retained_capacity {
+                    // The oversized scratch allocation will be discarded on drop anyway.
+                    // Detach and shrink it in place before allocating the capped
+                    // replacement so peak heap never holds oversized scratch, copied
+                    // bytes, and replacement buffer simultaneously.
+                    let (bytes, _) = output.buffer.take_into_bytes();
+                    let mut vec = Vec::from(bytes);
+                    vec.shrink_to_fit();
+                    let target = output.max_retained_capacity.min(output.buffer.limit());
+                    output.buffer.ensure_capacity(target);
+                    Bytes::from(vec)
                 } else {
                     Bytes::copy_from_slice(output.buffer.as_ref())
                 }
@@ -141,8 +153,6 @@ impl AsRef<[u8]> for EncodeOutput<'_> {
 
 #[cfg(test)]
 mod tests {
-    use otel_arrow_dfe_pdata::otlp::BoundedBuf;
-
     use super::*;
 
     /// Scenario: Scratch-backed output uses only half of its allocated capacity.
