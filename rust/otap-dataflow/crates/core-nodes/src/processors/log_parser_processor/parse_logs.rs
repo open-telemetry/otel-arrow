@@ -35,6 +35,9 @@ pub(super) struct Candidate {
 const HYBRID_CACHE_CAPACITY: usize = 128 * 1024;
 /// Upper bound on dense DFA compilation size for small non-onepass patterns.
 const MAX_FULL_DFA_BYTES: usize = 40 * 1024;
+/// Matches regex-automata's default heuristic NFA state cap for dense DFAs so we
+/// skip building an unused reverse NFA when hybrid fallback is disabled.
+const MAX_FULL_DFA_STATES: usize = 30;
 
 pub(super) struct Parser {
     config: ParseConfig,
@@ -57,8 +60,12 @@ impl Parser {
     pub(super) fn new(config: ParseConfig) -> Result<Self, String> {
         config.validate()?;
         let (regex, regex_scratch_bound) = if let Some(pattern) = &config.pattern {
-            let (regex, bound) =
-                compile_regex(pattern, config.limits.max_compiled_regex_bytes.get())?;
+            let (regex, bound) = compile_regex(
+                pattern,
+                config.limits.max_compiled_regex_bytes.get(),
+                config.limits.max_scratch_bytes.get(),
+                config.limits.max_input_bytes.get(),
+            )?;
             (Some(regex), bound)
         } else {
             (None, 0)
@@ -313,7 +320,12 @@ impl Parser {
     }
 }
 
-fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usize), String> {
+fn compile_regex(
+    pattern: &str,
+    max_compiled: usize,
+    max_scratch: usize,
+    max_input: usize,
+) -> Result<(meta::Regex, usize), String> {
     let anchored = format!("\\A(?:{pattern})\\z");
     let hir = regex_syntax::Parser::new()
         .parse(&anchored)
@@ -370,25 +382,54 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
     }
 
     // Fall back to dense/lazy DFA acceleration for fast match/non-match detection,
-    // paired with PikeVM for capture resolution.
+    // paired with PikeVM for capture resolution, only when the accelerator fits both
+    // max_compiled_regex_bytes and max_scratch_bytes.
     let dfa_budget = max_compiled
         .saturating_sub(nfa_bytes.saturating_mul(2))
         .min(MAX_FULL_DFA_BYTES);
-    let accelerated = meta::Regex::builder()
-        .configure(
-            base.clone()
-                .onepass(false)
-                .dfa(dfa_budget > 0)
-                .dfa_size_limit(Some(dfa_budget))
-                .hybrid(true)
-                .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
-        )
-        .build_from_hir(&hir);
+    let allow_dfa = dfa_budget > 0 && states <= MAX_FULL_DFA_STATES;
+    let min_hybrid_bound = HYBRID_CACHE_CAPACITY.saturating_mul(4);
+    let allow_hybrid = hybrid_fits_scratch(pike_bound, min_hybrid_bound, max_scratch, max_input);
+
+    let mut accelerated = None;
+    let mut hybrid_bound = 0;
+    if (allow_dfa || allow_hybrid)
+        && let Ok(candidate) = meta::Regex::builder()
+            .configure(
+                base.clone()
+                    .onepass(false)
+                    .dfa(allow_dfa)
+                    .dfa_size_limit(Some(dfa_budget))
+                    .dfa_state_limit(Some(MAX_FULL_DFA_STATES))
+                    .hybrid(allow_hybrid)
+                    .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+            )
+            .build_from_hir(&hir)
+        && candidate.memory_usage() <= max_compiled
+    {
+        let initial_cache = candidate.create_cache().memory_usage();
+        // Anchored searches skip the reverse lazy DFA, so only the forward cache grows.
+        // A 4x multiplier conservatively covers vector reallocation overlap and map load.
+        let candidate_hybrid_bound = if initial_cache > 0 {
+            initial_cache
+                .checked_add(HYBRID_CACHE_CAPACITY)
+                .and_then(|bytes| bytes.checked_mul(4))
+        } else {
+            Some(0)
+        };
+        if let Some(bound) = candidate_hybrid_bound
+            && (bound == 0 || hybrid_fits_scratch(pike_bound, bound, max_scratch, max_input))
+        {
+            accelerated = Some(candidate);
+            hybrid_bound = bound;
+        }
+    }
+
     let regex = match accelerated {
-        Ok(regex) if regex.memory_usage() <= max_compiled => regex,
-        _ => {
-            // The forward NFA fit within max_compiled, so retry without reverse-NFA
-            // or DFA accelerators if they pushed compiled memory over the limit.
+        Some(regex) => regex,
+        None => {
+            // The forward NFA fit within max_compiled, so fall back to PikeVM-only when
+            // DFA/hybrid accelerators exceed compiled memory or max_scratch_bytes.
             let regex = meta::Regex::builder()
                 .configure(base.onepass(false).dfa(false).hybrid(false))
                 .build_from_hir(&hir)
@@ -399,22 +440,31 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
             regex
         }
     };
-
-    let initial_cache = regex.create_cache().memory_usage();
-    // Anchored searches skip the reverse lazy DFA, so only the forward cache grows.
-    // A 4x multiplier conservatively covers vector reallocation overlap and map load.
-    let hybrid_bound = if initial_cache > 0 {
-        initial_cache
-            .checked_add(HYBRID_CACHE_CAPACITY)
-            .and_then(|bytes| bytes.checked_mul(4))
-            .ok_or("invalid or oversized regex")?
-    } else {
-        0
-    };
     let scratch_bound = pike_bound
         .checked_add(hybrid_bound)
         .ok_or("invalid or oversized regex")?;
     Ok((regex, scratch_bound))
+}
+
+fn hybrid_fits_scratch(
+    pike_bound: usize,
+    hybrid_bound: usize,
+    max_scratch: usize,
+    max_input: usize,
+) -> bool {
+    let Some(total) = pike_bound.checked_add(hybrid_bound) else {
+        return false;
+    };
+    let input_headroom = max_input.saturating_mul(2);
+    if pike_bound.saturating_add(input_headroom) <= max_scratch {
+        // When PikeVM can accommodate the full max_input_bytes under max_scratch,
+        // only enable the lazy DFA if it preserves that full input headroom.
+        total.saturating_add(input_headroom) <= max_scratch
+    } else {
+        // Otherwise max_scratch already caps record sizes below max_input_bytes;
+        // keep at least half of the remaining scratch budget available for inputs.
+        hybrid_bound <= max_scratch.saturating_sub(pike_bound) / 2
+    }
 }
 
 fn fixed_regex_scratch_bound(cache_bytes: usize, slots: usize) -> Option<usize> {
@@ -1176,6 +1226,57 @@ mod tests {
         let mut tiny = glog;
         tiny["limits"]["max_compiled_regex_bytes"] = 64.into();
         assert!(Parser::new(serde_json::from_value(tiny).unwrap()).is_err());
+    }
+
+    /// Scenario: A non-one-pass regex is configured with a tight 256 KiB scratch limit.
+    /// Guarantees: Compilation falls back to PikeVM instead of reserving lazy-DFA scratch,
+    /// and matching records still parse instead of failing with DataError::Limit.
+    #[test]
+    fn tight_scratch_limit_falls_back_to_pikevm() {
+        let mut cri = config("regex");
+        cri["pattern"] =
+            r"(?s)(?P<ts>[^ ]+) (?P<stream>stdout|stderr) (?P<tag>[^ ]*) ?(?P<log>.*)".into();
+        cri["body"] = serde_json::json!({"source": "log"});
+        cri["timestamp"] =
+            serde_json::json!({"source": "ts", "format": "rfc3339", "on_missing": "preserve"});
+        cri["limits"]["max_scratch_bytes"] = (256 * 1024).into();
+
+        let parser = Parser::new(serde_json::from_value(cri.clone()).unwrap()).unwrap();
+        let regex = parser.regex.as_ref().unwrap();
+        assert!(!regex.get_config().get_hybrid());
+        assert_eq!(regex.create_cache().memory_usage(), 0);
+
+        let record = "1970-01-01T00:00:02Z stdout F hello world";
+        assert!(parser.scratch_bound(record).unwrap() <= 256 * 1024);
+        let parsed = parser.parse(record, 0, 0).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("hello world"));
+        assert_eq!(parsed.timestamp, Some(2_000_000_000));
+        assert_eq!(parser.parse("not cri", 0, 0), Err(DataError::Extraction));
+
+        // Preserve full max_input_bytes headroom when PikeVM fits it under max_scratch_bytes
+        // but lazy-DFA scratch would crowd out large records.
+        cri["limits"]["max_input_bytes"] = (64 * 1024).into();
+        cri["limits"]["max_scratch_bytes"] = (560 * 1024).into();
+        let headroom_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
+        assert!(
+            !headroom_parser
+                .regex
+                .as_ref()
+                .unwrap()
+                .get_config()
+                .get_hybrid()
+        );
+        let prefix = "1970-01-01T00:00:02Z stdout F ";
+        let max_record = format!("{prefix}{}", "a".repeat(64 * 1024 - prefix.len()));
+        assert_eq!(
+            headroom_parser
+                .parse(&max_record, 0, 0)
+                .unwrap()
+                .body
+                .as_deref()
+                .map(str::len),
+            Some(64 * 1024 - prefix.len())
+        );
     }
 
     #[test]
