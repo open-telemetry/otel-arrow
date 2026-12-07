@@ -521,8 +521,9 @@ The following relationships are enforced:
 36. `batch.max_records` is in `1..=65535` and `batch.max_in_flight` is in
     `1..=64`.
 37. `batch.max_bytes` and the simultaneous batch-and-carry-over logical bound
-    `batch.max_bytes * batch.max_in_flight + max_record_bytes` fit `usize`
-    without overflow.
+    `batch.max_bytes * batch.max_in_flight + maximum_record_bytes` fit `usize`
+    without overflow, where `maximum_record_bytes` is the maximum logical
+    record size derived by rule 48.
 38. The hard distinct-file progress-delta limit is 4,096 and the maximum
     Ack/drop transaction size derived from it is representable.
 39. `batch.max_flush_period`, `rotation.rotate_wait`, `retry.initial_backoff`,
