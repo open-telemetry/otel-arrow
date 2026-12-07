@@ -18,4 +18,4 @@ issues: [5023]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Async OTLP exporters now reuse a shared up-to-2 MiB per-encoder scratch buffer and avoid pinning oversized unused buffer capacity on in-flight exports when slack exceeds 12.5%, reducing per-batch allocations and memory usage.
+subtext: Async OTLP exporters now reuse a shared up-to-2 MiB per-encoder scratch buffer and avoid pinning oversized unused capacity on in-flight exports within that cap when slack exceeds 12.5%, cutting per-batch allocations and memory usage.

@@ -71,10 +71,11 @@ impl Drop for BufferOutput<'_> {
 /// Use [`AsRef`] while a synchronous transport can consume the output before
 /// returning control. Use [`Self::into_bytes`] before an asynchronous send; it
 /// produces owned bytes so no borrow of codec state crosses `.await`, detaching
-/// scratch storage without copying only when unused slack is small and
-/// otherwise copying into exact-sized bytes while keeping the scratch buffer
-/// warm. [`Self::copy_into_bytes`] always keeps reusable storage attached at
-/// the cost of a copy when the output is scratch-backed.
+/// scratch storage without copying when unused slack is small or the buffer
+/// already exceeds the retention cap, and otherwise copying into exact-sized
+/// bytes while keeping the scratch buffer warm. [`Self::copy_into_bytes`]
+/// always keeps reusable storage attached at the cost of a copy when the output
+/// is scratch-backed.
 pub struct EncodeOutput<'a>(OutputStorage<'a>);
 
 impl<'a> EncodeOutput<'a> {
@@ -95,11 +96,12 @@ impl<'a> EncodeOutput<'a> {
 
     /// Produces owned bytes for an asynchronous send.
     ///
-    /// Scratch-backed output detaches zero-copy when unused slack is at most
-    /// 12.5% (`capacity - len <= capacity / 8`, roughly one `jemalloc` large
-    /// size-class step) to bound retained slack per in-flight send. Otherwise
-    /// it returns tightly sized [`Bytes`] while keeping reusable scratch
-    /// attached (or dropping oversized scratch before restoring the cap).
+    /// Scratch-backed output detaches zero-copy when non-empty and either the
+    /// buffer already exceeds `max_retained_capacity` (so it would be dropped
+    /// on return anyway) or unused slack is at most 12.5%
+    /// (`capacity - len <= capacity / 8`, roughly one `jemalloc` large
+    /// size-class step). Otherwise it copies into exact-sized [`Bytes`] while
+    /// keeping the warm scratch buffer attached in place.
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
         match self.0 {
@@ -107,23 +109,13 @@ impl<'a> EncodeOutput<'a> {
             OutputStorage::Buffer(output) => {
                 let len = output.buffer.len();
                 let capacity = output.buffer.capacity();
-                if len > 0 && capacity - len <= capacity / 8 {
+                if len > 0
+                    && (capacity > output.max_retained_capacity || capacity - len <= capacity / 8)
+                {
                     let (bytes, capacity) = output.buffer.take_into_bytes();
                     let target = capacity
                         .min(output.max_retained_capacity)
                         .min(output.buffer.limit());
-                    output.buffer.ensure_capacity(target);
-                    bytes
-                } else if len > 0 && capacity > output.max_retained_capacity {
-                    // The oversized scratch allocation will be discarded on drop anyway.
-                    // Copy first, then drop the oversized scratch before allocating the
-                    // capped replacement so peak heap never holds oversized scratch,
-                    // copied bytes, and replacement buffer simultaneously (and avoid
-                    // `Vec::shrink_to_fit`, which triggers costly `mremap` syscalls on
-                    // large allocations).
-                    let bytes = Bytes::copy_from_slice(output.buffer.as_ref());
-                    let target = output.max_retained_capacity.min(output.buffer.limit());
-                    drop(output.buffer.take_into_bytes());
                     output.buffer.ensure_capacity(target);
                     bytes
                 } else {
@@ -253,28 +245,31 @@ mod tests {
         assert_eq!(buffer.as_ref().as_ptr(), scratch_ptr);
     }
 
-    /// Scenario: Output grows past `max_retained_capacity` with either high or low slack.
-    /// Guarantees: Retained scratch capacity is always bounded and high-slack
-    /// output does not pin oversized capacity in detached bytes.
+    /// Scenario: Output grows past `max_retained_capacity` with high slack, low slack, or empty payload.
+    /// Guarantees: Non-empty oversized bursts detach zero-copy instead of copying and discarding
+    /// the allocation, empty oversized buffers do not detach slack, and retained scratch is always
+    /// restored to `max_retained_capacity`.
     #[test]
     fn into_bytes_bounds_retained_capacity_after_oversized_burst() {
         const MAX_RETAINED: usize = 64 * 1024;
         const OVERSIZED_CAP: usize = 128 * 1024;
 
-        // High-slack burst: exact-sized bytes returned, scratch restored to cap.
+        // High-slack oversized burst: detaches zero-copy, scratch restored to cap.
         let mut buffer = ProtoBuffer::with_capacity(OVERSIZED_CAP);
         let high_slack_len = 70 * 1024;
         buffer
             .try_extend_slice(&vec![0x11; high_slack_len])
             .unwrap();
-        let bytes = EncodeOutput::buffer(&mut buffer, MAX_RETAINED).into_bytes();
+        let output = EncodeOutput::buffer(&mut buffer, MAX_RETAINED);
+        let ptr = output.as_ref().as_ptr();
+        let bytes = output.into_bytes();
         assert_eq!(bytes.len(), high_slack_len);
+        assert_eq!(bytes.as_ptr(), ptr);
         assert!(buffer.is_empty());
         assert_eq!(buffer.capacity(), MAX_RETAINED);
         assert_ne!(buffer.as_ref().as_ptr(), bytes.as_ptr());
-        assert_eq!(Vec::from(bytes).capacity(), high_slack_len);
 
-        // Low-slack burst: detached zero-copy, scratch restored up to cap.
+        // Low-slack oversized burst: detaches zero-copy, scratch restored to cap.
         let mut buffer = ProtoBuffer::with_capacity(OVERSIZED_CAP);
         let low_slack_len = 120 * 1024;
         buffer.try_extend_slice(&vec![0x22; low_slack_len]).unwrap();
@@ -286,5 +281,13 @@ mod tests {
         assert!(buffer.is_empty());
         assert_eq!(buffer.capacity(), MAX_RETAINED);
         assert_ne!(buffer.as_ref().as_ptr(), bytes.as_ptr());
+
+        // Empty oversized buffer: returns empty bytes without detaching, scratch shrunk to cap.
+        let mut buffer = ProtoBuffer::with_capacity(OVERSIZED_CAP);
+        let bytes = EncodeOutput::buffer(&mut buffer, MAX_RETAINED).into_bytes();
+        assert!(bytes.is_empty());
+        assert_eq!(Vec::from(bytes).capacity(), 0);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), MAX_RETAINED);
     }
 }
