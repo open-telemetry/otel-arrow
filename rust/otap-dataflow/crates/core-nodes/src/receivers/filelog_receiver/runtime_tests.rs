@@ -592,6 +592,11 @@ impl Pipeline {
         rx.recv_timeout(LIMIT)
             .expect("worker checkpoint and frames")
     }
+    fn retained_item_counts(&self) -> Vec<usize> {
+        let (tx, rx) = flume::bounded(1);
+        self.send_worker_command(super::runtime_worker::Command::InspectRetained(tx));
+        rx.recv_timeout(LIMIT).expect("worker retained item counts")
+    }
 }
 
 /// Scenario: a stable file reaches temporary EOF mid-line and the destination Nacks then Acks.
@@ -1429,6 +1434,55 @@ fn multi_in_flight_nack_head_retries_while_tail_acked() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Batch 0 commits, then batch 2 Acks out of order (releasing its payload) while batch 1 remains unresolved across shutdown and restart.
+/// Guarantees: Recovery resumes from the last contiguous committed offset (batch 0) and replays both the unresolved head (batch 1) and the already-Acked tail (batch 2).
+#[test]
+fn multi_in_flight_restart_replays_acked_tail_behind_unresolved_head() {
+    let mut fixture = Fixture::new(b"zero\none\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b0 = pipeline.next("zero");
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    // Commit batch 0 so the durable checkpoint advances to a non-zero offset (5).
+    b0.reply.send(true).unwrap();
+    pipeline.expect_completed(&b0.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+
+    // Ack batch 2 out of order while batch 1 stays unresolved; batch 2's payload is released
+    // immediately while the checkpoint remains at offset 5.
+    b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
+    assert_eq!(pipeline.snapshot(), (5, 3));
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    // Shut down without Acking batch 1 so drain times out with batch 1 unresolved.
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    let err = pipeline
+        .join_result()
+        .expect_err("unresolved head must cause drain timeout");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(b1.reply.is_closed());
+    assert_eq!(fixture.saved_offset(), 5);
+
+    // Restart must recover from offset 5 (skipping batch 0) and replay both batch 1 and the
+    // already-Acked batch 2 whose payload had been released.
+    let restarted = Pipeline::start(&fixture, None);
+    let r1 = restarted.next("one");
+    let r2 = restarted.next("two");
+    r1.reply.send(true).unwrap();
+    r2.reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 9);
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 13);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 13);
 }
 
 /// Scenario: Shutdown arrives while multiple batches are in flight and new bytes are appended during drain.
