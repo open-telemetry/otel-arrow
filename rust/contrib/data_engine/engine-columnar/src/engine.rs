@@ -154,7 +154,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             execution_context.add_diagnostic_if_enabled(
                                 ColumnarEngineDiagnosticLevel::Warn,
                                 scalar,
-                                || "Setting a global variable to a table value is not supported".into(),
+                                || {
+                                    "Setting a global variable to a table value is not supported"
+                                        .into()
+                                },
                             );
                             ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Null)
                         }
