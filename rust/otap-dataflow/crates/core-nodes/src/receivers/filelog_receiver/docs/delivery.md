@@ -91,13 +91,18 @@ A release failure stops delivery without retrying the applied transaction.
 
 Nacks and retryable publication failures retain the exact batch, pause new
 source intake and new-slot dispatch until the retried batch commits, and use
-bounded exponential backoff. On exhaustion, the default pause policy keeps
-retrying at maximum backoff; `fail` stops without advancing progress.
-`drop_and_continue` is unsupported until explicit-loss reporting is integrated.
+bounded exponential backoff. With `batch.max_in_flight > 1`, retrying an
+earlier batch after a later batch was sent or Acked can reorder downstream
+delivery even though checkpointing stays strictly ordered. On exhaustion, the
+default pause policy keeps retrying at maximum backoff; `fail` stops without
+advancing progress. `drop_and_continue` is unsupported until explicit-loss
+reporting is integrated.
 
 Cancellation stops attempts and timers without releasing retained work. The host
 must wait until worker access ends before dropping it. Uncommitted progress is
-not saved; recovery depends on the checkpoint and surviving source bytes.
+not saved, including already-Acked batches waiting behind an unresolved earlier
+batch; recovery resumes from the last contiguous committed offset and depends
+on the checkpoint and surviving source bytes.
 
 ## Integration still required
 

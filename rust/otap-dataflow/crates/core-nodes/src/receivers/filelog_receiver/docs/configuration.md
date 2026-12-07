@@ -86,6 +86,12 @@ validated recovery of existing ones, including before any readers have been
 rediscovered after restart. This slice does not remove tracked history
 automatically.
 
+With `batch.max_in_flight > 1`, checkpoint progress still advances strictly in
+window order, but retries can reorder downstream delivery across in-flight
+batches. A restart or drain timeout while an earlier batch is unacknowledged
+resumes from each file's last contiguous committed offset and can replay
+already-Acked later batches.
+
 During graceful shutdown, Filelog stops new reads and admissions, settles any
 outstanding registration write, and finishes processable buffered records from
 all admitted files. Buffered data requiring a file reopen or continuity
@@ -96,8 +102,9 @@ normal identity and continuity checks.
 Processable already-owned data may drain within its existing memory
 reservations even under hard process pressure. It waits until the earlier of the
 engine's shutdown deadline and `drain_timeout`. If that time expires,
-unacknowledged bytes remain available for replay after restart. A Nack during
-shutdown does not trigger a resend. Previously acknowledged progress follows its
+unacknowledged bytes (and any already-Acked batches behind an unacknowledged
+earlier batch) remain available for replay after restart. A Nack during shutdown
+does not trigger a resend. Previously acknowledged progress follows its
 configured checkpoint sync deadline.
 
 ### File and directory checks
