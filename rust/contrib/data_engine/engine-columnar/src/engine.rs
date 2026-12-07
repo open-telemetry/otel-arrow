@@ -8,13 +8,15 @@ use std::{
     fmt::{Debug, Display, Write},
 };
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use arrow::array::*;
 use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{
     engine_diagnostic::{ColumnarEngineDiagnostic, ColumnarEngineDiagnosticLevel},
     execution_context::ExecutionContext,
+    resolved_value::*,
+    scalars::execute_scalar_expression,
     *,
 };
 
@@ -90,6 +92,7 @@ impl ColumnarEngine {
 pub struct ColumnarEngineBatch<'a, const BATCH_SIZE: usize> {
     engine: &'a ColumnarEngine,
     diagnostics: RefCell<Vec<ColumnarEngineDiagnostic<'a>>>,
+    global_variables: RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'a>>>,
     included_batches: Vec<[Option<RecordBatch>; BATCH_SIZE]>,
     included_record_count: usize,
     dropped_record_count: usize,
@@ -100,6 +103,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         Self {
             engine,
             diagnostics: RefCell::new(Vec::new()),
+            global_variables: RefCell::new(AHashMap::new()),
             included_batches: Vec::new(),
             included_record_count: 0,
             dropped_record_count: 0,
@@ -119,6 +123,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             self.engine.diagnostic_level,
             &self.diagnostics,
             pipeline,
+            &self.global_variables,
             None,
         );
 
@@ -138,7 +143,32 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     name,
                     value: scalar,
                 } => {
-                    todo!()
+                    let value = match execute_scalar_expression(&execution_context, scalar) {
+                        ResolvedScalarValue::Single(s) => {
+                            ResolvedSingleOrDictionaryValue::Single(s)
+                        }
+                        ResolvedScalarValue::Dictionary(d) => {
+                            ResolvedSingleOrDictionaryValue::Dictionary(d)
+                        }
+                        ResolvedScalarValue::Table(_) => {
+                            execution_context.add_diagnostic_if_enabled(
+                                ColumnarEngineDiagnosticLevel::Warn,
+                                scalar,
+                                || "Setting a global variable to a table value is not supported".into(),
+                            );
+                            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Null)
+                        }
+                    };
+
+                    self.global_variables
+                        .borrow_mut()
+                        .insert(name.as_str().into(), value);
+
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Verbose,
+                        scalar,
+                        || format!("Global variable defined with name '{name}'"),
+                    );
                 }
             }
         }
@@ -163,8 +193,13 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             .get_diagnostic_level()
             .unwrap_or(self.engine.diagnostic_level);
 
-        let mut execution_context =
-            ExecutionContext::new(diagnostic_level, &self.diagnostics, pipeline, Some(records));
+        let mut execution_context = ExecutionContext::new(
+            diagnostic_level,
+            &self.diagnostics,
+            pipeline,
+            &self.global_variables,
+            Some(records),
+        );
 
         for expression in pipeline.get_expressions() {
             match expression {
