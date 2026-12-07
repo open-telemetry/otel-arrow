@@ -5,16 +5,51 @@
 
 use std::cell::RefCell;
 
+use ahash::AHashMap;
 use arrow::array::{BooleanArray, Int32Array, Int64Array, TimestampSecondArray, UInt64Array};
 use otel_arrow_contrib_data_engine_expressions::{
-    ExpressionError, QueryLocation, ScalarExpression, SourceScalarExpression,
+    ExpressionError, PipelineExpression, QueryLocation, ScalarExpression, SourceScalarExpression,
     StaticScalarExpression, StringScalarExpression, ValueAccessor,
 };
 
-use crate::{dictionary_transform::BooleanArrayOrValue, *};
+use crate::{
+    dictionary_transform::BooleanArrayOrValue, execution_context::ExecutionContext,
+    resolved_value::ResolvedSingleOrDictionaryValue, test_helpers::TestRecords, *,
+};
 
 pub const ROWS: usize = 65_536;
 pub const SLICE_ROWS: usize = 64;
+
+#[derive(Default)]
+pub struct BenchmarkContext<'pipeline> {
+    pipeline: PipelineExpression,
+    global_variables: RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
+    diagnostics: RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
+}
+
+impl<'pipeline> BenchmarkContext<'pipeline> {
+    pub fn context(
+        &'pipeline self,
+        diagnostic_level: ColumnarEngineDiagnosticLevel,
+        records: TestRecords<'pipeline>,
+    ) -> ExecutionContext<'pipeline, 'pipeline, TestRecords<'pipeline>> {
+        ExecutionContext::new(
+            diagnostic_level,
+            &self.diagnostics,
+            &self.pipeline,
+            &self.global_variables,
+            Some(records),
+        )
+    }
+
+    pub fn assert_diagnostics(&self, expected: &[String]) {
+        assert_diagnostics(&self.diagnostics, expected);
+    }
+
+    pub fn clear_diagnostics(&self) {
+        self.diagnostics.borrow_mut().clear();
+    }
+}
 
 pub fn source(name: &str) -> ScalarExpression {
     ScalarExpression::Source(SourceScalarExpression::new(
