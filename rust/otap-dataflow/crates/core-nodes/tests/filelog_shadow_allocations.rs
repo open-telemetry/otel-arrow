@@ -21,14 +21,16 @@ mod linux {
     static ALLOC: dhat::Alloc = dhat::Alloc;
 
     pub(super) fn run() {
-        allocation::run(
-            "one_owned_body_per_short_record",
-            one_owned_body_per_short_record,
-        );
-        allocation::run(
-            "one_owned_body_per_utf8_record",
-            one_owned_body_per_utf8_record,
-        );
+        allocation::run_many(&[
+            (
+                "one_owned_body_per_short_record",
+                one_owned_body_per_short_record,
+            ),
+            (
+                "one_owned_body_per_utf8_record",
+                one_owned_body_per_utf8_record,
+            ),
+        ]);
     }
 
     /// Scenario: A warmed standalone UTF-8 reader emits equal-length lines under PreserveRaw.
