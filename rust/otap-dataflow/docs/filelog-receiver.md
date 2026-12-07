@@ -28,16 +28,17 @@ downstream Ack latency. With `batch.max_in_flight > 1`, bounded pipelining
 overlaps downstream Ack latency while preserving strict window-order
 checkpointing, receiver-wide Nack intake gating, failure policy, and drain.
 
-The receiver preserves source order within each file for checkpointing and
-normal dispatch during a run. In-process retries preserve each retained batch
+The receiver preserves source order within each file for initial dispatch and
+checkpointing during a run. In-process retries preserve each retained batch
 until matching completion or terminal policy. With `batch.max_in_flight > 1`,
-retrying an earlier Nacked batch can reorder downstream delivery across
-in-flight batches, and a crash or drain timeout while an earlier batch is
-unacknowledged resumes from the last contiguous committed offset and can replay
-already-Acked later batches. Crash recovery instead reprocesses surviving
-source bytes from recovered checkpoint progress; unpersisted framing boundaries,
-decoded bodies, body types, and metadata may change. Phase 1 therefore does not
-guarantee at-least-once replay of the same emitted records across a crash. Recovery requires valid
+downstream can observe batches from the same file out of order even when they
+succeed on the first attempt, as well as on retries. A crash or drain timeout
+while an earlier batch is unacknowledged resumes from the last contiguous
+committed offset and can replay already-Acked later batches. Crash recovery
+instead reprocesses surviving source bytes from recovered checkpoint progress;
+unpersisted framing boundaries, decoded bodies, body types, and metadata may
+change. Phase 1 therefore does not guarantee at-least-once replay of the same
+emitted records across a crash. Recovery requires valid
 checkpoint state and source identity/continuity, surviving bytes, and successful
 processing under the configured policies. The receiver is not a durable
 telemetry spool. Ordinary move/create rotation is supported. Copytruncate
@@ -152,9 +153,9 @@ reading implementation detail first.
 | Delivery | Retains and retries a bounded ordered window of up to `batch.max_in_flight` emitted receiver-wide batches (default `1`) until Ack or terminal policy; releases each batch's payload buffers immediately on Ack |
 | Progress | A Nack never directly advances progress. Progress follows a matching aggregate Ack, or an explicit configured loss policy after terminal retry exhaustion, and is applied strictly in window order through one atomic WAL transaction per batch |
 | Crash recovery | Reprocesses surviving source bytes from validated recovered progress; may reframe, change decoding outcomes, or stop under configured failure policy |
-| Ordering | Preserves checkpoint and normal dispatch ordering within each file; defines no cross-file ordering. With `batch.max_in_flight > 1`, retrying an earlier batch can reorder downstream delivery across in-flight batches |
+| Ordering | Preserves initial dispatch and checkpoint ordering within each file; defines no cross-file ordering. With `batch.max_in_flight > 1`, downstream can observe batches from the same file out of order even when they succeed on the first attempt, as well as on retries |
 | Rotation | Supports move/create; a recognized replacement needing a new identity starts at zero, while its own existing durable state wins; copytruncate remains best-effort |
-| Delivery semantics | In-process retries preserve each retained batch; with `batch.max_in_flight > 1`, retries can reorder delivery and restart can replay already-Acked batches waiting behind an unresolved earlier batch. Restart does not promise identical record replay and can produce overlapping or differently framed output |
+| Delivery semantics | In-process retries preserve each retained batch; with `batch.max_in_flight > 1`, concurrent in-flight batches and retries can deliver out of order, and restart can replay already-Acked batches waiting behind an unresolved earlier batch. Restart does not promise identical record replay and can produce overlapping or differently framed output |
 | Durability | Does not spool emitted OTAP batches to disk |
 | Resource behavior | Uses fixed workers, bounded state and turns; descriptor turnover preserves partial progress within the local byte budget, whose saturation parks new readers; accounting violations remain terminal |
 | Failure isolation | Most source failures are per-file; batch, ownership, runtime-lease integrity, and checkpoint failures can stop the receiver |

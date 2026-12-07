@@ -109,11 +109,12 @@ Phase 1 provides:
 - ordinary move/create rotation; and
 - best-effort detection and handling of copytruncate.
 
-Phase 1 preserves source ordering within each file for checkpointing and normal
-dispatch. It defines no ordering across files. In-process retries preserve each
-retained batch until matching completion or terminal policy and can duplicate
-delivery. With `batch.max_in_flight > 1`, retrying an earlier Nacked batch can
-reorder downstream delivery across in-flight batches, and a crash or drain
+Phase 1 preserves source ordering within each file for initial dispatch and
+checkpointing. It defines no ordering across files. In-process retries preserve
+each retained batch until matching completion or terminal policy and can
+duplicate delivery. With `batch.max_in_flight > 1`, downstream can observe
+batches from the same file out of order even when they succeed on the first
+attempt, as well as when an earlier Nacked batch retries. A crash or drain
 timeout while an earlier batch is unacknowledged resumes from the last
 contiguous committed offset and can replay already-Acked later batches. Across
 a crash, recovery reprocesses source bytes and may produce different records;
@@ -2713,8 +2714,10 @@ With `batch.max_in_flight > 1`, the following Phase 1 rules govern the window:
 - Any aggregate Nack or retryable pre-publication failure pauses new source
   reads and new-slot dispatch until the retried batch commits; due retries run
   in window order (oldest Nacked slot first).
-- Retrying an earlier batch after a later batch was sent or Acked can reorder
-  downstream delivery across in-flight batches.
+- Filelog dispatches initial attempts and commits checkpoints in source order
+  within each file, but downstream can observe concurrent in-flight batches
+  from the same file out of order even when they succeed on the first attempt,
+  as well as when an earlier batch retries.
 - A crash or drain timeout while an earlier batch is unacknowledged resumes
   from the last contiguous committed offset and replays any already-Acked later
   batches even under `checkpoint.sync_interval: 0s`.
