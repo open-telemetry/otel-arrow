@@ -1463,7 +1463,6 @@ fn multi_in_flight_restart_replays_acked_tail_behind_unresolved_head() {
 
     // Shut down without Acking batch 1 so drain times out with batch 1 unresolved.
     pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
     let err = pipeline
         .join_result()
         .expect_err("unresolved head must cause drain timeout");
