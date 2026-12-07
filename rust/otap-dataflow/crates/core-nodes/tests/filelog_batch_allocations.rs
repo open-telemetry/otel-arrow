@@ -260,6 +260,16 @@ fn multi_in_flight_release_records_frees_memory_and_pipelining_stays_bounded() {
         }
     };
 
+    // Warm up one-time process-global lazy allocations (such as hasher/Arrow statics) outside
+    // `measure` so standalone execution under `nextest` does not attribute them to `LIVE_BYTES`.
+    {
+        let mut warmup = BatchBuilder::new(&inputs);
+        let _ = warmup.offer(make_record(0), now).unwrap();
+        warmup.seal().unwrap();
+        let applied = warmup.retained().unwrap().progress.clone();
+        warmup.release_applied(&applied, now).unwrap();
+    }
+
     let (mut builder, _) = measure(|| BatchBuilder::new(&inputs));
     let mut next_row = 0u64;
     // Fill two retained batches of 128 records each (~32 KiB body payload per batch).
