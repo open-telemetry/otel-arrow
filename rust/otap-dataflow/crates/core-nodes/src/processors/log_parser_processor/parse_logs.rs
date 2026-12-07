@@ -35,9 +35,6 @@ pub(super) struct Candidate {
 const HYBRID_CACHE_CAPACITY: usize = 128 * 1024;
 /// Upper bound on dense DFA compilation size for small non-onepass patterns.
 const MAX_FULL_DFA_BYTES: usize = 40 * 1024;
-/// Conservative scratch allowance for the bounded backtracker's default 256 KiB
-/// visited bitset (including reallocation overlap) and frame stack.
-const BACKTRACK_SCRATCH_BOUND: usize = 512 * 1024;
 
 pub(super) struct Parser {
     config: ParseConfig,
@@ -338,13 +335,16 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
     drop(nfa);
 
     // Disable the internal CachePool because Parser reuses a single RefCell workspace.
+    // Disable bounded backtracking because meta::Config cannot cap its visited capacity
+    // and its heap frame stack grows without a fixed bound while retaining capacity across records.
     let base = meta::Config::new()
         .nfa_size_limit(Some(max_compiled))
-        .pool_capacity(0);
+        .pool_capacity(0)
+        .backtrack(false);
 
     // Prefer a one-pass DFA when explicit captures exist: anchored capture searches
     // stay inside the one-pass engine without compiling a reverse NFA or allocating
-    // lazy-DFA, backtracker, or PikeVM caches.
+    // lazy-DFA or PikeVM caches.
     if has_explicit_captures {
         let onepass_budget = max_compiled.saturating_sub(nfa_bytes);
         if let Ok(regex) = meta::Regex::builder()
@@ -353,8 +353,7 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
                     .onepass(true)
                     .onepass_size_limit(Some(onepass_budget))
                     .dfa(false)
-                    .hybrid(false)
-                    .backtrack(false),
+                    .hybrid(false),
             )
             .build_from_hir(&hir)
             && regex.memory_usage() <= max_compiled
@@ -371,7 +370,7 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
     }
 
     // Fall back to dense/lazy DFA acceleration for fast match/non-match detection,
-    // paired with bounded backtracking and PikeVM for capture resolution.
+    // paired with PikeVM for capture resolution.
     let dfa_budget = max_compiled
         .saturating_sub(nfa_bytes.saturating_mul(2))
         .min(MAX_FULL_DFA_BYTES);
@@ -382,8 +381,7 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
                 .dfa(dfa_budget > 0)
                 .dfa_size_limit(Some(dfa_budget))
                 .hybrid(true)
-                .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY)
-                .backtrack(true),
+                .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
         )
         .build_from_hir(&hir);
     let regex = match accelerated {
@@ -392,7 +390,7 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
             // The forward NFA fit within max_compiled, so retry without reverse-NFA
             // or DFA accelerators if they pushed compiled memory over the limit.
             let regex = meta::Regex::builder()
-                .configure(base.onepass(false).dfa(false).hybrid(false).backtrack(true))
+                .configure(base.onepass(false).dfa(false).hybrid(false))
                 .build_from_hir(&hir)
                 .map_err(|_| "invalid or oversized regex")?;
             if regex.memory_usage() > max_compiled {
@@ -415,7 +413,6 @@ fn compile_regex(pattern: &str, max_compiled: usize) -> Result<(meta::Regex, usi
     };
     let scratch_bound = pike_bound
         .checked_add(hybrid_bound)
-        .and_then(|bytes| bytes.checked_add(BACKTRACK_SCRATCH_BOUND))
         .ok_or("invalid or oversized regex")?;
     Ok((regex, scratch_bound))
 }
@@ -1130,11 +1127,16 @@ mod tests {
         let cri_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
         let cri_regex = cri_parser.regex.as_ref().unwrap();
         assert!(cri_regex.memory_usage() <= 1_048_576);
+        assert!(!cri_regex.get_config().get_backtrack());
         let parsed = cri_parser
             .parse("1970-01-01T00:00:02Z stdout F hello world", 0, 0)
             .unwrap();
         assert_eq!(parsed.body.as_deref(), Some("hello world"));
         assert_eq!(parsed.timestamp, Some(2_000_000_000));
+        let long_payload = "x".repeat(32 * 1024);
+        let long_cri = format!("1970-01-01T00:00:02Z stdout F {long_payload}");
+        let parsed_long = cri_parser.parse(&long_cri, 0, 0).unwrap();
+        assert_eq!(parsed_long.body.as_deref(), Some(long_payload.as_str()));
         let empty_log = cri_parser
             .parse("1970-01-01T00:00:02Z stderr P", 0, 0)
             .unwrap();
