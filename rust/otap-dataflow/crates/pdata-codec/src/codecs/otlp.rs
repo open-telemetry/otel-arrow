@@ -633,17 +633,19 @@ mod tests {
     }
 
     /// Scenario: An OTLP batch exceeds the retained scratch capacity cap.
-    /// Guarantees: Detached bytes stay tight when slack is large and the encoder
-    /// bounds its retained scratch capacity afterward.
+    /// Guarantees: The oversized buffer detaches zero-copy instead of copying and
+    /// discarding, and the encoder restores its retained scratch capacity to the cap.
     #[test]
     fn encoder_bounds_retained_capacity_after_oversized_batch() {
         let mut encoder = OtlpEncoder::new(EncodePolicy::default());
         let mut burst = sized_logs_records(7000, 320);
 
-        let burst_bytes = encoder.prepare_encode(&mut burst).unwrap().into_bytes();
+        let output = encoder.prepare_encode(&mut burst).unwrap();
+        let burst_ptr = output.as_ref().as_ptr();
+        let burst_bytes = output.into_bytes();
         let burst_len = burst_bytes.len();
         assert!(burst_len > MAX_RETAINED_BUFFER_CAPACITY);
-        assert_eq!(Vec::from(burst_bytes).capacity(), burst_len);
+        assert_eq!(burst_bytes.as_ptr(), burst_ptr);
 
         let buffer = encoder
             .state
@@ -652,5 +654,6 @@ mod tests {
             .expect("scratch buffer initialized");
         assert!(buffer.is_empty());
         assert_eq!(buffer.capacity(), MAX_RETAINED_BUFFER_CAPACITY);
+        assert_ne!(buffer.as_ref().as_ptr(), burst_bytes.as_ptr());
     }
 }
