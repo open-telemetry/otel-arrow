@@ -1523,19 +1523,44 @@ fn multi_in_flight_drain_mixed_ack_and_nack_commits_prefix_and_suppresses_retry(
     fixture.config["drain_timeout"] = "150ms".into();
     fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
     let pipeline = Pipeline::start(&fixture, None);
-    let received = pipeline.received.clone();
     let b1 = pipeline.next("one");
     let b2 = pipeline.next("two");
 
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    // A blocking task keeps Tokio's paused clock from auto-advancing while
+    // the real worker and engine process drain, head Ack/checkpoint, and tail Nack.
+    let runtime = pipeline.runtime.clone();
+    let driver = runtime.spawn_blocking(move || {
+        tokio::time::pause();
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
 
-    b1.reply.send(true).unwrap();
-    pipeline.expect_completed(&b1.route, true);
-    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+        b1.reply.send(true).unwrap();
+        pipeline.expect_completed(&b1.route, true);
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
 
-    b2.reply.send(false).unwrap();
-    pipeline.expect_completed(&b2.route, false);
+        b2.reply.send(false).unwrap();
+        pipeline.expect_completed(&b2.route, false);
+        let (retry_at, _) = pipeline.retry_observation(None);
+
+        // Delivery uses a native monotonic clock. Wait past b2's retry deadline,
+        // then wake the parked worker for another turn before drain can expire.
+        assert!(retry_at < Instant::now() + LIMIT);
+        assert!(matches!(
+            pipeline.received.recv_deadline(retry_at),
+            Err(flume::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(pipeline.snapshot(), (4, 2));
+        // Wake the worker again without consuming the previous probe value.
+        assert_eq!(pipeline.snapshot(), (4, 2));
+        let (pending, checked_at) = pipeline.retry_observation(Some(retry_at));
+        assert_eq!(pending, retry_at);
+        assert!(checked_at >= retry_at);
+        tokio::time::resume();
+        pipeline
+    });
+
+    let pipeline = futures::executor::block_on(driver).expect("drain driver");
+    let received = pipeline.received.clone();
     let err = pipeline
         .join_result()
         .expect_err("nacked batch during drain must time out without resending");
