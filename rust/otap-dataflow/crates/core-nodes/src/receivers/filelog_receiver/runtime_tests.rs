@@ -1472,27 +1472,35 @@ fn multi_file_reads_interleave_with_association_and_compaction() {
 /// Guarantees: the new file delivers before the busy backlog is exhausted, and both acknowledged offsets survive reopening.
 #[test]
 fn multi_file_admission_progress_under_repeated_compaction() {
-    admission_progress_under_compaction(1000, 1, AdmissionStage::Advance);
+    admission_progress_under_compaction(1000, 1, AdmissionStage::Advance, 2);
 }
 
 /// Scenario: the first association step completes just before an existing reader's Ack compacts the store.
 /// Guarantees: invalidation at preparation completion contributes to admission priority and cannot starve the new file.
 #[test]
 fn multi_file_admission_progress_after_completed_scan_invalidation() {
-    admission_progress_under_compaction(0, 1, AdmissionStage::Finish);
+    admission_progress_under_compaction(0, 1, AdmissionStage::Finish, 2);
 }
 
 /// Scenario: sealing an existing partial batch before registration repeatedly invalidates the prepared plan.
 /// Guarantees: registration retries eventually admit and deliver the new file while preserving both acknowledged offsets.
 #[test]
 fn multi_file_admission_progress_after_registration_invalidation() {
-    admission_progress_under_compaction(1000, 128, AdmissionStage::Commit);
+    admission_progress_under_compaction(1000, 128, AdmissionStage::Commit, 2);
+}
+
+/// Scenario: a backlogged resident reader repeatedly pins the only descriptor while a newly admitted peer forces batch flushes.
+/// Guarantees: the descriptor waiter delivers before the resident backlog is exhausted and both acknowledged offsets survive reopening.
+#[test]
+fn multi_file_admission_progress_with_one_descriptor() {
+    admission_progress_under_compaction(1000, 128, AdmissionStage::Commit, 1);
 }
 
 fn admission_progress_under_compaction(
     retained: usize,
     batch_records: usize,
     expected_stale: AdmissionStage,
+    max_open_files: usize,
 ) {
     const BACKLOG: usize = 4096;
     const ACK_LIMIT: usize = 32;
@@ -1513,6 +1521,7 @@ fn admission_progress_under_compaction(
     fixture.config["batch"]["max_records"] = batch_records.into();
     fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
     fixture.config["limits"]["max_read_bytes_per_turn"] = 4.into();
+    fixture.config["limits"]["max_open_files"] = max_open_files.into();
     let (generations, observed_generations) = flume::bounded(BACKLOG + 2);
     fixture.checkpoint_generations = Some(generations);
     let (stale_plans, observed_stale) = flume::bounded(ACK_LIMIT + 2);
