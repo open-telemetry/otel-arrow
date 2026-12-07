@@ -108,8 +108,11 @@ can be reconsidered on later passes.
 
 An unavailable include directory does not block a validated file under another
 healthy include directory. Required exclusion checks still apply to every
-candidate. Identity checks for new candidates yield between bounded steps so
-already-admitted files can continue reading.
+candidate. Identity checks normally yield between bounded steps so admitted
+files can continue reading. If checkpoint compaction repeatedly invalidates an
+admission, the receiver temporarily pauses existing readers until that admission
+completes. Control handling and downstream backpressure remain active during
+this bounded-step admission work.
 
 Discovery repeats after `discovery.reconcile_interval`, with the configured
 jitter, after the previous pass and its admission handoffs finish. Changed or
@@ -123,6 +126,42 @@ repeatedly prevent a complete inventory and delay matches beyond the visited
 prefix. Positive evidence from an incomplete pass can still admit files, but
 cannot authorize disappearance or removal. This receiver does not promise a
 bounded discovery latency under that workload.
+
+### Admission-time blocked identities
+
+`identity.on_recovery_mismatch: fail` remains supported. When admission detects
+an identity or recovery mismatch, Filelog durably quarantines the candidate
+using the configured identity policy instead of stopping healthy files. It
+settles any pending quarantine write before continuing, including during drain.
+The quarantined identity consumes tracked capacity but gets no reader and
+publishes no records.
+
+An already quarantined identity or one with an incompatible stored framing
+profile is also skipped without stopping other files. Its retained checkpoint
+record is unchanged: Filelog does not advance its offset, automatically reset
+its identity, or replace its framing profile. Healthy identities continue
+reading and later candidates can still be discovered, subject to the existing
+capacity and delivery limits. Repeatedly blocked candidates do not retain
+priority over candidates already waiting for admission.
+
+Quarantine persists across restart. A profile-incompatible identity remains
+blocked while its stored profile differs from the selected configuration.
+Recovery requires inspection of the retained state and appropriate operator
+action, such as restoring a compatible framing configuration or audited state
+removal or migration. Administrative recovery tooling is not included in this
+receiver; a restart alone does not clear these conditions.
+
+`filelog_receiver.admission_blocked` warnings include an opaque checkpoint
+`file_id` and `failure_reason`, but no source path or log contents. One shared
+warning budget limits admission warnings to at most one per minute per running
+receiver, so additional blocked identities can be suppressed within that interval.
+Checkpoint corruption, required sync failures, and lease-integrity failures
+remain receiver-fatal; they are not converted into per-file quarantine.
+
+This containment applies to admission only. Decode failures, truncation,
+rotation, and broader runtime failure containment remain outstanding work.
+
+### Source reopening and remaining limitations
 
 A parent directory may be a symlink. Filelog uses the verified directory for
 discovery and reopening, but keeps the configured path in exported file

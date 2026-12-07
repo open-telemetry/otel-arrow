@@ -18,4 +18,4 @@ issues: [2844]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Multiple absolute include paths and globs are supported on one core with one direct destination. Delivery retains one in-flight batch, and drain finishes buffered records across files. Rotation and automatic history retention remain unsupported.
+subtext: Supports absolute includes/globs on one core and one direct destination, with one in-flight batch. Admission-time quarantine and profile mismatches isolate files. Drain finishes processable buffered records. Rotation and automatic history retention remain unsupported.

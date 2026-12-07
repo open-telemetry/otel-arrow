@@ -1317,6 +1317,32 @@ events:
         - crates/core-nodes/src/processors/durable_buffer_processor/mod.rs
         availability:
         - feature = "durable-buffer"
+- name: filelog_receiver.admission_blocked
+  brief: The filelog receiver skipped a quarantined or framing-profile-incompatible checkpoint identity.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: file_id
+    requirement_level: required
+  - ref: failure_reason
+    requirement_level: required
+    note: Quarantined or ProfileIncompatible; no source paths or log contents are included.
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
 - name: filelog_receiver.descriptor_budget
   brief: The filelog receiver requires more than 80 percent of the process soft limit for open file descriptors.
   stability: development

@@ -13,8 +13,9 @@ use super::{
         },
     },
     identity::{
-        Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner, ReaderSeed,
-        decision::Context, lease::LeaseRegistry,
+        Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
+        decision::{Anchor, Context, Decision},
+        lease::LeaseRegistry,
     },
     scheduler::{
         Permission, ReaderKey, Reason, Scheduler,
@@ -45,6 +46,7 @@ pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 const SCHEDULER_STEPS_PER_TURN: usize = 64;
 const ADMISSION_STALE_LIMIT: u8 = 2;
 const DISCOVERY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+const ADMISSION_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = "urn:otel:receiver:filelog",
@@ -671,6 +673,7 @@ pub(super) fn run(
     let mut next_tracked = 0u64;
     let mut pending: Option<(Offer, Option<Admission>, Instant)> = None;
     let mut stale_admissions = 0u8;
+    let mut last_admission_warning = None;
     let probe_wake = Arc::new(ReaderWake(tokio::sync::Notify::new()));
     let waker = Waker::from(Arc::clone(&probe_wake));
     let mut discovery_blocked = false;
@@ -826,14 +829,25 @@ pub(super) fn run(
                         pending = Some((offer, admission, at));
                     }
                     Some(Admission::Ready(plan)) => {
-                        let mut seed = None;
+                        let quarantine = matches!(
+                            plan.decision(),
+                            Decision::Register {
+                                anchor: Anchor::Quarantine,
+                                ..
+                            }
+                        );
+                        let mut outcome = None;
                         let tracked = TrackedFile {
                             id: TrackedId(next_tracked),
                             locator: offer.source.locator,
                             binding: Some(offer.source.path.clone()),
-                            role: BindingRole::Live,
-                            active: true,
-                            resident: true,
+                            role: if quarantine {
+                                BindingRole::Unverified
+                            } else {
+                                BindingRole::Live
+                            },
+                            active: !quarantine,
+                            resident: !quarantine,
                         };
                         next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
                         let committed = offer.state.reconcile.admit_batch(
@@ -847,7 +861,7 @@ pub(super) fn run(
                                 if let Some(probe) = &probe {
                                     probe.before_registration(&mut owner, &offer.source.path);
                                 }
-                                seed = commit_registration(
+                                outcome = Some(commit_registration(
                                     &mut owner,
                                     plan,
                                     &mut endpoint,
@@ -864,7 +878,7 @@ pub(super) fn run(
                                     },
                                     #[cfg(test)]
                                     probe.as_ref(),
-                                )?;
+                                )?);
                                 Ok::<_, Failure>(Some(offer.state.started.elapsed()))
                             },
                         );
@@ -882,27 +896,42 @@ pub(super) fn run(
                                 AdmissionError::Preflight(error) => Failure::from(error),
                                 AdmissionError::Commit(error) => error,
                             })?;
-                            if let Some(seed) = seed {
-                                let id = seed.file_id;
-                                let record =
-                                    owner.state()?.get(&id).ok_or("missing registered file")?;
-                                let key = scheduler
-                                    .admit(seed)
-                                    .map_err(|_| "reader admission failed")?;
-                                delivery
-                                    .builder_mut(now)
-                                    .ok_or("batcher unavailable")?
-                                    .register(
-                                        key,
-                                        id,
-                                        record.file_epoch,
-                                        record.committed_offset,
-                                        record.framing_resume,
-                                        &record.advisory_path,
-                                    )?;
-                                let _ = readers.insert(id, key);
-                                offer.source.fingerprint = Vec::new();
-                                let _ = sources.borrow_mut().insert(key, offer.source);
+                            match outcome.expect("successful registration outcome") {
+                                CommittedAdmission::Reader(seed) if !delivery.is_draining() => {
+                                    let id = seed.file_id;
+                                    let record =
+                                        owner.state()?.get(&id).ok_or("missing registered file")?;
+                                    let key = scheduler
+                                        .admit(seed)
+                                        .map_err(|_| "reader admission failed")?;
+                                    delivery
+                                        .builder_mut(now)
+                                        .ok_or("batcher unavailable")?
+                                        .register(
+                                            key,
+                                            id,
+                                            record.file_epoch,
+                                            record.committed_offset,
+                                            record.framing_resume,
+                                            &record.advisory_path,
+                                        )?;
+                                    let _ = readers.insert(id, key);
+                                    offer.source.fingerprint = Vec::new();
+                                    let _ = sources.borrow_mut().insert(key, offer.source);
+                                }
+                                CommittedAdmission::Reader(_) => {}
+                                CommittedAdmission::Quarantined { file_id, .. } => {
+                                    warn_admission_blocked(
+                                        &mut last_admission_warning,
+                                        worker_now(),
+                                        file_id,
+                                        "Quarantined",
+                                    );
+                                }
+                            }
+                            // During drain, cancel the handoff instead of publishing a reader
+                            // that will not start. Otherwise durable quarantine also returns it.
+                            if !delivery.is_draining() {
                                 offer.state.reconcile.set_identity_capacity_available(
                                     owner.state()?.records().len() < tracked_limit,
                                 );
@@ -913,9 +942,29 @@ pub(super) fn run(
                     Some(
                         admission @ (Admission::Ignored
                         | Admission::Deferred
-                        | Admission::NeedsCapacity),
+                        | Admission::NeedsCapacity
+                        | Admission::Quarantined(_)
+                        | Admission::ProfileBlocked(_)),
                     ) => {
                         let feedback = match admission {
+                            Admission::Quarantined(file_id) => {
+                                warn_admission_blocked(
+                                    &mut last_admission_warning,
+                                    worker_now(),
+                                    file_id,
+                                    "Quarantined",
+                                );
+                                IdentityFeedback::Rejected
+                            }
+                            Admission::ProfileBlocked(file_id) => {
+                                warn_admission_blocked(
+                                    &mut last_admission_warning,
+                                    worker_now(),
+                                    file_id,
+                                    "ProfileIncompatible",
+                                );
+                                IdentityFeedback::Rejected
+                            }
                             Admission::Ignored => IdentityFeedback::Rejected,
                             Admission::NeedsCapacity => IdentityFeedback::NeedsCapacity,
                             _ => IdentityFeedback::Deferred,
@@ -926,7 +975,6 @@ pub(super) fn run(
                             probe.rescan_requested();
                         }
                     }
-                    Some(other) => return Err(format!("file admission: {other:?}").into()),
                 }
             }
         }
@@ -1163,9 +1211,8 @@ fn commit_registration(
     backoff: Duration,
     mut on_drain: impl FnMut(),
     #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
-) -> Result<Option<ReaderSeed>, Failure> {
+) -> Result<CommittedAdmission, Failure> {
     let mut result = owner.commit(plan);
-    let mut draining = false;
     while matches!(result, Err(IdentityError::PendingWrite(_))) {
         let retry_at = Instant::now()
             .checked_add(backoff)
@@ -1177,7 +1224,6 @@ fn commit_registration(
         match endpoint.next_until(false, Some(retry_at))? {
             // Settle the outstanding WAL operation, but do not start its reader.
             Input::Command(Command::Drain) => {
-                draining = true;
                 on_drain();
             }
             Input::Deadline => {}
@@ -1191,10 +1237,95 @@ fn commit_registration(
             Ok(admission)
         });
     }
-    let CommittedAdmission::Reader(seed) = result? else {
-        return Err("file quarantined".into());
-    };
-    Ok((!draining).then_some(seed))
+    match result? {
+        CommittedAdmission::Quarantined {
+            release_error: Some(error),
+            ..
+        } => Err(error.into()),
+        outcome => Ok(outcome),
+    }
+}
+
+fn warn_admission_blocked(
+    last_warning: &mut Option<Instant>,
+    now: Instant,
+    file_id: FileId,
+    reason: &'static str,
+) {
+    if last_warning
+        .is_none_or(|last| now.saturating_duration_since(last) >= ADMISSION_WARNING_INTERVAL)
+    {
+        *last_warning = Some(now);
+        let file_id = hex::encode(file_id.as_bytes());
+        otel_warn!(
+            "filelog_receiver.admission_blocked",
+            file_id = file_id.as_str(),
+            failure_reason = reason,
+            message = "Filelog skipped a blocked checkpoint identity; inspect its retained quarantine or framing profile before attempting recovery"
+        );
+    }
+}
+
+/// Scenario: many blocked identities and both failure categories arrive within one reporting interval.
+/// Guarantees: a receiver emits at most one warning per interval, without a separate warning budget per file.
+#[cfg(test)]
+#[test]
+fn admission_warning_budget_is_shared_across_blocked_identities() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::prelude::*;
+
+    // A tracing subscriber requires Send + Sync; this capture is local to this test.
+    struct Count(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            assert_eq!(
+                event.metadata().name(),
+                "filelog_receiver.admission_blocked"
+            );
+            assert_eq!(event.metadata().target(), "otel.receiver.filelog");
+            assert_eq!(*event.metadata().level(), tracing::Level::WARN);
+            let _ = self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Count(Arc::clone(&emitted)));
+    tracing::subscriber::with_default(subscriber, || {
+        let start = Instant::now();
+        let mut last = None;
+        for id in 0u128..100 {
+            warn_admission_blocked(
+                &mut last,
+                start,
+                FileId::from_bytes(id.to_be_bytes()),
+                "Quarantined",
+            );
+        }
+        let id = FileId::from_bytes([1; 16]);
+        warn_admission_blocked(
+            &mut last,
+            start + Duration::from_secs(59),
+            id,
+            "ProfileIncompatible",
+        );
+        assert_eq!(emitted.load(Ordering::Relaxed), 1);
+        warn_admission_blocked(
+            &mut last,
+            start + Duration::from_secs(60),
+            id,
+            "ProfileIncompatible",
+        );
+        warn_admission_blocked(
+            &mut last,
+            start + Duration::from_secs(60),
+            id,
+            "Quarantined",
+        );
+        assert_eq!(emitted.load(Ordering::Relaxed), 2);
+    });
 }
 
 fn classify_admission_open(

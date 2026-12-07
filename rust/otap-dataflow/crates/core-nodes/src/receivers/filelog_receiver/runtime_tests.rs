@@ -450,6 +450,10 @@ impl Fixture {
     }
 
     fn retain_unrelated(&self, count: usize) {
+        self.retain_records(count, None);
+    }
+
+    fn retain_records(&self, count: usize, associated_path: Option<&std::path::Path>) {
         use otel_arrow_dfe_filelog_checkpoint as cp;
         let profile = Config::from_json(self.config.clone())
             .expect("fixture config")
@@ -477,7 +481,14 @@ impl Fixture {
                     framing_resume: cp::FramingResume::Clean,
                     last_seen_time_unix_nano: 1,
                     advisory_path: cp::AdvisoryPath::from_unix_bytes(
-                        format!("/retained/{i}").as_bytes(),
+                        if i == count
+                            && let Some(path) = associated_path
+                        {
+                            path.as_os_str().as_encoded_bytes().to_vec()
+                        } else {
+                            format!("/retained/{i}").into_bytes()
+                        }
+                        .as_slice(),
                     )
                     .expect("retained path"),
                 })
@@ -734,6 +745,20 @@ impl Pipeline {
         self.thread.join().expect("pipeline thread");
         result
     }
+
+    fn check_and_shutdown(self, check: impl FnOnce(&Self)) {
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&self)));
+        let _ = self.stop.try_send(RuntimeControlMsg::Shutdown {
+            deadline: Instant::now() + LIMIT,
+            reason: "containment test complete".into(),
+        });
+        let result = self.join_result();
+        assert!(
+            checked.is_ok(),
+            "containment assertion failed; pipeline result during cleanup: {result:?}"
+        );
+        result.expect("file-level admission failure must not stop the receiver");
+    }
     fn next(&self, expected: &str) -> Received {
         let data = self
             .received
@@ -984,7 +1009,7 @@ fn multi_file_batch_ack_retry_and_unacknowledged_restart() {
     let peer = fixture.temp.path().join("peer.log");
     std::fs::write(&peer, b"").unwrap();
     let clock = fixture.clock();
-    let pipeline = Pipeline::start(&fixture, None);
+    let mut pipeline = Pipeline::start(&fixture, None);
     pipeline.wait_for_file_eofs(2);
     fixture.append(b"red\n");
     append_file(&peer, b"green\n");
@@ -1008,9 +1033,16 @@ fn multi_file_batch_ack_retry_and_unacknowledged_restart() {
     ];
     offsets.sort();
     assert_eq!(offsets, [4, 6]);
+    // Install both tails and advance time before either can start a new batch.
+    // Otherwise the clock jump can expire a batch containing only the first tail.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
     fixture.append(b"tail-a\n");
     append_file(&peer, b"tail-bb\n");
     clock.send_modify(|now| *now += Duration::from_secs(1));
+    assert_eq!(pipeline.files_snapshot().1, 2, "paused tails remain unread");
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
     let held = pipeline.received.recv_timeout(LIMIT).unwrap();
     assert_eq!(held.rows.len(), 2);
     pipeline.shutdown();
@@ -1366,6 +1398,235 @@ fn multi_file_missing_root_does_not_block_healthy_root() {
             (later.join("app.log").to_str().unwrap().to_owned(), 6),
         ])
     );
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionBlockCase {
+    NewQuarantine,
+    RecoveredQuarantine,
+    Profile,
+    PendingQuarantine,
+}
+
+/// Scenario: a changed saved source is quarantined while a healthy reader and a later new file remain eligible.
+/// Guarantees: quarantine is durable at offset zero, releases discovery, and neither blocks healthy progress nor disappears on restart.
+#[test]
+fn admission_containment_new_quarantine() {
+    admission_containment(AdmissionBlockCase::NewQuarantine);
+}
+
+/// Scenario: a checkpoint already contains a quarantined identity before healthy files are admitted.
+/// Guarantees: rediscovery preserves the entire quarantined record and cannot monopolize the one-offer discovery budget.
+#[test]
+fn admission_containment_recovered_quarantine() {
+    admission_containment(AdmissionBlockCase::RecoveredQuarantine);
+}
+
+/// Scenario: one saved identity has an incompatible framing profile while new identities use the current profile.
+/// Guarantees: only the incompatible identity is blocked, without rekeying or advancing it, and healthy offsets survive restart.
+#[test]
+fn admission_containment_incompatible_profile() {
+    admission_containment(AdmissionBlockCase::Profile);
+}
+
+/// Scenario: a partial quarantine WAL write must be resolved before normal collection can continue.
+/// Guarantees: pending-write completion preserves quarantine, releases discovery, and allows healthy readers and later candidates to progress.
+#[test]
+fn admission_containment_pending_quarantine() {
+    admission_containment(AdmissionBlockCase::PendingQuarantine);
+}
+
+fn admission_containment(case: AdmissionBlockCase) {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    let mut fixture = Fixture::new(b"old\n");
+    fixture.config["identity"]["on_recovery_mismatch"] = "fail".into();
+    let first = Pipeline::start(&fixture, None);
+    first.next("old").reply.send(true).expect("initial Ack");
+    assert_eq!(
+        first.applied.recv_timeout(LIMIT).expect("initial offset"),
+        4
+    );
+    first.shutdown();
+    first.join();
+    let original = fixture
+        .open_store()
+        .state()
+        .expect("initial state")
+        .records()
+        .next()
+        .expect("saved identity")
+        .clone();
+    if matches!(case, AdmissionBlockCase::RecoveredQuarantine) {
+        let _ = fixture
+            .open_store()
+            .append(
+                vec![cp::Operation::QuarantineFile(cp::QuarantineFile {
+                    file_id: original.file_id,
+                    expected_file_epoch: original.file_epoch,
+                    reason_code: 3,
+                    locator: original.locator,
+                    observed_size: 4,
+                    quarantine_epoch: original.file_epoch,
+                    quarantine_time_unix_nano: original.last_seen_time_unix_nano + 1,
+                })],
+                cp::store::Durability::Sync,
+            )
+            .expect("persist existing quarantine");
+    }
+    let before = fixture
+        .open_store()
+        .state()
+        .expect("saved state")
+        .get(&original.file_id)
+        .expect("saved blocked identity")
+        .clone();
+    if matches!(case, AdmissionBlockCase::Profile) {
+        fixture.config["framing"]["max_line_bytes"] = 65536.into();
+    }
+    let hidden = fixture.temp.path().join("blocked.hidden");
+    std::fs::rename(&fixture.path, &hidden).expect("temporarily hide blocked file");
+    if matches!(
+        case,
+        AdmissionBlockCase::NewQuarantine | AdmissionBlockCase::PendingQuarantine
+    ) {
+        std::fs::write(&hidden, b"changed\n").expect("change source without changing its locator");
+    }
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({
+        "max_tracked_files": 3, "max_open_files": 1, "max_pending_candidates": 1,
+    });
+    let healthy = fixture.temp.path().join("healthy.log");
+    let late = fixture.temp.path().join("late.log");
+    std::fs::write(&healthy, b"healthy\n").expect("healthy file");
+    let (fault, pending) = flume::bounded(1);
+    if matches!(case, AdmissionBlockCase::PendingQuarantine) {
+        fixture.registration_fault = Some(RegistrationFault::AtPath(fixture.path.clone(), fault));
+        fixture.config["retry"] =
+            serde_json::json!({"initial_backoff": "10ms", "max_backoff": "10ms"});
+    }
+    let admission = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(admission.0.clone()));
+    admission
+        .1
+        .recv_timeout(LIMIT)
+        .expect("healthy preparation")
+        .send(())
+        .expect("allow healthy admission");
+    pipeline
+        .next("healthy")
+        .reply
+        .send(true)
+        .expect("healthy Ack");
+    assert_eq!(
+        pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("healthy offset"),
+        8
+    );
+    std::fs::rename(&hidden, &fixture.path).expect("rediscover blocked source");
+    let prepare = admission
+        .1
+        .recv_timeout(LIMIT)
+        .expect("blocked preparation");
+    append_file(&healthy, b"tail\n");
+    std::thread::scope(|scope| {
+        let _releases = scope.spawn(move || {
+            drop(admission.0);
+            loop {
+                match admission.1.recv_timeout(LIMIT) {
+                    Ok(step) => step.send(()).expect("continue bounded admission"),
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                    Err(flume::RecvTimeoutError::Timeout) => panic!("admission gate deadline"),
+                }
+            }
+        });
+        pipeline.check_and_shutdown(|pipeline| {
+            prepare.send(()).expect("allow blocked admission");
+            if matches!(case, AdmissionBlockCase::PendingQuarantine) {
+                pending
+                    .recv_timeout(LIMIT)
+                    .expect("quarantine write pending");
+            }
+            pipeline
+                .next("tail")
+                .reply
+                .send(true)
+                .expect("healthy tail Ack");
+            assert_eq!(
+                pipeline
+                    .applied
+                    .recv_timeout(LIMIT)
+                    .expect("healthy tail offset"),
+                13
+            );
+            std::fs::write(&late, b"late\n").expect("new file after blocked admission");
+            pipeline.next("late").reply.send(true).expect("late Ack");
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).expect("late offset"),
+                5
+            );
+            let (readers, _) = pipeline.files_snapshot();
+            assert_eq!(readers.len(), 2);
+            assert!(!readers.contains_key(fixture.path.to_str().expect("blocked path")));
+        });
+    });
+    let blocked = {
+        let store = fixture.open_store();
+        let state = store.state().expect("reopened state");
+        assert_eq!(
+            state.records().len(),
+            3,
+            "blocked identity still consumes capacity"
+        );
+        let record = state
+            .records()
+            .find(|record| record.locator == original.locator)
+            .expect("retained blocked identity")
+            .clone();
+        match case {
+            AdmissionBlockCase::NewQuarantine | AdmissionBlockCase::PendingQuarantine => {
+                assert_eq!(record.lifecycle_state, cp::LifecycleState::Quarantined);
+                assert_eq!(record.committed_offset, 0);
+                assert_ne!(record.file_id, original.file_id);
+            }
+            AdmissionBlockCase::RecoveredQuarantine => assert_eq!(record, before),
+            AdmissionBlockCase::Profile => {
+                assert_eq!(record, before);
+                assert_eq!(state.profile_compatible(&record.file_id), Some(false));
+            }
+        }
+        record
+    };
+    fixture.registration_fault = None;
+    append_file(&healthy, b"resume-a\n");
+    append_file(&late, b"resume-b\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.check_and_shutdown(|pipeline| {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let batch = pipeline
+                .received
+                .recv_timeout(LIMIT)
+                .expect("healthy restart record");
+            assert!(batch.rows[0].1 != fixture.path.to_str().expect("blocked path"));
+            bodies.push(batch.body);
+            batch.reply.send(true).expect("restart Ack");
+            let _ = pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("restart offset");
+        }
+        bodies.sort();
+        assert_eq!(bodies, ["resume-a", "resume-b"]);
+    });
+    let store = fixture.open_store();
+    let state = store.state().expect("reopened restart state");
+    assert_eq!(state.get(&blocked.file_id), Some(&blocked));
+    drop(store);
+    let offsets = fixture.saved_offsets();
+    assert_eq!(offsets[healthy.to_str().expect("healthy path")], 22);
+    assert_eq!(offsets[late.to_str().expect("late path")], 14);
 }
 
 /// Scenario: all files are tracked before a held Ack blocks delivery, with a new match created during that hold.
@@ -1989,6 +2250,78 @@ fn drain_multi_file_registration_repair_preserves_buffered_peer() {
     let rows = collect_drained_rows(pipeline, short.rows);
     admissions.join().unwrap();
     assert_buffered_pair(&fixture, &peer, rows, Some(&candidate));
+}
+
+/// Scenario: drain interrupts a pending quarantine write while an admitted reader owns a complete buffered UTF-16 record.
+/// Guarantees: quarantine settles without a reader, healthy buffered records drain, and post-drain source bytes remain unacknowledged.
+#[test]
+fn admission_containment_pending_quarantine_drain() {
+    use otel_arrow_dfe_filelog_checkpoint::LifecycleState;
+    let mut fixture = buffered_drain_fixture(2);
+    fixture.config["identity"]["on_recovery_mismatch"] = "fail".into();
+    let candidate = fixture.temp.path().join("candidate.log");
+    fixture.retain_records(130, Some(&candidate));
+    let (fault, pending) = flume::bounded(1);
+    fixture.registration_fault = Some(RegistrationFault::AtPath(candidate.clone(), fault));
+    fixture.config["retry"]["max_backoff"] = "1h".into();
+    let clock = fixture.clock();
+    let admission = flume::bounded(1);
+    let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
+    std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
+    let prepare = admission
+        .1
+        .recv_timeout(LIMIT)
+        .expect("quarantine preparation");
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let rows = std::thread::scope(|scope| {
+        let _releases = scope.spawn(move || {
+            drop(admission.0);
+            loop {
+                match admission.1.recv_timeout(LIMIT) {
+                    Ok(step) => step.send(()).expect("continue bounded admission"),
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                    Err(flume::RecvTimeoutError::Timeout) => panic!("admission gate deadline"),
+                }
+            }
+        });
+        prepare.send(()).unwrap();
+        let short = pipeline.next("b");
+        short.reply.send(true).unwrap();
+        pending
+            .recv_timeout(LIMIT)
+            .expect("quarantine write pending");
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::Queued);
+        for path in [&fixture.path, &peer, &candidate] {
+            append_file(path, &utf16_bytes("after-drain\n"));
+        }
+        collect_drained_rows(pipeline, short.rows)
+    });
+    assert_buffered_pair(&fixture, &peer, rows, Some(&candidate));
+    let store = fixture.open_store();
+    let matching: Vec<_> = store
+        .state()
+        .unwrap()
+        .records()
+        .filter(|record| {
+            record.advisory_path.stored_path_bytes() == candidate.as_os_str().as_encoded_bytes()
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        2,
+        "historical predecessor and quarantined candidate"
+    );
+    assert_eq!(
+        matching
+            .iter()
+            .filter(|record| record.lifecycle_state == LifecycleState::Quarantined)
+            .count(),
+        1
+    );
+    assert!(matching.iter().all(|record| record.committed_offset == 0));
 }
 
 /// Scenario: enforced hard memory pressure is active when drain starts with already-read complete records.
