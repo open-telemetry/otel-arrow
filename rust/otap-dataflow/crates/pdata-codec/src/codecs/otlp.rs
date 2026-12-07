@@ -10,9 +10,9 @@
 //! conversion. The pipeline policy selects one implementation when its lazy
 //! decoder instance is created.
 //!
-//! The encoder keeps lazy, signal-specific protobuf encoders and bounded
-//! scratch buffers so repeated output avoids reallocating while an unused
-//! signal consumes no buffer.
+//! The encoder keeps lazy, signal-specific protobuf encoders and a shared
+//! bounded scratch buffer so repeated output avoids reallocating while unused
+//! signals consume no encoder state or extra buffers.
 
 use std::sync::LazyLock;
 
@@ -67,9 +67,9 @@ pub fn resolve_otlp() -> Result<ResolvedCodec, RegistryError> {
 }
 
 const INITIAL_BUFFER_CAPACITY: usize = 8 * 1024;
-// Retained scratch cap per active signal encoder; 2 MiB covers typical
-// multi-thousand-record OTLP batches without per-batch Vec growth while still
-// bounding idle memory after oversized bursts.
+// Retained scratch cap shared across signals on one OtlpEncoder; 2 MiB covers
+// typical multi-thousand-record OTLP batches without per-batch Vec growth while
+// keeping worst-case idle memory bounded per encoder instance.
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 2 * 1024 * 1024;
 
 /// OTLP decoder using borrowed raw views and best-effort validation.
@@ -142,31 +142,18 @@ fn decode_error(error: OtapEncodeError) -> CodecError {
     }
 }
 
-struct SignalEncoder<E> {
-    encoder: E,
-    buffer: ProtoBuffer,
-}
-
-impl<E: Default> Default for SignalEncoder<E> {
-    fn default() -> Self {
-        Self {
-            encoder: E::default(),
-            buffer: ProtoBuffer::with_capacity(INITIAL_BUFFER_CAPACITY),
-        }
-    }
-}
-
 #[derive(Default)]
 struct EncoderState {
-    // Each signal encoder includes its reusable buffer. Boxing keeps the base
-    // OTLP encoder small and allocates the state only after that signal is used.
-    // This matters for pipelines that export only one telemetry signal.
-    logs: Option<Box<SignalEncoder<LogsProtoBytesEncoder>>>,
-    metrics: Option<Box<SignalEncoder<MetricsProtoBytesEncoder>>>,
-    traces: Option<Box<SignalEncoder<TracesProtoBytesEncoder>>>,
+    // Box each signal encoder lazily so single-signal pipelines allocate only
+    // what they use, and share one lazy scratch buffer across signals because
+    // `prepare_encode(&mut self)` never borrows two signals concurrently.
+    logs: Option<Box<LogsProtoBytesEncoder>>,
+    metrics: Option<Box<MetricsProtoBytesEncoder>>,
+    traces: Option<Box<TracesProtoBytesEncoder>>,
+    buffer: Option<ProtoBuffer>,
 }
 
-/// OTLP encoder with lazy signal-specific reusable buffers.
+/// OTLP encoder with lazy signal-specific encoders and a shared reusable buffer.
 pub struct OtlpEncoder {
     output_limit: usize,
     state: EncoderState,
@@ -185,7 +172,7 @@ impl OtlpEncoder {
         }
     }
 
-    /// Prepares logs output with the lazily allocated logs encoder and buffer.
+    /// Prepares logs output with the lazily allocated logs encoder and shared buffer.
     ///
     /// Keeping this large, signal-specific generic path out of line prevents
     /// the dispatch method from accumulating all three encoder implementations,
@@ -196,13 +183,14 @@ impl OtlpEncoder {
         records: &mut OtapArrowRecords,
         output_limit: usize,
     ) -> Result<EncodeOutput<'a>, CodecError> {
-        let state = state
-            .logs
-            .get_or_insert_with(|| Box::new(SignalEncoder::default()));
-        prepare_signal(&mut state.encoder, &mut state.buffer, records, output_limit)
+        let encoder = state.logs.get_or_insert_with(Box::default);
+        let buffer = state
+            .buffer
+            .get_or_insert_with(|| ProtoBuffer::with_capacity(INITIAL_BUFFER_CAPACITY));
+        prepare_signal(encoder.as_mut(), buffer, records, output_limit)
     }
 
-    /// Prepares metrics output with the lazily allocated metrics encoder and buffer.
+    /// Prepares metrics output with the lazily allocated metrics encoder and shared buffer.
     ///
     /// Keeping this large, signal-specific generic path out of line prevents
     /// the dispatch method from accumulating all three encoder implementations,
@@ -213,13 +201,14 @@ impl OtlpEncoder {
         records: &mut OtapArrowRecords,
         output_limit: usize,
     ) -> Result<EncodeOutput<'a>, CodecError> {
-        let state = state
-            .metrics
-            .get_or_insert_with(|| Box::new(SignalEncoder::default()));
-        prepare_signal(&mut state.encoder, &mut state.buffer, records, output_limit)
+        let encoder = state.metrics.get_or_insert_with(Box::default);
+        let buffer = state
+            .buffer
+            .get_or_insert_with(|| ProtoBuffer::with_capacity(INITIAL_BUFFER_CAPACITY));
+        prepare_signal(encoder.as_mut(), buffer, records, output_limit)
     }
 
-    /// Prepares traces output with the lazily allocated traces encoder and buffer.
+    /// Prepares traces output with the lazily allocated traces encoder and shared buffer.
     ///
     /// Keeping this large, signal-specific generic path out of line prevents
     /// the dispatch method from accumulating all three encoder implementations,
@@ -230,10 +219,11 @@ impl OtlpEncoder {
         records: &mut OtapArrowRecords,
         output_limit: usize,
     ) -> Result<EncodeOutput<'a>, CodecError> {
-        let state = state
-            .traces
-            .get_or_insert_with(|| Box::new(SignalEncoder::default()));
-        prepare_signal(&mut state.encoder, &mut state.buffer, records, output_limit)
+        let encoder = state.traces.get_or_insert_with(Box::default);
+        let buffer = state
+            .buffer
+            .get_or_insert_with(|| ProtoBuffer::with_capacity(INITIAL_BUFFER_CAPACITY));
+        prepare_signal(encoder.as_mut(), buffer, records, output_limit)
     }
 }
 
@@ -627,11 +617,11 @@ mod tests {
         assert!(burst_len > MAX_RETAINED_BUFFER_CAPACITY);
         assert_eq!(Vec::from(burst_bytes).capacity(), burst_len);
 
-        let logs_state = encoder
+        let buffer = encoder
             .state
-            .logs
+            .buffer
             .as_ref()
-            .expect("logs encoder initialized");
-        assert!(logs_state.buffer.capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+            .expect("scratch buffer initialized");
+        assert!(buffer.capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
     }
 }
