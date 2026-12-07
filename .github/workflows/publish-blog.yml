@@ -1,12 +1,12 @@
-name: Publish engineering notes
+name: Publish blog
 
 on:
   push:
     branches: [main]
     paths:
-      - engineering-notes/**
-      - tools/engineering_notes/**
-      - .github/workflows/publish-engineering-notes.yml
+      - blog/**
+      - tools/blog/**
+      - .github/workflows/publish-blog.yml
   workflow_dispatch:
 
 permissions: {}
@@ -19,7 +19,7 @@ jobs:
       contents: write
       pages: write
     concurrency:
-      group: publish-engineering-notes
+      group: publish-blog
       cancel-in-progress: false
     steps:
       - name: Harden the runner
@@ -27,17 +27,17 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Check out notes and layouts
+      - name: Check out posts and layouts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: source
           sparse-checkout: |
-            engineering-notes
-            tools/engineering_notes
+            blog
+            tools/blog
           persist-credentials: false
 
-      - name: Render notes
+      - name: Render blog
         working-directory: source
         run: |
           cd "$RUNNER_TEMP"
@@ -46,29 +46,29 @@ jobs:
           echo 'fafdf1a78bb49fcf477407e11cb5a4e746cb819aeb870e80253b9e3a6be3537f  hugo.tar.gz' | sha256sum --check
           tar -xzf hugo.tar.gz hugo
           cd "$GITHUB_WORKSPACE/source"
-          "$RUNNER_TEMP/hugo" --config tools/engineering_notes/hugo.toml --noBuildLock --panicOnWarning
+          "$RUNNER_TEMP/hugo" --config tools/blog/hugo.toml --noBuildLock --panicOnWarning
 
       - name: Check out the Pages branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: benchmarks
           path: site
-          sparse-checkout: docs/engineering-notes
+          sparse-checkout: docs/blog
           persist-credentials: false
 
-      - name: Publish the notes subtree
+      - name: Publish the blog subtree
         working-directory: site
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p docs/engineering-notes
-          rsync -a --delete ../source/dist/engineering-notes/ docs/engineering-notes/
-          git add -- docs/engineering-notes
+          mkdir -p docs/blog
+          rsync -a --delete ../source/dist/blog/ docs/blog/
+          git add -- docs/blog
           if ! git diff --cached --quiet; then
             gh auth setup-git --hostname github.com
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Publish engineering notes"
+            git commit -m "Publish blog"
             # Benchmarks and other publishers also write to this branch.
             for attempt in 1 2 3; do
               git pull --rebase origin benchmarks
