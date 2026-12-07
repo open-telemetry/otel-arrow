@@ -452,19 +452,13 @@ fn hybrid_fits_scratch(
     max_scratch: usize,
     max_input: usize,
 ) -> bool {
-    let Some(total) = pike_bound.checked_add(hybrid_bound) else {
-        return false;
-    };
-    let input_headroom = max_input.saturating_mul(2);
-    if pike_bound.saturating_add(input_headroom) <= max_scratch {
-        // When PikeVM can accommodate the full max_input_bytes under max_scratch,
-        // only enable the lazy DFA if it preserves that full input headroom.
-        total.saturating_add(input_headroom) <= max_scratch
-    } else {
-        // Otherwise max_scratch already caps record sizes below max_input_bytes;
-        // keep at least half of the remaining scratch budget available for inputs.
-        hybrid_bound <= max_scratch.saturating_sub(pike_bound) / 2
-    }
+    // Enable lazy-DFA scratch only when it fits alongside PikeVM and the full
+    // max_input_bytes headroom; otherwise disabling it avoids shrinking the
+    // maximum record size that PikeVM alone can parse under max_scratch_bytes.
+    max_input
+        .checked_mul(2)
+        .and_then(|headroom| pike_bound.checked_add(hybrid_bound)?.checked_add(headroom))
+        .is_some_and(|needed| needed <= max_scratch)
 }
 
 fn fixed_regex_scratch_bound(cache_bytes: usize, slots: usize) -> Option<usize> {
@@ -1228,9 +1222,10 @@ mod tests {
         assert!(Parser::new(serde_json::from_value(tiny).unwrap()).is_err());
     }
 
-    /// Scenario: A non-one-pass regex is configured with a tight 256 KiB scratch limit.
+    /// Scenario: A non-one-pass regex is configured with tight scratch limits, including
+    /// budgets that fit `max_input_bytes` only under PikeVM or cap records below `max_input_bytes`.
     /// Guarantees: Compilation falls back to PikeVM instead of reserving lazy-DFA scratch,
-    /// and matching records still parse instead of failing with DataError::Limit.
+    /// preserving the full input headroom that PikeVM alone supports.
     #[test]
     fn tight_scratch_limit_falls_back_to_pikevm() {
         let mut cri = config("regex");
@@ -1257,7 +1252,7 @@ mod tests {
         // but lazy-DFA scratch would crowd out large records.
         cri["limits"]["max_input_bytes"] = (64 * 1024).into();
         cri["limits"]["max_scratch_bytes"] = (560 * 1024).into();
-        let headroom_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
+        let headroom_parser = Parser::new(serde_json::from_value(cri.clone()).unwrap()).unwrap();
         assert!(
             !headroom_parser
                 .regex
@@ -1276,6 +1271,31 @@ mod tests {
                 .as_deref()
                 .map(str::len),
             Some(64 * 1024 - prefix.len())
+        );
+
+        // When max_scratch_bytes already caps record sizes below max_input_bytes,
+        // keep hybrid disabled so records near the PikeVM headroom limit still parse.
+        cri["limits"]["max_input_bytes"] = (1024 * 1024).into();
+        cri["limits"]["max_scratch_bytes"] = (1536 * 1024).into();
+        let capped_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
+        assert!(
+            !capped_parser
+                .regex
+                .as_ref()
+                .unwrap()
+                .get_config()
+                .get_hybrid()
+        );
+        let pike_only_max_len = (1536 * 1024 - capped_parser.scratch_bound("").unwrap()) / 2;
+        let near_cap_record = format!("{prefix}{}", "b".repeat(pike_only_max_len - prefix.len()));
+        assert_eq!(
+            capped_parser
+                .parse(&near_cap_record, 0, 0)
+                .unwrap()
+                .body
+                .as_deref()
+                .map(str::len),
+            Some(pike_only_max_len - prefix.len())
         );
     }
 
