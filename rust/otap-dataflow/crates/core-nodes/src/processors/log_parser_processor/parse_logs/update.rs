@@ -14,7 +14,7 @@ use arrow::{
     datatypes::{ArrowDictionaryKeyType, DataType, Field, Schema, TimeUnit, UInt8Type, UInt16Type},
 };
 use otel_arrow_dfe_pdata::arrays::{
-    MaybeDictArrayAccessor, NullableArrayAccessor, sanitize::CooperativeBudget,
+    MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor, sanitize::CooperativeBudget,
 };
 use otel_arrow_dfe_pdata::{OtapArrowRecords, error::Result, schema::consts};
 use std::{collections::HashMap, sync::Arc};
@@ -37,45 +37,15 @@ struct StagedCandidate<'parser> {
     severity: Option<(&'parser str, u8)>,
 }
 
-struct StringInput<'a>(MaybeDictArrayAccessor<'a, StringArray>);
-
-impl<'a> StringInput<'a> {
-    fn try_new(array: &'a ArrayRef) -> Result<Self> {
-        Ok(Self(MaybeDictArrayAccessor::<StringArray>::try_new(array)?))
-    }
-
-    fn dict_len(&self) -> Option<usize> {
-        match &self.0 {
-            MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(dict) => {
-                Some(dict.values().len().min(usize::from(u8::MAX) + 1))
-            }
-            MaybeDictArrayAccessor::Dictionary16(dict) => {
-                Some(dict.values().len().min(usize::from(u16::MAX) + 1))
-            }
+fn dict_len(strings: &StringArrayAccessor<'_>) -> Option<usize> {
+    match strings {
+        StringArrayAccessor::Native(_) => None,
+        StringArrayAccessor::Dictionary8(dict) => {
+            Some(dict.values().len().min(usize::from(u8::MAX) + 1))
         }
-    }
-
-    fn key_and_str_at(&self, row: usize) -> Option<(Option<usize>, &'a str)> {
-        match &self.0 {
-            MaybeDictArrayAccessor::Native(array) => {
-                array.is_valid(row).then(|| (None, array.value(row)))
-            }
-            MaybeDictArrayAccessor::Dictionary8(dict) => dict.inner().key(row).and_then(|key| {
-                dict.values()
-                    .is_valid(key)
-                    .then(|| (Some(key), dict.values().value(key)))
-            }),
-            MaybeDictArrayAccessor::Dictionary16(dict) => dict.inner().key(row).and_then(|key| {
-                dict.values()
-                    .is_valid(key)
-                    .then(|| (Some(key), dict.values().value(key)))
-            }),
+        StringArrayAccessor::Dictionary16(dict) => {
+            Some(dict.values().len().min(usize::from(u16::MAX) + 1))
         }
-    }
-
-    fn str_at(&self, row: usize) -> Option<&'a str> {
-        self.key_and_str_at(row).map(|(_, value)| value)
     }
 }
 
@@ -127,7 +97,7 @@ impl<'parser> DictCache<'parser> {
 struct StagedCandidates<'parser, 'batch> {
     candidates: Vec<StagedCandidate<'parser>>,
     arena: String,
-    input_strings: Option<StringInput<'batch>>,
+    input_strings: Option<StringArrayAccessor<'batch>>,
 }
 
 impl<'parser, 'batch> StagedCandidates<'parser, 'batch> {
@@ -331,7 +301,7 @@ impl Parser {
             .transpose()?;
         let strings = body
             .column_by_name(consts::ATTRIBUTE_STR)
-            .map(StringInput::try_new)
+            .map(StringArrayAccessor::try_new)
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
@@ -340,7 +310,7 @@ impl Parser {
         // and staged in `arena` at most once per distinct key, while bounding cache memory to
         // O(min(rows, distinct_keys)) on sliced or unsanitized dictionaries.
         let mut dict_cache = DictCache::new(
-            strings.as_ref().and_then(StringInput::dict_len),
+            strings.as_ref().and_then(dict_len),
             body.len(),
             types.is_some(),
             budget,
