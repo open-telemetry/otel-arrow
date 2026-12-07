@@ -48,22 +48,22 @@ complete_partial(Idle | PermanentEof) -> Result<CompletionStep, LineFailure>
 | `CompletionStep.frame` | At most one earlier or partial output. Retain it even when `complete` is true. |
 | `CompletionStep.complete` | True ends this operation, not necessarily the split sequence. Otherwise repeat with the same reason. |
 
-Scalar `LineFramer::next()` accepts at most four fresh bytes per call. In
-standalone UTF-8 line mode, `scheduler_step()` scans at most 4 KiB and consumes
-the valid prefix through at most one LF. Longer lines continue across steps and
-source reads rather than falling back to per-character decoding. Validation
-stops before malformed or incomplete units; the scalar path handles them, BOM
-probing, pending decoder events, offset overflow and size-policy transitions.
-After a malformed unit, the rest of that frame or fragment uses scalar steps
-to avoid repeatedly scanning overlapping newline windows. Emission resets this
-eligibility; a later clean frame can use bulk processing again.
-The configured body size limit still excludes LF.
+Scalar `LineFramer::next()` accepts at most four fresh bytes per call.
 
-A complete clean line validated in one step owns its exact UTF-8 bytes as text
-and has `source_body: None`, including under `PreserveRaw`. Partial lines retain
-their source shadow from the beginning, since later malformed input or splitting
-may require byte output. Scalar frames retain their usual shadow. Multiline
-continues to use scalar decoding and its existing source-ownership contract.
+In standalone UTF-8 line mode, `scheduler_step()` processes up to 4 KiB
+of valid UTF-8 per call, stopping at the first LF. Longer lines continue
+across steps and source reads. The configured body size limit excludes LF.
+
+Malformed or incomplete input, BOM handling, and size-limit transitions
+use the scalar path. After a malformed unit, the remainder of the frame
+or fragment uses scalar decoding to avoid repeated scans.
+
+A clean line processed in one step stores its exact UTF-8 bytes as text
+without a separate raw copy (`source_body: None`), even under `PreserveRaw`.
+Partial lines retain a raw copy when required, since subsequent malformed
+input or splitting may require the original bytes.
+
+Multiline framing is unchanged.
 
 `next` handles at most one decoded event or retained overflow unit. Empty input
 drains work without completing an incomplete line. On `Err(LineFailure)`, advance
