@@ -38,6 +38,7 @@ use super::encoder::{
     METRIC_TYPE_CUMULATIVE_UP_DOWN_COUNTER, METRIC_TYPE_DELTA_COUNTER,
     METRIC_TYPE_DELTA_EXPONENTIAL_HISTOGRAM, METRIC_TYPE_DELTA_HISTOGRAM, METRIC_TYPE_GAUGE, MIN,
     Metric, MetricExemplar, MetricHistogram, MetricValues, NumericValues, Packet, SUM,
+    metric_work_bytes,
 };
 #[cfg(test)]
 use attributes::{MAX_DIMENSION_NAME_UTF16_UNITS, MAX_DIMENSION_VALUE_UTF16_UNITS};
@@ -272,11 +273,8 @@ where
                     continue;
                 };
                 for point in gauge.data_points() {
-                    budget.consume(1, 0).await;
-                    record_mapped_metric(
-                        outcome,
-                        map_number_point(name, &point, &scope, METRIC_TYPE_GAUGE)?,
-                    );
+                    let result = map_number_point(name, &point, &scope, METRIC_TYPE_GAUGE)?;
+                    record_mapped_metric(outcome, budget, result).await;
                 }
             }
             DataType::Sum => {
@@ -291,11 +289,8 @@ where
                     continue;
                 };
                 for point in sum.data_points() {
-                    budget.consume(1, 0).await;
-                    record_mapped_metric(
-                        outcome,
-                        map_number_point(name, &point, &scope, metric_type)?,
-                    );
+                    let result = map_number_point(name, &point, &scope, metric_type)?;
+                    record_mapped_metric(outcome, budget, result).await;
                 }
             }
             DataType::Histogram => {
@@ -306,11 +301,8 @@ where
                 let metric_type =
                     explicit_histogram_metric_type(histogram.aggregation_temporality());
                 for point in histogram.data_points() {
-                    budget.consume(1, 0).await;
-                    record_mapped_metric(
-                        outcome,
-                        map_histogram_point(name, &point, &scope, metric_type)?,
-                    );
+                    let result = map_histogram_point(name, &point, &scope, metric_type)?;
+                    record_mapped_metric(outcome, budget, result).await;
                 }
             }
             DataType::ExponentialHistogram => {
@@ -321,11 +313,9 @@ where
                 let metric_type =
                     exponential_histogram_metric_type(histogram.aggregation_temporality());
                 for point in histogram.data_points() {
-                    budget.consume(1, 0).await;
-                    record_mapped_metric(
-                        outcome,
-                        map_exponential_histogram_point(name, &point, &scope, metric_type)?,
-                    );
+                    let result =
+                        map_exponential_histogram_point(name, &point, &scope, metric_type)?;
+                    record_mapped_metric(outcome, budget, result).await;
                 }
             }
             DataType::Summary => {
@@ -581,7 +571,15 @@ where
     ))
 }
 
-fn record_mapped_metric(outcome: &mut MappingOutcome, result: MapPointResult) {
+/// Charges the point's string and bucket bytes before keeping it, since validation scans them again.
+async fn record_mapped_metric(
+    outcome: &mut MappingOutcome,
+    budget: &mut CooperativeBudget,
+    result: MapPointResult,
+) {
+    budget
+        .consume(1, result.metric.as_ref().map_or(0, metric_work_bytes))
+        .await;
     if let Some(overflow) = result.overflow {
         outcome.cardinality_overflows.push(overflow);
     }
@@ -2108,5 +2106,49 @@ mod tests {
         assert_eq!(otap, owned);
         assert_eq!(owned.packet.metrics[0].exemplars[0].trace_id, None);
         assert_eq!(owned.packet.metrics[0].exemplars[0].span_id, None);
+    }
+
+    /// Scenario: A gauge holds 1 or 3 points, each with 74 maximum-length string dimensions.
+    /// Guarantees: Mapping yields once mapped string bytes exceed the cooperative byte quantum, well before the item quantum.
+    #[tokio::test]
+    async fn cooperative_mapping_yields_on_string_bytes() {
+        let attributes: Vec<_> = (0..74)
+            .map(|index| {
+                string_attribute(
+                    &format!(
+                        "{index:02}{}",
+                        "k".repeat(MAX_DIMENSION_NAME_UTF16_UNITS - 2)
+                    ),
+                    &"v".repeat(MAX_DIMENSION_VALUE_UTF16_UNITS),
+                )
+            })
+            .collect();
+        for points in [1, 3] {
+            let request = request(
+                Vec::new(),
+                scope_with_metrics(vec![otlp_metric(
+                    "temperature",
+                    metric::Data::Gauge(Gauge {
+                        data_points: vec![gauge_point(attributes.clone()); points],
+                    }),
+                )]),
+            );
+            let (mapped, polls) =
+                super::super::count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
+
+            assert_eq!(
+                mapped
+                    .expect("maximal dimensions should map")
+                    .packet
+                    .metrics
+                    .len(),
+                points
+            );
+            if points == 1 {
+                assert_eq!(polls, 1, "one point should not yield");
+            } else {
+                assert!(polls > 1, "mapping should yield on string bytes");
+            }
+        }
     }
 }

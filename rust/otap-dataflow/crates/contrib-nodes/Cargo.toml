@@ -375,6 +375,12 @@ harness = false
 required-features = ["azure-monitor"]
 
 [[bench]]
+name = "geneva_metrics_preparation"
+path = "benches/exporters/geneva_metrics_exporter/preparation.rs"
+harness = false
+required-features = ["geneva"]
+
+[[bench]]
 name = "otlp_bridge_extend"
 path = "benches/processors/recordset_kql_processor/extend.rs"
 harness = false

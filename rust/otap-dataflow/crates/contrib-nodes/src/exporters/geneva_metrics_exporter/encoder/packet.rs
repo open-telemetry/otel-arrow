@@ -21,6 +21,7 @@ const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
 const TICKS_PER_MILLISECOND: u64 = 10_000;
 const TICKS_PER_SECOND: u64 = 1_000 * TICKS_PER_MILLISECOND;
 const MAX_TIME_BUCKET: u64 = u64::MAX / TICKS_PER_SECOND;
+const CRC_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Encodes a packet using Geneva Metrics ingestion protocol version 6.
 pub async fn encode(packet: &Packet) -> Result<Vec<u8>, EncodeError> {
@@ -98,7 +99,7 @@ async fn write_metrics(
     writer.write_u32(metric_count);
 
     for (metric_index, metric) in metrics.iter().enumerate() {
-        budget.consume(1, 0).await;
+        budget.consume(1, metric_work_bytes(metric)).await;
         validate_metric_for_packet(metric_index, metric, current_time_bucket)?;
         let namespace_index = string_table.intern_borrowed(&metric.namespace, &mut string_bytes)?;
         let name_index = string_table.intern_borrowed(&metric.name, &mut string_bytes)?;
@@ -174,6 +175,7 @@ async fn write_metrics(
     writer.write_unsigned_base128(metadata_values.len() as u64);
 
     for metadata in &metadata_values {
+        budget.consume(1, 0).await;
         write_metadata(writer, metadata);
     }
 
@@ -183,13 +185,41 @@ async fn write_metrics(
     let string_values = string_table.into_values();
     writer.write_unsigned_base128(string_values.len() as u64);
     for value in &string_values {
+        budget.consume(1, value.len()).await;
         writer.write_unsigned_base128(value.len() as u64);
         writer.write_bytes(value.as_bytes());
     }
 
-    let crc = crc32fast::hash(&writer.bytes()[CRC_INPUT_OFFSET..]);
-    writer.write_u32_at(crc_position, crc);
+    let mut crc = crc32fast::Hasher::new();
+    for chunk in writer.bytes()[CRC_INPUT_OFFSET..].chunks(CRC_CHUNK_BYTES) {
+        budget.consume(0, chunk.len()).await;
+        crc.update(chunk);
+    }
+    writer.write_u32_at(crc_position, crc.finalize());
     Ok(metrics.len())
+}
+
+/// Bytes of strings and histogram buckets that mapping and encoding scan for one metric.
+/// Charged to the cooperative budget so a few large metrics cannot defer yielding.
+pub(crate) fn metric_work_bytes(metric: &Metric) -> usize {
+    let histogram_bytes = match metric.values.histogram() {
+        Some(MetricHistogram::Raw(buckets)) => size_of_val(buckets.as_slice()),
+        Some(MetricHistogram::Explicit(buckets)) => size_of_val(buckets.as_slice()),
+        Some(MetricHistogram::Exponential(histogram)) => {
+            size_of_val(histogram.negative.as_slice()) + size_of_val(histogram.positive.as_slice())
+        }
+        None => 0,
+    };
+    metric.dimensions.iter().fold(
+        histogram_bytes
+            .saturating_add(metric.namespace.len())
+            .saturating_add(metric.name.len()),
+        |bytes, dimension| {
+            bytes
+                .saturating_add(dimension.name.len())
+                .saturating_add(dimension.value.len())
+        },
+    )
 }
 
 fn write_metadata(writer: &mut Writer, metadata: &MetadataKey) {
@@ -923,6 +953,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A metric with the maximum number of maximum-length dimensions, with values unique to `id`.
+    fn maximal_dimensions_metric(id: usize) -> Metric {
+        let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
+        metric.dimensions = (0..MAX_DIMENSIONS)
+            .map(|index| {
+                dimension(
+                    &format!("{index:02}{}", "n".repeat(MAX_DIMENSION_NAME_LENGTH - 2)),
+                    &format!(
+                        "{id:02}{index:02}{}",
+                        "v".repeat(MAX_DIMENSION_VALUE_LENGTH - 4)
+                    ),
+                )
+            })
+            .collect();
+        metric
+    }
+
+    /// A metric with an explicit histogram of `buckets` distinct bounds.
+    fn explicit_histogram_metric(buckets: u32) -> Metric {
+        let values = MetricValues::Double(NumericValues {
+            min: None,
+            max: None,
+            sum: Some(1.0),
+            count: Some(1),
+            milliseconds: None,
+            histogram: Some(MetricHistogram::Explicit(
+                (0..buckets).map(|bucket| (f64::from(bucket), 1)).collect(),
+            )),
+        });
+        standard_metric(
+            values,
+            SUM | COUNT | HISTOGRAM | DOUBLE_VALUE_TYPE | METRIC_TYPE_DELTA_HISTOGRAM,
+        )
+    }
+
+    /// Scenario: Packets hold 1 or 3 metrics, each with maximal dimensions or a 10,000-bucket explicit histogram.
+    /// Guarantees: Partitioning yields once string or bucket bytes exceed the cooperative byte quantum, well before the item quantum.
+    #[tokio::test]
+    async fn cooperative_partitioning_yields_on_large_metrics() {
+        for metric in [
+            maximal_dimensions_metric(0),
+            explicit_histogram_metric(10_000),
+        ] {
+            for count in [1, 3] {
+                let packet = Packet {
+                    current_time_bucket: DEFAULT_TIME_BUCKET,
+                    metrics: vec![metric.clone(); count],
+                };
+                let (packets, polls) = count_polls(partition_bounded(packet, usize::MAX)).await;
+
+                _ = packets.expect("packet should partition");
+                if count == 1 {
+                    assert_eq!(polls, 1, "one metric should not yield");
+                } else {
+                    assert!(polls > 1, "partitioning should yield on metric bytes");
+                }
+            }
+        }
+    }
+
+    /// Scenario: A packet holds 2 maximal-dimension metrics whose strings stay below the byte quantum while partitioning.
+    /// Guarantees: Encoding still yields while writing the string table and checksum, so the packet tail is not one unbounded step.
+    #[tokio::test]
+    async fn cooperative_encoding_yields_while_writing_packet_tail() {
+        let packet = Packet {
+            current_time_bucket: DEFAULT_TIME_BUCKET,
+            metrics: vec![maximal_dimensions_metric(0), maximal_dimensions_metric(1)],
+        };
+        let (packets, partition_polls) =
+            count_polls(partition_bounded(packet.clone(), usize::MAX)).await;
+        let (bytes, encode_polls) = count_polls(encode(&packet)).await;
+
+        _ = packets.expect("packet should partition");
+        _ = bytes.expect("packet should encode");
+        assert_eq!(
+            partition_polls, 1,
+            "metric loop should stay within one quantum"
+        );
+        assert!(encode_polls > 1, "encoding should yield in the packet tail");
     }
 
     /// Scenario: String and metadata dictionaries cross base-128 count, index, and string-length boundaries.
