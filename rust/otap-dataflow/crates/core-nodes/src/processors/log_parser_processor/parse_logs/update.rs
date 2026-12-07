@@ -13,11 +13,16 @@ use arrow::{
     compute::cast,
     datatypes::{ArrowDictionaryKeyType, DataType, Field, Schema, TimeUnit, UInt8Type, UInt16Type},
 };
+use hashbrown::HashTable;
 use otel_arrow_dfe_pdata::arrays::{
     MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor, sanitize::CooperativeBudget,
 };
 use otel_arrow_dfe_pdata::{OtapArrowRecords, error::Result, schema::consts};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::RandomState},
+    hash::BuildHasher,
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(in super::super) struct Counts([u64; 7]);
@@ -122,22 +127,66 @@ impl<'parser, 'batch> StagedCandidates<'parser, 'batch> {
     }
 }
 
-fn stage_body(
-    extracted: ExtractedStr<'_>,
-    arena: &mut String,
-) -> std::result::Result<StagedBody, DataError> {
-    match extracted {
-        ExtractedStr::Input { start, len } => Ok(StagedBody::Input {
-            start: u32::try_from(start).map_err(|_| DataError::Limit)?,
-            len: u32::try_from(len).map_err(|_| DataError::Limit)?,
-        }),
-        ExtractedStr::Borrowed(value) => {
-            let start = u32::try_from(arena.len()).map_err(|_| DataError::Limit)?;
-            let len = u32::try_from(value.len()).map_err(|_| DataError::Limit)?;
-            let _ = start.checked_add(len).ok_or(DataError::Limit)?;
-            arena.push_str(value);
-            Ok(StagedBody::Arena { start, len })
+#[derive(Clone, Copy)]
+struct ArenaSpanEntry {
+    hash: u64,
+    start: u32,
+    len: u32,
+}
+
+/// Contiguous staging buffer for decoded bodies (escaped JSON, CSV) with per-batch
+/// content deduplication. Zero-copy input spans bypass both the buffer and index.
+#[derive(Default)]
+struct BodyArena {
+    buf: String,
+    index: HashTable<ArenaSpanEntry>,
+    hasher: RandomState,
+}
+
+impl BodyArena {
+    fn stage(&mut self, extracted: ExtractedStr<'_>) -> std::result::Result<StagedBody, DataError> {
+        match extracted {
+            ExtractedStr::Input { start, len } => Ok(StagedBody::Input {
+                start: u32::try_from(start).map_err(|_| DataError::Limit)?,
+                len: u32::try_from(len).map_err(|_| DataError::Limit)?,
+            }),
+            ExtractedStr::Borrowed("") => Ok(StagedBody::Arena { start: 0, len: 0 }),
+            ExtractedStr::Borrowed(value) => {
+                let hash = self.hasher.hash_one(value);
+                self.stage_borrowed_with_hash(value, hash)
+            }
         }
+    }
+
+    fn stage_borrowed_with_hash(
+        &mut self,
+        value: &str,
+        hash: u64,
+    ) -> std::result::Result<StagedBody, DataError> {
+        if let Some(entry) = self.index.find(hash, |entry| {
+            entry.hash == hash
+                && &self.buf[entry.start as usize..entry.start as usize + entry.len as usize]
+                    == value
+        }) {
+            return Ok(StagedBody::Arena {
+                start: entry.start,
+                len: entry.len,
+            });
+        }
+        let start = u32::try_from(self.buf.len()).map_err(|_| DataError::Limit)?;
+        let len = u32::try_from(value.len()).map_err(|_| DataError::Limit)?;
+        let _ = start.checked_add(len).ok_or(DataError::Limit)?;
+        self.buf.push_str(value);
+        let _ = self
+            .index
+            .insert_unique(hash, ArenaSpanEntry { hash, start, len }, |entry| {
+                entry.hash
+            });
+        Ok(StagedBody::Arena { start, len })
+    }
+
+    fn into_string(self) -> String {
+        self.buf
     }
 }
 
@@ -305,10 +354,11 @@ impl Parser {
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
-        let mut arena = String::new();
+        let mut arena = BodyArena::default();
         // Cache parsed templates per dictionary key so repeated dictionary values are parsed
-        // and staged in `arena` at most once per distinct key, while bounding cache memory to
-        // O(min(rows, distinct_keys)) on sliced or unsanitized dictionaries.
+        // at most once per distinct key, while bounding cache memory to O(min(rows, distinct_keys))
+        // on sliced or unsanitized dictionaries. `BodyArena` deduplicates decoded bodies across
+        // distinct dictionary keys and native rows.
         let mut dict_cache = DictCache::new(
             strings.as_ref().and_then(dict_len),
             body.len(),
@@ -345,13 +395,13 @@ impl Parser {
                 None => Err(DataError::UnsupportedBody),
                 Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
                     let template = dict_cache.get_or_insert_with(dict_key, || {
-                        self.parse_with(text, None, |extracted| stage_body(extracted, &mut arena))
+                        self.parse_with(text, None, |extracted| arena.stage(extracted))
                     });
                     template.and_then(|template| template.resolve(event_ts, observed_ts))
                 }
                 Some((_, text)) => self
                     .parse_with(text, Some((event_ts, observed_ts)), |extracted| {
-                        stage_body(extracted, &mut arena)
+                        arena.stage(extracted)
                     })
                     .and_then(|template| template.resolve(event_ts, observed_ts)),
             };
@@ -378,7 +428,7 @@ impl Parser {
         Ok((
             StagedCandidates {
                 candidates,
-                arena,
+                arena: arena.into_string(),
                 input_strings: strings,
             },
             counts,
@@ -1485,31 +1535,209 @@ mod tests {
         assert_eq!(single_staged.body_str(0), Some(expected_body));
     }
 
-    /// Scenario: `stage_body` receives input spans whose start or length exceeds `u32::MAX`.
-    /// Guarantees: Overflowing spans fail with `DataError::Limit` without touching the arena.
+    /// Scenario: `BodyArena::stage` receives input spans whose start or length exceeds `u32::MAX`.
+    /// Guarantees: Overflowing spans fail with `DataError::Limit` without allocating the buffer or index.
     #[test]
     fn stage_body_rejects_u32_span_overflow() {
-        let mut arena = String::new();
+        let mut arena = BodyArena::default();
         assert_eq!(
-            stage_body(
-                ExtractedStr::Input {
-                    start: (u32::MAX as usize) + 1,
-                    len: 0,
-                },
-                &mut arena,
-            ),
+            arena.stage(ExtractedStr::Input {
+                start: (u32::MAX as usize) + 1,
+                len: 0,
+            }),
             Err(DataError::Limit)
         );
         assert_eq!(
-            stage_body(
-                ExtractedStr::Input {
-                    start: 0,
-                    len: (u32::MAX as usize) + 1,
-                },
-                &mut arena,
-            ),
+            arena.stage(ExtractedStr::Input {
+                start: 0,
+                len: (u32::MAX as usize) + 1,
+            }),
             Err(DataError::Limit)
         );
-        assert_eq!(arena.capacity(), 0);
+        assert_eq!(arena.buf.capacity(), 0);
+        assert_eq!(arena.index.capacity(), 0);
+    }
+
+    /// Scenario: `BodyArena` stages empty strings and distinct strings that collide on hash.
+    /// Guarantees: Empty borrowed strings do not allocate, colliding distinct strings never alias,
+    /// and repeated strings reuse the original span without growing the arena.
+    #[test]
+    fn body_arena_resolves_hash_collisions_and_empty_strings() {
+        let mut arena = BodyArena::default();
+        assert_eq!(
+            arena.stage(ExtractedStr::Borrowed("")),
+            Ok(StagedBody::Arena { start: 0, len: 0 })
+        );
+        assert_eq!(arena.buf.capacity(), 0);
+        assert_eq!(arena.index.capacity(), 0);
+
+        let first = arena.stage_borrowed_with_hash("alpha", 0).unwrap();
+        let second = arena.stage_borrowed_with_hash("beta", 0).unwrap();
+        let repeat_first = arena.stage_borrowed_with_hash("alpha", 0).unwrap();
+        let repeat_second = arena.stage_borrowed_with_hash("beta", 0).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first, repeat_first);
+        assert_eq!(second, repeat_second);
+        assert_eq!(arena.buf, "alphabeta");
+    }
+
+    /// Scenario: Distinct dictionary keys and native rows differ only in ignored fields (such as
+    /// request IDs) while extracting the same large escaped JSON or CSV body.
+    /// Guarantees: Staging retains a single decoded copy in the arena shared across all rows, and
+    /// dictionary batch output emits one shared body value.
+    #[tokio::test(flavor = "current_thread")]
+    async fn arena_deduplicates_shared_bodies_across_distinct_records() {
+        let rows = 128_usize;
+        let limits = serde_json::json!({
+            "max_input_bytes": 65536,
+            "max_scratch_bytes": 1048576,
+            "max_pattern_bytes": 100,
+            "max_compiled_regex_bytes": 1024,
+            "max_json_depth": 4,
+            "max_entries": 10
+        });
+        let json_body = format!("line1\n\"escaped\"\n{}", "x".repeat(16 * 1024));
+        let csv_body = format!("hello, \"quoted\", {}", "x".repeat(16 * 1024));
+        let csv_escaped = csv_body.replace('"', "\"\"");
+
+        for (format, expected_body, inputs, config) in [
+            (
+                "json",
+                json_body.as_str(),
+                (0..rows)
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": format!("req-{row:04}"),
+                            "sev": "INFO",
+                            "body": json_body,
+                        })
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+                serde_json::json!({
+                    "format": "json",
+                    "body": {"source": "/body"},
+                    "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+                    "on_error": "preserve",
+                    "limits": limits,
+                }),
+            ),
+            (
+                "csv",
+                csv_body.as_str(),
+                (0..rows)
+                    .map(|row| format!("req-{row:04},INFO,\"{csv_escaped}\""))
+                    .collect::<Vec<_>>(),
+                serde_json::json!({
+                    "format": "csv",
+                    "columns": ["id", "sev", "body"],
+                    "delimiter": ",",
+                    "header": "none",
+                    "body": {"source": "body"},
+                    "severity": {"source": "sev", "mapping": {"INFO": 9}},
+                    "on_error": "preserve",
+                    "limits": limits,
+                }),
+            ),
+        ] {
+            let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+            let native: ArrayRef = Arc::new(StringArray::from(inputs.clone()));
+            let dict: ArrayRef = Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(
+                    UInt16Array::from_iter_values(0..rows as u16),
+                    Arc::new(StringArray::from(inputs.clone())),
+                )
+                .unwrap(),
+            );
+            for (encoding, strings) in [("dict", dict.clone()), ("native", native)] {
+                let body = StructArray::from(vec![
+                    (
+                        Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                        Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                    ),
+                    (
+                        Arc::new(Field::new(
+                            consts::ATTRIBUTE_STR,
+                            strings.data_type().clone(),
+                            true,
+                        )),
+                        strings,
+                    ),
+                ]);
+                let times = TimestampNanosecondArray::from(vec![0; rows]);
+                let (staged, counts, updated) = parser
+                    .stage_candidates(
+                        &body,
+                        &times,
+                        &times,
+                        None,
+                        &mut CooperativeBudget::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(counts.0, [0; 7], "{format}/{encoding}");
+                assert!(updated.body && updated.severity, "{format}/{encoding}");
+                assert_eq!(
+                    staged.arena.len(),
+                    expected_body.len(),
+                    "{format}/{encoding}: distinct inputs sharing one decoded body must keep a single arena copy"
+                );
+                let mut body_ptrs = HashSet::new();
+                for row in 0..rows {
+                    let actual = staged.body_str(row).unwrap();
+                    assert_eq!(actual, expected_body, "{format}/{encoding} row {row}");
+                    let _ = body_ptrs.insert(actual.as_ptr());
+                }
+                assert_eq!(
+                    body_ptrs.len(),
+                    1,
+                    "{format}/{encoding}: all staged rows must point to one shared arena slice"
+                );
+            }
+
+            // Also verify end-to-end dictionary batch output collapses to a single body entry.
+            let mut batch = to_otap_logs(vec![
+                LogRecord::build()
+                    .body(AnyValue::new_string("placeholder"))
+                    .finish();
+                rows
+            ]);
+            let root = batch.root_record_batch().unwrap();
+            let body = root
+                .column_by_name(consts::BODY)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let mut fields = body.fields().to_vec();
+            let mut columns = body.columns().to_vec();
+            upsert(&mut fields, &mut columns, consts::ATTRIBUTE_STR, dict);
+            let body = StructArray::try_new(fields.into(), columns, body.nulls().cloned()).unwrap();
+            let root = replace(root, consts::BODY, Arc::new(body)).unwrap();
+            batch.set(batch.root_payload_type(), root).unwrap();
+            let (output, counts) = parser.apply(batch).await.unwrap();
+            assert_eq!(counts.0, [0; 7], "{format}");
+            let out_body = output
+                .root_record_batch()
+                .unwrap()
+                .column_by_name(consts::BODY)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let out_dict = out_body
+                .column_by_name(consts::ATTRIBUTE_STR)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt16Type>>()
+                .unwrap();
+            let out_values = out_dict
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(out_values.len(), 1, "{format}");
+            assert_eq!(out_values.value(0), expected_body, "{format}");
+        }
     }
 }
