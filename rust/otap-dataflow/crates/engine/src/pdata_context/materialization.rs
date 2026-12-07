@@ -22,7 +22,7 @@ use uuid::{NoContext, Timestamp, Uuid};
 
 use super::{
     ContextDomain, ContextEntryId, ContextEntryLayout, ContextError, ContextFieldLayout,
-    ContextLayout, ContextMemberSource, ContextProjection,
+    ContextLayout, ContextMember, ContextMemberSource, ContextProjection,
 };
 
 /// Immutable plan for materializing selected composites.
@@ -75,6 +75,48 @@ impl ContextMaterializationPlan {
     #[must_use]
     pub fn layout(&self) -> &ContextLayout {
         &self.layout
+    }
+
+    /// Returns the sub-plan of composites with a member or condition that
+    /// reads one of `headers`, with names compared ASCII case-insensitively
+    /// as materialization matches stored transport headers.
+    ///
+    /// The sub-plan shares this plan's declarations, so entries it
+    /// materializes match this plan's reads by pointer.
+    pub(super) fn reading_transport_headers(
+        &self,
+        headers: &[ContextEntryName],
+    ) -> Result<Self, Error> {
+        let selected = self
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                declaration
+                    .definition
+                    .0
+                    .iter()
+                    .filter_map(ContextEntryPart::referenced_source)
+                    .any(|(domain, name)| {
+                        domain == ContextDomain::TransportHeader
+                            && headers
+                                .iter()
+                                .any(|header| header.as_str().eq_ignore_ascii_case(name.as_str()))
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(Self::default());
+        }
+        let owned = selected
+            .iter()
+            .map(|declaration| declaration.as_ref().clone())
+            .collect::<Vec<_>>();
+        // Both lists are sorted by name, so compiled entries line up with `selected`.
+        Ok(Self {
+            declarations: selected.into(),
+            ..Self::compile(&owned)?
+        })
     }
 
     fn entries(
@@ -455,16 +497,79 @@ impl MaterializedContext {
         {
             return;
         }
-        let fields = plan
-            .layout
+        let fields = self.stored_fields(plan, source);
+        self.materialize_fields(plan, fields);
+    }
+
+    /// Re-forms `plan`'s composites from the values now stored in this
+    /// context, after an edit changed transport headers they read.
+    ///
+    /// Unlike [`Self::materialize`], present composites are not snapshots:
+    /// each one in `plan` is re-evaluated. A composite whose presence gate and
+    /// required fields hold is updated, keeping the random member values of an
+    /// entry already present under the same declaration and otherwise taking
+    /// them from `randomness`. A composite that no longer holds is removed.
+    /// Composites outside `plan` are kept as they are.
+    pub(super) fn reform(
+        &mut self,
+        plan: &ContextMaterializationPlan,
+        source: &impl ContextValueSource,
+        randomness: &mut SharedRandomness,
+    ) {
+        if plan.is_empty() {
+            return;
+        }
+        let fields = self.stored_fields(plan, source);
+        let storage = self
+            .storage
+            .get_or_insert_with(|| Arc::new(MaterializedContextStorage::default()));
+        let storage = Arc::make_mut(storage);
+        let mut entries = storage.entries.as_ref().to_vec();
+        for (entry_index, (entry, declaration)) in plan.entries().enumerate() {
+            let previous = entries
+                .iter()
+                .position(|materialized| materialized.name == entry.name)
+                .map(|index| entries.remove(index))
+                .filter(|previous| previous.matches_declaration(declaration));
+            if !entry_present(entry, &fields) {
+                continue;
+            }
+            let members = entry_members(entry, &fields, |member_index, member, kind| {
+                previous
+                    .as_ref()
+                    .and_then(|previous| previous.member(&member.name))
+                    .map(|previous| previous.values.clone())
+                    .unwrap_or_else(|| randomness.values(entry_index, member_index, kind))
+            });
+            entries.push(MaterializedContextEntry {
+                name: entry.name.clone(),
+                members,
+                provenance: previous
+                    .map_or_else(|| Arc::clone(declaration), |previous| previous.provenance),
+            });
+        }
+        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        storage.entries = entries.into();
+        if storage.transport_headers.is_none() && storage.entries.is_empty() {
+            self.storage = None;
+        }
+    }
+
+    /// Reads `plan`'s fields: transport headers from this context's stored
+    /// headers, other domains from `source`.
+    fn stored_fields(
+        &self,
+        plan: &ContextMaterializationPlan,
+        source: &impl ContextValueSource,
+    ) -> Vec<Option<MaterializedContextValues>> {
+        plan.layout
             .fields()
             .iter()
             .map(|field| match field.domain {
                 ContextDomain::TransportHeader => self.transport_values(field),
                 ContextDomain::AuthorizedIdentity => source.values(field),
             })
-            .collect::<Vec<_>>();
-        self.materialize_fields(plan, fields);
+            .collect()
     }
 
     fn transport_values(&self, field: &ContextFieldLayout) -> Option<MaterializedContextValues> {
@@ -519,50 +624,12 @@ impl MaterializedContext {
                 }
                 _ = entries.remove(index);
             }
-            if !entry.conditions.iter().all(|condition| {
-                fields[condition.field.index()]
-                    .as_ref()
-                    .is_some_and(|values| {
-                        values
-                            .values
-                            .iter()
-                            .any(|value| value.bytes.as_ref() == condition.value.as_ref())
-                    })
-            }) {
+            if !entry_present(entry, &fields) {
                 continue;
-            }
-            if !entry.members.iter().all(|member| match member.source {
-                ContextMemberSource::Field(field) => fields[field.index()].is_some(),
-                ContextMemberSource::Constant(_) | ContextMemberSource::Randomness(_) => true,
-            }) {
-                continue;
-            }
-
-            let mut members = Vec::with_capacity(entry.members.len());
-            for member in &entry.members {
-                let values = match &member.source {
-                    ContextMemberSource::Field(field) => fields[field.index()]
-                        .clone()
-                        .expect("required field presence was checked"),
-                    ContextMemberSource::Constant(value) => {
-                        MaterializedContextValues::text(value.as_bytes().to_vec())
-                    }
-                    ContextMemberSource::Randomness(ContextRandomnessKind::Uuid7) => {
-                        MaterializedContextValues::text(
-                            Uuid::new_v7(Timestamp::now(NoContext))
-                                .to_string()
-                                .into_bytes(),
-                        )
-                    }
-                };
-                members.push(MaterializedContextMember {
-                    name: member.name.clone(),
-                    values,
-                });
             }
             entries.push(MaterializedContextEntry {
                 name: entry.name.clone(),
-                members: members.into_boxed_slice(),
+                members: entry_members(entry, &fields, |_, _, kind| random_values(kind)),
                 provenance: Arc::clone(declaration),
             });
         }
@@ -614,11 +681,95 @@ impl MaterializedContext {
     }
 }
 
+/// Returns whether `entry`'s presence gate holds and its field members are present.
+fn entry_present(entry: &ContextEntryLayout, fields: &[Option<MaterializedContextValues>]) -> bool {
+    entry.conditions.iter().all(|condition| {
+        fields[condition.field.index()]
+            .as_ref()
+            .is_some_and(|values| {
+                values
+                    .values
+                    .iter()
+                    .any(|value| value.bytes.as_ref() == condition.value.as_ref())
+            })
+    }) && entry.members.iter().all(|member| match member.source {
+        ContextMemberSource::Field(field) => fields[field.index()].is_some(),
+        ContextMemberSource::Constant(_) | ContextMemberSource::Randomness(_) => true,
+    })
+}
+
+/// Builds the members of an entry that [`entry_present`] accepted, asking
+/// `random` for each random member by its position in `entry.members`.
+fn entry_members(
+    entry: &ContextEntryLayout,
+    fields: &[Option<MaterializedContextValues>],
+    mut random: impl FnMut(usize, &ContextMember, ContextRandomnessKind) -> MaterializedContextValues,
+) -> Box<[MaterializedContextMember]> {
+    entry
+        .members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| MaterializedContextMember {
+            name: member.name.clone(),
+            values: match &member.source {
+                ContextMemberSource::Field(field) => fields[field.index()]
+                    .clone()
+                    .expect("required field presence was checked"),
+                ContextMemberSource::Constant(value) => {
+                    MaterializedContextValues::text(value.as_bytes().to_vec())
+                }
+                ContextMemberSource::Randomness(kind) => random(index, member, *kind),
+            },
+        })
+        .collect()
+}
+
+/// Generates one fresh random member value.
+fn random_values(kind: ContextRandomnessKind) -> MaterializedContextValues {
+    match kind {
+        ContextRandomnessKind::Uuid7 => MaterializedContextValues::text(
+            Uuid::new_v7(Timestamp::now(NoContext))
+                .to_string()
+                .into_bytes(),
+        ),
+    }
+}
+
+/// Random member values for composites that re-forming makes present,
+/// generated on first use and then reused, so every output formed from one
+/// input shares them.
+///
+/// Keys are positions in the re-formed plan, so one instance must be used
+/// with one plan only.
+#[derive(Debug, Default)]
+pub(super) struct SharedRandomness {
+    /// Generated values keyed by entry and member position.
+    values: Vec<((usize, usize), MaterializedContextValues)>,
+}
+
+impl SharedRandomness {
+    /// Returns the values for one random member, generating them on first use.
+    fn values(
+        &mut self,
+        entry: usize,
+        member: usize,
+        kind: ContextRandomnessKind,
+    ) -> MaterializedContextValues {
+        let key = (entry, member);
+        if let Some((_, values)) = self.values.iter().find(|(stored, _)| *stored == key) {
+            return values.clone();
+        }
+        let values = random_values(kind);
+        self.values.push((key, values.clone()));
+        values
+    }
+}
+
 /// Borrowed minimal resolver result for an existing composite projection.
 #[derive(Clone, Copy, Debug)]
 pub struct MaterializedContextProjection<'a> {
     entry: &'a MaterializedContextEntry,
-    members: &'a [super::ContextMember],
+    members: &'a [ContextMember],
 }
 
 impl<'a> MaterializedContextProjection<'a> {
@@ -718,6 +869,70 @@ mod tests {
                 .get_version_num(),
             7
         );
+    }
+
+    /// Scenario: a pipeline plan holds composites reading a differently cased
+    /// `Partition` header, matching on `partition`, and reading only `tenant`;
+    /// an edit adds `partition`.
+    /// Guarantees: the dependent sub-plan holds exactly the composites that
+    /// read `partition` case-insensitively, each sharing the pipeline plan's
+    /// declaration by pointer, so re-formed entries take the pointer fast path
+    /// on downstream reads.
+    #[test]
+    fn dependent_sub_plan_shares_pipeline_declarations() {
+        let named = |entry: &str, parts| ContextEntryDeclaration {
+            name: name(entry),
+            definition: ContextEntryDefinition(parts),
+        };
+        let plan = ContextMaterializationPlan::compile(&[
+            named(
+                "tenant_only",
+                vec![ContextEntryPart::TransportHeader {
+                    name: name("tenant"),
+                    store_as: None,
+                }],
+            ),
+            named(
+                "reads",
+                vec![ContextEntryPart::TransportHeader {
+                    name: name("Partition"),
+                    store_as: None,
+                }],
+            ),
+            named(
+                "gated",
+                vec![
+                    ContextEntryPart::TransportHeaderMatch {
+                        name: name("partition"),
+                        value: "0".to_owned(),
+                    },
+                    ContextEntryPart::Constant {
+                        name: name("route"),
+                        value: "zero".to_owned(),
+                    },
+                ],
+            ),
+        ])
+        .expect("plan compiles");
+
+        let dependents = plan
+            .reading_transport_headers(&[name("partition")])
+            .expect("sub-plan compiles");
+
+        let names = dependents
+            .entries()
+            .map(|(entry, declaration)| {
+                assert_eq!(entry.name, declaration.name);
+                let shared = plan
+                    .declarations
+                    .iter()
+                    .find(|candidate| candidate.name == declaration.name)
+                    .expect("declaration from the pipeline plan");
+                assert!(Arc::ptr_eq(shared, declaration));
+                entry.name.as_str().to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["gated", "reads"]);
     }
 
     /// Scenario: detached metadata appends a partition header beside a materialized composite.
@@ -1157,7 +1372,7 @@ mod tests {
         let projection = ContextProjection::Composite {
             layout,
             entry,
-            members: Box::new([crate::pdata_context::ContextMember {
+            members: Box::new([ContextMember {
                 name: name("route"),
                 source: ContextMemberSource::Constant("altered".into()),
             }]),
