@@ -283,7 +283,11 @@ fn multi_in_flight_release_records_frees_memory_and_pipelining_stays_bounded() {
         });
     }
     let before_release = LIVE_BYTES.load(Ordering::Relaxed);
-    let _ = measure(|| builder.release_records(1));
+    let ((), release_allocs) = measure(|| builder.release_records(1));
+    assert_eq!(
+        release_allocs, 0,
+        "release_records must clear payload buffers without allocating"
+    );
     let after_release = LIVE_BYTES.load(Ordering::Relaxed);
     assert!(
         before_release.saturating_sub(after_release) >= 32 * 1024,

@@ -480,7 +480,12 @@ impl BatchBuilder {
     /// retained batch while preserving its progress for ordered checkpointing and eviction vetoes.
     pub fn release_records(&mut self, index: usize) {
         if let Some(batch) = self.retained.get_mut(index) {
-            batch.records = OtapArrowRecords::Logs(Logs::default());
+            // Clear slots in place instead of replacing with `Logs::default()`, avoiding a
+            // fresh `RawLogsStore` heap allocation on every Ack.
+            let _ = batch.records.remove(ArrowPayloadType::Logs);
+            let _ = batch.records.remove(ArrowPayloadType::LogAttrs);
+            let _ = batch.records.remove(ArrowPayloadType::ResourceAttrs);
+            let _ = batch.records.remove(ArrowPayloadType::ScopeAttrs);
             let provenance = std::mem::take(&mut batch.provenance);
             self.recycle_provenance(provenance);
         }
@@ -489,17 +494,30 @@ impl BatchBuilder {
     /// Includes open, retained and carry-over progress until release after application.
     #[must_use]
     pub fn unresolved(&self, file_id: cp::FileId, epoch: u32) -> bool {
-        self.indices
-            .get(&file_id)
-            .is_some_and(|&index| self.progress[index].expected_file_epoch == epoch)
-            || self
-                .retained_files
-                .get(&file_id)
-                .is_some_and(|state| state.epoch == epoch)
-            || self
+        if self.max_in_flight == 1 {
+            self.indices.get(&file_id).is_some_and(|&index| {
+                let progress = self
+                    .retained
+                    .front()
+                    .map_or(self.progress.as_slice(), |b| b.progress.as_slice());
+                progress[index].expected_file_epoch == epoch
+            }) || self
                 .carry
                 .as_ref()
                 .is_some_and(|r| r.file_id == file_id && r.epoch == epoch)
+        } else {
+            self.indices
+                .get(&file_id)
+                .is_some_and(|&index| self.progress[index].expected_file_epoch == epoch)
+                || self
+                    .retained_files
+                    .get(&file_id)
+                    .is_some_and(|state| state.epoch == epoch)
+                || self
+                    .carry
+                    .as_ref()
+                    .is_some_and(|r| r.file_id == file_id && r.epoch == epoch)
+        }
     }
 
     /// Services the first-record deadline independently of source activity.
@@ -535,7 +553,8 @@ impl BatchBuilder {
             if self.progress[index].expected_file_epoch != epoch {
                 return self.fail(BatchError::Progress);
             }
-        } else if let Some(state) = self.retained_files.get(&file_id)
+        } else if self.max_in_flight > 1
+            && let Some(state) = self.retained_files.get(&file_id)
             && state.epoch != epoch
         {
             return self.fail(BatchError::Progress);
@@ -583,7 +602,8 @@ impl BatchBuilder {
                 {
                     return Err(BatchError::Progress);
                 }
-            } else if let Some(state) = self.retained_files.get(&record.file_id)
+            } else if self.max_in_flight > 1
+                && let Some(state) = self.retained_files.get(&record.file_id)
                 && (state.epoch != record.epoch
                     || state.next_offset != record.frame.range().start
                     || !follows(state.resume, &record.frame))
@@ -665,22 +685,24 @@ impl BatchBuilder {
             &mut self.provenance,
             std::mem::take(&mut self.spare_provenance),
         );
-        self.indices.clear();
-        for p in &progress {
-            match self.retained_files.entry(p.file_id) {
-                Entry::Occupied(mut entry) => {
-                    let state = entry.get_mut();
-                    state.count += 1;
-                    state.next_offset = p.new_committed_offset;
-                    state.resume = p.new_framing_resume;
-                }
-                Entry::Vacant(entry) => {
-                    let _ = entry.insert(RetainedFileState {
-                        epoch: p.expected_file_epoch,
-                        count: 1,
-                        next_offset: p.new_committed_offset,
-                        resume: p.new_framing_resume,
-                    });
+        if self.max_in_flight > 1 {
+            self.indices.clear();
+            for p in &progress {
+                match self.retained_files.entry(p.file_id) {
+                    Entry::Occupied(mut entry) => {
+                        let state = entry.get_mut();
+                        state.count += 1;
+                        state.next_offset = p.new_committed_offset;
+                        state.resume = p.new_framing_resume;
+                    }
+                    Entry::Vacant(entry) => {
+                        let _ = entry.insert(RetainedFileState {
+                            epoch: p.expected_file_epoch,
+                            count: 1,
+                            next_offset: p.new_committed_offset,
+                            resume: p.new_framing_resume,
+                        });
+                    }
                 }
             }
         }
@@ -712,12 +734,18 @@ impl BatchBuilder {
             return self.fail(BatchError::Deadline);
         }
         let mut batch = self.retained.pop_front().expect("validated retained batch");
-        for p in &batch.progress {
-            if let Entry::Occupied(mut entry) = self.retained_files.entry(p.file_id) {
-                let state = entry.get_mut();
-                state.count -= 1;
-                if state.count == 0 {
-                    let _ = entry.remove();
+        if self.max_in_flight == 1 {
+            // Single-slot mode keeps `indices` pointing at the sole retained batch until release,
+            // avoiding per-file `retained_files` map churn on the default path.
+            self.indices.clear();
+        } else {
+            for p in &batch.progress {
+                if let Entry::Occupied(mut entry) = self.retained_files.entry(p.file_id) {
+                    let state = entry.get_mut();
+                    state.count -= 1;
+                    if state.count == 0 {
+                        let _ = entry.remove();
+                    }
                 }
             }
         }
