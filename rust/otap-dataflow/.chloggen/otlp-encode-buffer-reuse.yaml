@@ -8,14 +8,14 @@ change_type: enhancement
 component: pdata
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Reuse OTLP encode scratch buffers up to 2 MiB and avoid pinning oversized capacity slack in detached Bytes.
+note: Reuse OTLP encoding scratch buffers up to 2 MiB and tightly size high-slack async export payloads.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [5023] # Replace with PR number once opened.
+issues: [5023]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: EncodeOutput::into_bytes now copies into exact-sized Bytes while keeping the warm scratch buffer attached whenever unused slack exceeds 12.5%, eliminating per-batch reallocations and excess retained memory across concurrent async exports.
+subtext: Async OTLP exporters now reuse a shared up-to-2 MiB per-encoder scratch buffer and avoid pinning oversized unused buffer capacity on in-flight exports when slack exceeds 12.5%, reducing per-batch allocations and memory usage.
