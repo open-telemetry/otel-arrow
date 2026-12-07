@@ -197,6 +197,45 @@ mod tests {
         assert_eq!(buffer.capacity(), CAP);
     }
 
+    /// Scenario: Scratch-backed output lands on and just past the exact 12.5% slack cutoff,
+    /// including a non-multiple-of-8 capacity.
+    /// Guarantees: `capacity - len <= capacity / 8` detaches zero-copy while one byte more
+    /// slack copies into exact-sized bytes and retains the scratch buffer in place.
+    #[test]
+    fn into_bytes_enforces_exact_slack_boundary() {
+        for cap in [1024 * 1024usize, 15usize] {
+            let max_detach_slack = cap / 8;
+            let detach_len = cap - max_detach_slack;
+            let copy_len = detach_len - 1;
+
+            // Exact boundary: detaches zero-copy.
+            let mut buffer = ProtoBuffer::with_capacity(cap);
+            let actual_cap = buffer.capacity();
+            assert_eq!(actual_cap, cap);
+            buffer.try_extend_slice(&vec![0x5A; detach_len]).unwrap();
+            let output = EncodeOutput::buffer(&mut buffer, cap);
+            let scratch_ptr = output.as_ref().as_ptr();
+            let bytes = output.into_bytes();
+            assert_eq!(bytes.len(), detach_len);
+            assert_eq!(bytes.as_ptr(), scratch_ptr);
+            assert!(buffer.is_empty());
+            assert_eq!(buffer.capacity(), cap);
+
+            // One byte over boundary: copies into exact-sized Bytes, keeps scratch.
+            let mut buffer = ProtoBuffer::with_capacity(cap);
+            buffer.try_extend_slice(&vec![0xA5; copy_len]).unwrap();
+            let output = EncodeOutput::buffer(&mut buffer, cap);
+            let scratch_ptr = output.as_ref().as_ptr();
+            let bytes = output.into_bytes();
+            assert_eq!(bytes.len(), copy_len);
+            assert_ne!(bytes.as_ptr(), scratch_ptr);
+            assert_eq!(Vec::from(bytes).capacity(), copy_len);
+            assert!(buffer.is_empty());
+            assert_eq!(buffer.capacity(), cap);
+            assert_eq!(buffer.as_ref().as_ptr(), scratch_ptr);
+        }
+    }
+
     /// Scenario: Scratch-backed output is empty after a prior large allocation.
     /// Guarantees: `into_bytes` returns empty bytes without freeing and
     /// reallocating the warm scratch buffer.
