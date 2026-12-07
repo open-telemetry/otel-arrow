@@ -622,6 +622,7 @@ mod tests {
             .buffer
             .as_ref()
             .expect("scratch buffer initialized");
-        assert!(buffer.capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), MAX_RETAINED_BUFFER_CAPACITY);
     }
 }

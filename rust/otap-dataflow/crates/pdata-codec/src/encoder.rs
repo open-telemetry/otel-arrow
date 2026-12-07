@@ -260,7 +260,7 @@ mod tests {
         const MAX_RETAINED: usize = 64 * 1024;
         const OVERSIZED_CAP: usize = 128 * 1024;
 
-        // High-slack burst: exact-sized bytes returned, scratch shrunk to cap.
+        // High-slack burst: exact-sized bytes returned, scratch restored to cap.
         let mut buffer = ProtoBuffer::with_capacity(OVERSIZED_CAP);
         let high_slack_len = 70 * 1024;
         buffer
@@ -268,8 +268,10 @@ mod tests {
             .unwrap();
         let bytes = EncodeOutput::buffer(&mut buffer, MAX_RETAINED).into_bytes();
         assert_eq!(bytes.len(), high_slack_len);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), MAX_RETAINED);
+        assert_ne!(buffer.as_ref().as_ptr(), bytes.as_ptr());
         assert_eq!(Vec::from(bytes).capacity(), high_slack_len);
-        assert!(buffer.capacity() <= MAX_RETAINED);
 
         // Low-slack burst: detached zero-copy, scratch restored up to cap.
         let mut buffer = ProtoBuffer::with_capacity(OVERSIZED_CAP);
@@ -280,6 +282,8 @@ mod tests {
         let bytes = output.into_bytes();
         assert_eq!(bytes.len(), low_slack_len);
         assert_eq!(bytes.as_ptr(), ptr);
-        assert!(buffer.capacity() <= MAX_RETAINED);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), MAX_RETAINED);
+        assert_ne!(buffer.as_ref().as_ptr(), bytes.as_ptr());
     }
 }
