@@ -583,24 +583,52 @@ mod tests {
         let first = encoder.prepare_encode(&mut medium).unwrap().into_bytes();
         let medium_len = first.len();
         assert!(medium_len > 500 * 1024 && medium_len < 600 * 1024);
-        assert_eq!(Vec::from(first).capacity(), medium_len);
+        let warm_buf = encoder
+            .state
+            .buffer
+            .as_ref()
+            .expect("scratch buffer initialized");
+        let warm_cap = warm_buf.capacity();
+        let warm_ptr = warm_buf.as_ref().as_ptr();
+        assert!(warm_cap >= medium_len && warm_cap <= MAX_RETAINED_BUFFER_CAPACITY);
+        assert_ne!(first.as_ptr(), warm_ptr);
 
         // Subsequent batches reuse the exact same scratch allocation in place.
         let output = encoder.prepare_encode(&mut medium).unwrap();
-        let warm_ptr = output.as_ref().as_ptr();
+        assert_eq!(output.as_ref().as_ptr(), warm_ptr);
         let second = output.into_bytes();
-        assert_eq!(second.len(), medium_len);
-        assert_eq!(Vec::from(second).capacity(), medium_len);
+        assert_eq!(second, first);
+        assert_ne!(second.as_ptr(), warm_ptr);
+
+        // Inspect warm scratch while `second` is still live (rules out allocator ABA).
+        let buf_after_second = encoder
+            .state
+            .buffer
+            .as_ref()
+            .expect("scratch buffer retained");
+        assert_eq!(buf_after_second.capacity(), warm_cap);
+        assert_eq!(buf_after_second.as_ref().as_ptr(), warm_ptr);
 
         let third_output = encoder.prepare_encode(&mut medium).unwrap();
         assert_eq!(third_output.as_ref().as_ptr(), warm_ptr);
         drop(third_output);
 
-        // A small batch encoded on the warm 1 MiB scratch still yields tight bytes.
+        assert_eq!(Vec::from(first).capacity(), medium_len);
+        assert_eq!(Vec::from(second).capacity(), medium_len);
+
+        // A small batch encoded on the warm 1 MiB scratch yields tight bytes and keeps scratch warm.
         let mut small = sized_logs_records(10, 320);
         let small_bytes = encoder.prepare_encode(&mut small).unwrap().into_bytes();
         let small_len = small_bytes.len();
         assert!(small_len < 8 * 1024);
+        assert_ne!(small_bytes.as_ptr(), warm_ptr);
+        let buf_after_small = encoder
+            .state
+            .buffer
+            .as_ref()
+            .expect("scratch buffer retained after small batch");
+        assert_eq!(buf_after_small.capacity(), warm_cap);
+        assert_eq!(buf_after_small.as_ref().as_ptr(), warm_ptr);
         assert_eq!(Vec::from(small_bytes).capacity(), small_len);
     }
 
