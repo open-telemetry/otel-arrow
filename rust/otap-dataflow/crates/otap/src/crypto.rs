@@ -172,6 +172,8 @@ pub fn ensure_crypto_provider() {
             ))
         ))]
         {
+            // ring remains a supported compatibility provider without post-quantum key exchange.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
     });
