@@ -1,0 +1,7 @@
+baseURL = 'https://open-telemetry.github.io/otel-arrow/engineering-notes/'
+title = 'OTel-Arrow Engineering Notes'
+locale = 'en-US'
+contentDir = 'engineering-notes'
+layoutDir = 'tools/engineering_notes/layouts'
+publishDir = 'dist/engineering-notes'
+disableKinds = ['taxonomy', 'term', 'RSS', 'sitemap']
