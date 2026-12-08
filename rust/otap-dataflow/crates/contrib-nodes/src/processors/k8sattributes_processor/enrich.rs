@@ -696,60 +696,56 @@ fn append_existing_attr_row(
     bytes_acc: Option<&ByteArrayAccessor<'_>>,
     ser_acc: Option<&ByteArrayAccessor<'_>>,
 ) {
+    // OTAP builders omit typed columns whose values are all defaults ("", 0, 0.0, b"").
+    // Match `ResolvedAnyValue::resolve` so missing or null cells preserve the default value
+    // (or `Empty` for null bool/slice/map) instead of silently dropping the attribute.
+    builder.append_parent_id(&parent_id);
+    builder.append_key(key);
     match value_type {
         AttributeValueType::Str => {
-            if let Some(val) = str_acc.and_then(|c| c.str_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
-                builder.any_values_builder.append_str(val.as_bytes());
-            }
+            let val = str_acc.and_then(|c| c.str_at(row_idx)).unwrap_or_default();
+            builder.any_values_builder.append_str(val.as_bytes());
         }
         AttributeValueType::Int => {
-            if let Some(val) = int_acc.and_then(|c| c.value_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
-                builder.any_values_builder.append_int(val);
-            }
+            let val = int_acc.and_then(|c| c.value_at(row_idx)).unwrap_or_default();
+            builder.any_values_builder.append_int(val);
         }
         AttributeValueType::Double => {
-            if let Some(val) = double_acc.and_then(|c| c.value_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
-                builder.any_values_builder.append_double(val);
-            }
+            let val = double_acc
+                .and_then(|c| c.value_at(row_idx))
+                .unwrap_or_default();
+            builder.any_values_builder.append_double(val);
         }
         AttributeValueType::Bool => {
-            if let Some(val) = bool_col.and_then(|c| (!c.is_null(row_idx)).then(|| c.value(row_idx)))
+            if let Some(val) =
+                bool_col.and_then(|c| (!c.is_null(row_idx)).then(|| c.value(row_idx)))
             {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
                 builder.any_values_builder.append_bool(val);
+            } else {
+                builder.any_values_builder.append_empty();
             }
         }
         AttributeValueType::Bytes => {
-            if let Some(val) = bytes_acc.and_then(|c| c.slice_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
-                builder.any_values_builder.append_bytes(val);
-            }
+            let val = bytes_acc
+                .and_then(|c| c.slice_at(row_idx))
+                .unwrap_or_default();
+            builder.any_values_builder.append_bytes(val);
         }
         AttributeValueType::Slice => {
             if let Some(val) = ser_acc.and_then(|c| c.slice_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
                 builder.any_values_builder.append_slice(val);
+            } else {
+                builder.any_values_builder.append_empty();
             }
         }
         AttributeValueType::Map => {
             if let Some(val) = ser_acc.and_then(|c| c.slice_at(row_idx)) {
-                builder.append_parent_id(&parent_id);
-                builder.append_key(key);
                 builder.any_values_builder.append_map(val);
+            } else {
+                builder.any_values_builder.append_empty();
             }
         }
         AttributeValueType::Empty => {
-            builder.append_parent_id(&parent_id);
-            builder.append_key(key);
             builder.any_values_builder.append_empty();
         }
     }
