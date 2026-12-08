@@ -502,6 +502,10 @@ impl<I: ReaderIo> Scheduler<I> {
         if let Some(fault) = self.terminal {
             return Err(Reason::Terminal(fault));
         }
+        if sink.failed() {
+            self.terminal = Some(Fault::SinkRejected);
+            return Err(Reason::Terminal(Fault::SinkRejected));
+        }
         let id = key.0 as usize;
         if self
             .readers
@@ -518,6 +522,10 @@ impl<I: ReaderIo> Scheduler<I> {
             }
             loop {
                 if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
+                    if sink.failed() {
+                        self.terminal = Some(Fault::SinkRejected);
+                        return Err(Reason::Terminal(Fault::SinkRejected));
+                    }
                     self.sink_stopped = true;
                     return Ok(false);
                 }
@@ -560,7 +568,13 @@ impl<I: ReaderIo> Scheduler<I> {
                         guard: boundary.guard(),
                     };
                     match sink.offer(output) {
-                        Ok(next_flow) => flow = next_flow,
+                        Ok(next_flow) => {
+                            if sink.failed() {
+                                self.terminal = Some(Fault::SinkRejected);
+                                return Err(Reason::Terminal(Fault::SinkRejected));
+                            }
+                            flow = next_flow;
+                        }
                         Err(rejected) => {
                             self.rejected = Some(rejected.output);
                             self.sink_stopped = true;
@@ -569,12 +583,14 @@ impl<I: ReaderIo> Scheduler<I> {
                         }
                     }
                 }
+                if flow == Flow::Stop {
+                    self.sink_stopped = true;
+                }
                 if complete {
                     self.release_slot(id, &mut reader);
                     return Ok(true);
                 }
                 if flow == Flow::Stop {
-                    self.sink_stopped = true;
                     return Ok(false);
                 }
             }
