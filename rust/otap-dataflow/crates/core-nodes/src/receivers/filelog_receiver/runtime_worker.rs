@@ -8,7 +8,7 @@ use super::{
     identity::{
         Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner, ReaderSeed,
         decision::{Context, Decision},
-        lease::LeaseRegistry,
+        lease::{LeaseGuard, LeaseRegistry},
     },
     scheduler::{
         BatchSink, Permission, ReaderKey, Reason, Scheduler, Transition, batch::Batcher,
@@ -340,15 +340,47 @@ struct ActiveReader {
     transition: ReaderTransition,
 }
 
+struct PendingTruncateProbe {
+    lease: LeaseGuard,
+    old_epoch: u32,
+    next_epoch: u32,
+    advisory_path: cp::AdvisoryPath,
+    retry_at: Instant,
+    attempts: u32,
+}
+
 enum ReaderTransition {
     Normal,
-    Truncating,
+    Truncating {
+        pending_probe: Option<Box<PendingTruncateProbe>>,
+    },
     Rotating {
         offer: Option<Box<Offer>>,
         eof_confirmed: bool,
         terminal_framed: bool,
         lost_handle: bool,
     },
+}
+
+fn is_not_found_error(error: &FileAccessError) -> bool {
+    error
+        .os_error()
+        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn is_transient_probe_error(error: &FileAccessError) -> bool {
+    if matches!(error, FileAccessError::PolicyUnavailable(_)) {
+        return true;
+    }
+    error.os_error().is_some_and(|e| {
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+            || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    })
+}
+
+fn truncate_probe_backoff(attempts: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = attempts.min(10);
+    initial.saturating_mul(1u32 << shift).min(max)
 }
 
 fn now_unix_nano() -> u64 {
@@ -418,6 +450,7 @@ pub(super) fn run(
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
     let reconcile_interval = settings.settings().discovery.reconcile_interval;
+    let probe_initial_backoff = settings.settings().retry.initial_backoff;
     let store_backoff = settings.settings().retry.max_backoff;
     let on_truncate = settings.settings().rotation.on_truncate;
     let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
@@ -547,7 +580,9 @@ pub(super) fn run(
                         Reason::Transition(Transition::Shrunk | Transition::Changed)
                             if on_truncate == TruncatePolicy::ReadNew =>
                         {
-                            active.transition = ReaderTransition::Truncating;
+                            active.transition = ReaderTransition::Truncating {
+                                pending_probe: None,
+                            };
                             deadline = Some(now);
                         }
                         Reason::Transition(Transition::Replaced)
@@ -569,42 +604,68 @@ pub(super) fn run(
                         }
                     }
                 }
-                ReaderTransition::Truncating => {
-                    sink.builder.seal()?;
-                    if sink.builder.retained().is_none()
-                        && !sink.unresolved(active.key, active.epoch)
-                    {
+                ReaderTransition::Truncating { pending_probe } => {
+                    let probe_input = if let Some(pending) = pending_probe.as_mut() {
                         if draining {
+                            let pending = *pending_probe.take().expect("pending truncate probe");
+                            pending.lease.release()?;
                             let _ = owner.sync_checkpoint()?;
                             return Ok(WorkerExit::Drained);
                         }
-                        let record = owner
-                            .state()?
-                            .get(&active.file_id)
-                            .ok_or("missing checkpoint")?;
-                        let old_epoch = record.file_epoch;
-                        let applied_resume = record.framing_resume;
-                        let advisory_path = record.advisory_path.clone();
-                        let next_epoch = old_epoch
-                            .checked_add(1)
-                            .ok_or("file epoch exhausted during truncate reset")?;
-                        let _ = scheduler.unpin(active.key);
-                        let (lease, handle) = scheduler
-                            .discard_for_reset(active.key, sink, applied_resume)
-                            .map_err(|e| format!("truncate reset retire: {e:?}"))?;
+                        if now < pending.retry_at {
+                            deadline = Some(pending.retry_at);
+                            None
+                        } else {
+                            Some((*pending_probe.take().expect("pending truncate probe"), None))
+                        }
+                    } else {
+                        sink.builder.seal()?;
+                        if sink.builder.retained().is_none()
+                            && !sink.unresolved(active.key, active.epoch)
+                        {
+                            if draining {
+                                let _ = owner.sync_checkpoint()?;
+                                return Ok(WorkerExit::Drained);
+                            }
+                            let record = owner
+                                .state()?
+                                .get(&active.file_id)
+                                .ok_or("missing checkpoint")?;
+                            let old_epoch = record.file_epoch;
+                            let applied_resume = record.framing_resume;
+                            let advisory_path = record.advisory_path.clone();
+                            let next_epoch = old_epoch
+                                .checked_add(1)
+                                .ok_or("file epoch exhausted during truncate reset")?;
+                            let _ = scheduler.unpin(active.key);
+                            let (lease, handle) = scheduler
+                                .discard_for_reset(active.key, sink, applied_resume)
+                                .map_err(|e| format!("truncate reset retire: {e:?}"))?;
+                            Some((
+                                PendingTruncateProbe {
+                                    lease,
+                                    old_epoch,
+                                    next_epoch,
+                                    advisory_path,
+                                    retry_at: now,
+                                    attempts: 0,
+                                },
+                                handle,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((mut pending, handle)) = probe_input {
                         let probed = match handle {
-                            Some(file) => probe_truncated_stream(
+                            Some(file) => Some(probe_truncated_stream(
                                 &file,
                                 active.locator,
                                 ignored_header_bytes,
                                 fingerprint_bytes,
                                 &cancel,
-                            ),
-                            None => {
-                                let _reservation = intake
-                                    .budget
-                                    .try_reserve()
-                                    .ok_or("probe budget unavailable during truncate reset")?;
+                            )),
+                            None => intake.budget.try_reserve().map(|_reservation| {
                                 check_open().and_then(|file| {
                                     probe_truncated_stream(
                                         &file,
@@ -614,47 +675,67 @@ pub(super) fn run(
                                         &cancel,
                                     )
                                 })
-                            }
+                            }),
                         };
                         match probed {
-                            Ok((observed_size, new_fingerprint)) => {
+                            None => {
+                                let delay = truncate_probe_backoff(
+                                    pending.attempts,
+                                    probe_initial_backoff,
+                                    store_backoff,
+                                );
+                                pending.attempts = pending.attempts.saturating_add(1);
+                                pending.retry_at = now
+                                    .checked_add(delay)
+                                    .ok_or("truncate probe retry deadline overflow")?;
+                                deadline = Some(pending.retry_at);
+                                *pending_probe = Some(Box::new(pending));
+                            }
+                            Some(Ok((observed_size, new_fingerprint))) => {
                                 let op =
                                     cp::Operation::ResetAfterTruncate(cp::ResetAfterTruncate {
                                         file_id: active.file_id,
-                                        expected_active_epoch: old_epoch,
+                                        expected_active_epoch: pending.old_epoch,
                                         observed_truncated_size: observed_size,
-                                        resulting_epoch: next_epoch,
+                                        resulting_epoch: pending.next_epoch,
                                         new_committed_offset: 0,
                                         new_framing_resume: cp::FramingResume::Clean,
                                         new_fingerprint: new_fingerprint.clone(),
                                         reset_time_unix_nano: now_unix_nano(),
                                         reason_code: 1,
                                     });
-                                if !append_durable(
+                                match append_durable(
                                     &mut owner,
                                     vec![op],
                                     &mut endpoint,
                                     store_backoff,
-                                )? {
-                                    lease.release()?;
-                                    return Ok(WorkerExit::Drained);
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        pending.lease.release()?;
+                                        return Ok(WorkerExit::Drained);
+                                    }
+                                    Err(error) => {
+                                        let _ = pending.lease.release();
+                                        return Err(error);
+                                    }
                                 }
                                 otel_warn!(
                                     "filelog_receiver.truncated_reset",
-                                    old_epoch = old_epoch,
-                                    new_epoch = next_epoch,
+                                    old_epoch = pending.old_epoch,
+                                    new_epoch = pending.next_epoch,
                                     observed_size = observed_size,
                                     message = "Filelog detected truncation under on_truncate=read_new and reset to offset 0"
                                 );
                                 let seed = ReaderSeed {
                                     decision: Decision::Resume(active.file_id),
                                     file_id: active.file_id,
-                                    epoch: next_epoch,
+                                    epoch: pending.next_epoch,
                                     offset: 0,
                                     resume: cp::FramingResume::Clean,
                                     frontier: cp::CommittedFrontierWindow::empty(),
                                     fingerprint: new_fingerprint,
-                                    lease,
+                                    lease: pending.lease,
                                 };
                                 let new_key = scheduler
                                     .admit(seed)
@@ -662,25 +743,27 @@ pub(super) fn run(
                                 sink.register(
                                     new_key,
                                     active.file_id,
-                                    next_epoch,
+                                    pending.next_epoch,
                                     0,
                                     cp::FramingResume::Clean,
-                                    &advisory_path,
+                                    &pending.advisory_path,
                                 )?;
                                 active.key = new_key;
-                                active.epoch = next_epoch;
+                                active.epoch = pending.next_epoch;
                                 active.transition = ReaderTransition::Normal;
                                 scheduler.resume_sink();
                                 switched = true;
                             }
-                            Err(FileAccessError::LocatorChanged { .. })
-                                if binding
-                                    .borrow()
-                                    .as_ref()
-                                    .is_some_and(Source::parent_unchanged) =>
+                            Some(Err(error))
+                                if (matches!(error, FileAccessError::LocatorChanged { .. })
+                                    || is_not_found_error(&error))
+                                    && binding
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(Source::parent_unchanged) =>
                             {
-                                // The truncated file was concurrently replaced by a new inode.
-                                lease.release()?;
+                                // The truncated file was concurrently replaced or unlinked.
+                                pending.lease.release()?;
                                 let _ = active_locator_tx.send_replace(None);
                                 let Some(next_active) = admit_replacement(
                                     None,
@@ -704,8 +787,27 @@ pub(super) fn run(
                                 active = next_active;
                                 switched = true;
                             }
-                            Err(FileAccessError::Cancelled) => break,
-                            Err(error) => return Err(error.into()),
+                            Some(Err(error)) if is_transient_probe_error(&error) => {
+                                let delay = truncate_probe_backoff(
+                                    pending.attempts,
+                                    probe_initial_backoff,
+                                    store_backoff,
+                                );
+                                pending.attempts = pending.attempts.saturating_add(1);
+                                pending.retry_at = now
+                                    .checked_add(delay)
+                                    .ok_or("truncate probe retry deadline overflow")?;
+                                deadline = Some(pending.retry_at);
+                                *pending_probe = Some(Box::new(pending));
+                            }
+                            Some(Err(FileAccessError::Cancelled)) => {
+                                pending.lease.release()?;
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                pending.lease.release()?;
+                                return Err(error.into());
+                            }
                         }
                     }
                 }
@@ -956,6 +1058,12 @@ pub(super) fn run(
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => return Err(e.into()),
         }
+    }
+    if let ReaderTransition::Truncating {
+        pending_probe: Some(pending),
+    } = active.transition
+    {
+        pending.lease.release()?;
     }
     let _ = owner.sync_checkpoint()?;
     Ok(WorkerExit::Stopped)
