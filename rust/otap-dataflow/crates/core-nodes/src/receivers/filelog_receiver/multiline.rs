@@ -161,6 +161,8 @@ pub struct RecordFrame {
 #[must_use = "advance by consumed and retain any output"]
 pub struct RecordStep {
     /// Fresh source bytes accepted, including decoder lookahead.
+    /// In UTF-8 multiline mode, `scheduler_step` can accept one complete eligible
+    /// ASCII line of up to 512 bytes including LF.
     pub consumed: usize,
     /// At most one record or fragment.
     pub frame: Option<RecordFrame>,
@@ -330,6 +332,145 @@ impl MultilineFramer {
             completing: None,
             terminal: None,
         })
+    }
+
+    /// Multiline UTF-8 scheduling can consume one complete eligible ASCII line.
+    /// The 512-byte bound includes LF. A 512-byte line fits; a 513-byte line uses scalar steps.
+    /// Ineligible input falls back to [`Self::next`].
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn scheduler_step(
+        &mut self,
+        input: &[u8],
+        matcher: &mut BoundaryMatcher,
+    ) -> Result<RecordStep, MultilineFailure> {
+        let Some((text, start, end)) = self.take_ascii_line(input, matcher) else {
+            return self.next(self.next_expected_input_offset(), input, matcher);
+        };
+        let consumed = text.len() + 1;
+        match self.process_ascii_line(text, start, end, matcher) {
+            Ok(frame) => Ok(RecordStep {
+                consumed,
+                frame,
+                advanced: true,
+            }),
+            Err(error) => Err(self.fail(error, consumed)),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn take_ascii_line<'a>(
+        &mut self,
+        input: &'a [u8],
+        matcher: &BoundaryMatcher,
+    ) -> Option<(&'a str, u64, u64)> {
+        // Check `line.source` first so mid-line scalar steps on >512B lines bail out immediately.
+        if !self.line.source.is_empty()
+            || self.ready.is_some()
+            || self.replay.is_some()
+            || self.oversize
+            || self.recovering
+            || self.pending.is_some()
+            || self.replay_pending.is_some()
+            || self.sequence.is_some()
+            || self.completing.is_some()
+            || self.terminal.is_some()
+            || self.config.line.encoding != Encoding::Utf8
+            || !matcher.is_for(&self.pattern)
+        {
+            return None;
+        }
+        // The work budget includes LF. The configured physical-line limit excludes it.
+        const LOOKAHEAD: usize = 512;
+        let len = input
+            .len()
+            .min(LOOKAHEAD)
+            .min(self.config.line.max_line_bytes + 1);
+        let lf = memchr::memchr(b'\n', &input[..len])?;
+        let body = &input[..lf];
+        if !body.is_ascii() {
+            return None;
+        }
+        let text = std::str::from_utf8(body).ok()?;
+        let start = self.line.start;
+        let end = self.decoder.advance_ascii_line(start, lf + 1)?;
+        Some((text, start, end))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn process_ascii_line(
+        &mut self,
+        text: &str,
+        start: u64,
+        end: u64,
+        matcher: &mut BoundaryMatcher,
+    ) -> Result<Option<RecordFrame>, MultilineError> {
+        debug_assert!(
+            self.line.text.is_empty()
+                && self.line.lf.is_none()
+                && self.line.body_bytes == 0
+                && self.line_match.is_none()
+                && !self.pattern_not_matched
+        );
+        let start_match = if self.config.mode == GroupingMode::Start {
+            Some(matcher.is_match(PatternInput::Text(text))?)
+        } else {
+            None
+        };
+        let lf = DecodeEvent::ascii_lf(end - 1, end);
+        if start_match == Some(true) && self.body.has_progress() {
+            if text.len() < self.config.line.max_record_bytes && self.config.max_lines > 1 {
+                let (next_text, next_raw) =
+                    self.body.reserve_next_ascii(text.len(), self.config.line)?;
+                let frame = self.emit(RecordEnding::StartPattern, true)?;
+                self.body
+                    .start_ascii_line(next_text, next_raw, text, start, end, self.config.line);
+                self.separator = Some(lf);
+                self.lines = 1;
+                self.line.reset(end);
+                return Ok(Some(frame));
+            }
+            // Exact byte limit, `max_lines == 1`, or record overflow will emit or replay
+            // on the next step; stage the line first so an allocation failure cannot lose
+            // the completed previous record.
+            self.line
+                .load_ascii(text, start, end, lf, self.config.line)?;
+            self.ready = Some(LineEnd::Lf);
+            self.line_match = Some(true);
+            return self.emit(RecordEnding::StartPattern, true).map(Some);
+        }
+        let sep_len = usize::from(self.separator.is_some());
+        debug_assert_eq!(
+            self.separator.map_or(0, |e| e.source().as_slice().len()),
+            sep_len
+        );
+        let text_size = self.body.text.len() + sep_len + text.len();
+        let raw_size = self.body.raw.len() + sep_len + text.len();
+        let overflow = text_size > self.config.line.max_record_bytes
+            || (keeps_raw(self.config.line) && raw_size > self.config.line.max_record_bytes);
+        if overflow {
+            self.line
+                .load_ascii(text, start, end, lf, self.config.line)?;
+            self.ready = Some(LineEnd::Lf);
+            self.line_match = start_match;
+            return self.prepare(matcher);
+        }
+        if start_match == Some(false) && !self.body.has_progress() {
+            self.pattern_not_matched = true;
+        }
+        let matched = match start_match {
+            Some(matched) => matched,
+            None => matcher.is_match(PatternInput::Text(text))?,
+        };
+        let finish = match (self.config.mode, matched, self.body.has_progress()) {
+            (GroupingMode::Start, false, false) => Some(RecordEnding::PatternNotMatched),
+            (GroupingMode::End, true, _) => Some(RecordEnding::EndPattern),
+            _ => None,
+        };
+        self.body
+            .append_ascii_line(text, start, end, self.separator.take(), self.config.line)?;
+        self.separator = Some(lf);
+        self.line.end = end;
+        self.finish_collected_line(finish)
     }
 
     /// Accepts a decoded/replayed unit, appends a bounded line, or advances framing state.

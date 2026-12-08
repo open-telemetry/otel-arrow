@@ -8,14 +8,14 @@ change_type: bug_fix
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: The batch processor no longer fails when input arrives during a shutdown drain; such input stays buffered until Shutdown.
+note: "The Parquet exporter no longer drops metric `is_monotonic`, span and span link `flags`, and exponential histogram `zero_threshold`, and writes exemplar `double_value` as a double."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4915]
+issues: [2361]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Previously an undersized input, or a size flush that kept a remainder, failed the node with "could not set wakeup" after shutdown began, dropping that data.
+subtext: "Optional columns that a batch omits, such as log `flags` and `schema_url`, metric `description` and `unit`, number data point `id`, and exemplar values, are now written as NULL instead of 0 or an empty string."
