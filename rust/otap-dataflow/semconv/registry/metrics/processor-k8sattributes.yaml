@@ -1,0 +1,70 @@
+file_format: definition/2
+metrics:
+- name: processor.k8sattributes.cache.hits
+  brief: Number of resource pod lookups satisfied from the in-memory kubelet cache.
+  instrument: counter
+  unit: '{resource}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.k8sattributes
+      availability: feature = "k8sattributes"
+- name: processor.k8sattributes.cache.misses
+  brief: Number of resource pod lookups that missed the in-memory kubelet cache.
+  instrument: counter
+  unit: '{resource}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.k8sattributes
+      availability: feature = "k8sattributes"
+- name: processor.k8sattributes.refresh.successes
+  brief: Number of successful kubelet `/pods` cache refreshes.
+  instrument: counter
+  unit: '{refresh}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.k8sattributes
+      availability: feature = "k8sattributes"
+- name: processor.k8sattributes.refresh.failures
+  brief: Number of failed kubelet `/pods` cache refreshes.
+  instrument: counter
+  unit: '{refresh}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.k8sattributes
+      availability: feature = "k8sattributes"

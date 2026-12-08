@@ -1819,6 +1819,99 @@ events:
         - crates/contrib-nodes/src/exporters/geneva_metrics_exporter/publishing/token_exchange.rs
         availability:
         - feature = "geneva"
+- name: k8sattributes_processor.insecure_tls_enabled
+  brief: Emitted by OTAP Dataflow as `k8sattributes_processor.insecure_tls_enabled`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.k8sattributes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/processors/k8sattributes_processor/kubelet.rs
+        availability:
+        - feature = "k8sattributes"
+- name: k8sattributes_processor.kubelet_recovered
+  brief: Emitted by OTAP Dataflow as `k8sattributes_processor.kubelet_recovered`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: endpoint
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.k8sattributes
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/processors/k8sattributes_processor/kubelet.rs
+        availability:
+        - feature = "k8sattributes"
+- name: k8sattributes_processor.kubelet_unreachable
+  brief: Emitted by OTAP Dataflow as `k8sattributes_processor.kubelet_unreachable`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: endpoint
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.k8sattributes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/processors/k8sattributes_processor/kubelet.rs
+        availability:
+        - feature = "k8sattributes"
+- name: k8sattributes_processor.token_read_failed
+  brief: Emitted by OTAP Dataflow as `k8sattributes_processor.token_read_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: path
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.k8sattributes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/processors/k8sattributes_processor/kubelet.rs
+        availability:
+        - feature = "k8sattributes"
 - name: kafka.assignment.became_empty
   brief: Emitted by OTAP Dataflow as `kafka.assignment.became_empty`.
   stability: development

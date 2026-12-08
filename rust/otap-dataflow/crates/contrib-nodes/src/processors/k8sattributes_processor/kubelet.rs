@@ -1,0 +1,721 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lightweight kubelet `/pods` JSON poller, log-path parser, and lock-free-read pod metadata cache.
+
+use super::config::{Config, ExtractConfig};
+use otel_arrow_dfe_config::error::Error as ConfigError;
+use regex::Regex;
+use reqwest::Certificate;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+
+/// Regex for `/var/log/pods/<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log*`.
+static VAR_LOG_PODS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:/|^)pods/([^/_]+)_([^/_]+)_([^/]+)/([^/]+)/[^/]+$")
+        .expect("static pods path regex must compile")
+});
+
+/// Regex for `/var/log/containers/<pod_name>_<namespace>_<container_name>-<container_id>.log*`.
+static VAR_LOG_CONTAINERS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:/|^)containers/([^/_]+)_([^/_]+)_(.+)-([0-9a-fA-F]+)\.log(?:\..+)?$")
+        .expect("static containers path regex must compile")
+});
+
+/// Pod and container identity parsed from a kubelet or containerd log file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogPathIdentity {
+    /// Kubernetes namespace name.
+    pub namespace: String,
+    /// Kubernetes pod name.
+    pub pod_name: String,
+    /// Kubernetes container name.
+    pub container_name: String,
+}
+
+/// Parses `(namespace, pod_name, container_name)` from standard Kubernetes container log paths.
+///
+/// Supports both containerd/CRI symlink paths (`/var/log/containers/<pod>_<ns>_<container>-<cid>.log`)
+/// and kubelet pod log paths (`/var/log/pods/<ns>_<pod>_<uid>/<container>/<n>.log`).
+#[must_use]
+pub fn parse_k8s_log_path(path: &str) -> Option<LogPathIdentity> {
+    if let Some(caps) = VAR_LOG_CONTAINERS_RE.captures(path) {
+        return Some(LogPathIdentity {
+            pod_name: caps.get(1)?.as_str().to_string(),
+            namespace: caps.get(2)?.as_str().to_string(),
+            container_name: caps.get(3)?.as_str().to_string(),
+        });
+    }
+    if let Some(caps) = VAR_LOG_PODS_RE.captures(path) {
+        return Some(LogPathIdentity {
+            namespace: caps.get(1)?.as_str().to_string(),
+            pod_name: caps.get(2)?.as_str().to_string(),
+            container_name: caps.get(4)?.as_str().to_string(),
+        });
+    }
+    None
+}
+
+/// Workload controller owning a pod, extracted from `metadata.ownerReferences`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadOwner {
+    /// Pod owned by a ReplicaSet, optionally with an inferred Deployment name.
+    ReplicaSet {
+        /// ReplicaSet name.
+        name: String,
+        /// Deployment name inferred by stripping the pod-template-hash suffix when present.
+        deployment_name: Option<String>,
+    },
+    /// Pod owned directly by a Deployment.
+    Deployment(String),
+    /// Pod owned by a StatefulSet.
+    StatefulSet(String),
+    /// Pod owned by a DaemonSet.
+    DaemonSet(String),
+    /// Pod owned by a Job.
+    Job(String),
+    /// Pod owned by a ReplicationController.
+    ReplicationController(String),
+}
+
+/// Compact metadata extracted for one pod from a kubelet `/pods` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodMetadata {
+    /// Pod UID (`metadata.uid`).
+    pub uid: String,
+    /// Node name (`spec.nodeName`).
+    pub node_name: Option<String>,
+    /// Primary workload controller owner (`metadata.ownerReferences`).
+    pub owner: Option<WorkloadOwner>,
+    /// Pod labels (`metadata.labels`).
+    pub labels: BTreeMap<String, String>,
+}
+
+impl PodMetadata {
+    /// Materializes configured OpenTelemetry semantic-convention resource attributes for this pod.
+    #[must_use]
+    pub fn to_resource_attributes(&self, extract: &ExtractConfig) -> Vec<(String, String)> {
+        let mut attrs = Vec::new();
+
+        if extract.pod_uid && !self.uid.is_empty() {
+            attrs.push(("k8s.pod.uid".to_string(), self.uid.clone()));
+        }
+
+        if extract.node_name
+            && let Some(node_name) = &self.node_name
+            && !node_name.is_empty()
+        {
+            attrs.push(("k8s.node.name".to_string(), node_name.clone()));
+        }
+
+        if extract.owner_references
+            && let Some(owner) = &self.owner
+        {
+            match owner {
+                WorkloadOwner::ReplicaSet {
+                    name,
+                    deployment_name,
+                } => {
+                    attrs.push(("k8s.replicaset.name".to_string(), name.clone()));
+                    if let Some(deploy) = deployment_name {
+                        attrs.push(("k8s.deployment.name".to_string(), deploy.clone()));
+                    }
+                }
+                WorkloadOwner::Deployment(name) => {
+                    attrs.push(("k8s.deployment.name".to_string(), name.clone()));
+                }
+                WorkloadOwner::StatefulSet(name) => {
+                    attrs.push(("k8s.statefulset.name".to_string(), name.clone()));
+                }
+                WorkloadOwner::DaemonSet(name) => {
+                    attrs.push(("k8s.daemonset.name".to_string(), name.clone()));
+                }
+                WorkloadOwner::Job(name) => {
+                    attrs.push(("k8s.job.name".to_string(), name.clone()));
+                }
+                WorkloadOwner::ReplicationController(name) => {
+                    attrs.push(("k8s.replicationcontroller.name".to_string(), name.clone()));
+                }
+            }
+        }
+
+        if extract.labels.is_enabled() {
+            for (key, value) in &self.labels {
+                if extract.labels.should_extract(key) {
+                    attrs.push((format!("{}{}", extract.labels.prefix, key), value.clone()));
+                }
+            }
+        }
+
+        attrs
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PodList {
+    #[serde(default)]
+    items: Vec<Pod>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pod {
+    #[serde(default)]
+    metadata: PodObjectMeta,
+    #[serde(default)]
+    spec: Option<PodSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PodObjectMeta {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    uid: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    owner_references: Vec<OwnerReference>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PodSpec {
+    #[serde(default)]
+    node_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnerReference {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    controller: Option<bool>,
+}
+
+/// Parses a kubelet `/pods` JSON `PodList` response into a compact map keyed by
+/// `(namespace, pod_name)`.
+pub fn parse_pod_list(body: &[u8]) -> Result<HashMap<(String, String), PodMetadata>, String> {
+    let pod_list: PodList = serde_json::from_slice(body)
+        .map_err(|e| format!("failed to parse kubelet /pods JSON: {e}"))?;
+
+    let mut pods = HashMap::with_capacity(pod_list.items.len());
+    for pod in pod_list.items {
+        if pod.metadata.namespace.is_empty() || pod.metadata.name.is_empty() {
+            continue;
+        }
+
+        let node_name = pod.spec.and_then(|s| s.node_name).filter(|n| !n.is_empty());
+        let owner = resolve_owner(&pod.metadata.owner_references);
+
+        let _ = pods.insert(
+            (pod.metadata.namespace, pod.metadata.name),
+            PodMetadata {
+                uid: pod.metadata.uid,
+                node_name,
+                owner,
+                labels: pod.metadata.labels,
+            },
+        );
+    }
+
+    Ok(pods)
+}
+
+fn resolve_owner(refs: &[OwnerReference]) -> Option<WorkloadOwner> {
+    // Prefer the controller ownerReference when present, falling back to the first named owner.
+    let chosen = refs
+        .iter()
+        .find(|r| r.controller == Some(true) && !r.name.is_empty())
+        .or_else(|| refs.iter().find(|r| !r.name.is_empty()))?;
+
+    match chosen.kind.as_str() {
+        "ReplicaSet" => Some(WorkloadOwner::ReplicaSet {
+            deployment_name: infer_deployment_from_replicaset(&chosen.name),
+            name: chosen.name.clone(),
+        }),
+        "Deployment" => Some(WorkloadOwner::Deployment(chosen.name.clone())),
+        "StatefulSet" => Some(WorkloadOwner::StatefulSet(chosen.name.clone())),
+        "DaemonSet" => Some(WorkloadOwner::DaemonSet(chosen.name.clone())),
+        "Job" => Some(WorkloadOwner::Job(chosen.name.clone())),
+        "ReplicationController" => Some(WorkloadOwner::ReplicationController(chosen.name.clone())),
+        _ => None,
+    }
+}
+
+/// Infers a Deployment name from a ReplicaSet name (`<deployment>-<pod-template-hash>`).
+///
+/// Kubernetes generates ReplicaSet hashes of 5..=10 lowercase alphanumeric characters.
+fn infer_deployment_from_replicaset(replicaset_name: &str) -> Option<String> {
+    let (prefix, suffix) = replicaset_name.rsplit_once('-')?;
+    if !prefix.is_empty()
+        && (5..=10).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
+}
+
+/// Pre-materialized pod attribute snapshot shared between the background poller and hot path.
+///
+/// Indexed as `namespace -> pod_name -> [(attr_key, attr_value)]` so hot-path lookups take
+/// borrowed `&str` slices with zero heap allocations.
+#[derive(Debug, Default)]
+pub struct PodCacheSnapshot {
+    pods: HashMap<String, HashMap<String, Vec<(String, String)>>>,
+}
+
+impl PodCacheSnapshot {
+    /// Looks up pre-materialized resource attributes for `(namespace, pod_name)`.
+    #[must_use]
+    pub fn get(&self, namespace: &str, pod_name: &str) -> Option<&[(String, String)]> {
+        self.pods
+            .get(namespace)
+            .and_then(|ns_pods| ns_pods.get(pod_name))
+            .map(Vec::as_slice)
+    }
+}
+
+/// Shared atomic counters updated by the background kubelet poller and drained during telemetry
+/// collection.
+#[derive(Debug, Default)]
+pub struct PollerStats {
+    refresh_successes: AtomicU64,
+    refresh_failures: AtomicU64,
+    unreachable_logged: AtomicBool,
+    token_warn_logged: AtomicBool,
+}
+
+impl PollerStats {
+    /// Drains accumulated `(refresh_successes, refresh_failures)` deltas since the last call.
+    pub fn take_deltas(&self) -> (u64, u64) {
+        (
+            self.refresh_successes.swap(0, Ordering::Relaxed),
+            self.refresh_failures.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+/// Thread-safe in-memory pod metadata cache backed by an immutable `Arc<PodCacheSnapshot>`.
+#[derive(Clone)]
+pub struct PodCache {
+    snapshot: Arc<RwLock<Arc<PodCacheSnapshot>>>,
+    stats: Arc<PollerStats>,
+}
+
+impl PodCache {
+    /// Creates an empty pod cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            snapshot: Arc::new(RwLock::new(Arc::new(PodCacheSnapshot::default()))),
+            stats: Arc::new(PollerStats::default()),
+        }
+    }
+
+    /// Returns a cloned handle to the current immutable cache snapshot without blocking network I/O.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<PodCacheSnapshot> {
+        match self.snapshot.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Atomically replaces the cached pod metadata snapshot.
+    pub fn replace(&self, next: PodCacheSnapshot) {
+        let next = Arc::new(next);
+        match self.snapshot.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+
+    /// Returns the shared poller telemetry counters.
+    #[must_use]
+    pub fn stats(&self) -> &Arc<PollerStats> {
+        &self.stats
+    }
+}
+
+impl Default for PodCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Builds the `reqwest::Client` configured for kubelet `/pods` polling.
+pub fn build_http_client(config: &Config) -> Result<reqwest::Client, ConfigError> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(config.request_timeout);
+
+    if config.insecure_skip_verify {
+        otel_warn!("k8sattributes_processor.insecure_tls_enabled");
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    if let Some(ca_file) = &config.ca_file {
+        let ca_pem = std::fs::read(ca_file).map_err(|e| ConfigError::InvalidUserConfig {
+            error: format!("failed to read ca_file '{ca_file}': {e}"),
+        })?;
+        let cert = Certificate::from_pem(&ca_pem).map_err(|e| ConfigError::InvalidUserConfig {
+            error: format!("failed to parse PEM certificate in ca_file '{ca_file}': {e}"),
+        })?;
+        builder = builder.tls_certs_merge(vec![cert]);
+    }
+
+    builder.build().map_err(|e| ConfigError::InvalidUserConfig {
+        error: format!("failed to construct kubelet HTTP client: {e}"),
+    })
+}
+
+/// Background kubelet `/pods` poller state.
+pub struct KubeletPoller {
+    client: reqwest::Client,
+    endpoint: String,
+    token_file: Option<String>,
+    refresh_interval: Duration,
+    extract: ExtractConfig,
+    cache: PodCache,
+}
+
+impl KubeletPoller {
+    /// Creates a new kubelet poller sharing `cache`.
+    #[must_use]
+    pub fn new(
+        client: reqwest::Client,
+        endpoint: String,
+        token_file: Option<String>,
+        refresh_interval: Duration,
+        extract: ExtractConfig,
+        cache: PodCache,
+    ) -> Self {
+        Self {
+            client,
+            endpoint,
+            token_file,
+            refresh_interval,
+            extract,
+            cache,
+        }
+    }
+
+    /// Spawns the periodic background refresh task and returns its shutdown sender and join handle.
+    #[must_use]
+    pub fn spawn(self) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            // Perform an initial fetch immediately so warm kubelet metadata is ready quickly.
+            let _ = self.refresh_once().await;
+
+            let mut interval = tokio::time::interval(self.refresh_interval);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // Consume the immediate first tick since we already ran the initial fetch above.
+            let _ = interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = self.refresh_once().await;
+                    }
+                }
+            }
+        });
+        (shutdown_tx, handle)
+    }
+
+    /// Performs a single `/pods` HTTP fetch and atomically updates the cache on success.
+    pub async fn refresh_once(&self) -> bool {
+        match self.fetch_snapshot().await {
+            Ok(snapshot) => {
+                self.cache.replace(snapshot);
+                let _ = self
+                    .cache
+                    .stats
+                    .refresh_successes
+                    .fetch_add(1, Ordering::Relaxed);
+                if self
+                    .cache
+                    .stats
+                    .unreachable_logged
+                    .swap(false, Ordering::Relaxed)
+                {
+                    otel_info!(
+                        "k8sattributes_processor.kubelet_recovered",
+                        endpoint = self.endpoint.as_str()
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                let _ = self
+                    .cache
+                    .stats
+                    .refresh_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                if !self
+                    .cache
+                    .stats
+                    .unreachable_logged
+                    .swap(true, Ordering::Relaxed)
+                {
+                    otel_warn!(
+                        "k8sattributes_processor.kubelet_unreachable",
+                        endpoint = self.endpoint.as_str(),
+                        error = error.as_str()
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    async fn fetch_snapshot(&self) -> Result<PodCacheSnapshot, String> {
+        let mut req = self.client.get(&self.endpoint);
+
+        if let Some(token_file) = &self.token_file {
+            match tokio::fs::read_to_string(token_file).await {
+                Ok(raw) => {
+                    let token = raw.trim();
+                    if !token.is_empty() {
+                        req = req.bearer_auth(token);
+                    }
+                    self.cache
+                        .stats
+                        .token_warn_logged
+                        .store(false, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    if !self
+                        .cache
+                        .stats
+                        .token_warn_logged
+                        .swap(true, Ordering::Relaxed)
+                    {
+                        otel_warn!(
+                            "k8sattributes_processor.token_read_failed",
+                            path = token_file.as_str(),
+                            error = %err
+                        );
+                    }
+                }
+            }
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("kubelet HTTP request failed: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("kubelet returned HTTP status {status}"));
+        }
+
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("failed to read kubelet response body: {e}"))?;
+
+        let parsed = parse_pod_list(&body)?;
+        let mut pods: HashMap<String, HashMap<String, Vec<(String, String)>>> = HashMap::new();
+        for ((namespace, pod_name), meta) in parsed {
+            let attrs = meta.to_resource_attributes(&self.extract);
+            let _ = pods.entry(namespace).or_default().insert(pod_name, attrs);
+        }
+
+        Ok(PodCacheSnapshot { pods })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processors::k8sattributes_processor::config::LabelsConfig;
+
+    #[test]
+    fn test_parse_var_log_containers_path() {
+        let path = "/var/log/containers/frontend-7d4b8c9f5b-abcde_prod-ns_my-sidecar-app-0123456789abcdef0123456789abcdef.log";
+        let id = parse_k8s_log_path(path).expect("should match container log path");
+        assert_eq!(id.namespace, "prod-ns");
+        assert_eq!(id.pod_name, "frontend-7d4b8c9f5b-abcde");
+        assert_eq!(id.container_name, "my-sidecar-app");
+
+        let rotated = "/var/log/containers/web-0_default_nginx-deadbeef01.log.20261208-120000";
+        let id = parse_k8s_log_path(rotated).expect("should match rotated container log path");
+        assert_eq!(id.namespace, "default");
+        assert_eq!(id.pod_name, "web-0");
+        assert_eq!(id.container_name, "nginx");
+    }
+
+    #[test]
+    fn test_parse_var_log_pods_path() {
+        let path = "/var/log/pods/kube-system_coredns-5dd5756b68-7kx2p_12345678-1234-1234-1234-123456789abc/coredns/0.log";
+        let id = parse_k8s_log_path(path).expect("should match pod log path");
+        assert_eq!(id.namespace, "kube-system");
+        assert_eq!(id.pod_name, "coredns-5dd5756b68-7kx2p");
+        assert_eq!(id.container_name, "coredns");
+    }
+
+    #[test]
+    fn test_parse_non_k8s_path_returns_none() {
+        assert!(parse_k8s_log_path("/var/log/syslog").is_none());
+        assert!(parse_k8s_log_path("/tmp/app.log").is_none());
+    }
+
+    #[test]
+    fn test_parse_pod_list_owners_and_labels() {
+        let json = br#"{
+            "kind": "PodList",
+            "apiVersion": "v1",
+            "items": [
+                {
+                    "metadata": {
+                        "name": "payments-7d4b8c9f5b-xyz12",
+                        "namespace": "checkout",
+                        "uid": "uid-deploy-1",
+                        "labels": {
+                            "app": "payments",
+                            "env": "prod",
+                            "pod-template-hash": "7d4b8c9f5b"
+                        },
+                        "ownerReferences": [
+                            {
+                                "kind": "ReplicaSet",
+                                "name": "payments-7d4b8c9f5b",
+                                "controller": true
+                            }
+                        ]
+                    },
+                    "spec": {
+                        "nodeName": "gke-cluster-pool-1-node-a"
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "postgres-0",
+                        "namespace": "db",
+                        "uid": "uid-sts-1",
+                        "ownerReferences": [
+                            {
+                                "kind": "StatefulSet",
+                                "name": "postgres",
+                                "controller": true
+                            }
+                        ]
+                    },
+                    "spec": {
+                        "nodeName": "gke-cluster-pool-1-node-b"
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "fluentbit-abc12",
+                        "namespace": "kube-system",
+                        "uid": "uid-ds-1",
+                        "ownerReferences": [
+                            {
+                                "kind": "DaemonSet",
+                                "name": "fluentbit",
+                                "controller": true
+                            }
+                        ]
+                    },
+                    "spec": {
+                        "nodeName": "gke-cluster-pool-1-node-a"
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "",
+                        "namespace": "invalid"
+                    }
+                }
+            ]
+        }"#;
+
+        let pods = parse_pod_list(json).expect("valid pod list");
+        assert_eq!(pods.len(), 3);
+
+        let deploy_pod = pods
+            .get(&(
+                "checkout".to_string(),
+                "payments-7d4b8c9f5b-xyz12".to_string(),
+            ))
+            .expect("payments pod");
+        assert_eq!(deploy_pod.uid, "uid-deploy-1");
+        assert_eq!(
+            deploy_pod.node_name.as_deref(),
+            Some("gke-cluster-pool-1-node-a")
+        );
+        assert_eq!(
+            deploy_pod.owner,
+            Some(WorkloadOwner::ReplicaSet {
+                name: "payments-7d4b8c9f5b".to_string(),
+                deployment_name: Some("payments".to_string()),
+            })
+        );
+
+        let extract = ExtractConfig {
+            pod_uid: true,
+            node_name: true,
+            owner_references: true,
+            labels: LabelsConfig {
+                prefix: "k8s.pod.label.".to_string(),
+                all: false,
+                allowlist: vec!["app".to_string(), "env".to_string()],
+            },
+        };
+        let attrs = deploy_pod.to_resource_attributes(&extract);
+        assert!(attrs.contains(&("k8s.pod.uid".to_string(), "uid-deploy-1".to_string())));
+        assert!(attrs.contains(&(
+            "k8s.node.name".to_string(),
+            "gke-cluster-pool-1-node-a".to_string()
+        )));
+        assert!(attrs.contains(&(
+            "k8s.replicaset.name".to_string(),
+            "payments-7d4b8c9f5b".to_string()
+        )));
+        assert!(attrs.contains(&("k8s.deployment.name".to_string(), "payments".to_string())));
+        assert!(attrs.contains(&("k8s.pod.label.app".to_string(), "payments".to_string())));
+        assert!(attrs.contains(&("k8s.pod.label.env".to_string(), "prod".to_string())));
+        assert!(!attrs.iter().any(|(k, _)| k.contains("pod-template-hash")));
+
+        let sts_pod = pods
+            .get(&("db".to_string(), "postgres-0".to_string()))
+            .expect("statefulset pod");
+        assert_eq!(
+            sts_pod.owner,
+            Some(WorkloadOwner::StatefulSet("postgres".to_string()))
+        );
+
+        let ds_pod = pods
+            .get(&("kube-system".to_string(), "fluentbit-abc12".to_string()))
+            .expect("daemonset pod");
+        assert_eq!(
+            ds_pod.owner,
+            Some(WorkloadOwner::DaemonSet("fluentbit".to_string()))
+        );
+    }
+}

@@ -72,6 +72,7 @@ Processors transform or validate data already moving through a pipeline.
 | Type | Feature | Stability | Description |
 | --- | --- | --- | --- |
 | [`processor:condense_attributes`](src/processors/condense_attributes_processor/README.md) | `condense-attributes` | WIP | Condenses multiple log attributes into one string attribute. |
+| [`processor:k8sattributes`](src/processors/k8sattributes_processor/README.md) | `k8sattributes` | Experimental | Enriches telemetry with Kubernetes pod metadata polled from kubelet `/pods`. |
 | [`urn:microsoft:processor:recordset_kql`](src/processors/recordset_kql_processor/README.md) | `recordset-kql` | Experimental | Runs KQL expressions over OTAP data in an opinionated shape. |
 | [`processor:resource_validator`](src/processors/resource_validator_processor/README.md) | `resource-validator` | Experimental | NACKs data missing required resource attribute values. |
 

@@ -5,6 +5,10 @@
 #[cfg(feature = "condense-attributes")]
 pub mod condense_attributes_processor;
 
+/// Kubernetes Attributes processor backed by kubelet `/pods` polling
+#[cfg(feature = "k8sattributes")]
+pub mod k8sattributes_processor;
+
 /// Recordset KQL OTLP Query Engine processor
 #[cfg(feature = "recordset-kql")]
 pub mod recordset_kql_processor;

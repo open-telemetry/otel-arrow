@@ -231,6 +231,18 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:processor:k8sattributes",
+    "category": "Processor",
+    "description": "Enriches telemetry with Kubernetes pod metadata polled from kubelet /pods",
+    "attributes": {
+      "auth": "bearer_token",
+      "feature_flag": "k8sattributes",
+      "filesystem_access": "READ_ONLY",
+      "protocol": "HTTP",
+      "remote_port": "10250"
+    }
+  },
+  {
     "id": "urn:otel:processor:log_parser",
     "category": "Processor",
     "description": null,

@@ -132,6 +132,7 @@ contrib-receivers = [
 ]
 contrib-processors = [
     "condense-attributes",
+    "k8sattributes",
     "recordset-kql",
     "resource-validator",
 ]
@@ -238,6 +239,11 @@ windows-perf-counters = ["dep:humantime-serde", "dep:windows-sys"]
 # Processors.
 condense-attributes = []
 condense-attributes-bench = ["condense-attributes"]
+k8sattributes = [
+    "dep:humantime-serde",
+    "dep:regex",
+    "dep:reqwest",
+]
 recordset-kql = [
     "dep:otel-arrow-contrib-data-engine-expressions",
     "dep:otel-arrow-contrib-data-engine-kql-parser",

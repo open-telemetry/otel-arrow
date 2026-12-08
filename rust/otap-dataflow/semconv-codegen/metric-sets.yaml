@@ -440,6 +440,10 @@ params:
     rust:
       package: otel-arrow-dfe-core-nodes
       type: FilterDropMetrics
+  - id: processor.k8sattributes
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: K8sAttributesMetricSet
   - id: processor.log_parser
     rust:
       package: otel-arrow-dfe-core-nodes

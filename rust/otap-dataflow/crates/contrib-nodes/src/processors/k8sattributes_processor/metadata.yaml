@@ -1,0 +1,6 @@
+type: k8sattributes
+status:
+  class: processor
+  codeowners:
+    active:
+      - bwplotka

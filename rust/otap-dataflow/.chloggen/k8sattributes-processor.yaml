@@ -1,0 +1,6 @@
+change_type: new_component
+component: pipeline
+note: Add kubelet-backed k8sattributes processor in contrib-nodes for dynamic Kubernetes pod metadata enrichment.
+issues: [2844]
+subtext: |
+  Polls the node-local kubelet /pods endpoint on a configurable TTL into an in-memory cache and enriches OTAP resource attributes from pod log paths or existing resource attributes, gated behind the k8sattributes feature.
