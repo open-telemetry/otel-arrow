@@ -59,13 +59,14 @@ pub struct K8sAttributesProcessor {
     cache: PodCache,
     pending_poller: Option<KubeletPoller>,
     poller_handle: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    stopped: bool,
     metrics: K8sAttributesMetrics,
     compute_duration: ComputeDuration,
 }
 
 impl Drop for K8sAttributesProcessor {
     fn drop(&mut self) {
-        self.stop_poller();
+        self.abort_poller();
     }
 }
 
@@ -92,32 +93,47 @@ impl K8sAttributesProcessor {
             cache.clone(),
         );
 
-        let (pending_poller, poller_handle) = if tokio::runtime::Handle::try_current().is_ok() {
-            (None, Some(poller.spawn()))
-        } else {
-            (Some(poller), None)
-        };
-
+        // Always defer spawning until `process()` runs inside the pipeline's runtime task so the
+        // poller never binds to a caller/controller runtime.
         Ok(Self {
             config,
             cache,
-            pending_poller,
-            poller_handle,
+            pending_poller: Some(poller),
+            poller_handle: None,
+            stopped: false,
             metrics: K8sAttributesMetrics::new(&pipeline_ctx),
             compute_duration: ComputeDuration::new(&pipeline_ctx),
         })
     }
 
     fn ensure_poller_started(&mut self) {
+        if self.stopped {
+            return;
+        }
         if let Some(poller) = self.pending_poller.take() {
             self.poller_handle = Some(poller.spawn());
         }
     }
 
-    fn stop_poller(&mut self) {
+    fn abort_poller(&mut self) {
+        self.stopped = true;
+        self.pending_poller = None;
         if let Some((shutdown_tx, handle)) = self.poller_handle.take() {
             let _ = shutdown_tx.send(true);
             handle.abort();
+        }
+    }
+
+    async fn shutdown_poller(&mut self, deadline: std::time::Instant) {
+        self.stopped = true;
+        self.pending_poller = None;
+        if let Some((shutdown_tx, mut handle)) = self.poller_handle.take() {
+            let _ = shutdown_tx.send(true);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 
@@ -189,13 +205,14 @@ impl local::Processor<OtapPdata> for K8sAttributesProcessor {
                 NodeControlMsg::CollectTelemetry {
                     mut metrics_reporter,
                 } => {
+                    self.ensure_poller_started();
                     self.sync_poller_metrics();
                     let _ = self.metrics.report(&mut metrics_reporter);
                     self.compute_duration.report(&mut metrics_reporter);
                     Ok(())
                 }
-                NodeControlMsg::Shutdown { .. } => {
-                    self.stop_poller();
+                NodeControlMsg::Shutdown { deadline, .. } => {
+                    self.shutdown_poller(deadline).await;
                     Ok(())
                 }
                 _ => {
