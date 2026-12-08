@@ -1,0 +1,59 @@
+file_format: definition/2
+metrics:
+- name: processor.metric_start_time.adjusted.data_points
+  brief: Number of cumulative data points whose start time and value were adjusted.
+  instrument: counter
+  unit: '{metric}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.metric_start_time
+- name: processor.metric_start_time.dropped.items
+  brief: Number of initial cumulative data points dropped while seeding per-series reference state.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.metric_start_time
+- name: processor.metric_start_time.resets.detected
+  brief: Number of cumulative counter, summary, or histogram resets detected.
+  instrument: counter
+  unit: '{reset}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.metric_start_time
