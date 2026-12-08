@@ -57,6 +57,8 @@ pub(super) enum Command {
     CheckReopen(flume::Sender<Result<(), FileAccessError>>),
     #[cfg(test)]
     Evict,
+    #[cfg(test)]
+    InjectPartialWrite(usize),
     Sent(Correlation, SendOutcome),
     Completion(CallData, bool),
 }
@@ -1112,6 +1114,10 @@ pub(super) fn run(
                     .map_err(|e| format!("eviction failed: {e:?}"))?;
             }
             #[cfg(test)]
+            Ok(Input::Command(Command::InjectPartialWrite(bytes))) => {
+                owner.inject_write_failure_after(bytes);
+            }
+            #[cfg(test)]
             Ok(Input::Command(Command::CheckReopen(reply))) => {
                 let _reservation = intake
                     .budget
@@ -1721,4 +1727,87 @@ fn literal_lookup_classifies_invalid_names() {
         lookup_literal(&mut scanner, &budget, &cancel, &overlong),
         Err((ScanReason::Limit, None))
     ));
+}
+
+/// Scenario: `probe_truncated_stream` reads a truncated file with an ignored header offset, an empty file, and a mismatched locator.
+/// Guarantees: bounded prefixes respect `ignored_header_bytes`, empty files return size zero with an empty fingerprint, and locator mismatches return `LocatorChanged`.
+#[cfg(test)]
+#[test]
+fn probe_truncated_stream_handles_header_offset_empty_and_locator_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.log");
+    std::fs::write(&file, b"HDR:payload-bytes").unwrap();
+    let mut scanner = test_scanner(&file, 1);
+    let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
+    let cancel = workers.cancellation();
+    let source = lookup_literal(&mut scanner, &ProbeBudget::default(), &cancel, &file).unwrap();
+    let opened = source.open(&mut scanner, &cancel).unwrap();
+
+    let (size, fp) = probe_truncated_stream(&opened, source.locator, 4, 7, &cancel).unwrap();
+    assert_eq!(size, 17);
+    assert_eq!(fp, b"payload");
+
+    let wrong = FileLocator {
+        device: source.locator.device,
+        inode: source.locator.inode.wrapping_add(1),
+    };
+    assert!(matches!(
+        probe_truncated_stream(&opened, wrong, 0, 16, &cancel),
+        Err(FileAccessError::LocatorChanged { actual }) if actual == source.locator
+    ));
+
+    std::fs::write(&file, b"").unwrap();
+    let (empty_size, empty_fp) =
+        probe_truncated_stream(&opened, source.locator, 4, 16, &cancel).unwrap();
+    assert_eq!(empty_size, 0);
+    assert!(empty_fp.is_empty());
+}
+
+/// Scenario: truncate probe error helpers classify `NotFound`, transient OS/policy errors, terminal errors, and backoff growth.
+/// Guarantees: `NotFound` and transient conditions are distinguished from terminal errors and retry backoff is bounded by `max`.
+#[cfg(test)]
+#[test]
+fn probe_error_classifiers_distinguish_not_found_transient_and_terminal() {
+    let not_found = FileAccessError::Io(std::io::Error::from(ErrorKind::NotFound));
+    assert!(is_not_found_error(&not_found));
+    assert!(!is_transient_probe_error(&not_found));
+
+    let would_block = FileAccessError::Io(std::io::Error::from(ErrorKind::WouldBlock));
+    let interrupted = FileAccessError::Io(std::io::Error::from(ErrorKind::Interrupted));
+    let emfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+    let enfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::ENFILE));
+    let policy_unavailable =
+        FileAccessError::PolicyUnavailable(std::io::Error::from(ErrorKind::Other));
+    for err in [would_block, interrupted, emfile, enfile, policy_unavailable] {
+        assert!(!is_not_found_error(&err));
+        assert!(is_transient_probe_error(&err));
+    }
+
+    let denied = FileAccessError::Io(std::io::Error::from(ErrorKind::PermissionDenied));
+    assert!(!is_not_found_error(&denied));
+    assert!(!is_transient_probe_error(&denied));
+    assert!(!is_transient_probe_error(&FileAccessError::NotRegular));
+
+    let initial = Duration::from_millis(50);
+    let max = Duration::from_millis(300);
+    assert_eq!(
+        truncate_probe_backoff(0, initial, max),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        truncate_probe_backoff(1, initial, max),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        truncate_probe_backoff(2, initial, max),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        truncate_probe_backoff(3, initial, max),
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        truncate_probe_backoff(99, initial, max),
+        Duration::from_millis(300)
+    );
 }

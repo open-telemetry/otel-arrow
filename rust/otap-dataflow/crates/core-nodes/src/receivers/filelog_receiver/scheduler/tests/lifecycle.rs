@@ -1058,3 +1058,103 @@ fn wake_reader_ignores_ready_halted_and_stale_keys() {
         Reason::Idle
     ));
 }
+
+/// Scenario: A reader in `Continuation` split framing is truncated, and `discard_for_reset` is also tested against pinned, unknown, unresolved, and stopped/rejected states.
+/// Guarantees: `discard_for_reset` drops continuation state for the matching applied resume and refuses pinned, unknown, unresolved, or stopped readers.
+#[test]
+fn discard_for_reset_supports_continuation_and_enforces_refusals() {
+    let now = Instant::now();
+    let mut split_line = line();
+    split_line.max_line_bytes = 8;
+    split_line.max_record_bytes = 8;
+    split_line.oversize = OversizeBehavior::Split;
+    let mut s = scheduler(
+        &[b"0123456789abcdef"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(split_line),
+    );
+    let mut config = super::super::super::config::Config {
+        include: vec!["/logs/*.log".into()],
+        ..Default::default()
+    };
+    config.limits.max_tracked_files = 1;
+    config.limits.max_open_files = 1;
+    config.framing.max_line_bytes = 8;
+    config.framing.max_record_bytes = 8;
+    config.framing.max_log_size_behavior = OversizeBehavior::Split;
+    config.batch.max_bytes = 4096;
+    let mut sink = batcher_with_config(&s, Rc::new(Cell::new(now)), config);
+    let key = ReaderKey(0, 0);
+
+    let mut reached_eof = false;
+    for _ in 0..16 {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
+            break;
+        }
+    }
+    assert!(reached_eof);
+    // Unresolved progress in the batch must refuse `discard_for_reset`.
+    assert!(matches!(
+        s.discard_for_reset(key, &mut sink, cp::FramingResume::Clean),
+        Err(LifecycleRefusal::Batch(_))
+    ));
+
+    // Seal and release the split fragments so applied resume is `Continuation`.
+    sink.builder.seal().unwrap();
+    let progress = sink.builder.retained().unwrap().progress.clone();
+    let applied_resume = progress[0].new_framing_resume;
+    assert!(matches!(
+        applied_resume,
+        cp::FramingResume::Continuation { .. }
+    ));
+    let committed_offset = progress[0].new_committed_offset;
+    sink.builder.release_applied(&progress, now).unwrap();
+    let mut applied = record(&s, key);
+    applied.committed_offset = committed_offset;
+    applied.committed_frontier_guard = CommittedFrontierGuard::compute(
+        committed_offset,
+        &b"0123456789abcdef"[..committed_offset as usize],
+    )
+    .expect("frontier guard");
+    applied.framing_resume = applied_resume;
+    s.observe_applied(key, &applied).unwrap();
+
+    // Unknown key and pinned reader must both be refused.
+    assert!(matches!(
+        s.discard_for_reset(ReaderKey(9, 0), &mut sink, applied_resume),
+        Err(LifecycleRefusal::UnknownReader)
+    ));
+    s.pin(key).unwrap();
+    assert!(matches!(
+        s.discard_for_reset(key, &mut sink, applied_resume),
+        Err(LifecycleRefusal::Pinned)
+    ));
+    s.unpin(key).unwrap();
+
+    // Unpinned with resolved progress succeeds even with `Continuation` and releases slot/handle.
+    let (lease, handle) = s.discard_for_reset(key, &mut sink, applied_resume).unwrap();
+    assert!(handle.is_some());
+    drop(handle);
+    lease.release().unwrap();
+    assert_eq!(s.slots, 0);
+
+    // Terminal / rejected scheduler refuses `discard_for_reset`.
+    let mut s_term = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut rej_sink = Sink::default();
+    park_at_eof(&mut s_term, &mut rej_sink, 1, now);
+    rej_sink.reject = true;
+    assert!(matches!(
+        s_term.complete_permanent_eof(key, &mut rej_sink),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+    let mut term_batcher = lifecycle_sink(&s_term, now);
+    assert!(matches!(
+        s_term.discard_for_reset(key, &mut term_batcher, cp::FramingResume::Clean),
+        Err(LifecycleRefusal::RejectedOutput)
+    ));
+}

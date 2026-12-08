@@ -688,4 +688,9 @@ impl IdentityOwner {
             mtime_unavailable: age.is_none(),
         }))
     }
+
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(super) fn inject_write_failure_after(&mut self, bytes: usize) {
+        self.store.inject_write_failure_after(bytes);
+    }
 }
