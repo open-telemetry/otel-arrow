@@ -457,6 +457,10 @@ params:
     rust:
       package: otel-arrow-dfe-core-nodes
       type: LogSamplingMetrics
+  - id: processor.metric_start_time
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: MetricStartTimeMetrics
   - id: processor.partition
     rust:
       package: otel-arrow-dfe-core-nodes
