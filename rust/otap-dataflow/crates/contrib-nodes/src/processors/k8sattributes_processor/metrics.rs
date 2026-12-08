@@ -32,49 +32,49 @@ pub struct K8sAttributesMetricSet {
 }
 
 /// Metrics wrapper owned by `K8sAttributesProcessor`.
-pub struct K8sAttributesMetrics {
+pub(super) struct K8sAttributesMetrics {
     metrics: MetricSet<K8sAttributesMetricSet>,
 }
 
 impl K8sAttributesMetrics {
     /// Registers processor metrics with the pipeline telemetry registry.
     #[must_use]
-    pub fn new(pipeline_ctx: &PipelineContext) -> Self {
+    pub(super) fn new(pipeline_ctx: &PipelineContext) -> Self {
         Self {
             metrics: pipeline_ctx.register_metric_set::<K8sAttributesMetricSet>(),
         }
     }
 
     /// Records cache hits for enriched resources.
-    pub fn add_cache_hits(&mut self, count: u64) {
+    pub(super) fn add_cache_hits(&mut self, count: u64) {
         if count > 0 {
             self.metrics.cache_hits.add(count);
         }
     }
 
     /// Records cache misses for uncached pods.
-    pub fn add_cache_misses(&mut self, count: u64) {
+    pub(super) fn add_cache_misses(&mut self, count: u64) {
         if count > 0 {
             self.metrics.cache_misses.add(count);
         }
     }
 
     /// Records successful kubelet `/pods` refresh operations.
-    pub fn add_refresh_successes(&mut self, count: u64) {
+    pub(super) fn add_refresh_successes(&mut self, count: u64) {
         if count > 0 {
             self.metrics.refresh_successes.add(count);
         }
     }
 
     /// Records failed kubelet `/pods` refresh operations.
-    pub fn add_refresh_failures(&mut self, count: u64) {
+    pub(super) fn add_refresh_failures(&mut self, count: u64) {
         if count > 0 {
             self.metrics.refresh_failures.add(count);
         }
     }
 
     /// Reports the metric set to the telemetry reporter.
-    pub fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), Error> {
+    pub(super) fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), Error> {
         reporter.report(&mut self.metrics)
     }
 }

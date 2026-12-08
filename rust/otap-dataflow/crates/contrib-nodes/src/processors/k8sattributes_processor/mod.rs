@@ -22,15 +22,12 @@ mod kubelet;
 mod metrics;
 
 pub use config::{Config, ExtractConfig, LabelsConfig, PodAssociationConfig, PodAssociationSource};
-pub use kubelet::{
-    LogPathIdentity, PodMetadata, WorkloadOwner, parse_k8s_log_path, parse_pod_list,
-};
-pub use metrics::K8sAttributesMetrics;
 
 use async_trait::async_trait;
 use enrich::enrich_otap_batch;
 use kubelet::{KubeletPoller, PodCache, build_http_client};
 use linkme::distributed_slice;
+use metrics::K8sAttributesMetrics;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::config::ProcessorConfig;

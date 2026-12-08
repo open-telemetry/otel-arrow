@@ -30,13 +30,13 @@ static VAR_LOG_CONTAINERS_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Pod and container identity parsed from a kubelet or containerd log file path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogPathIdentity {
+pub(super) struct LogPathIdentity {
     /// Kubernetes namespace name.
-    pub namespace: String,
+    pub(super) namespace: String,
     /// Kubernetes pod name.
-    pub pod_name: String,
+    pub(super) pod_name: String,
     /// Kubernetes container name.
-    pub container_name: String,
+    pub(super) container_name: String,
 }
 
 /// Parses `(namespace, pod_name, container_name)` from standard Kubernetes container log paths.
@@ -44,7 +44,7 @@ pub struct LogPathIdentity {
 /// Supports both containerd/CRI symlink paths (`/var/log/containers/<pod>_<ns>_<container>-<cid>.log`)
 /// and kubelet pod log paths (`/var/log/pods/<ns>_<pod>_<uid>/<container>/<n>.log`).
 #[must_use]
-pub fn parse_k8s_log_path(path: &str) -> Option<LogPathIdentity> {
+pub(super) fn parse_k8s_log_path(path: &str) -> Option<LogPathIdentity> {
     if let Some(caps) = VAR_LOG_CONTAINERS_RE.captures(path) {
         return Some(LogPathIdentity {
             pod_name: caps.get(1)?.as_str().to_string(),
@@ -64,7 +64,7 @@ pub fn parse_k8s_log_path(path: &str) -> Option<LogPathIdentity> {
 
 /// Workload controller owning a pod, extracted from `metadata.ownerReferences`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkloadOwner {
+pub(super) enum WorkloadOwner {
     /// Pod owned by a ReplicaSet, optionally with an inferred Deployment name.
     ReplicaSet {
         /// ReplicaSet name.
@@ -86,21 +86,21 @@ pub enum WorkloadOwner {
 
 /// Compact metadata extracted for one pod from a kubelet `/pods` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PodMetadata {
+pub(super) struct PodMetadata {
     /// Pod UID (`metadata.uid`).
-    pub uid: String,
+    pub(super) uid: String,
     /// Node name (`spec.nodeName`).
-    pub node_name: Option<String>,
+    pub(super) node_name: Option<String>,
     /// Primary workload controller owner (`metadata.ownerReferences`).
-    pub owner: Option<WorkloadOwner>,
+    pub(super) owner: Option<WorkloadOwner>,
     /// Pod labels (`metadata.labels`).
-    pub labels: BTreeMap<String, String>,
+    pub(super) labels: BTreeMap<String, String>,
 }
 
 impl PodMetadata {
     /// Materializes configured OpenTelemetry semantic-convention resource attributes for this pod.
     #[must_use]
-    pub fn to_resource_attributes(&self, extract: &ExtractConfig) -> Vec<(String, String)> {
+    pub(super) fn to_resource_attributes(&self, extract: &ExtractConfig) -> Vec<(String, String)> {
         let mut attrs = Vec::new();
 
         if extract.pod_uid && !self.uid.is_empty() {
@@ -205,7 +205,9 @@ struct OwnerReference {
 
 /// Parses a kubelet `/pods` JSON `PodList` response into a compact map keyed by
 /// `(namespace, pod_name)`.
-pub fn parse_pod_list(body: &[u8]) -> Result<HashMap<(String, String), PodMetadata>, String> {
+pub(super) fn parse_pod_list(
+    body: &[u8],
+) -> Result<HashMap<(String, String), PodMetadata>, String> {
     let pod_list: PodList = serde_json::from_slice(body)
         .map_err(|e| format!("failed to parse kubelet /pods JSON: {e}"))?;
 
@@ -275,14 +277,14 @@ fn infer_deployment_from_replicaset(replicaset_name: &str) -> Option<String> {
 /// Indexed as `namespace -> pod_name -> [(attr_key, attr_value)]` so hot-path lookups take
 /// borrowed `&str` slices with zero heap allocations.
 #[derive(Debug, Default)]
-pub struct PodCacheSnapshot {
+pub(super) struct PodCacheSnapshot {
     pods: HashMap<String, HashMap<String, Vec<(String, String)>>>,
 }
 
 impl PodCacheSnapshot {
     /// Looks up pre-materialized resource attributes for `(namespace, pod_name)`.
     #[must_use]
-    pub fn get(&self, namespace: &str, pod_name: &str) -> Option<&[(String, String)]> {
+    pub(super) fn get(&self, namespace: &str, pod_name: &str) -> Option<&[(String, String)]> {
         self.pods
             .get(namespace)
             .and_then(|ns_pods| ns_pods.get(pod_name))
@@ -293,7 +295,7 @@ impl PodCacheSnapshot {
 /// Shared atomic counters updated by the background kubelet poller and drained during telemetry
 /// collection.
 #[derive(Debug, Default)]
-pub struct PollerStats {
+pub(super) struct PollerStats {
     refresh_successes: AtomicU64,
     refresh_failures: AtomicU64,
     unreachable_logged: AtomicBool,
@@ -302,7 +304,7 @@ pub struct PollerStats {
 
 impl PollerStats {
     /// Drains accumulated `(refresh_successes, refresh_failures)` deltas since the last call.
-    pub fn take_deltas(&self) -> (u64, u64) {
+    pub(super) fn take_deltas(&self) -> (u64, u64) {
         (
             self.refresh_successes.swap(0, Ordering::Relaxed),
             self.refresh_failures.swap(0, Ordering::Relaxed),
@@ -312,7 +314,7 @@ impl PollerStats {
 
 /// Thread-safe in-memory pod metadata cache backed by an immutable `Arc<PodCacheSnapshot>`.
 #[derive(Clone)]
-pub struct PodCache {
+pub(super) struct PodCache {
     snapshot: Arc<RwLock<Arc<PodCacheSnapshot>>>,
     stats: Arc<PollerStats>,
 }
@@ -320,7 +322,7 @@ pub struct PodCache {
 impl PodCache {
     /// Creates an empty pod cache.
     #[must_use]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             snapshot: Arc::new(RwLock::new(Arc::new(PodCacheSnapshot::default()))),
             stats: Arc::new(PollerStats::default()),
@@ -329,7 +331,7 @@ impl PodCache {
 
     /// Returns a cloned handle to the current immutable cache snapshot without blocking network I/O.
     #[must_use]
-    pub fn snapshot(&self) -> Arc<PodCacheSnapshot> {
+    pub(super) fn snapshot(&self) -> Arc<PodCacheSnapshot> {
         match self.snapshot.read() {
             Ok(guard) => Arc::clone(&guard),
             Err(poisoned) => Arc::clone(&poisoned.into_inner()),
@@ -337,7 +339,7 @@ impl PodCache {
     }
 
     /// Atomically replaces the cached pod metadata snapshot.
-    pub fn replace(&self, next: PodCacheSnapshot) {
+    pub(super) fn replace(&self, next: PodCacheSnapshot) {
         let next = Arc::new(next);
         match self.snapshot.write() {
             Ok(mut guard) => *guard = next,
@@ -347,7 +349,7 @@ impl PodCache {
 
     /// Returns the shared poller telemetry counters.
     #[must_use]
-    pub fn stats(&self) -> &Arc<PollerStats> {
+    pub(super) fn stats(&self) -> &Arc<PollerStats> {
         &self.stats
     }
 }
@@ -359,7 +361,7 @@ impl Default for PodCache {
 }
 
 /// Builds the `reqwest::Client` configured for kubelet `/pods` polling.
-pub fn build_http_client(config: &Config) -> Result<reqwest::Client, ConfigError> {
+pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, ConfigError> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(config.request_timeout);
@@ -385,7 +387,7 @@ pub fn build_http_client(config: &Config) -> Result<reqwest::Client, ConfigError
 }
 
 /// Background kubelet `/pods` poller state.
-pub struct KubeletPoller {
+pub(super) struct KubeletPoller {
     client: reqwest::Client,
     endpoint: String,
     token_file: Option<String>,
@@ -397,7 +399,7 @@ pub struct KubeletPoller {
 impl KubeletPoller {
     /// Creates a new kubelet poller sharing `cache`.
     #[must_use]
-    pub fn new(
+    pub(super) fn new(
         client: reqwest::Client,
         endpoint: String,
         token_file: Option<String>,
@@ -417,7 +419,7 @@ impl KubeletPoller {
 
     /// Spawns the periodic background refresh task and returns its shutdown sender and join handle.
     #[must_use]
-    pub fn spawn(self) -> (watch::Sender<bool>, JoinHandle<()>) {
+    pub(super) fn spawn(self) -> (watch::Sender<bool>, JoinHandle<()>) {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
             // Perform an initial fetch immediately so warm kubelet metadata is ready quickly.
@@ -446,7 +448,7 @@ impl KubeletPoller {
     }
 
     /// Performs a single `/pods` HTTP fetch and atomically updates the cache on success.
-    pub async fn refresh_once(&self) -> bool {
+    pub(super) async fn refresh_once(&self) -> bool {
         match self.fetch_snapshot().await {
             Ok(snapshot) => {
                 self.cache.replace(snapshot);

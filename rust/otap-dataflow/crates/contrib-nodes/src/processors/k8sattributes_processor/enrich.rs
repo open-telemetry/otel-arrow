@@ -22,11 +22,11 @@ use std::sync::Arc;
 
 /// Outcome statistics from enriching one `OtapArrowRecords` batch.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct EnrichmentStats {
+pub(super) struct EnrichmentStats {
     /// Number of distinct pod associations satisfied by the cache.
-    pub cache_hits: u64,
+    pub(super) cache_hits: u64,
     /// Number of distinct pod associations that missed the cache.
-    pub cache_misses: u64,
+    pub(super) cache_misses: u64,
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +49,7 @@ struct PodKey {
 /// records from multiple pods under a single `resource.id`, this function splits `resource.id`
 /// per distinct pod and copies existing resource attributes so each record gets accurate metadata.
 /// Unmatched or cache-missed records pass through untouched without dropping data.
-pub fn enrich_otap_batch(
+pub(super) fn enrich_otap_batch(
     records: &mut OtapArrowRecords,
     snapshot: &PodCacheSnapshot,
     association: &PodAssociationConfig,
