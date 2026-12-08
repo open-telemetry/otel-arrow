@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796763381618,
+  "lastUpdate": 1796767730915,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -106757,6 +106757,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/05660d42e6d2b97b23b5245d9023d3ef0472a2a3"
         },
         "date": 1796763359696,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.78,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.8,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fea3a4b865fb6252d4de7f911dd33237849e0bfb",
+          "message": "perf(filelog): enable 512B ASCII line fast path in MultilineFramer (#5055)\n\nAdds `MultilineFramer::scheduler_step` mirroring\n`LineFramer::scheduler_step` and wires `Framing::Multiline` in\n`scheduler/framing.rs` to use it instead of decoding one byte per\nscheduler step.\n\nWhen the multiline framer is in a clean UTF-8 state, `scheduler_step`\nscans up to 512 bytes (bounded by `max_line_bytes + 1`) with `memchr`\nfor `LF`, validates ASCII, advances `StreamDecoder` in one step, and\nappends directly to `Body` on the common path without staging through\n`Line`. Non-ASCII, `>512B`, partial, overflow, non-UTF-8, and\nrecovery/completion states fall back to scalar `MultilineFramer::next`.\n\nOn 128B single-line CRI and 4-line multiline inputs, framing throughput\nincreases ~48x-54x (10.4 MiB/s -> 506-565 MiB/s) with 99.1% fewer\nscheduler steps.\n\n<details>\n<summary>Benchmarks (benchstat, base f1fe383a1 vs 37c36d7b4)</summary>\n\nBefore:\n[f1fe383a1](https://github.com/open-telemetry/otel-arrow/commit/f1fe383a11d7142dd6b20f2072bca329cac56f8c)\nAfter:\n[37c36d7b4](https://github.com/bwplotka/otel-arrow/commit/37c36d7b41374dae523ffa7d2ca06e821fdd74d5)\n(Rust diff identical to benchmarked commit `b682ce212`; only `.chloggen`\nissue number updated)\n\n```text\n                              │    old.txt    │              new.txt               │\n                              │    sec/op     │   sec/op     vs base               │\nMultiline/CriSingle128B_Start   24124.8µ ± 1%   479.3µ ± 2%  -98.01% (p=0.002 n=6)\nMultiline/ShortFour128B_Start   24169.6µ ± 1%   497.5µ ± 2%  -97.94% (p=0.002 n=6)\nMultiline/ShortFour128B_End     24150.7µ ± 4%   446.2µ ± 4%  -98.15% (p=0.002 n=6)\nMultiline/LongFour16KiB_Start     47.22m ± 5%   48.72m ± 1%        ~ (p=0.065 n=6)\ngeomean                           28.56m        1.509m       -94.72%\n\n                              │   old.txt    │                new.txt                 │\n                              │     B/s      │      B/s       vs base                 │\nMultiline/CriSingle128B_Start   10.44Mi ± 1%   525.70Mi ± 2%  +4934.16% (p=0.002 n=6)\nMultiline/ShortFour128B_Start   10.42Mi ± 1%   506.41Mi ± 2%  +4758.23% (p=0.002 n=6)\nMultiline/ShortFour128B_End     10.43Mi ± 4%   564.69Mi ± 4%  +5312.43% (p=0.002 n=6)\nMultiline/LongFour16KiB_Start   10.59Mi ± 4%    10.27Mi ± 1%     -3.06% (p=0.043 n=6)\ngeomean                         10.47Mi         198.2Mi       +1792.66%\n\n                              │    old.txt    │               new.txt                │\n                              │   steps/op    │  steps/op    vs base                 │\nMultiline/CriSingle128B_Start   268.290k ± 0%   2.440k ± 0%  -99.09% (p=0.002 n=6)\nMultiline/ShortFour128B_Start   266.754k ± 0%   2.440k ± 0%  -99.09% (p=0.002 n=6)\nMultiline/ShortFour128B_End     266.243k ± 0%   2.438k ± 0%  -99.08% (p=0.002 n=6)\nMultiline/LongFour16KiB_Start     524.4k ± 0%   524.4k ± 0%        ~ (p=1.000 n=6) ¹\ngeomean                           316.2k        9.340k       -97.05%\n¹ all samples are equal\n```\n\n</details>\n\n<details>\n<summary>Verification</summary>\n\n- `cargo test -p otel-arrow-dfe-core-nodes --lib filelog_receiver` (706\npassed, including 3 new parity/bounds/error/non-UTF-8 test suites)\n- `cargo test -p otel-arrow-dfe-core-nodes --test\nfilelog_multiline_memory`\n- `cargo test -p otel-arrow-dfe-core-nodes --test\nfilelog_multiline_grouping_memory`\n- `cargo clippy -p otel-arrow-dfe-core-nodes --lib --tests -- -D\nwarnings`\n- `rustfmt --edition 2024 --check` and `make chlog-validate`\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>\nSigned-off-by: Joshua MacDonald <josh.macdonald@gmail.com>\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>\nCo-authored-by: Joshua MacDonald <josh.macdonald@gmail.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: aacf407e-968c-4879-9016-7a36dc5dd414",
+          "timestamp": "2026-12-08T21:18:58Z",
+          "tree_id": "842e7bb0d2e8e5c3eb9523970e1b2878da06a3bf",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/fea3a4b865fb6252d4de7f911dd33237849e0bfb"
+        },
+        "date": 1796767703874,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
