@@ -243,6 +243,16 @@ impl GenevaMetricsExporter {
         WorkState::Notifying(self.refuse(attempt, nack, effect_handler))
     }
 
+    fn fail_expired(
+        &mut self,
+        attempt: ExporterAttempt,
+        data: OtapPdata,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let error = PrepareError::DeadlineExceeded;
+        WorkState::Notifying(self.preparation_failure(attempt, error, data, effect_handler))
+    }
+
     fn abandon_at_shutdown(
         &mut self,
         attempt: ExporterAttempt,
@@ -397,12 +407,7 @@ impl GenevaMetricsExporter {
         let mut attempt = self.metrics.attempt(SignalType::Metrics);
         attempt.set_item_count_with(|| packet.metrics.len() as u64);
         if tokio::time::Instant::now() >= deadline {
-            return WorkState::Notifying(self.preparation_failure(
-                attempt,
-                PrepareError::DeadlineExceeded,
-                data,
-                effect_handler,
-            ));
+            return self.fail_expired(attempt, data, effect_handler);
         }
         if !self.publisher.is_ready(self.auth.is_ready()) {
             return self.refuse_not_ready(attempt, data, effect_handler);
@@ -442,6 +447,11 @@ impl GenevaMetricsExporter {
                 ));
             }
         };
+        // The input deadline may pass after encoding completes, e.g. while
+        // shutdown waits for auth.
+        if tokio::time::Instant::now() >= deadline {
+            return self.fail_expired(attempt, data, effect_handler);
+        }
         // Credentials may change while encoding yields.
         let header = self.auth.header().filter(|_| self.auth.is_ready());
         if !self.publisher.is_ready(header.is_some()) {
@@ -942,6 +952,33 @@ mod tests {
             PipelineCompletionMsg::DeliverNack { nack } => nack,
             PipelineCompletionMsg::DeliverAck { .. } => panic!("expected NACK, got ACK"),
         }
+    }
+
+    /// Expects a retryable NACK for an input whose own deadline expired.
+    async fn expect_deadline_nack(completions: &mut Completions) {
+        let nack = expect_nack(completions).await;
+        assert!(!nack.permanent, "deadline expiry should allow retry");
+        assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+    }
+
+    /// Expects a retryable NACK for work interrupted by the shutdown deadline.
+    async fn expect_shutdown_nack(completions: &mut Completions) {
+        let nack = expect_nack(completions).await;
+        assert!(!nack.permanent, "shutdown expiry should allow retry");
+        assert!(
+            nack.reason
+                .contains("shutdown deadline exhausted while preparing or encoding"),
+            "unexpected NACK reason: {}",
+            nack.reason
+        );
+    }
+
+    /// Delivers the completion of work that finished without starting a request.
+    async fn deliver_completion(work: WorkState, context: &str) {
+        let WorkState::Notifying(completion) = work else {
+            panic!("{context}");
+        };
+        completion.await.expect("completion should be delivered");
     }
 
     fn message_channel(
@@ -1658,14 +1695,7 @@ mod tests {
             send_large_input(&pdata_tx).await;
             // Paused time freezes the engine clock, so expire against tokio's clock.
             send_shutdown(&control_tx, tokio::time::Instant::now().into_std()).await;
-            let nack = expect_nack(&mut completions).await;
-            assert!(!nack.permanent, "shutdown expiry should allow retry");
-            assert!(
-                nack.reason
-                    .contains("shutdown deadline exhausted while preparing or encoding"),
-                "unexpected NACK reason: {}",
-                nack.reason
-            );
+            expect_shutdown_nack(&mut completions).await;
         };
         let (terminal, ()) = run_exporter(
             exporter,
@@ -1695,9 +1725,7 @@ mod tests {
         let driver = async {
             send_large_input(&pdata_tx).await;
             tokio::time::advance(timeout).await;
-            let nack = expect_nack(&mut completions).await;
-            assert!(!nack.permanent, "deadline expiry should allow retry");
-            assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+            expect_deadline_nack(&mut completions).await;
             expect_ack(&mut completions).await;
             send_shutdown(&control_tx, Instant::now()).await;
         };
@@ -1732,6 +1760,38 @@ mod tests {
         (exporter, requests, controller)
     }
 
+    /// Starts preparing a large input, which yields before completing.
+    fn start_large_preparation(
+        exporter: &mut GenevaMetricsExporter,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let work = exporter.start_publication(large_input(), effect_handler);
+        assert!(
+            matches!(work, WorkState::Preparing(_)),
+            "a large input should prepare cooperatively"
+        );
+        work
+    }
+
+    /// Starts encoding a large packet, which yields before completing.
+    async fn start_large_encoding(
+        exporter: &mut GenevaMetricsExporter,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let work = start_split_publication(exporter, effect_handler, large_input(), 1).await;
+        assert!(
+            matches!(work, WorkState::Encoding(_)),
+            "a large packet should encode cooperatively"
+        );
+        work
+    }
+
+    /// Makes the current source token unusable until auth refreshes.
+    fn invalidate_auth(exporter: &mut GenevaMetricsExporter) {
+        let (_, _, generation) = exporter.auth.header().expect("source token generation");
+        exporter.auth.invalidate(generation);
+    }
+
     /// Scenario: An already-expired shutdown arrives while a large packet is being encoded.
     /// Guarantees: The input is retryably NACKed and nothing is published.
     #[tokio::test(start_paused = true)]
@@ -1740,11 +1800,7 @@ mod tests {
             ready_scripted_exporter(Duration::from_secs(10), stalled_request).await;
         let (effect_handler, mut completions) = completion_harness();
 
-        let work = start_split_publication(&mut exporter, &effect_handler, large_input(), 1).await;
-        assert!(
-            matches!(work, WorkState::Encoding(_)),
-            "a large packet should encode cooperatively"
-        );
+        let work = start_large_encoding(&mut exporter, &effect_handler).await;
         // Paused time freezes the engine clock, so expire against tokio's clock.
         exporter
             .finish_shutdown_work(
@@ -1755,14 +1811,7 @@ mod tests {
             .await
             .expect("shutdown should finish");
 
-        let nack = expect_nack(&mut completions).await;
-        assert!(!nack.permanent, "shutdown expiry should allow retry");
-        assert!(
-            nack.reason
-                .contains("shutdown deadline exhausted while preparing or encoding"),
-            "unexpected NACK reason: {}",
-            nack.reason
-        );
+        expect_shutdown_nack(&mut completions).await;
         drop(exporter);
         assert!(
             requests.next().await.is_none(),
@@ -1779,12 +1828,7 @@ mod tests {
             ready_scripted_exporter(timeout, stalled_request).await;
         let (effect_handler, mut completions) = completion_harness();
 
-        let mut work =
-            start_split_publication(&mut exporter, &effect_handler, large_input(), 1).await;
-        assert!(
-            matches!(work, WorkState::Encoding(_)),
-            "a large packet should encode cooperatively"
-        );
+        let mut work = start_large_encoding(&mut exporter, &effect_handler).await;
         tokio::time::advance(timeout).await;
         let completed = work
             .wait(&mut exporter.metrics)
@@ -1794,16 +1838,13 @@ mod tests {
             panic!("encoding should complete");
         };
         assert!(matches!(result, Err(PrepareError::DeadlineExceeded)));
-        let WorkState::Notifying(completion) =
-            exporter.encoding_completion(encoding, result, &effect_handler)
-        else {
-            panic!("an expired encoding should be NACKed");
-        };
-        completion.await.expect("NACK should be delivered");
+        deliver_completion(
+            exporter.encoding_completion(encoding, result, &effect_handler),
+            "an expired encoding should be NACKed",
+        )
+        .await;
 
-        let nack = expect_nack(&mut completions).await;
-        assert!(!nack.permanent, "deadline expiry should allow retry");
-        assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+        expect_deadline_nack(&mut completions).await;
         drop(exporter);
         assert!(
             requests.next().await.is_none(),
@@ -1820,16 +1861,13 @@ mod tests {
             ready_scripted_exporter(Duration::ZERO, stalled_request).await;
         let (effect_handler, mut completions) = completion_harness();
 
-        let WorkState::Notifying(completion) =
-            start_split_publication(&mut exporter, &effect_handler, metrics_pdata(1), 1).await
-        else {
-            panic!("an expired input must not start a packet");
-        };
-        completion.await.expect("NACK should be delivered");
+        deliver_completion(
+            start_split_publication(&mut exporter, &effect_handler, metrics_pdata(1), 1).await,
+            "an expired input must not start a packet",
+        )
+        .await;
 
-        let nack = expect_nack(&mut completions).await;
-        assert!(!nack.permanent, "deadline expiry should allow retry");
-        assert_eq!(nack.reason, PublishError::DeadlineExceeded.to_string());
+        expect_deadline_nack(&mut completions).await;
         let snapshots = exporter.metrics.terminal_snapshots();
         assert_metric(&snapshots, "failure", "messages", 1);
     }
@@ -1844,17 +1882,11 @@ mod tests {
                     .await;
             let (effect_handler, mut completions) = completion_harness();
             let work = if preparing {
-                let work = exporter.start_publication(large_input(), &effect_handler);
-                assert!(matches!(work, WorkState::Preparing(_)));
-                work
+                start_large_preparation(&mut exporter, &effect_handler)
             } else {
-                let work =
-                    start_split_publication(&mut exporter, &effect_handler, large_input(), 1).await;
-                assert!(matches!(work, WorkState::Encoding(_)));
-                work
+                start_large_encoding(&mut exporter, &effect_handler).await
             };
-            let (_, _, generation) = exporter.auth.header().expect("source token generation");
-            exporter.auth.invalidate(generation);
+            invalidate_auth(&mut exporter);
             assert!(!exporter.auth.is_ready());
 
             // The work never sleeps, so the refresh fires only after it completes.
@@ -1873,6 +1905,40 @@ mod tests {
             assert!(
                 requests.next().await.is_some(),
                 "the packet should publish with refreshed credentials"
+            );
+        }
+    }
+
+    /// Scenario: Auth becomes unusable and never refreshes while shutdown finishes preparing or
+    /// encoding, and the input deadline expires before the shutdown deadline.
+    /// Guarantees: The input is retryably NACKed and counted as a deadline failure, not an auth
+    /// refusal, and nothing is published.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_fails_input_expired_while_waiting_for_auth() {
+        for preparing in [true, false] {
+            let (mut exporter, mut requests, _controller) =
+                ready_scripted_exporter(Duration::from_secs(10), stalled_request).await;
+            let (effect_handler, mut completions) = completion_harness();
+            let work = if preparing {
+                start_large_preparation(&mut exporter, &effect_handler)
+            } else {
+                start_large_encoding(&mut exporter, &effect_handler).await
+            };
+            invalidate_auth(&mut exporter);
+
+            let deadline = (tokio::time::Instant::now() + Duration::from_secs(30)).into_std();
+            exporter
+                .finish_shutdown_work(work, deadline, &effect_handler)
+                .await
+                .expect("shutdown should finish");
+
+            expect_deadline_nack(&mut completions).await;
+            let snapshots = exporter.metrics.terminal_snapshots();
+            assert_metric(&snapshots, "failure", "messages", 1);
+            drop(exporter);
+            assert!(
+                requests.next().await.is_none(),
+                "an expired input must not publish"
             );
         }
     }
@@ -1898,8 +1964,7 @@ mod tests {
             matches!(work, WorkState::Preparing(_)),
             "a large input should prepare cooperatively"
         );
-        let (_, _, generation) = exporter.auth.header().expect("source token generation");
-        exporter.auth.invalidate(generation);
+        invalidate_auth(&mut exporter);
 
         let started = tokio::time::Instant::now();
         let deadline = (started + Duration::from_secs(30)).into_std();
@@ -1925,12 +1990,11 @@ mod tests {
             scripted_exporter(Duration::from_secs(10), provider, stalled_request);
         let (effect_handler, mut completions) = completion_harness();
 
-        let WorkState::Notifying(completion) =
-            start_split_publication(&mut exporter, &effect_handler, large_input(), 1).await
-        else {
-            panic!("unusable auth should refuse the packet before encoding");
-        };
-        completion.await.expect("NACK should be delivered");
+        deliver_completion(
+            start_split_publication(&mut exporter, &effect_handler, large_input(), 1).await,
+            "unusable auth should refuse the packet before encoding",
+        )
+        .await;
 
         let nack = expect_nack(&mut completions).await;
         assert!(!nack.permanent, "missing auth should allow retry");

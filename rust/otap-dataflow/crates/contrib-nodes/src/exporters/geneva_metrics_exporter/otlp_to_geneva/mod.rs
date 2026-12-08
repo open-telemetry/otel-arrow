@@ -717,10 +717,12 @@ mod tests {
     use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
     use otel_arrow_dfe_pdata::views::otlp::proto::metrics::ExemplarIter;
 
-    use super::super::count_polls;
     use super::*;
     use crate::exporters::geneva_metrics_exporter::encoder::{
         METRIC_TYPE_DELTA_COUNTER, METRIC_TYPE_DELTA_EXPONENTIAL_HISTOGRAM,
+    };
+    use crate::exporters::geneva_metrics_exporter::test_support::{
+        assert_yields_for_many, count_polls,
     };
 
     const TEST_TIME_NANOS: u64 = 1_700_000_000 * NANOS_PER_SECOND;
@@ -2166,11 +2168,7 @@ mod tests {
                     .len(),
                 points
             );
-            if points == 1 {
-                assert_eq!(polls, 1, "one point should not yield");
-            } else {
-                assert!(polls > 1, "mapping should yield on string bytes");
-            }
+            assert_yields_for_many(points, polls, "mapping", "on string bytes");
         }
     }
 
@@ -2216,11 +2214,7 @@ mod tests {
                 let mapped = mapped.expect("bucket input should map");
                 assert_eq!(mapped.packet.metrics.len(), retained);
                 assert_eq!(mapped.rejected_data_points, points - retained);
-                if points == 1 {
-                    assert_eq!(polls, 1, "one point should not yield");
-                } else {
-                    assert!(polls > 1, "mapping should yield on scanned bucket bytes");
-                }
+                assert_yields_for_many(points, polls, "mapping", "on scanned bucket bytes");
             }
         }
     }

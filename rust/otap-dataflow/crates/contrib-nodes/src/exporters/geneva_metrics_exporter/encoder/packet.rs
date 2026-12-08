@@ -714,9 +714,11 @@ impl HistogramValues for MetricValues {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::count_polls;
     use super::super::test_support::*;
     use super::*;
+    use crate::exporters::geneva_metrics_exporter::test_support::{
+        assert_yields_for_many, count_polls,
+    };
 
     fn read_unsigned_base128_at(bytes: &[u8], position: &mut usize) -> u64 {
         let mut value = 0;
@@ -930,10 +932,11 @@ mod tests {
     /// Guarantees: Small packets partition and encode in one poll; large ones yield between metrics and still succeed.
     #[tokio::test]
     async fn cooperative_encoding_yields_between_metrics() {
-        for count in [1, 1_000] {
+        for count in [1_usize, 1_000] {
             let packet = Packet {
                 current_time_bucket: DEFAULT_TIME_BUCKET,
-                metrics: (0..count)
+                metrics: (0..)
+                    .take(count)
                     .map(|index| standard_metric(unsigned_values(index, 1), SUM | COUNT))
                     .collect(),
             };
@@ -943,15 +946,8 @@ mod tests {
 
             _ = bytes.expect("packet should encode");
             _ = packets.expect("packet should partition");
-            if count == 1 {
-                assert_eq!((encode_polls, partition_polls), (1, 1));
-            } else {
-                assert!(encode_polls > 1, "encoding should yield between metrics");
-                assert!(
-                    partition_polls > 1,
-                    "partitioning should yield between metrics"
-                );
-            }
+            assert_yields_for_many(count, encode_polls, "encoding", "between metrics");
+            assert_yields_for_many(count, partition_polls, "partitioning", "between metrics");
         }
     }
 
@@ -1006,11 +1002,7 @@ mod tests {
                 let (packets, polls) = count_polls(partition_bounded(packet, usize::MAX)).await;
 
                 _ = packets.expect("packet should partition");
-                if count == 1 {
-                    assert_eq!(polls, 1, "one metric should not yield");
-                } else {
-                    assert!(polls > 1, "partitioning should yield on metric bytes");
-                }
+                assert_yields_for_many(count, polls, "partitioning", "on metric bytes");
             }
         }
     }
