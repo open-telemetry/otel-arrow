@@ -1277,7 +1277,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "benchmarks"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "async-unsync",
@@ -7502,7 +7502,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "clap",
  "dhat",
@@ -7522,7 +7522,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-admin"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "axum",
  "chrono",
@@ -7546,7 +7546,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-admin-api"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "otel-arrow-dfe-admin-types",
@@ -7569,7 +7569,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-admin-types"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "otel-arrow-dfe-config",
  "serde",
@@ -7578,7 +7578,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-channel"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -7586,7 +7586,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-component-inventory"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "otel-arrow-dfe-contrib-extensions",
  "otel-arrow-dfe-contrib-nodes",
@@ -7600,7 +7600,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-component-inventory-syntax"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -7608,7 +7608,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-config"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "byte-unit",
  "hashbrown 0.17.2",
@@ -7637,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-contrib-extensions"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "azure_core 1.2.0-beta.2",
@@ -7680,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-contrib-nodes"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -7785,7 +7785,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-control-channel"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -7794,7 +7794,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-controller"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -7837,7 +7837,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-core-nodes"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -7930,7 +7930,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-ctl"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -7954,7 +7954,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-dev-nodes"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "humantime-serde",
@@ -7983,7 +7983,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-engine"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -8027,7 +8027,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-engine-macros"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "otel-arrow-dfe-component-inventory-syntax",
  "proc-macro2",
@@ -8037,14 +8037,14 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-expohisto"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "otel-arrow-dfe-filelog-checkpoint"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "crc",
  "dhat",
@@ -8059,7 +8059,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-otap"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -8126,7 +8126,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -8171,7 +8171,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-codec"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "bytes",
@@ -8194,7 +8194,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-otlp-macros"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "otel-arrow-dfe-pdata-otlp-model",
  "proc-macro2",
@@ -8204,7 +8204,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-otlp-model"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "tonic-prost-build",
 ]
@@ -8215,7 +8215,7 @@ version = "0.54.1"
 
 [[package]]
 name = "otel-arrow-dfe-policy-engine"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -8229,7 +8229,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-query-engine"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -8260,7 +8260,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-query-engine-languages"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8275,7 +8275,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-query-engine-playground"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "axum",
@@ -8291,7 +8291,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-quiver"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -8315,7 +8315,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-quiver-e2e"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -8336,7 +8336,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-scraper"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -8365,7 +8365,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-state"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "chrono",
  "flume",
@@ -8382,7 +8382,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-telemetry"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -8415,7 +8415,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-telemetry-macros"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8424,18 +8424,18 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-test-net"
-version = "0.68.0"
+version = "0.69.0"
 
 [[package]]
 name = "otel-arrow-dfe-test-tls-certs"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "rcgen",
 ]
 
 [[package]]
 name = "otel-arrow-dfe-validation"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8478,7 +8478,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-wasm-guest-sdk"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8487,7 +8487,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-wasm-host"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "arrow",
  "arrow-cast",
@@ -13739,7 +13739,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
