@@ -599,6 +599,12 @@ async fn update_log_attributes(
     let (updated_output, row_ids, parent_id_remap) =
         resolve_log_ids(output, candidates, budget).await?;
     let mut builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+    // Guard Arrow 32-bit byte offsets across key/str/bytes/ser columns before appending so
+    // oversized batches return an error even if AdaptiveArrayBuilder falls back to native arrays.
+    let mut key_bytes = 0usize;
+    let mut str_bytes = 0usize;
+    let mut bytes_bytes = 0usize;
+    let mut ser_bytes = 0usize;
 
     if let Some(existing) = existing_attrs
         && existing.num_rows() > 0
@@ -697,6 +703,7 @@ async fn update_log_attributes(
                     "unsupported LogAttrs value type {raw_type}"
                 )))
             })?;
+            key_bytes = checked_string_bytes(key_bytes, key.len())?;
             builder.append_parent_id(&parent_id);
             builder.append_key(key);
             budget.consume(0, key.len()).await;
@@ -710,6 +717,7 @@ async fn update_log_attributes(
                         .as_ref()
                         .and_then(|col| col.str_at(row))
                         .unwrap_or_default();
+                    str_bytes = checked_string_bytes(str_bytes, value.len())?;
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_str(value.as_bytes());
                 }
@@ -742,11 +750,13 @@ async fn update_log_attributes(
                         .as_ref()
                         .and_then(|col| col.slice_at(row))
                         .unwrap_or_default();
+                    bytes_bytes = checked_string_bytes(bytes_bytes, value.len())?;
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_bytes(value);
                 }
                 AttributeValueType::Map => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        ser_bytes = checked_string_bytes(ser_bytes, value.len())?;
                         budget.consume(0, value.len()).await;
                         builder.any_values_builder.append_map(value);
                     } else {
@@ -755,6 +765,7 @@ async fn update_log_attributes(
                 }
                 AttributeValueType::Slice => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        ser_bytes = checked_string_bytes(ser_bytes, value.len())?;
                         budget.consume(0, value.len()).await;
                         builder.any_values_builder.append_slice(value);
                     } else {
@@ -776,10 +787,12 @@ async fn update_log_attributes(
         let parent_id = row_ids[row].expect("assigned parent id");
         builder.append_parent_id_n(&parent_id, candidate.attributes.len());
         for (key, value) in &candidate.attributes {
+            key_bytes = checked_string_bytes(key_bytes, key.len())?;
             budget.consume(1, key.len()).await;
             builder.append_key(key.as_str());
             match value {
                 StagedAttrValue::Str(s) => {
+                    str_bytes = checked_string_bytes(str_bytes, s.len())?;
                     budget.consume(0, s.len()).await;
                     builder.any_values_builder.append_str(s.as_bytes());
                 }
