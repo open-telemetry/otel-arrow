@@ -1139,7 +1139,7 @@ impl<'a> ExprPlanner<'a> {
     fn plan_comparison(
         &self,
         left_expr: &ScalarExpression,
-        mut operator: Operator,
+        operator: Operator,
         right_expr: &ScalarExpression,
         case_sensitive: bool,
         functions: &[PipelineFunction],
@@ -1178,6 +1178,9 @@ impl<'a> ExprPlanner<'a> {
         let mut right = self.plan_scalar(right_expr, functions)?;
         let either_side_literal = is_literal_eval(&left) || is_literal_eval(&right);
 
+        // handle case-insensitive equality
+        let is_case_insensitive_equals = !case_sensitive && operator == Operator::Eq;
+
         // Try fused attribute comparison optimization: when one side is an attribute
         // access and the other is a typed literal, skip the expensive key-filter +
         // value-projection materialization step.
@@ -1196,15 +1199,6 @@ impl<'a> ExprPlanner<'a> {
         // resolve the sub-field based on the other side's type
         resolve_body_field_in_planned_ops(&mut left, &mut right);
 
-        // handle case-insensitive equality
-        // TODO once the changes from https://github.com/apache/arrow-rs/pull/9871 are released
-        // we can use the `eq_ascii_ignore_case` kernel here instead of having to escape like this
-        if !case_sensitive && operator == Operator::Eq {
-            operator = Operator::ILikeMatch;
-            escape_like_literals(&mut left);
-            escape_like_literals(&mut right);
-        }
-
         // apply type coercion (ignore result type -- comparisons always produce bool)
         if let (Some(le), Some(re), Some(lt), Some(rt)) =
             extract_coercion_parts(&mut left, &mut right)
@@ -1221,14 +1215,18 @@ impl<'a> ExprPlanner<'a> {
             resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
         }
         let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
-        if !either_side_literal {
-            // if we're here, it means both sides of the comparison are not literals. For
-            // these cases, we want to use a special comparison evaluation which handles:
+        if !either_side_literal || is_case_insensitive_equals {
+            // When both sides of the comparison are not literals, we want to use a special
+            // comparison evaluation which handles:
             // - when each side resolves to a different type (the normal DF binary expr evaluation
             //   produces an error for this case)
-            // - when both sides are null we treat want to treat this as equal whereas datafusion
-            //   will produce a `null` which may get coerced into false by ScopedExpr.
-            expr = self.compare_using_udf(operator, expr);
+            // - when both sides are null we want to treat this as equal whereas datafusion will
+            //   produce a `null` which may get coerced into false by ScopedExpr.
+            //
+            // This special function also handles the case-insensitive string equality check, which
+            // is why it is also used for that purpose regardless of whether either side is a
+            // literal.
+            expr = self.compare_using_udf(operator, expr, case_sensitive);
         }
 
         Ok(expr)
@@ -1236,8 +1234,13 @@ impl<'a> ExprPlanner<'a> {
 
     /// Switches from using datafusion's BinaryExpr for comparison to a custom scalar UDF wrapping
     /// [`compare`](crate::pipeline::filter::compare::compare)
-    fn compare_using_udf(&self, op: Operator, expr: ScopedExpr) -> ScopedExpr {
-        fn transform_leaf(eval: LeafEval) -> LeafEval {
+    fn compare_using_udf(
+        &self,
+        op: Operator,
+        expr: ScopedExpr,
+        case_sensitive: bool,
+    ) -> ScopedExpr {
+        fn transform_leaf(eval: LeafEval, case_sensitive: bool) -> LeafEval {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr: Expr::BinaryExpr(binary_expr),
@@ -1252,6 +1255,7 @@ impl<'a> ExprPlanner<'a> {
                         *binary_expr.left,
                         binary_expr.op,
                         *binary_expr.right,
+                        case_sensitive,
                     ),
                     physical_expr,
                     projection,
@@ -1271,14 +1275,14 @@ impl<'a> ExprPlanner<'a> {
         match expr {
             ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
                 scope,
-                eval: transform_leaf(eval),
+                eval: transform_leaf(eval, case_sensitive),
             },
             ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
                 children,
                 default_null_children: true,
                 align_children_to_record: op == Operator::Eq,
                 short_circuit: None,
-                eval: transform_leaf(eval),
+                eval: transform_leaf(eval, case_sensitive),
             },
             other => other,
         }
