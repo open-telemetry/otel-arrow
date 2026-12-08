@@ -4,8 +4,9 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 `OtapArrowRecords` log batches (tracked in [issue #4726][i4726] and
 [issue #4718][i4718]).
 
-> **Work in progress:** This crate currently provides the policy data model and
-> core matching helpers. Policy compilation, columnar log filtering, and log
+> **Work in progress:** This crate currently provides the policy data model,
+> core matching helpers, pooled dense bitsets, and the per-field required
+> n-gram string index. Policy compilation, columnar log filtering, and log
 > transforms are not yet implemented.
 
 ## Implemented
@@ -19,6 +20,12 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   nesting depth 64, 256 KiB NFA size, and 64 KiB hybrid DFA cache),
   non-exponential (`O(|P| * |T|)`, linear in text length for fixed pattern
   length) `glob` matching, and exact `i64`/`f64` numeric comparison.
+- Lazily allocated dense bitset (`DenseBitset`) with bounded scratch buffer
+  pooling (`BitsetBufferPool`) and Apache Arrow `BooleanArray` / `NullBuffer` /
+  `BooleanBuffer` interop.
+- Per-field required n-gram inverted index (`FieldStringIndex`) backed by
+  `aho-corasick` (`MatchKind::Standard`) with HIR/glob n-gram extraction and
+  monotonic generation-stamped scan scratch buffers (`StringScanScratch`).
 - Zero C/C++ build dependencies, relying only on crates already present in
   `rust/otap-dataflow/Cargo.lock`.
 

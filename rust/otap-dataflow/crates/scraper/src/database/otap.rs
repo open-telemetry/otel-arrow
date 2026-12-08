@@ -465,12 +465,14 @@ fn cell_to_any(value: CellValue) -> Result<AnyValue, OtlpMappingError> {
         | CellValue::String(value)
         | CellValue::Timestamp(value)
         | CellValue::TimestampTz(value)
+        | CellValue::NativeTimestampBeforeEpoch(value)
         | CellValue::Interval(value) => string_value(value),
     })
 }
 
 fn parse_event_time(value: &CellValue, column: &str) -> Result<Option<u64>, OtlpMappingError> {
     let text = match value {
+        CellValue::NativeTimestampBeforeEpoch(_) => return Ok(None),
         CellValue::Timestamp(value) | CellValue::TimestampTz(value) | CellValue::String(value) => {
             value
         }

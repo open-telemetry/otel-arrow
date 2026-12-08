@@ -670,8 +670,8 @@ mod test {
         local::message::LocalSender,
         message::Sender,
         node::NodeWithPDataSender,
-        pdata_context::Metadata,
         testing::{
+            context::{ContextFixture, captured_headers, headers_metadata, peer},
             processor::{TEST_OUT_PORT_NAME, TestContext, TestRuntime},
             single_node_test_context, test_node, test_nodes,
         },
@@ -1186,20 +1186,16 @@ mod test {
             });
     }
 
-    /// Scenario: Two configured OTTL statements transform one incoming logs message.
-    /// Guarantees: The message is counted as one successful OTTL operation, not once per statement.
-    #[test]
-    fn test_simple_ottl_pipeline() {
-        let runtime = TestRuntime::<OtapPdata>::new();
+    /// Helper to run a transform processor with the given OTTL log statements over one batch
+    /// of two log records, asserting that every output record has severity_text "ERROR" and
+    /// event_name "processed" and that exactly one successful OTTL operation is reported.
+    fn run_ottl_statements(statements: &[&str], runtime: TestRuntime<OtapPdata>) {
         let telemetry_registry = runtime.metrics_registry();
         let metrics_reporter = runtime.metrics_reporter();
         let processor = try_create_with_config(
             json!({
                 "ottl": {
-                    "log_statements": [
-                        "set(severity_text, \"ERROR\")",
-                        "set(event_name, \"processed\")"
-                    ]
+                    "log_statements": statements
                 }
             }),
             &runtime,
@@ -1208,17 +1204,12 @@ mod test {
         runtime
             .set_processor(processor)
             .run_test(|mut ctx| async move {
-                let log_records = vec![
-                    LogRecord::build().severity_text("INFO").finish(),
-                    LogRecord::build().severity_text("ERROR").finish(),
-                ];
-
                 let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData {
                     resource_logs: vec![ResourceLogs::new(
                         Resource::default(),
                         vec![ScopeLogs::new(
                             InstrumentationScope::default(),
-                            log_records.clone(),
+                            create_log_records(&["INFO", "ERROR"]),
                         )],
                     )],
                 }));
@@ -1285,6 +1276,35 @@ mod test {
                     Some(1)
                 );
             });
+    }
+
+    /// Scenario: Two configured OTTL statements transform one incoming logs message.
+    /// Guarantees: The message is counted as one successful OTTL operation, not once per statement.
+    #[test]
+    fn test_simple_ottl_pipeline() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        run_ottl_statements(
+            &[
+                "set(severity_text, \"ERROR\")",
+                "set(event_name, \"processed\")",
+            ],
+            runtime,
+        );
+    }
+
+    /// Scenario: Two OTTL statements written as record-prefixed field paths transform one
+    /// incoming logs message.
+    /// Guarantees: log.column_name maps to the column_name inside log_statements
+    #[test]
+    fn test_simple_ottl_pipeline_field_paths() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        run_ottl_statements(
+            &[
+                "set(log.severity_text, \"ERROR\")",
+                "set(log.event_name, \"processed\")",
+            ],
+            runtime,
+        );
     }
 
     #[test]
@@ -1970,7 +1990,7 @@ mod test {
     fn test_conditional_on_signal_type() {
         // test ensure it will only operate on all signals
         let runtime = TestRuntime::<OtapPdata>::new();
-        let query = r#"signals | 
+        let query = r#"signals |
             if (is Log) {
                 set attributes["is_log"] = true
             } else if (is Metric) {
@@ -2217,9 +2237,8 @@ mod test {
                     "bar".to_string(),
                 ));
 
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // create another batch that doesn't have the transport header
@@ -2271,9 +2290,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // batch without the transport header -- should be filtered out
@@ -2329,9 +2347,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch.clone().into());
 
                 // create another batch that doesn't have the transport header
@@ -2382,9 +2399,8 @@ mod test {
                     ContextEntryName::try_from("tenant").unwrap(),
                     "acme".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // batch with tenant=other header -- should route to other_route
@@ -2396,9 +2412,8 @@ mod test {
                     ContextEntryName::try_from("tenant").unwrap(),
                     "other".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata2 = OtapPdata::new(context, batch2.into());
 
                 ctx.process(Message::PData(pdata1.clone())).await.unwrap();
@@ -2799,8 +2814,13 @@ mod test {
                     1,
                     upstream_node_id,
                 )
-                .with_transport_headers(headers.clone())
-                .with_peer_addr(peer_addr);
+                .with_metadata(
+                    ContextFixture::builder()
+                        .capture(&headers)
+                        .retain_original_names()
+                        .compile_standalone()
+                        .form_captured(&headers, Some(peer_addr)),
+                );
 
                 ctx.process(Message::PData(pdata))
                     .await
@@ -2817,14 +2837,12 @@ mod test {
                     ("info_port", &info_ctx),
                 ] {
                     assert_eq!(
-                        context
-                            .transport_headers()
-                            .expect("transport headers retained"),
-                        &headers,
+                        captured_headers(context.metadata()).expect("transport headers retained"),
+                        headers,
                         "{port} lost the inbound transport headers"
                     );
                     assert_eq!(
-                        context.peer_addr(),
+                        peer(context.metadata()),
                         Some(peer_addr),
                         "{port} lost the inbound peer address"
                     );

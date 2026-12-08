@@ -20,10 +20,6 @@ use crate::receiver::ReceiverWrapper;
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::testing::{CtrlMsgCounters, setup_test_runtime};
 use otel_arrow_dfe_channel::error::RecvError;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::transport_policy::HeaderCapturePolicy;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use serde_json::Value;
 use std::fmt::Debug;
@@ -237,13 +233,7 @@ impl<PData: Clone + Debug + 'static> TestRuntime<PData> {
     /// Sets an arriving receiver, supplying a default arrival binding only for an unbound fixture.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_arrival_receiver(self, receiver: ReceiverWrapper<PData>) -> TestPhase<PData> {
-        let (ReceiverWrapper::Local { node_bindings, .. }
-        | ReceiverWrapper::Shared { node_bindings, .. }) = &receiver;
-        if node_bindings.is_none() {
-            self.set_receiver(receiver.with_capture_policy(None))
-        } else {
-            self.set_receiver(receiver)
-        }
+        self.set_receiver(receiver.with_default_arrival())
     }
 }
 
@@ -253,11 +243,19 @@ impl<PData: Clone + Debug + 'static> TestRuntime<PData> {
 pub fn with_arrival_binding<PData>(
     mut handler: crate::shared::receiver::EffectHandler<PData>,
 ) -> crate::shared::receiver::EffectHandler<PData> {
-    if handler.node_bindings().is_none() {
-        // A cleared capture policy installs a default arrival binding.
-        handler.set_capture_policy(None);
-    }
+    handler.install_default_arrival();
     handler
+}
+
+/// Installs compiled bindings on a hand-built receiver wrapper, as the
+/// pipeline build does.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_node_bindings<PData>(
+    receiver: ReceiverWrapper<PData>,
+    bindings: std::sync::Arc<crate::pdata_context::NodeBindings>,
+) -> ReceiverWrapper<PData> {
+    receiver.with_node_bindings(Some(bindings))
 }
 
 impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
@@ -267,27 +265,6 @@ impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
 }
 
 impl<PData: Debug + 'static> TestPhase<PData> {
-    /// Sets a capture policy on the receiver wrapper for transport header testing.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn with_capture_policy(mut self, policy: Option<HeaderCapturePolicy>) -> Self {
-        self.receiver = self
-            .receiver
-            .with_capture_policy(policy.map(|policy| policy.compile(|_| true)));
-        self
-    }
-
-    /// Sets an authorized identity policy on the receiver wrapper for testing.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn with_authorized_identity_policy(
-        mut self,
-        policy: Option<AuthorizedIdentityPolicy>,
-    ) -> Self {
-        self.receiver = self.receiver.with_authorized_identity_policy(policy);
-        self
-    }
-
     /// Starts the test scenario by executing the provided function with the test context.
     pub fn run_test<F, Fut>(mut self, f: F) -> ValidationPhase<PData>
     where

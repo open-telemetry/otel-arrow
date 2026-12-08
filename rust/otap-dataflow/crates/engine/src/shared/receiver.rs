@@ -46,15 +46,14 @@ use crate::pdata_context::{Arrival, ContextError, Metadata, NodeBindings};
 use crate::readiness::ReadinessSignaller;
 use crate::receiver::ReceiverContextMaterialization;
 #[cfg(any(test, feature = "test-utils"))]
-use crate::receiver::legacy_bindings_mut;
+use crate::receiver::default_arrival_bindings;
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::terminal_state::TerminalState;
 use async_trait::async_trait;
 use otel_arrow_dfe_channel::error::RecvError;
 use otel_arrow_dfe_config::PortName;
-use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
-use otel_arrow_dfe_config::context::transport_policy::{CaptureStats, CompiledHeaderCapturePolicy};
+use otel_arrow_dfe_config::context::transport_policy::CaptureStats;
 use otel_arrow_dfe_pdata_codec::CodecService;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetHandler};
@@ -114,8 +113,8 @@ pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     /// Output-port router.
     pub router: OutputRouter<SharedSender<PData>>,
-    /// Runtime bindings: compiler-owned and shared with the node's pipeline
-    /// context, or handler-local when created by the legacy policy setters.
+    /// Compiler-owned runtime bindings shared with the node's pipeline context,
+    /// or a test default arrival.
     node_bindings: Option<Arc<NodeBindings>>,
     /// Data-type-specific context materialization shared by request handlers.
     context_materialization_plan: Option<ReceiverContextMaterialization<PData>>,
@@ -177,40 +176,14 @@ impl<PData> EffectHandler<PData> {
         self.core.node_interests()
     }
 
-    /// Returns the capture policy.
-    ///
-    /// `None` disables capture.
-    #[must_use]
-    pub fn capture_policy(&self) -> Option<&CompiledHeaderCapturePolicy> {
-        self.node_bindings.as_deref()?.header_capture_policy()
-    }
-
-    /// Sets the capture policy for transport header extraction.
+    /// Installs a default arrival binding when the handler has no node bindings.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_capture_policy(&mut self, policy: Option<CompiledHeaderCapturePolicy>) {
-        self.legacy_bindings_mut().set_header_capture_policy(policy);
-    }
-
-    /// Returns the authorized identity claim projection policy.
-    #[must_use]
-    pub fn authorized_identity_policy(&self) -> Option<&AuthorizedIdentityPolicy> {
-        self.node_bindings.as_deref()?.authorized_identity_policy()
-    }
-
-    /// Sets the authorized identity claim projection policy.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_authorized_identity_policy(&mut self, policy: Option<AuthorizedIdentityPolicy>) {
-        self.legacy_bindings_mut()
-            .set_authorized_identity_policy(policy);
-    }
-
-    /// Returns bindings for the legacy policy setters.
-    #[cfg(any(test, feature = "test-utils"))]
-    fn legacy_bindings_mut(&mut self) -> &mut NodeBindings {
-        legacy_bindings_mut(
-            &mut self.node_bindings,
-            self.context_materialization_plan.as_ref(),
-        )
+    pub(crate) fn install_default_arrival(&mut self) {
+        if self.node_bindings.is_none() {
+            self.node_bindings = Some(default_arrival_bindings(
+                self.context_materialization_plan.as_ref(),
+            ));
+        }
     }
 
     /// Returns this receiver's immutable runtime bindings.
@@ -239,6 +212,9 @@ impl<PData> EffectHandler<PData> {
     }
 
     /// Materializes configured context entries before receiver output.
+    ///
+    /// Used by the send-time context materializer; not a node-facing API.
+    #[doc(hidden)]
     pub fn materialize_context(&self, data: &mut PData) {
         if let Some(materialization) = &self.context_materialization_plan {
             materialization.apply(data);
