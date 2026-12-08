@@ -5,7 +5,7 @@
 
 use super::config::{Config, ExtractConfig, sanitize_endpoint_for_log};
 use otel_arrow_dfe_config::error::Error as ConfigError;
-use otel_arrow_dfe_otap::tls_utils::read_file_with_limit_sync;
+use otel_arrow_dfe_otap::tls_utils::{read_file_with_limit_async, read_file_with_limit_sync};
 use regex::Regex;
 use reqwest::{Certificate, Url, redirect};
 use serde::Deserialize;
@@ -17,6 +17,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+
+/// Hard cap on kubelet `/pods` HTTP response bodies (32 MiB) to bound memory use.
+pub(super) const MAX_KUBELET_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Regex for `/var/log/pods/<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log*`
 /// (including Windows backslash separators).
@@ -569,12 +572,9 @@ impl KubeletPoller {
         let mut req = self.client.get(self.endpoint.clone());
 
         if let Some(token_file) = &self.token_file {
-            match tokio::fs::read_to_string(token_file).await {
-                Ok(raw) => {
-                    let token = raw.trim();
-                    if !token.is_empty() {
-                        req = req.bearer_auth(token);
-                    }
+            match read_token_file(token_file).await {
+                Ok(token) => {
+                    req = req.bearer_auth(token);
                     self.cache
                         .stats
                         .token_warn_logged
@@ -590,9 +590,12 @@ impl KubeletPoller {
                         otel_warn!(
                             "k8sattributes_processor.token_read_failed",
                             path = token_file.as_str(),
-                            error = %err
+                            error = err.as_str()
                         );
                     }
+                    // Fail closed when token authentication is configured so we never issue
+                    // unauthenticated requests or mask a broken token mount.
+                    return Err(format!("failed to load kubelet token '{token_file}': {err}"));
                 }
             }
         }
@@ -607,10 +610,7 @@ impl KubeletPoller {
             return Err(format!("kubelet returned HTTP status {status}"));
         }
 
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed to read kubelet response body: {e}"))?;
+        let body = read_bounded_body(resp, MAX_KUBELET_RESPONSE_BYTES).await?;
 
         let parsed = parse_pod_list(&body)?;
         let mut pods: HashMap<String, HashMap<String, Vec<(String, String)>>> = HashMap::new();
@@ -621,6 +621,49 @@ impl KubeletPoller {
 
         Ok(PodCacheSnapshot { pods })
     }
+}
+
+async fn read_token_file(path: &str) -> Result<String, String> {
+    let bytes = read_file_with_limit_async(Path::new(path))
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw = String::from_utf8(bytes).map_err(|e| format!("token file is not valid UTF-8: {e}"))?;
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("token file is empty".to_string());
+    }
+    Ok(token.to_string())
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "kubelet response Content-Length {len} exceeds maximum allowed {max_bytes} bytes"
+        ));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut body = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read kubelet response body: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "kubelet response body exceeds maximum allowed {max_bytes} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
 }
 
 #[cfg(test)]

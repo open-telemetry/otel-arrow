@@ -262,6 +262,14 @@ impl Config {
                     .to_string(),
             });
         }
+        if let Some(token_file) = &self.token_file
+            && token_file.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidUserConfig {
+                error: "token_file cannot be empty when specified (set to null to disable)"
+                    .to_string(),
+            });
+        }
         if let Some(ca_file) = &self.ca_file
             && ca_file.trim().is_empty()
         {
