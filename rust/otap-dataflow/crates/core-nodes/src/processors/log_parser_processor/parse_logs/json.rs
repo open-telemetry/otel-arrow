@@ -259,8 +259,8 @@ impl Document {
             Value::Object | Value::Array => {
                 json_buf.clear();
                 let _ = self.write_json_node(index, json_buf);
-                let s = std::str::from_utf8(json_buf)
-                    .expect("JSON serialization produces valid UTF-8");
+                let s =
+                    std::str::from_utf8(json_buf).expect("JSON serialization produces valid UTF-8");
                 Some(AttrValue::Str(intern(s)))
             }
         }
