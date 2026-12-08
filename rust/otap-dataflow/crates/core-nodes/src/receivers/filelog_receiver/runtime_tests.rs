@@ -1419,6 +1419,7 @@ fn rename_recreate_rotation_drains_trailing_and_switches_losslessly() {
     let mut fixture = Fixture::new(b"pre-1\n");
     fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
     fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
     let pipeline = Pipeline::start(&fixture, None);
 
     pipeline.next("pre-1").reply.send(true).unwrap();
@@ -1514,6 +1515,7 @@ fn rename_recreate_rotation_with_start_at_end_reads_replacement_from_zero() {
     fixture.config["start_at"] = "end".into();
     fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
     fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
     let pipeline = Pipeline::start(&fixture, None);
 
     pipeline
@@ -1547,6 +1549,7 @@ fn restart_recovery_after_rename_recreate_rotation() {
     let mut fixture = Fixture::new(b"old-1\n");
     fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
     fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
     let pipeline = Pipeline::start(&fixture, None);
 
     pipeline.next("old-1").reply.send(true).unwrap();
@@ -1582,4 +1585,70 @@ fn restart_recovery_after_rename_recreate_rotation() {
     let active = state.get_by_locator(&loc).expect("active replacement");
     assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
     assert_eq!(active.committed_offset, 18);
+}
+
+/// Scenario: a rotated file hits temporary EOF while a writer still appends late bytes before `rotation.rotate_wait` expires.
+/// Guarantees: permanent EOF is not confirmed on the first EOF, late bytes reset the wait window and are delivered before finalization, and switchover proceeds once `rotate_wait` elapses with no new bytes.
+#[test]
+fn rotate_wait_drains_late_trailing_bytes_before_finalization() {
+    let mut fixture = Fixture::new(b"pre-1\n");
+    let start = Instant::now();
+    let (clock_tx, clock_rx) = tokio::sync::watch::channel(start);
+    let (synced_tx, _synced_rx) = flume::bounded(16);
+    fixture.sync_clock = Some(SyncClock {
+        now: clock_rx,
+        synced: synced_tx,
+    });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "5s"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("initial EOF before rotate");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    writer1.write_all(b"trailing-1\n").unwrap();
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+
+    // Receiving trailing-1 with a 1h eof_reprobe_interval proves Rotating woke the reader.
+    pipeline.next("trailing-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 17);
+    // Barrier: forces a worker turn after applied so Rotating observes its first EOF and arms rotate_wait.
+    assert_eq!(pipeline.snapshot().0, 17);
+
+    // Advance below rotate_wait: replacement must not be admitted yet.
+    let _ = clock_tx.send_replace(start + Duration::from_secs(4));
+    assert_eq!(pipeline.snapshot().0, 17);
+    assert!(pipeline.received.is_empty());
+
+    // Write late trailing bytes before the 5s window completes, then advance to the 5s deadline.
+    writer1.write_all(b"trailing-late\n").unwrap();
+    drop(writer1);
+    let _ = clock_tx.send_replace(start + Duration::from_secs(5));
+    pipeline.next("trailing-late").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 31);
+
+    // Progress reset eof_since at t+5s, so t+9s must still wait before finalizing and switching.
+    assert_eq!(pipeline.snapshot().0, 31);
+    let _ = clock_tx.send_replace(start + Duration::from_secs(9));
+    assert_eq!(pipeline.snapshot().0, 31);
+    assert!(pipeline.received.is_empty());
+
+    // Advancing to t+10s completes the refreshed rotate_wait and switches to the replacement file.
+    let _ = clock_tx.send_replace(start + Duration::from_secs(10));
+    pipeline.next("new-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+
+    pipeline.shutdown();
+    pipeline.join();
 }

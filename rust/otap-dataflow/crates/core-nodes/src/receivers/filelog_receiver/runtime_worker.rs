@@ -356,6 +356,7 @@ enum ReaderTransition {
     },
     Rotating {
         offer: Option<Box<Offer>>,
+        eof_since: Option<Instant>,
         eof_confirmed: bool,
         terminal_framed: bool,
         lost_handle: bool,
@@ -454,6 +455,7 @@ pub(super) fn run(
     let probe_initial_backoff = settings.settings().retry.initial_backoff;
     let store_backoff = settings.settings().retry.max_backoff;
     let on_truncate = settings.settings().rotation.on_truncate;
+    let rotate_wait = settings.settings().rotation.rotate_wait;
     let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
     let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     let (active_locator_tx, active_locator_rx) = watch::channel(None);
@@ -594,6 +596,7 @@ pub(super) fn run(
                         {
                             active.transition = ReaderTransition::Rotating {
                                 offer: None,
+                                eof_since: None,
                                 eof_confirmed: true,
                                 terminal_framed: true,
                                 lost_handle: true,
@@ -814,15 +817,32 @@ pub(super) fn run(
                     }
                 }
                 ReaderTransition::Rotating {
+                    eof_since,
                     eof_confirmed,
                     terminal_framed,
                     lost_handle,
                     ..
                 } => {
                     if !*eof_confirmed && !*lost_handle {
+                        if let Some(since) = *eof_since {
+                            let confirm_at = since
+                                .checked_add(rotate_wait)
+                                .ok_or("rotate_wait deadline overflow")?;
+                            if now >= confirm_at
+                                && permission.read
+                                && permission.process
+                                && permission.memory
+                            {
+                                // Wake after rotate_wait so a final probe confirms no late bytes arrived.
+                                scheduler.wake_reader(active.key);
+                            }
+                        }
                         let turn = scheduler.turn(now, permission, sink, &probe_waker, || {
                             cancel.is_cancelled()
                         });
+                        if turn.bytes > 0 {
+                            *eof_since = None;
+                        }
                         if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                             sink.builder.seal()?;
                             if sink.builder.retained().is_none()
@@ -833,8 +853,25 @@ pub(super) fn run(
                             }
                         }
                         match turn.reason {
-                            Reason::Progress => deadline = Some(now),
-                            Reason::Eof => *eof_confirmed = true,
+                            Reason::Progress => {
+                                *eof_since = None;
+                                deadline = Some(now);
+                            }
+                            Reason::Eof => {
+                                let since = *eof_since.get_or_insert(now);
+                                let confirm_at = since
+                                    .checked_add(rotate_wait)
+                                    .ok_or("rotate_wait deadline overflow")?;
+                                if now >= confirm_at {
+                                    *eof_confirmed = true;
+                                } else {
+                                    deadline = scheduler
+                                        .next_deadline(permission, sink)
+                                        .into_iter()
+                                        .chain(Some(confirm_at))
+                                        .min();
+                                }
+                            }
                             Reason::Transition(Transition::Replaced) => *lost_handle = true,
                             Reason::Transition(Transition::Shrunk | Transition::Changed)
                                 if on_truncate == TruncatePolicy::ReadNew =>
@@ -854,7 +891,19 @@ pub(super) fn run(
                             | Reason::Probe
                             | Reason::Retry(_)
                             | Reason::OpenBackoff => {
-                                deadline = scheduler.next_deadline(permission, sink);
+                                let mut next = scheduler.next_deadline(permission, sink);
+                                if matches!(turn.reason, Reason::Idle)
+                                    && permission.read
+                                    && permission.process
+                                    && permission.memory
+                                    && let Some(since) = *eof_since
+                                {
+                                    let confirm_at = since
+                                        .checked_add(rotate_wait)
+                                        .ok_or("rotate_wait deadline overflow")?;
+                                    next = next.into_iter().chain(Some(confirm_at)).min();
+                                }
+                                deadline = next;
                             }
                             Reason::Cancelled => break,
                             other => {
@@ -1092,6 +1141,7 @@ pub(super) fn run(
                     scheduler.wake_reader(active.key);
                     active.transition = ReaderTransition::Rotating {
                         offer: Some(Box::new(offer)),
+                        eof_since: None,
                         eof_confirmed: false,
                         terminal_framed: false,
                         lost_handle: false,
