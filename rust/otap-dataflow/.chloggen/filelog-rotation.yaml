@@ -3,7 +3,6 @@ component: pipeline
 note: "Add truncate (on_truncate: read_new) and rename+recreate log rotation support to the experimental Linux filelog receiver."
 issues: [2844]
 subtext: |
-  Supports copytruncate epoch resets via ResetAfterTruncate and kubelet-style
-  rename+recreate inode replacement, draining the rotated descriptor through
-  Ack-gated checkpointing and RotatedFinalized before switching to the new
-  inode at offset 0.
+  Supports copytruncate epoch resets from byte zero and kubelet-style
+  rename+recreate rotation, draining remaining bytes on the rotated file
+  through Ack-gated checkpointing before switching to the new file at offset 0.
