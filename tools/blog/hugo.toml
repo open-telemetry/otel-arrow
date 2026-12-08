@@ -1,0 +1,7 @@
+baseURL = 'https://open-telemetry.github.io/otel-arrow/blog/'
+title = 'OTel-Arrow Blog'
+locale = 'en-US'
+contentDir = 'blog'
+layoutDir = 'tools/blog/layouts'
+publishDir = 'dist/blog'
+disableKinds = ['taxonomy', 'term', 'RSS', 'sitemap']
