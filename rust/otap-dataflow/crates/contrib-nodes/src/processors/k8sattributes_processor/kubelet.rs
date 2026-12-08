@@ -235,7 +235,7 @@ pub(super) fn parse_pod_list(
         }
 
         let node_name = pod.spec.and_then(|s| s.node_name).filter(|n| !n.is_empty());
-        let owner = resolve_owner(&pod.metadata.owner_references);
+        let owner = resolve_owner(&pod.metadata.owner_references, &pod.metadata.labels);
 
         let _ = pods.insert(
             (pod.metadata.namespace, pod.metadata.name),
@@ -251,37 +251,65 @@ pub(super) fn parse_pod_list(
     Ok(pods)
 }
 
-fn resolve_owner(refs: &[OwnerReference]) -> Option<WorkloadOwner> {
-    // Prefer the controller ownerReference when present, falling back to the first named owner.
-    let chosen = refs
+fn resolve_owner(
+    refs: &[OwnerReference],
+    labels: &BTreeMap<String, String>,
+) -> Option<WorkloadOwner> {
+    // Prefer the controller ownerReference when present; otherwise fall back to the first
+    // recognized workload controller kind so preceding custom CRDs do not mask it.
+    if let Some(controller) = refs
         .iter()
         .find(|r| r.controller == Some(true) && !r.name.is_empty())
-        .or_else(|| refs.iter().find(|r| !r.name.is_empty()))?;
+    {
+        return owner_from_ref(controller, labels);
+    }
+    refs.iter()
+        .filter(|r| !r.name.is_empty())
+        .find_map(|r| owner_from_ref(r, labels))
+}
 
-    match chosen.kind.as_str() {
+fn owner_from_ref(
+    owner: &OwnerReference,
+    labels: &BTreeMap<String, String>,
+) -> Option<WorkloadOwner> {
+    match owner.kind.as_str() {
         "ReplicaSet" => Some(WorkloadOwner::ReplicaSet {
-            deployment_name: infer_deployment_from_replicaset(&chosen.name),
-            name: chosen.name.clone(),
+            deployment_name: infer_deployment_from_replicaset(&owner.name, labels),
+            name: owner.name.clone(),
         }),
-        "Deployment" => Some(WorkloadOwner::Deployment(chosen.name.clone())),
-        "StatefulSet" => Some(WorkloadOwner::StatefulSet(chosen.name.clone())),
-        "DaemonSet" => Some(WorkloadOwner::DaemonSet(chosen.name.clone())),
-        "Job" => Some(WorkloadOwner::Job(chosen.name.clone())),
-        "ReplicationController" => Some(WorkloadOwner::ReplicationController(chosen.name.clone())),
+        "Deployment" => Some(WorkloadOwner::Deployment(owner.name.clone())),
+        "StatefulSet" => Some(WorkloadOwner::StatefulSet(owner.name.clone())),
+        "DaemonSet" => Some(WorkloadOwner::DaemonSet(owner.name.clone())),
+        "Job" => Some(WorkloadOwner::Job(owner.name.clone())),
+        "ReplicationController" => Some(WorkloadOwner::ReplicationController(owner.name.clone())),
         _ => None,
     }
 }
 
 /// Infers a Deployment name from a ReplicaSet name (`<deployment>-<pod-template-hash>`).
 ///
-/// Kubernetes generates ReplicaSet hashes of 5..=10 lowercase alphanumeric characters.
-fn infer_deployment_from_replicaset(replicaset_name: &str) -> Option<String> {
+/// Uses the pod's `pod-template-hash` label when present for exact matching, falling back to
+/// stripping a 5..=10 character lowercase alphanumeric hash suffix containing at least one digit
+/// so standalone ReplicaSets like `api-server` or `web-canary` do not produce false positives.
+fn infer_deployment_from_replicaset(
+    replicaset_name: &str,
+    labels: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(hash) = labels.get("pod-template-hash") {
+        if hash.is_empty() {
+            return None;
+        }
+        let prefix = replicaset_name.strip_suffix(hash)?.strip_suffix('-')?;
+        return (!prefix.is_empty()).then(|| prefix.to_string());
+    }
+
     let (prefix, suffix) = replicaset_name.rsplit_once('-')?;
     if !prefix.is_empty()
         && (5..=10).contains(&suffix.len())
         && suffix
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && suffix.bytes().any(|b| b.is_ascii_digit())
     {
         Some(prefix.to_string())
     } else {
