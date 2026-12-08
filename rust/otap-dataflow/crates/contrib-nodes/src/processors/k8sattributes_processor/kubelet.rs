@@ -16,16 +16,20 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-/// Regex for `/var/log/pods/<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log*`.
+/// Regex for `/var/log/pods/<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log*`
+/// (including Windows backslash separators).
 static VAR_LOG_PODS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:/|^)pods/([^/_]+)_([^/_]+)_([^/]+)/([^/]+)/[^/]+$")
+    Regex::new(r"(?:[/\\]|^)pods[/\\]([^/\\_]+)_([^/\\_]+)_([^/\\]+)[/\\]([^/\\]+)[/\\][^/\\]+$")
         .expect("static pods path regex must compile")
 });
 
-/// Regex for `/var/log/containers/<pod_name>_<namespace>_<container_name>-<container_id>.log*`.
+/// Regex for `/var/log/containers/<pod_name>_<namespace>_<container_name>-<container_id>.log*`
+/// (including Windows backslash separators).
 static VAR_LOG_CONTAINERS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:/|^)containers/([^/_]+)_([^/_]+)_(.+)-([0-9a-fA-F]+)\.log(?:\..+)?$")
-        .expect("static containers path regex must compile")
+    Regex::new(
+        r"(?:[/\\]|^)containers[/\\]([^/\\_]+)_([^/\\_]+)_([^/\\.]+)-([0-9a-fA-F]+)\.log(?:\..+)?$",
+    )
+    .expect("static containers path regex must compile")
 });
 
 /// Pod and container identity parsed from a kubelet or containerd log file path.
