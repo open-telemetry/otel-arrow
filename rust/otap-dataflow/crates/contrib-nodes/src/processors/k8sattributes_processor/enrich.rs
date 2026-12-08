@@ -7,7 +7,9 @@ use super::config::{PodAssociationConfig, PodAssociationSource};
 use super::kubelet::{PodCacheSnapshot, parse_k8s_log_path};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, RecordBatch, StructArray, UInt8Array, UInt16Array,
+    make_array,
 };
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
@@ -387,20 +389,50 @@ fn replace_resource_ids(
             child_arrays.insert(0, id_array);
         }
 
-        // Preserve any non-null rows; if a row previously had a null resource struct but now has a
-        // resource ID, clear its null bit by dropping the struct null buffer when every row has an ID.
-        let new_struct = if new_ids.iter().all(Option::is_some) {
-            StructArray::try_new(child_fields.clone().into(), child_arrays, None)
+        // Preserve existing valid rows and mark newly enriched rows valid; when any previously
+        // null struct row becomes valid, null out its sibling child fields so stale values
+        // underneath the old struct null bitmap are never exposed.
+        let new_nulls = if let Some(existing_nulls) = existing_struct.nulls() {
+            let mut any_null = false;
+            let mut any_unmasked = false;
+            let valid_bits: Vec<bool> = (0..new_ids.len())
+                .map(|i| {
+                    let was_valid = existing_nulls.is_valid(i);
+                    let now_valid = was_valid || new_ids[i].is_some();
+                    if !now_valid {
+                        any_null = true;
+                    }
+                    if !was_valid && now_valid {
+                        any_unmasked = true;
+                    }
+                    now_valid
+                })
+                .collect();
+
+            if any_unmasked {
+                for (col_idx, field) in child_fields.iter_mut().enumerate() {
+                    if field.name() == consts::ID {
+                        continue;
+                    }
+                    child_arrays[col_idx] =
+                        mask_unmasked_child_rows(&child_arrays[col_idx], existing_nulls, new_ids)?;
+                    if !field.is_nullable() {
+                        *field = Arc::new((**field).clone().with_nullable(true));
+                    }
+                }
+            }
+
+            any_null.then(|| NullBuffer::from(valid_bits))
         } else {
-            StructArray::try_new(
-                child_fields.clone().into(),
-                child_arrays,
-                existing_struct.nulls().cloned(),
-            )
-        }
-        .map_err(|e| EngineError::PdataConversionError {
-            error: format!("failed to rebuild resource struct: {e}"),
-        })?;
+            None
+        };
+
+        let new_struct =
+            StructArray::try_new(child_fields.clone().into(), child_arrays, new_nulls).map_err(
+                |e| EngineError::PdataConversionError {
+                    error: format!("failed to rebuild resource struct: {e}"),
+                },
+            )?;
 
         let existing_field = &fields[res_idx];
         fields[res_idx] = Arc::new(
@@ -430,6 +462,26 @@ fn replace_resource_ids(
     RecordBatch::try_new(new_schema, columns).map_err(|e| EngineError::PdataConversionError {
         error: format!("failed to rebuild root record batch: {e}"),
     })
+}
+
+fn mask_unmasked_child_rows(
+    arr: &ArrayRef,
+    existing_nulls: &NullBuffer,
+    new_ids: &[Option<u16>],
+) -> Result<ArrayRef, EngineError> {
+    let keep_mask = NullBuffer::from_iter(
+        (0..arr.len()).map(|i| existing_nulls.is_valid(i) || new_ids[i].is_none()),
+    );
+    let combined = NullBuffer::union(arr.nulls(), Some(&keep_mask));
+    let data = arr
+        .to_data()
+        .into_builder()
+        .nulls(combined)
+        .build()
+        .map_err(|e| EngineError::PdataConversionError {
+            error: format!("failed to mask sibling resource column: {e}"),
+        })?;
+    Ok(make_array(data))
 }
 
 fn scan_resource_lookup_attrs(
