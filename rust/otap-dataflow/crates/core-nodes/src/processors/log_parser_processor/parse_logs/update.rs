@@ -34,21 +34,7 @@ use std::{
 #[derive(Default)]
 pub(in super::super) struct Counts([u64; 7]);
 
-#[derive(Clone)]
-enum StagedAttrValue {
-    Str(Rc<String>),
-    Int(i64),
-    Double(f64),
-    Bool(bool),
-}
-
-#[derive(Default)]
-struct StagedCandidate {
-    body: Option<Rc<String>>,
-    timestamp: Option<u64>,
-    severity: Option<(Rc<String>, u8)>,
-    attributes: Vec<(Rc<String>, StagedAttrValue)>,
-}
+type StagedCandidate = Candidate<Rc<str>>;
 
 #[derive(Default)]
 struct UpdatedFields {
@@ -130,7 +116,7 @@ impl Parser {
                 body.column_by_name(consts::ATTRIBUTE_STR),
                 candidates
                     .iter()
-                    .map(|candidate| candidate.body.as_deref().map(String::as_str)),
+                    .map(|candidate| candidate.body.as_deref()),
                 &mut budget,
             )
             .await?;
@@ -172,7 +158,7 @@ impl Parser {
                 root.column_by_name(consts::SEVERITY_TEXT),
                 candidates
                     .iter()
-                    .map(|candidate| candidate.severity.as_ref().map(|(text, _)| text.as_str())),
+                    .map(|candidate| candidate.severity.as_ref().map(|(text, _)| text.as_ref())),
                 &mut budget,
             )
             .await?;
@@ -235,12 +221,13 @@ impl Parser {
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
-        let mut staged_strings = HashSet::<Rc<String>>::new();
-        let mut intern = |value: String| {
-            if let Some(shared) = staged_strings.get(&value) {
+        // Use HashSet<Rc<str>> so lookups probe by &str without per-row allocations on cache hits.
+        let mut staged_strings = HashSet::<Rc<str>>::new();
+        let mut intern = |value: &str| -> Rc<str> {
+            if let Some(shared) = staged_strings.get(value) {
                 return Rc::clone(shared);
             }
-            let shared = Rc::new(value);
+            let shared: Rc<str> = Rc::from(value);
             let _ = staged_strings.insert(Rc::clone(&shared));
             shared
         };
@@ -259,7 +246,7 @@ impl Parser {
             budget.consume(1, string.map_or(0, str::len)).await;
             let candidate = match string {
                 None => Err(DataError::UnsupportedBody),
-                Some(input) => self.parse(
+                Some(input) => self.parse_with(
                     input,
                     if event.is_valid(row) {
                         event.value(row) as u64
@@ -271,49 +258,26 @@ impl Parser {
                     } else {
                         0
                     },
+                    &mut intern,
                 ),
             };
             match candidate {
-                Ok(Candidate {
-                    body,
-                    timestamp,
-                    severity,
-                    fallback,
-                    attributes,
-                }) => {
-                    if fallback {
+                Ok(candidate) => {
+                    if candidate.fallback {
                         counts.record(DataError::ObservedFallback);
                     }
-                    updated.body |= body.is_some();
-                    updated.timestamp |= timestamp.is_some();
-                    updated.severity |= severity.is_some();
-                    updated.attributes |= !attributes.is_empty();
-                    let staged_attributes = if attributes.is_empty() {
-                        Vec::new()
-                    } else {
-                        let mut staged = Vec::with_capacity(attributes.len());
-                        for (key, value) in attributes {
-                            let val_bytes = match &value {
-                                AttrValue::Str(s) => s.len(),
-                                AttrValue::Int(_) | AttrValue::Double(_) | AttrValue::Bool(_) => 0,
-                            };
-                            budget.consume(1, key.len() + val_bytes).await;
-                            let value = match value {
-                                AttrValue::Str(s) => StagedAttrValue::Str(intern(s)),
-                                AttrValue::Int(v) => StagedAttrValue::Int(v),
-                                AttrValue::Double(v) => StagedAttrValue::Double(v),
-                                AttrValue::Bool(v) => StagedAttrValue::Bool(v),
-                            };
-                            staged.push((intern(key), value));
-                        }
-                        staged
-                    };
-                    candidates.push(StagedCandidate {
-                        body: body.map(&mut intern),
-                        timestamp,
-                        severity: severity.map(|(text, number)| (intern(text), number)),
-                        attributes: staged_attributes,
-                    });
+                    updated.body |= candidate.body.is_some();
+                    updated.timestamp |= candidate.timestamp.is_some();
+                    updated.severity |= candidate.severity.is_some();
+                    updated.attributes |= !candidate.attributes.is_empty();
+                    for (key, value) in &candidate.attributes {
+                        let val_bytes = match value {
+                            AttrValue::Str(s) => s.len(),
+                            AttrValue::Int(_) | AttrValue::Double(_) | AttrValue::Bool(_) => 0,
+                        };
+                        budget.consume(1, key.len() + val_bytes).await;
+                    }
+                    candidates.push(candidate);
                 }
                 Err(reason) => {
                     counts.record(reason);
@@ -619,7 +583,7 @@ async fn update_log_attributes(
             let parent_id = row_ids[row].expect("assigned parent id");
             for (key, _) in &candidate.attributes {
                 budget.consume(1, 0).await;
-                let _ = overridden.insert((parent_id, key.as_str()));
+                let _ = overridden.insert((parent_id, key.as_ref()));
             }
         }
 
@@ -789,16 +753,16 @@ async fn update_log_attributes(
         for (key, value) in &candidate.attributes {
             key_bytes = checked_string_bytes(key_bytes, key.len())?;
             budget.consume(1, key.len()).await;
-            builder.append_key(key.as_str());
+            builder.append_key(key.as_ref());
             match value {
-                StagedAttrValue::Str(s) => {
+                AttrValue::Str(s) => {
                     str_bytes = checked_string_bytes(str_bytes, s.len())?;
                     budget.consume(0, s.len()).await;
                     builder.any_values_builder.append_str(s.as_bytes());
                 }
-                StagedAttrValue::Int(v) => builder.any_values_builder.append_int(*v),
-                StagedAttrValue::Double(v) => builder.any_values_builder.append_double(*v),
-                StagedAttrValue::Bool(v) => builder.any_values_builder.append_bool(*v),
+                AttrValue::Int(v) => builder.any_values_builder.append_int(*v),
+                AttrValue::Double(v) => builder.any_values_builder.append_double(*v),
+                AttrValue::Bool(v) => builder.any_values_builder.append_bool(*v),
             }
         }
     }
@@ -870,10 +834,10 @@ mod tests {
         assert_eq!(counts.0, [0; 7]);
         let mut allocations = HashSet::new();
         for candidate in &candidates {
-            let body = candidate.body.as_ref().unwrap().as_str();
+            let body = candidate.body.as_deref().unwrap();
             let (severity, number) = candidate.severity.as_ref().unwrap();
             assert_eq!(body, text);
-            assert_eq!(severity.as_str(), text);
+            assert_eq!(severity.as_ref(), text);
             assert_eq!(*number, 9);
             let _ = allocations.insert(body.as_ptr());
             let _ = allocations.insert(severity.as_ptr());
@@ -935,10 +899,10 @@ mod tests {
         for row in [0, 1, 3] {
             let candidate = &candidates[row];
             let text = candidate.body.as_ref().unwrap();
-            assert_eq!(text.as_str(), "changed");
+            assert_eq!(text.as_ref(), "changed");
             assert!(Rc::ptr_eq(text, candidates[0].body.as_ref().unwrap()));
             let (severity, number) = candidate.severity.as_ref().unwrap();
-            assert_eq!(severity.as_str(), "INFO");
+            assert_eq!(severity.as_ref(), "INFO");
             assert_eq!(*number, 9);
             assert!(Rc::ptr_eq(
                 severity,
