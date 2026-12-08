@@ -694,29 +694,32 @@ async fn update_log_attributes(
             builder.append_parent_id(&parent_id);
             builder.append_key(key);
             budget.consume(0, key.len()).await;
+            // OTAP omits all-default str, int, double, and bytes columns
+            // (`default_values_optional: true`), so missing columns or null
+            // slots resolve to each type's default rather than `Empty`.
             match value_type {
                 AttributeValueType::Empty => builder.any_values_builder.append_empty(),
                 AttributeValueType::Str => {
-                    if let Some(value) = strs.as_ref().and_then(|col| col.str_at(row)) {
-                        budget.consume(0, value.len()).await;
-                        builder.any_values_builder.append_str(value.as_bytes());
-                    } else {
-                        builder.any_values_builder.append_empty();
-                    }
+                    let value = strs
+                        .as_ref()
+                        .and_then(|col| col.str_at(row))
+                        .unwrap_or_default();
+                    budget.consume(0, value.len()).await;
+                    builder.any_values_builder.append_str(value.as_bytes());
                 }
                 AttributeValueType::Int => {
-                    if let Some(value) = ints.as_ref().and_then(|col| col.value_at(row)) {
-                        builder.any_values_builder.append_int(value);
-                    } else {
-                        builder.any_values_builder.append_empty();
-                    }
+                    let value = ints
+                        .as_ref()
+                        .and_then(|col| col.value_at(row))
+                        .unwrap_or_default();
+                    builder.any_values_builder.append_int(value);
                 }
                 AttributeValueType::Double => {
-                    if let Some(value) = doubles.as_ref().and_then(|col| col.value_at(row)) {
-                        builder.any_values_builder.append_double(value);
-                    } else {
-                        builder.any_values_builder.append_empty();
-                    }
+                    let value = doubles
+                        .as_ref()
+                        .and_then(|col| col.value_at(row))
+                        .unwrap_or_default();
+                    builder.any_values_builder.append_double(value);
                 }
                 AttributeValueType::Bool => {
                     if let Some(value) = bools
@@ -729,12 +732,12 @@ async fn update_log_attributes(
                     }
                 }
                 AttributeValueType::Bytes => {
-                    if let Some(value) = bytes.as_ref().and_then(|col| col.slice_at(row)) {
-                        budget.consume(0, value.len()).await;
-                        builder.any_values_builder.append_bytes(value);
-                    } else {
-                        builder.any_values_builder.append_empty();
-                    }
+                    let value = bytes
+                        .as_ref()
+                        .and_then(|col| col.slice_at(row))
+                        .unwrap_or_default();
+                    budget.consume(0, value.len()).await;
+                    builder.any_values_builder.append_bytes(value);
                 }
                 AttributeValueType::Map => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
