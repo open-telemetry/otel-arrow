@@ -49,13 +49,17 @@ experimental receiver:
 
 - **Rename and recreate (move/create):** when the configured literal path
   resolves to a new inode, Filelog drains remaining bytes from the open rotated
-  descriptor until EOF (flushing any unterminated trailing record), waits for
-  downstream Ack and durable checkpointing, finalizes the rotated record as
-  `RotatedFinalized`, and switches to the replacement inode from byte zero
-  (regardless of `start_at`).
+  descriptor through continuous EOF across `rotation.rotate_wait` (flushing any
+  unterminated trailing record), waits for downstream Ack and durable
+  checkpointing, finalizes the rotated record as `RotatedFinalized`, and
+  switches to the replacement inode from byte zero (regardless of `start_at`).
+  Checkpoint retention pruning is not yet enabled in the experimental receiver,
+  so finalized rotated records continue to count toward
+  `limits.max_tracked_files`.
 - **In-place truncation (`copytruncate`):**
-  - `rotation.on_truncate: fail` (default) stops the receiver fail-closed when
-    the file shrinks below the current read offset or changes in place.
+  - `rotation.on_truncate: fail` (default) stops the receiver fail-closed at the
+    last durable offset when the file shrinks below the current read offset or
+    changes in place (without yet persisting a durable quarantine record).
   - `rotation.on_truncate: read_new` drains and checkpoints already-framed
     old-epoch records, persists a synced `ResetAfterTruncate` epoch increment
     back to offset zero with the replacement prefix fingerprint, and continues
