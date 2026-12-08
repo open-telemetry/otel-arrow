@@ -531,7 +531,8 @@ impl GenevaMetricsExporter {
         }
     }
 
-    /// Completes `work` before the shutdown `deadline`, or abandons it.
+    /// Completes `work` before the shutdown `deadline`, or abandons it. Successful results that
+    /// `needs_auth` to publish first wait for refreshed credentials, bounded by both deadlines.
     async fn finish_work<T>(
         &mut self,
         mut work: Box<InFlightWork<T>>,
@@ -543,12 +544,13 @@ impl GenevaMetricsExporter {
             Result<T, PrepareError>,
             &EffectHandler<OtapPdata>,
         ) -> WorkState,
+        needs_auth: fn(&T) -> bool,
     ) -> WorkState {
         if tokio::time::Instant::now() < deadline {
             let future = self.with_auth_refresh(work.future.as_mut());
             if let Ok(result) = tokio::time::timeout_at(deadline, future).await {
                 // Credentials may expire while the work yields.
-                if result.is_ok() {
+                if result.as_ref().is_ok_and(needs_auth) {
                     self.wait_for_shutdown_auth(deadline.min(work.deadline))
                         .await;
                 }
@@ -594,6 +596,7 @@ impl GenevaMetricsExporter {
                             deadline,
                             effect_handler,
                             Self::preparation_completion,
+                            |prepared| !prepared.publications.is_empty(),
                         )
                         .await;
                     continue;
@@ -605,6 +608,7 @@ impl GenevaMetricsExporter {
                             deadline,
                             effect_handler,
                             Self::encoding_completion,
+                            |_| true,
                         )
                         .await;
                     continue;
@@ -1871,6 +1875,45 @@ mod tests {
                 "the packet should publish with refreshed credentials"
             );
         }
+    }
+
+    /// Scenario: Auth becomes unusable and never refreshes while shutdown finishes preparing a
+    /// large input whose points are all rejected, leaving nothing to publish.
+    /// Guarantees: Shutdown ACKs the no-op input without waiting on credentials it does not need,
+    /// so it consumes none of the drain window.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_acks_empty_preparation_without_waiting_for_auth() {
+        use super::super::publishing::test_support::{gauge_point, gauge_request};
+
+        let (mut exporter, _requests, _controller) =
+            ready_scripted_exporter(Duration::from_secs(10), stalled_request).await;
+        let (effect_handler, mut completions) = completion_harness();
+        // Flag 1 is NO_RECORDED_VALUE, so mapping rejects every point.
+        let input = subscribe(
+            otlp_pdata(gauge_request(vec![gauge_point(Vec::new(), 1); 10_000])),
+            1,
+        );
+        let work = exporter.start_publication(input, &effect_handler);
+        assert!(
+            matches!(work, WorkState::Preparing(_)),
+            "a large input should prepare cooperatively"
+        );
+        let (_, _, generation) = exporter.auth.header().expect("source token generation");
+        exporter.auth.invalidate(generation);
+
+        let started = tokio::time::Instant::now();
+        let deadline = (started + Duration::from_secs(30)).into_std();
+        exporter
+            .finish_shutdown_work(work, deadline, &effect_handler)
+            .await
+            .expect("shutdown should finish");
+
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "a no-op input must not wait for auth"
+        );
+        expect_ack(&mut completions).await;
     }
 
     /// Scenario: Auth is unusable before a large packet is encoded.

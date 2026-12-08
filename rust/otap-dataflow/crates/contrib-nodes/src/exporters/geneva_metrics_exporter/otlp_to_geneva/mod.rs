@@ -122,6 +122,8 @@ struct PointContext {
 struct MapPointResult {
     metric: Option<Metric>,
     overflow: Option<CardinalityOverflow>,
+    /// Input bucket bytes scanned while mapping, charged even if the point is rejected or compacted.
+    input_bytes: usize,
 }
 
 impl MapPointResult {
@@ -129,6 +131,7 @@ impl MapPointResult {
         Self {
             metric: None,
             overflow,
+            input_bytes: 0,
         }
     }
 
@@ -136,7 +139,13 @@ impl MapPointResult {
         Self {
             metric: Some(metric),
             overflow,
+            input_bytes: 0,
         }
+    }
+
+    fn with_input_bytes(mut self, input_bytes: usize) -> Self {
+        self.input_bytes = input_bytes;
+        self
     }
 }
 
@@ -412,11 +421,16 @@ where
         return Ok(MapPointResult::rejected(None));
     }
     scope.memory.charge_items::<(f64, u32)>(1)?;
+    // Each bound, its count, and the overflow count are scanned.
+    let mut input_bytes = size_of::<u64>();
     for _ in point.explicit_bounds() {
         scope.memory.charge_items::<(f64, u32)>(1)?;
+        input_bytes += 2 * size_of::<u64>();
     }
     let histogram = match explicit_histogram(point) {
-        ExplicitHistogram::Invalid => return Ok(MapPointResult::rejected(None)),
+        ExplicitHistogram::Invalid => {
+            return Ok(MapPointResult::rejected(None).with_input_bytes(input_bytes));
+        }
         ExplicitHistogram::Empty => None,
         ExplicitHistogram::Buckets(histogram) => Some(histogram),
     };
@@ -441,6 +455,7 @@ where
             histogram,
         }),
     )
+    .map(|result| result.with_input_bytes(input_bytes))
 }
 
 fn map_exponential_histogram_point<P>(
@@ -459,42 +474,45 @@ where
     }
     // Matches existing behavior of ignoring zero_threshold and using only zero_count.
     // Matches existing behavior for absent optional sums.
+    let mut input_bytes = 0;
     for buckets in [point.positive(), point.negative()].into_iter().flatten() {
         for count in buckets.bucket_counts() {
+            input_bytes += size_of::<u64>();
             if count != 0 {
                 scope.memory.charge_items::<(i32, u64)>(1)?;
             }
         }
     }
+    let rejected = || Ok(MapPointResult::rejected(None).with_input_bytes(input_bytes));
     let sum = point.sum().unwrap_or(0.0);
     let min = point.min();
     let max = point.max();
     let Some(mut positive) = sparse_buckets(point.positive()) else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     let Some(mut negative) = sparse_buckets(point.negative()) else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     let Some(positive_total) = bucket_sum(&positive) else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     let Some(negative_total) = bucket_sum(&negative) else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     let Some(bucket_total) = point
         .zero_count()
         .checked_add(positive_total)
         .and_then(|total| total.checked_add(negative_total))
     else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     if bucket_total != point.count() {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     }
     let mut scale = point.scale();
     downscale_if_required(&mut scale, &mut positive, &mut negative);
     let Some(scale) = i8::try_from(scale).ok() else {
-        return Ok(MapPointResult::rejected(None));
+        return rejected();
     };
     let sampling_type = histogram_sampling_type(metric_type, min, max);
     map_point(
@@ -520,6 +538,7 @@ where
             )),
         }),
     )
+    .map(|result| result.with_input_bytes(input_bytes))
 }
 
 /// Resolves the point's namespace/dimension context, exemplars, and Geneva time bucket, then
@@ -571,14 +590,16 @@ where
     ))
 }
 
-/// Charges the point's string and bucket bytes before keeping it, since validation scans them again.
+/// Charges the point's scanned bucket input plus the retained metric's string and bucket bytes,
+/// which validation scans again, so rejected and compacted points still advance the yield budget.
 async fn record_mapped_metric(
     outcome: &mut MappingOutcome,
     budget: &mut CooperativeBudget,
     result: MapPointResult,
 ) {
+    let output_bytes = result.metric.as_ref().map_or(0, metric_work_bytes);
     budget
-        .consume(1, result.metric.as_ref().map_or(0, metric_work_bytes))
+        .consume(1, result.input_bytes.saturating_add(output_bytes))
         .await;
     if let Some(overflow) = result.overflow {
         outcome.cardinality_overflows.push(overflow);
@@ -2149,6 +2170,57 @@ mod tests {
                 assert_eq!(polls, 1, "one point should not yield");
             } else {
                 assert!(polls > 1, "mapping should yield on string bytes");
+            }
+        }
+    }
+
+    /// Scenario: A batch holds 1 or 3 explicit histograms that are rejected for a missing overflow
+    /// count, or 1 or 3 exponential histograms whose 16,384 zero buckets compact away.
+    /// Guarantees: Scanned bucket input advances the cooperative byte quantum even when the point
+    /// is rejected or its mapped output is far smaller, so mapping yields well before the item quantum.
+    #[tokio::test]
+    async fn cooperative_mapping_yields_on_rejected_or_compacted_bucket_input() {
+        let rejected_explicit = HistogramDataPoint {
+            explicit_bounds: (0..8192).map(f64::from).collect(),
+            bucket_counts: vec![0; 8192],
+            time_unix_nano: TEST_TIME_NANOS,
+            ..Default::default()
+        };
+        let compacted_exponential = ExponentialHistogramDataPoint {
+            time_unix_nano: TEST_TIME_NANOS,
+            count: 1,
+            zero_count: 1,
+            positive: Some(exponential_histogram_data_point::Buckets {
+                offset: 0,
+                bucket_counts: vec![0; 16_384],
+            }),
+            ..Default::default()
+        };
+        for points in [1, 3] {
+            let explicit = metric::Data::Histogram(Histogram {
+                data_points: vec![rejected_explicit.clone(); points],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            });
+            let exponential = metric::Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![compacted_exponential.clone(); points],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            });
+            for (data, retained) in [(explicit, 0), (exponential, points)] {
+                let request = request(
+                    Vec::new(),
+                    scope_with_metrics(vec![otlp_metric("buckets", data)]),
+                );
+                let (mapped, polls) =
+                    count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
+
+                let mapped = mapped.expect("bucket input should map");
+                assert_eq!(mapped.packet.metrics.len(), retained);
+                assert_eq!(mapped.rejected_data_points, points - retained);
+                if points == 1 {
+                    assert_eq!(polls, 1, "one point should not yield");
+                } else {
+                    assert!(polls > 1, "mapping should yield on scanned bucket bytes");
+                }
             }
         }
     }
