@@ -80,7 +80,7 @@ pub(crate) enum PrepareError {
     Mapping(#[from] otlp_to_geneva::MappingError),
     #[error(transparent)]
     Encoding(#[from] encoder::EncodeError),
-    /// Uses the between-packets reason, since one timeout bounds the input.
+    /// Shares the publication timeout's reason, since one timeout bounds the whole input.
     #[error("{}", super::PublishError::DeadlineExceeded)]
     DeadlineExceeded,
 }

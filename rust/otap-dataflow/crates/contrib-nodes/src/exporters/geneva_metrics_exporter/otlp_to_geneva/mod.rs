@@ -696,6 +696,7 @@ mod tests {
     use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
     use otel_arrow_dfe_pdata::views::otlp::proto::metrics::ExemplarIter;
 
+    use super::super::count_polls;
     use super::*;
     use crate::exporters::geneva_metrics_exporter::encoder::{
         METRIC_TYPE_DELTA_COUNTER, METRIC_TYPE_DELTA_EXPONENTIAL_HISTOGRAM,
@@ -2134,7 +2135,7 @@ mod tests {
                 )]),
             );
             let (mapped, polls) =
-                super::super::count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
+                count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
 
             assert_eq!(
                 mapped
