@@ -20,7 +20,6 @@ use super::{
 };
 use otel_arrow_dfe_engine::control::CallData;
 use otel_arrow_dfe_filelog_checkpoint::{self as cp, store::Durability};
-use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     ffi::CString,
@@ -164,7 +163,7 @@ impl Intake {
 }
 
 pub(super) fn discover(
-    scanner: Arc<Mutex<Scanner<PathPolicy>>>,
+    mut scanner: Scanner<PathPolicy>,
     channels: Discovery<Offer>,
     mut intake: Intake,
     cancel: Cancellation,
@@ -188,10 +187,7 @@ pub(super) fn discover(
             }
         }
         generation += 1;
-        let observed = {
-            let mut guard = scanner.lock();
-            lookup_literal(&mut guard, &intake.budget, &cancel, file)
-        };
+        let observed = lookup_literal(&mut scanner, &intake.budget, &cancel, file);
         if cancel.is_cancelled() {
             return;
         }
@@ -298,7 +294,7 @@ fn lookup_literal(
     }
 }
 
-pub(super) type ScannerSetup = (Arc<Mutex<Scanner<PathPolicy>>>, Duration, u8);
+pub(super) type ScannerSetup = (Scanner<PathPolicy>, Duration, u8);
 
 struct ActiveReader {
     key: ReaderKey,
@@ -340,8 +336,9 @@ pub(super) fn run(
         settings,
         store,
         scanner,
+        opener,
     } = startup;
-    let scanner = Arc::new(Mutex::new(scanner));
+    let opener = Rc::new(RefCell::new(opener));
     #[cfg(test)]
     let store = {
         let mut store = store;
@@ -366,12 +363,12 @@ pub(super) fn run(
     let mut delivery = Delivery::new(batcher, &settings)?;
     let binding: Rc<RefCell<Option<Source>>> = Rc::new(RefCell::new(None));
     let open_binding = Rc::clone(&binding);
-    let open_scanner = Arc::clone(&scanner);
+    let open_scanner = Rc::clone(&opener);
     let open_cancel = cancel.clone();
     let open = move || {
         let source = open_binding.borrow();
         let source = source.as_ref().ok_or(FileAccessError::InvalidName)?;
-        let mut guard = open_scanner.lock();
+        let mut guard = open_scanner.borrow_mut();
         source.open(&mut guard, &open_cancel)
     };
     let check_open = open.clone();
@@ -391,7 +388,7 @@ pub(super) fn run(
     let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     scanner_tx
         .send((
-            Arc::clone(&scanner),
+            scanner,
             reconcile_interval,
             u8::try_from(settings.settings().discovery.reconcile_jitter_percent)?,
         ))
@@ -400,7 +397,7 @@ pub(super) fn run(
     let Some((offer, seed)) = await_admission(
         &mut endpoint,
         &mut owner,
-        &scanner,
+        &opener,
         &mut intake,
         &cancel,
         reconcile_interval,
@@ -633,7 +630,7 @@ pub(super) fn run(
                                     None,
                                     &mut endpoint,
                                     &mut owner,
-                                    &scanner,
+                                    &opener,
                                     &mut intake,
                                     &cancel,
                                     reconcile_interval,
@@ -769,7 +766,7 @@ pub(super) fn run(
                                 offer.map(|o| *o),
                                 &mut endpoint,
                                 &mut owner,
-                                &scanner,
+                                &opener,
                                 &mut intake,
                                 &cancel,
                                 reconcile_interval,
@@ -900,7 +897,7 @@ fn admit_replacement<O, C: Fn() -> Instant>(
     initial_offer: Option<Offer>,
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     owner: &mut IdentityOwner,
-    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
+    opener: &Rc<RefCell<Scanner<PathPolicy>>>,
     intake: &mut Intake,
     cancel: &Cancellation,
     reconcile_interval: Duration,
@@ -919,7 +916,7 @@ where
     let Some((offer, seed)) = await_admission(
         endpoint,
         owner,
-        scanner,
+        opener,
         intake,
         cancel,
         reconcile_interval,
@@ -1058,7 +1055,7 @@ fn append_durable(
 fn await_admission(
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     owner: &mut IdentityOwner,
-    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
+    opener: &Rc<RefCell<Scanner<PathPolicy>>>,
     intake: &mut Intake,
     cancel: &Cancellation,
     reconcile_interval: Duration,
@@ -1081,7 +1078,7 @@ fn await_admission(
             let admission = prepare_offer(
                 &offer,
                 owner,
-                scanner,
+                opener,
                 &intake.budget,
                 cancel,
                 context,
@@ -1103,7 +1100,7 @@ fn await_admission(
                 let admission = prepare_offer(
                     &offer,
                     owner,
-                    scanner,
+                    opener,
                     &intake.budget,
                     cancel,
                     context,
@@ -1131,7 +1128,7 @@ fn await_admission(
                             &intake.budget,
                             SystemTime::now(),
                             || {
-                                let mut guard = scanner.lock();
+                                let mut guard = opener.borrow_mut();
                                 offer.source.open(&mut guard, cancel)
                             },
                             || cancel.is_cancelled(),
@@ -1175,7 +1172,7 @@ fn await_admission(
 fn prepare_offer(
     offer: &Offer,
     owner: &mut IdentityOwner,
-    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
+    opener: &Rc<RefCell<Scanner<PathPolicy>>>,
     budget: &ProbeBudget,
     cancel: &Cancellation,
     context: Context,
@@ -1198,7 +1195,7 @@ fn prepare_offer(
         budget,
         SystemTime::now(),
         || {
-            let mut guard = scanner.lock();
+            let mut guard = opener.borrow_mut();
             source.open(&mut guard, cancel)
         },
         || cancel.is_cancelled(),
@@ -1304,17 +1301,8 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let path = &file;
-        let _worker = scope.spawn(move || {
-            discover(
-                Arc::new(Mutex::new(scanner)),
-                out,
-                intake,
-                stop,
-                Duration::from_secs(1),
-                0,
-                path,
-            )
-        });
+        let _worker = scope
+            .spawn(move || discover(scanner, out, intake, stop, Duration::from_secs(1), 0, path));
         let received = input.next_until(true, Some(Instant::now() + Duration::from_secs(60)));
         let _ = cancel.cancel();
         let Input::Observation(offer) = received.unwrap() else {

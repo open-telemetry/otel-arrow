@@ -28,13 +28,37 @@ pub struct PathPolicy {
     directory_rules: Vec<DirectoryRule>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum DirectoryRule {
     Components { ids: Vec<usize>, recursive: bool },
     Prefix(usize),
 }
 
 impl PathPolicy {
+    /// Create a second worker-owned policy with fresh single-owner regex scratch.
+    pub(crate) fn clone_for_worker(&self) -> Self {
+        Self {
+            includes: self.includes.as_ref().map(GlobProgram::clone_for_worker),
+            excludes: self.excludes.as_ref().map(GlobProgram::clone_for_worker),
+            excluded_subtrees: self
+                .excluded_subtrees
+                .as_ref()
+                .map(GlobProgram::clone_for_worker),
+            include_roots: self.include_roots.clone(),
+            exclude_roots: self.exclude_roots.clone(),
+            mapped_excludes: self
+                .mapped_excludes
+                .as_ref()
+                .map(IndexedGlobProgram::clone_for_worker),
+            directory_components: self
+                .directory_components
+                .as_ref()
+                .map(IndexedGlobProgram::clone_for_worker),
+            include_depths: self.include_depths.clone(),
+            directory_rules: self.directory_rules.clone(),
+        }
+    }
+
     pub(super) fn compile(
         include: &[String],
         exclude: &[String],
