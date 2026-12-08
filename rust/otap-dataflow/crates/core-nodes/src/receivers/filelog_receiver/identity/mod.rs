@@ -308,12 +308,6 @@ pub struct IdentityOwner {
     growth: Vec<FingerprintGrowth>,
 }
 impl IdentityOwner {
-    fn batch_capacity(inputs: &ValidatedInputs) -> usize {
-        (inputs.settings().limits.max_open_files as usize)
-            .min(usize::from(cp::WAL_MAX_NON_PROGRESS_OPS_PER_TX) / 3)
-            .min((cp::WAL_MAX_TX_BODY_BYTES / (3 * (cp::MAX_OPERATION_PAYLOAD_BYTES + 8))) as usize)
-    }
-
     /// Returns capacity for runtime readers plus one speculative admission group.
     ///
     /// Construct the lease owner with this capacity and keep at most
@@ -321,7 +315,9 @@ impl IdentityOwner {
     /// then cannot exhaust leases needed by existing identity recovery/replacement.
     pub fn required_lease_capacity(inputs: &ValidatedInputs) -> Result<usize, IdentityError> {
         (inputs.settings().limits.max_tracked_files as usize)
-            .checked_add(Self::batch_capacity(inputs))
+            .checked_add(usize::from(
+                inputs.settings().limits.admission_group_capacity(),
+            ))
             .ok_or(IdentityError::ConfigurationMismatch)
     }
 
@@ -362,7 +358,7 @@ impl IdentityOwner {
             pending: None,
             failures: 0,
             failure_limit: config.checkpoint.max_consecutive_failures,
-            admission_limit: Self::batch_capacity(inputs),
+            admission_limit: usize::from(config.limits.admission_group_capacity()),
             growth_limit: (config.limits.max_open_files as usize)
                 .min(usize::from(cp::WAL_MAX_NON_PROGRESS_OPS_PER_TX))
                 .min(

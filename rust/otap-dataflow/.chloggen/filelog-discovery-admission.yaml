@@ -8,7 +8,7 @@ change_type: breaking
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Filelog now includes discovery storage in startup admission. Defaults still fit, but some previously accepted file and candidate limits exceed the existing 1 GiB identity budget.
+note: Filelog charges more per tracked file and less per pending candidate. Defaults still fit, but some tracked-heavy configurations now exceed the unchanged 1 GiB identity/discovery budget at startup.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [2844]
@@ -18,4 +18,4 @@ issues: [2844]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Migration: If startup reports an identity budget excess, reduce limits.max_tracked_files, limits.max_pending_candidates, or limits.max_open_files until the reported estimate fits."
+subtext: "Migration: Setting limits.max_tracked_files to 11050 with other limits at defaults previously fit and now exceeds the budget. Reduce tracked, pending, or open-file limits until the reported estimate fits."

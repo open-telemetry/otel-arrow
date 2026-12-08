@@ -58,7 +58,7 @@ fn defaults() {
     assert_eq!(s.limits.max_open_files, 512);
     assert_eq!(
         c.inputs().resources().identity_reconciliation_bytes,
-        1_016_979_008
+        986_177_558
     );
     assert_eq!(c.inputs().resources().reader_table_bytes, 748_521_072);
     assert_eq!(s.limits.max_read_bytes_per_turn, 128 * 1024);
@@ -735,7 +735,7 @@ fn windows_paths() {
 #[test]
 fn exact_identity_ceiling() {
     let c = compiled(
-        "limits: {max_tracked_files: 10781, max_pending_candidates: 9781, max_open_files: 465}",
+        "limits: {max_tracked_files: 11074, max_pending_candidates: 10227, max_open_files: 442}",
     )
     .unwrap();
     assert_eq!(
@@ -743,25 +743,59 @@ fn exact_identity_ceiling() {
         1 << 30
     );
     let e = compiled(
-        "limits: {max_tracked_files: 10781, max_pending_candidates: 9782, max_open_files: 465}",
+        "limits: {max_tracked_files: 11074, max_pending_candidates: 10228, max_open_files: 442}",
     )
     .unwrap_err();
     assert!(e.reason.contains("ceiling=1073741824"));
-    assert!(e.reason.contains("max_pending_candidates=9782"));
+    assert!(e.reason.contains("max_pending_candidates=10228"));
 }
 
-/// Scenario: A tracked-heavy configuration previously fit the provisional budget.
-/// Guarantees: Compilation reports its discovery-inclusive estimate before startup.
+/// Scenario: Only the open-file limit varies across the WAL admission-group cap.
+/// Guarantees: Each open slot adds one historical fingerprint up to the cap; above it only ordinary open-slot charges continue.
+#[test]
+fn historical_fingerprint_staging_stops_at_group_capacity() {
+    let estimate = |open| {
+        compiled(&format!("limits: {{max_open_files: {open}}}"))
+            .unwrap()
+            .inputs()
+            .resources()
+            .identity_reconciliation_bytes
+    };
+    let cap = u64::from(
+        Limits {
+            max_open_files: u64::MAX,
+            ..Limits::default()
+        }
+        .admission_group_capacity(),
+    );
+    let at = estimate(cap);
+    let above = estimate(cap + 1);
+    let open_slot = above - at;
+    assert!(open_slot > 0);
+    assert_eq!(estimate(cap + 2) - above, open_slot);
+    assert_eq!(
+        at - estimate(cap - 1),
+        open_slot + otel_arrow_dfe_filelog_checkpoint::FINGERPRINT_MAX_BYTES as u64
+    );
+}
+
+/// Scenario: Both a one-pending-slot configuration and a tracked-heavy configuration at otherwise default limits fit the old ceiling.
+/// Guarantees: The former still compiles, while the latter reports the revised over-budget estimate before startup.
 #[test]
 fn tracked_heavy_identity_budget() {
-    let error = compiled(
+    let sparse = compiled(
         "limits: {max_tracked_files: 12000, max_pending_candidates: 1, max_open_files: 512}",
     )
-    .unwrap_err();
+    .unwrap();
+    assert_eq!(
+        sparse.inputs().resources().identity_reconciliation_bytes,
+        1_046_982_262
+    );
+    let error = compiled("limits: {max_tracked_files: 11050}").unwrap_err();
     assert!(
         error
             .reason
-            .contains("identity_reconciliation_bytes=1077783712")
+            .contains("identity_reconciliation_bytes=1074290408")
     );
     assert!(error.reason.contains("reduce max_tracked_files"));
 }

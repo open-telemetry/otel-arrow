@@ -31,7 +31,10 @@ Let `T`, `Q`, and `O` be `max_tracked_files`, `max_pending_candidates`, and
 and `B = 64` (scanner slots) are internal limits. `F` is the configured
 fingerprint length; `M = 65535` is the checkpoint format maximum.
 `P = 44 + ADVISORY_PATH_STORED_MAX_BYTES = 4140` covers the encoded advisory
-path, including its bounded stored bytes and full-path digest.
+path, including its bounded stored bytes and full-path digest. `A` is the
+identity worker's maximum admission-group size: the minimum of `O`, the WAL
+non-progress operation limit divided by three, and the WAL transaction body
+limit divided by `3 * (MAX_OPERATION_PAYLOAD_BYTES + 8)` (integer division).
 
 ```text
 standalone = T * (3*L + 512)
@@ -41,7 +44,7 @@ standalone = T * (3*L + 512)
 identity_reconciliation =
     standalone
   + 2 * (B * (L + F + 256) + 2*F) + F
-  + O * (10*F + 10*P + 4096 + M)
+  + O * (10*F + 10*P + 4096) + A*M
   + T * (M + P + 34 + 384)
   + T * 1024
 ```
@@ -55,8 +58,9 @@ Charge configured capacity even when few files are present.
 | Reconciler | One binding and two full-path aliases per tracked record. The 512 bytes cover dense records, ID-only indexes and worklists. Pending and overflow slots each own one path and prefix with room for geometric growth, plus 512 bytes for bookkeeping. Selected offers borrow those slots: do not add another candidate inventory. |
 | Reconciliation transients | `O*(L+1024)` covers normalized bindings, publication metadata and temporary sets up to the offer limit. `4096+L+F` covers fixed storage and one overlapping buffer replacement. |
 | Scanner and identity scratch | Each of the discovery scanner and reader validator reserves a full `B`-slot observation batch and two probe prefixes, even when idle. Reconciliation borrows observations synchronously. Identity owns one independent `F`-byte reread buffer. |
-| Worker handoff and identity group | The selected source owns a lexical path, resolved parent and prefix. The open-group reserve covers this evidence, association scans, prepared operations and reader seeds, fingerprint-growth updates, WAL encoding and retry state. Do not add these per pending candidate. An old record staged for a non-progress update can carry `M` bytes even when `F` is smaller. |
-| Checkpoint and runtime | The durable table owns its own fingerprint, advisory path and 34-byte committed-frontier guard. Keep `T*1024` for lease/locator bookkeeping and removal events outside the reconciler; do not treat it as another tracked-path allowance. |
+| Worker handoff and identity group | The selected source owns a lexical path, resolved parent and prefix. The `O`-scaled reserve covers this evidence, association scans, prepared operations and reader seeds, fingerprint-growth updates, WAL encoding and retry state. Do not add these per pending candidate. |
+| Checkpoint and historical staging | The durable table owns its fingerprint, advisory path and 34-byte committed-frontier guard. A single admission group can stage one old fingerprint of up to `M` bytes per member (`A*M`). Growth updates only replace shorter fingerprints within `F`; their allowance is separate. |
+| Provisional margin | Retain `T*1024` as conservative policy margin. The process-wide lease registry owns a separate B-tree; this coefficient is not a measurement of its entries. The reader table already covers its lease guards and indexes, and discovery handoff discards removal events. Reducing the margin needs evidence including B-tree node overhead. |
 | Admitted reader | The seed moves its prefix and lease into the scheduler; refusal returns the seed. The reopen source retains both paths, **not** a second prefix. The [reader table](#reader-table) and shared source-turn buffer are separate from this ceiling. |
 
 **Discovery handoff contract:** transfer one discovery state at a time. The
@@ -68,13 +72,18 @@ queued and consumed discovery batches, revise admission **before** enabling it.
 This restriction applies only to discovery handoff, not to data delivery.
 
 With `T=10000`, `Q=10000`, `O=512` and `F=1000`, standalone is 243,151,080
-bytes. Combined admission is `243,151,080 + 690,056 + 61,967,872 +
-700,930,000 + 10,240,000 = 1,016,979,008` bytes, leaving **56,762,816**.
-The previous estimate was 987,751,248 bytes. The separate default reader table
-is 748,521,072 bytes; it does not reduce this headroom. At `T=12000`, `Q=1`,
-`O=512`, `F=1000` the previous 893,928,856-byte estimate fit, but the new
-1,077,783,712-byte estimate exceeds the ceiling. Reduce a configured population;
-short paths or an empty checkpoint do not lower the startup estimate.
+bytes. The WAL limits admit 42 members per group at these defaults. Combined
+admission is `243,151,080 + 690,056 + 28,413,952 + 2,752,470 + 700,930,000 +
+10,240,000 = 986,177,558` bytes, leaving **87,564,266** under the identity
+ceiling. The previous default was 987,751,248 bytes. The separate reader table
+is still 748,521,072 bytes; it does not reduce this headroom.
+
+Tracked slots now cost more and pending slots cost less than before; admission
+depends on the combination. With `O=512` and `F=1000`, `T=12000, Q=1` still
+fits at 1,046,982,262 bytes. But raising only `T` to 11,050 at the other
+defaults (`Q=10000`) changes **1,062,424,098 bytes (accepted)** to
+**1,074,290,408 bytes (rejected)**. Reduce a configured population until the
+estimate fits; short paths or an empty checkpoint do not lower it.
 
 The [component heap fixture][discovery-heap] qualifies the reconciler, not
 whole-receiver RSS. Integrated qualification must also account for both workers'

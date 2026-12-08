@@ -542,27 +542,29 @@ impl Config {
                 .checked_mul(batch)?
                 .checked_add(f.checked_mul(2)?)?
                 .checked_mul(2)?;
-            // Keep the transaction/growth reserve. A staged historical record can
-            // carry a format-maximum fingerprint even with a smaller selected window.
+            // Growth and transaction scratch keep the open-file allowance.
             let open = f
                 .checked_mul(10)?
                 .checked_add(p.checked_mul(10)?)?
                 .checked_add(4096)?
-                .checked_add(retained_f)?
                 .checked_mul(l.max_open_files)?;
+            // Each member of one admission group can stage one old record
+            // with a format-maximum fingerprint, independent of the selected window.
+            let historical = u64::from(l.admission_group_capacity()).checked_mul(retained_f)?;
             let records = retained_f
                 .checked_add(p)?
                 .checked_add(34 + 384)?
                 .checked_mul(l.max_tracked_files)?;
-            // Keep the provisional tracked allowance for simultaneous leases,
-            // locator bookkeeping and removal events outside the reconciler.
-            let runtime = l.max_tracked_files.checked_mul(1024)?;
+            // Policy margin, not measured lease-registry B-tree storage. Reader
+            // guards/indexes are covered separately; removal events are not retained.
+            let margin = l.max_tracked_files.checked_mul(1024)?;
             discovery
                 .checked_add(scanners)?
                 .checked_add(f)?
                 .checked_add(open)?
+                .checked_add(historical)?
                 .checked_add(records)?
-                .checked_add(runtime)
+                .checked_add(margin)
         })()
         .ok_or_else(|| {
             ConfigError::new(
