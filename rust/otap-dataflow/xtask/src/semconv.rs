@@ -260,16 +260,14 @@ impl Inventory {
         for phase in [ScanPhase::Types, ScanPhase::Definitions, ScanPhase::Events] {
             let mut visited = HashSet::new();
             for target in &targets {
-                let source = target.source.canonicalize().with_context(|| {
-                    format!("failed to canonicalize {}", target.source.display())
-                })?;
+                let source = &target.source;
                 let module_dir = source
                     .parent()
                     .ok_or_else(|| anyhow!("target has no parent: {}", source.display()))?
                     .to_path_buf();
                 inventory.scan_file(
                     workspace,
-                    &source,
+                    source,
                     &module_dir,
                     &target.package,
                     &target.package,
@@ -954,6 +952,9 @@ fn cargo_targets(workspace: &Path) -> Result<Vec<Target>> {
                     .as_str()
                     .ok_or_else(|| anyhow!("target omitted src_path"))?,
             );
+            let source = source
+                .canonicalize()
+                .with_context(|| format!("failed to canonicalize {}", source.display()))?;
             if source.starts_with(&workspace_root) {
                 targets.push(Target {
                     package: package_name.to_owned(),
@@ -4097,6 +4098,28 @@ mod tests {
 
         assert!(!package_is_source_inventory(&generated));
         assert!(package_is_source_inventory(&production));
+    }
+
+    /// Scenario: Cargo reports workspace target paths without Windows verbatim prefixes.
+    /// Guarantees: Production targets remain discoverable beneath the canonical workspace root.
+    #[test]
+    fn cargo_targets_include_workspace_sources() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let targets = cargo_targets(workspace).unwrap();
+        let workspace_root = workspace.canonicalize().unwrap();
+        let telemetry_source = workspace
+            .join("crates/telemetry/src/lib.rs")
+            .canonicalize()
+            .unwrap();
+
+        assert!(targets.iter().any(|target| {
+            target.package == "otel-arrow-dfe-telemetry" && target.source == telemetry_source
+        }));
+        assert!(
+            targets
+                .iter()
+                .all(|target| target.source.starts_with(&workspace_root))
+        );
     }
 
     /// Scenario: cfg predicates combine test-only and production feature branches.
