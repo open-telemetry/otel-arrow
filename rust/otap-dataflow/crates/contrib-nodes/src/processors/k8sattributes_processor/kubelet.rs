@@ -161,15 +161,24 @@ impl PodMetadata {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct PodList {
-    #[serde(default)]
+    // Kubernetes Go `PodList` serializes `"items": null` on empty nodes.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     items: Vec<Pod>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Pod {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     metadata: PodObjectMeta,
     #[serde(default)]
     spec: Option<PodSpec>,
@@ -178,15 +187,15 @@ struct Pod {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PodObjectMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     namespace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     uid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     labels: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     owner_references: Vec<OwnerReference>,
 }
 
@@ -199,9 +208,9 @@ struct PodSpec {
 
 #[derive(Debug, Deserialize)]
 struct OwnerReference {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
     #[serde(default)]
     controller: Option<bool>,
