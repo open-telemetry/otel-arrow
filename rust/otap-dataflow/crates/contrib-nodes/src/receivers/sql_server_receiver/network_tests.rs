@@ -93,6 +93,8 @@ impl Certificates {
         // client under test uses Tiberius native TLS, with no global provider.
         Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
+                // ring remains a supported compatibility provider without post-quantum key exchange.
+                #[allow(deprecated)]
                 rustls::crypto::ring::default_provider(),
             ))
             .with_protocol_versions(&[&rustls::version::TLS12])
