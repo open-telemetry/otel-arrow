@@ -21,7 +21,6 @@ use otel_arrow_dfe_pdata::{
     },
     encode::record::attributes::StrKeysAttributesRecordBatchBuilder,
     error::Result,
-    otap::transform::util::sort_by_parent_then_id,
     otlp::attributes::AttributeValueType,
     proto::opentelemetry::arrow::v1::ArrowPayloadType,
     schema::{FieldExt, consts},
@@ -209,7 +208,9 @@ impl Parser {
             }
         }
         for candidate in candidates {
-            budget.consume(1, 0).await;
+            budget
+                .consume(candidate.attributes.len().max(1), 0)
+                .await;
             drop(candidate);
         }
         batch.set(batch.root_payload_type(), output)?;
@@ -292,6 +293,11 @@ impl Parser {
                     } else {
                         let mut staged = Vec::with_capacity(attributes.len());
                         for (key, value) in attributes {
+                            let val_bytes = match &value {
+                                AttrValue::Str(s) => s.len(),
+                                AttrValue::Int(_) | AttrValue::Double(_) | AttrValue::Bool(_) => 0,
+                            };
+                            budget.consume(1, key.len() + val_bytes).await;
                             let value = match value {
                                 AttrValue::Str(s) => StagedAttrValue::Str(intern(s)),
                                 AttrValue::Int(v) => StagedAttrValue::Int(v),
@@ -598,15 +604,16 @@ async fn update_log_attributes(
         && existing.num_rows() > 0
         && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty)
     {
-        let mut overridden: HashMap<u16, HashSet<&str>> = HashMap::new();
+        let overridden_cap: usize = candidates.iter().map(|c| c.attributes.len()).sum();
+        let mut overridden: HashSet<(u16, &str)> = HashSet::with_capacity(overridden_cap);
         for (row, candidate) in candidates.iter().enumerate() {
             if candidate.attributes.is_empty() {
                 continue;
             }
             let parent_id = row_ids[row].expect("assigned parent id");
-            let keys = overridden.entry(parent_id).or_default();
             for (key, _) in &candidate.attributes {
-                let _ = keys.insert(key.as_str());
+                budget.consume(1, 0).await;
+                let _ = overridden.insert((parent_id, key.as_str()));
             }
         }
 
@@ -682,10 +689,7 @@ async fn update_log_attributes(
                 },
                 None => raw_parent_id,
             };
-            if overridden
-                .get(&parent_id)
-                .is_some_and(|set| set.contains(key))
-            {
+            if overridden.contains(&(parent_id, key)) {
                 continue;
             }
             let value_type = AttributeValueType::try_from(raw_type).map_err(|_| {
@@ -759,6 +763,10 @@ async fn update_log_attributes(
                 }
             }
         }
+        for entry in overridden {
+            budget.consume(1, 0).await;
+            let _ = entry;
+        }
     }
 
     for (row, candidate) in candidates.iter().enumerate() {
@@ -786,7 +794,8 @@ async fn update_log_attributes(
     if attrs_batch.num_rows() == 0 {
         return Ok((updated_output, None));
     }
-    let attrs_batch = sort_by_parent_then_id(attrs_batch)?;
+    // Downstream consumers (BatchSorter, OtapLogsView, transport_optimize_encode_attrs)
+    // do not require LogAttrs sorted by parent_id, matching upsert_attributes.
     Ok((updated_output, Some(attrs_batch)))
 }
 
