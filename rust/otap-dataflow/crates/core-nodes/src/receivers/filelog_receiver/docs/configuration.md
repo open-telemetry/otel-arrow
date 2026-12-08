@@ -7,9 +7,11 @@ See the [Phase 1 spec][settings] for all settings, defaults, and accepted values
 
 ## Experimental Linux receiver
 
-The experimental receiver reads **one stable file on Linux**. It does not yet
-support log rotation, multiple files, multiple destinations, or multi-core
-collection.
+The experimental receiver reads **one configured literal file path on Linux**,
+including in-place truncation (`copytruncate` with
+`rotation.on_truncate: read_new`) and rename+recreate rotation (such as
+kubelet container log rotation). It does not yet support multi-file wildcard
+collection, multiple destinations, or multi-core collection.
 
 ### Set up the receiver
 
@@ -42,7 +44,22 @@ experimental receiver:
 | --- | --- | --- |
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
 | `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
-| `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
+
+### Rotation and truncation
+
+- **Rename and recreate (move/create):** when the configured literal path
+  resolves to a new inode, Filelog drains remaining bytes from the open rotated
+  descriptor until EOF (flushing any unterminated trailing record), waits for
+  downstream Ack and durable checkpointing, finalizes the rotated record as
+  `RotatedFinalized`, and switches to the replacement inode from byte zero
+  (regardless of `start_at`).
+- **In-place truncation (`copytruncate`):**
+  - `rotation.on_truncate: fail` (default) stops the receiver fail-closed when
+    the file shrinks below the current read offset or changes in place.
+  - `rotation.on_truncate: read_new` drains and checkpoints already-framed
+    old-epoch records, persists a synced `ResetAfterTruncate` epoch increment
+    back to offset zero with the replacement prefix fingerprint, and continues
+    reading the truncated file from byte zero.
 
 ### Startup and readiness
 

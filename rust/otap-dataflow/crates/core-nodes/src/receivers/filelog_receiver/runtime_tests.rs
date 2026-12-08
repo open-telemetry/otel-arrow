@@ -1316,3 +1316,270 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
 }
+
+/// Scenario: a file is truncated in place (`copytruncate`) under `rotation.on_truncate: read_new` and later restarted.
+/// Guarantees: pre- and post-truncate records are all delivered and Ack-checkpointed across an epoch bump, and restart resumes at the post-truncate offset without replay.
+#[test]
+fn truncate_in_place_read_new_delivers_before_and_after() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    // Truncate in place (copytruncate style) to shorter content, then append more.
+    std::fs::write(&fixture.path, b"after-1\n").unwrap();
+    pipeline.next("after-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    fixture.append(b"after-2\n");
+    pipeline.next("after-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 16);
+
+    // Truncate in place to 0 bytes (empty replacement fingerprint), then write new content.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&fixture.path)
+        .unwrap();
+    // Wait until the worker observes truncation and resets to epoch 3 offset 0 before appending.
+    let deadline = Instant::now() + LIMIT;
+    while pipeline.snapshot().0 != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for empty truncate reset"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fixture.append(b"after-empty\n");
+    pipeline.next("after-empty").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 1);
+    let record = state.records().next().unwrap();
+    assert_eq!(record.file_epoch, 3);
+    assert_eq!(record.committed_offset, 12);
+    drop(store);
+
+    // Restart after truncate must resume at epoch 3 offset 12 without replaying post-truncate lines.
+    fixture.append(b"after-restart\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("after-restart").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 26);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 26);
+}
+
+/// Scenario: a file is truncated in place under the default `rotation.on_truncate: fail`.
+/// Guarantees: the receiver stops fail-closed on `Transition(Shrunk)` and preserves the last Acked offset.
+#[test]
+fn truncate_in_place_fail_stops_receiver() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    std::fs::write(&fixture.path, b"short\n").unwrap();
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop receiver");
+    assert!(error.contains("Transition(Shrunk)"), "{error}");
+    assert_eq!(fixture.saved_offset(), 18);
+}
+
+/// Scenario: kubelet-style rename+recreate rotation occurs twice while trailing bytes (including an unterminated line) are written to the rotated file before switchover.
+/// Guarantees: every trailing record on the rotated descriptor and every new record on the replacement inode are delivered in order with zero loss, and rotated records finalize as `RotatedFinalized`.
+#[test]
+fn rename_recreate_rotation_drains_trailing_and_switches_losslessly() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"pre-1\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before rotation");
+
+    // Hold a writer handle to the first inode, rename it away, flush trailing bytes
+    // (including an unterminated final line), and create the replacement file.
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated1 = fixture.temp.path().join("app.log.20261208-115000");
+    std::fs::rename(&fixture.path, &rotated1).unwrap();
+    writer1
+        .write_all(b"trailing-1\ntrailing-2\ntrailing-eof")
+        .unwrap();
+    drop(writer1);
+    std::fs::write(&fixture.path, b"new-1\nnew-2\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+    assert_ne!(loc1, loc2);
+
+    pipeline.next("trailing-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 17);
+    pipeline.next("trailing-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 28);
+    pipeline.next("trailing-eof").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 40);
+
+    pipeline.next("new-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.next("new-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
+
+    // Perform a second consecutive rotation to verify repeated inode replacement.
+    let rotated2 = fixture.temp.path().join("app.log.20261208-115100");
+    std::fs::rename(&fixture.path, &rotated2).unwrap();
+    std::fs::write(&fixture.path, b"gen3-1\n").unwrap();
+    let meta3 = std::fs::metadata(&fixture.path).unwrap();
+    let loc3 = cp::Locator::PosixDevIno {
+        dev: meta3.dev(),
+        ino: meta3.ino(),
+    };
+
+    pipeline.next("gen3-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 7);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 3);
+    let finalized: Vec<_> = state
+        .records()
+        .filter(|r| r.lifecycle_state == cp::LifecycleState::RotatedFinalized)
+        .collect();
+    assert_eq!(finalized.len(), 2);
+    assert!(
+        finalized
+            .iter()
+            .any(|r| r.locator == loc1 && r.committed_offset == 40)
+    );
+    assert!(
+        finalized
+            .iter()
+            .any(|r| r.locator == loc2 && r.committed_offset == 12)
+    );
+    let active = state
+        .get_by_locator(&loc3)
+        .expect("replacement inode active");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 7);
+}
+
+/// Scenario: a receiver configured with `start_at: end` observes rename+recreate rotation after the replacement file already contains records.
+/// Guarantees: the replacement inode is admitted with `Context::Replacement` and read from byte zero rather than skipping existing bytes.
+#[test]
+fn rename_recreate_rotation_with_start_at_end_reads_replacement_from_zero() {
+    let mut fixture = Fixture::new(b"ignored-initial\n");
+    fixture.config["start_at"] = "end".into();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("initial EOF at end");
+    fixture.append(b"live-1\n");
+    pipeline.next("live-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 23);
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\nreplacement-2\n").unwrap();
+
+    pipeline.next("replacement-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    pipeline.next("replacement-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 28);
+
+    pipeline.shutdown();
+    pipeline.join();
+}
+
+/// Scenario: a pipeline rotates via rename+recreate, shuts down cleanly, receives more bytes on the replacement file, and restarts.
+/// Guarantees: WAL checkpoint recovery resumes the replacement inode at its exact Acked offset with zero replay and zero data loss.
+#[test]
+fn restart_recovery_after_rename_recreate_rotation() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"old-1\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("old-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"rot-1\nrot-2\n").unwrap();
+
+    pipeline.next("rot-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.next("rot-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
+    pipeline.shutdown();
+    pipeline.join();
+
+    // Append while stopped, then restart on the same checkpoint namespace.
+    fixture.append(b"rot-3\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("rot-3").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 18);
+    restarted.shutdown();
+    restarted.join();
+
+    let meta = std::fs::metadata(&fixture.path).unwrap();
+    let loc = cp::Locator::PosixDevIno {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let active = state.get_by_locator(&loc).expect("active replacement");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 18);
+}

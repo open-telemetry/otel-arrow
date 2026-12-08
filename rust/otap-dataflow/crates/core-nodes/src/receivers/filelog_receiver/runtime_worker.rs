@@ -2,24 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::PathPolicy,
+    config::{PathPolicy, TruncatePolicy},
     delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, SendOutcome},
     discovery::{Observation, ProbeBudget, ScanReason, Scanner, VerificationError},
     identity::{
         Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner, ReaderSeed,
-        decision::Context, lease::LeaseRegistry,
+        decision::{Context, Decision},
+        lease::LeaseRegistry,
     },
-    scheduler::{Permission, Reason, Scheduler, batch::Batcher, io::LinuxIo},
+    scheduler::{
+        BatchSink, Permission, ReaderKey, Reason, Scheduler, Transition, batch::Batcher,
+        io::LinuxIo,
+    },
     source::{FileAccessError, FileLocator, PinnedSource, SourceFile, SymlinkPolicy},
     startup::WorkerInputs,
     workers::{Cancellation, Discovery, Input, ReadCheckpoint},
 };
 use otel_arrow_dfe_engine::control::CallData;
+use otel_arrow_dfe_filelog_checkpoint::{self as cp, store::Durability};
+use parking_lot::Mutex;
 use std::{
+    cell::RefCell,
     ffi::CString,
     fs::File,
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     task::Waker,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -117,13 +126,12 @@ impl Source {
 }
 
 enum AdmissionReply {
-    Rescan(Box<Scanner<PathPolicy>>),
-    Committed,
+    Rescan,
+    Committed(FileLocator),
 }
 
 pub(super) struct Offer {
     source: Source,
-    scanner: Box<Scanner<PathPolicy>>,
     reply: oneshot::Sender<AdmissionReply>,
 }
 
@@ -156,7 +164,7 @@ impl Intake {
 }
 
 pub(super) fn discover(
-    scanner: Scanner<PathPolicy>,
+    scanner: Arc<Mutex<Scanner<PathPolicy>>>,
     channels: Discovery<Offer>,
     mut intake: Intake,
     cancel: Cancellation,
@@ -164,9 +172,9 @@ pub(super) fn discover(
     jitter: u8,
     file: &std::path::Path,
 ) {
-    let mut scanner = Box::new(scanner);
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
+    let mut committed: Option<FileLocator> = None;
     while !cancel.is_cancelled() {
         if *intake.paused.borrow() {
             let resumed = futures::executor::block_on(async {
@@ -180,42 +188,40 @@ pub(super) fn discover(
             }
         }
         generation += 1;
-        let observed = lookup_literal(&mut scanner, &intake.budget, &cancel, file);
+        let observed = {
+            let mut guard = scanner.lock();
+            lookup_literal(&mut guard, &intake.budget, &cancel, file)
+        };
         if cancel.is_cancelled() {
             return;
         }
         if let Ok(source) = observed {
-            let (reply, result) = oneshot::channel();
-            if let Err(error) = channels.observe(Offer {
-                source,
-                scanner,
-                reply,
-            }) {
-                if !cancel.is_cancelled() {
-                    let detail = error.to_string();
-                    otel_warn!(
-                        "filelog_receiver.observation_channel_closed",
-                        error = detail.as_str(),
-                        message = "Filelog discovery could not hand off a verified observation"
-                    );
-                }
-                return;
-            }
-            let decision = futures::executor::block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    result = result => result.ok(),
-                }
-            });
-            match decision {
-                Some(AdmissionReply::Committed) => {
-                    // Returning from either worker cancels its sibling.
-                    futures::executor::block_on(cancel.cancelled());
+            // Skip re-offering while the configured path still resolves to the committed inode.
+            if committed != Some(source.locator) {
+                let (reply, result) = oneshot::channel();
+                if let Err(error) = channels.observe(Offer { source, reply }) {
+                    if !cancel.is_cancelled() {
+                        let detail = error.to_string();
+                        otel_warn!(
+                            "filelog_receiver.observation_channel_closed",
+                            error = detail.as_str(),
+                            message = "Filelog discovery could not hand off a verified observation"
+                        );
+                    }
                     return;
                 }
-                Some(AdmissionReply::Rescan(returned)) => scanner = returned,
-                None => return,
+                let decision = futures::executor::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        result = result => result.ok(),
+                    }
+                });
+                match decision {
+                    Some(AdmissionReply::Committed(locator)) => committed = Some(locator),
+                    Some(AdmissionReply::Rescan) => {}
+                    None => return,
+                }
             }
         } else if let Err((reason, errno)) = observed
             && (reason.invalidates_coverage()
@@ -292,7 +298,35 @@ fn lookup_literal(
     }
 }
 
-pub(super) type ScannerSetup = (Scanner<PathPolicy>, Duration, u8);
+pub(super) type ScannerSetup = (Arc<Mutex<Scanner<PathPolicy>>>, Duration, u8);
+
+struct ActiveReader {
+    key: ReaderKey,
+    file_id: cp::FileId,
+    epoch: u32,
+    locator: FileLocator,
+    transition: ReaderTransition,
+}
+
+enum ReaderTransition {
+    Normal,
+    Truncating,
+    Rotating {
+        offer: Option<Box<Offer>>,
+        eof_confirmed: bool,
+        terminal_framed: bool,
+        lost_handle: bool,
+    },
+}
+
+fn now_unix_nano() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX.into()) as u64
+}
+
 pub(super) fn run(
     startup: WorkerInputs,
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
@@ -307,6 +341,7 @@ pub(super) fn run(
         store,
         scanner,
     } = startup;
+    let scanner = Arc::new(Mutex::new(scanner));
     #[cfg(test)]
     let store = {
         let mut store = store;
@@ -327,21 +362,20 @@ pub(super) fn run(
         }
         Instant::now()
     };
-    let batcher = Batcher::new(&settings, worker_now, || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(u64::MAX.into()) as u64
-    });
+    let batcher = Batcher::new(&settings, worker_now, now_unix_nano);
     let mut delivery = Delivery::new(batcher, &settings)?;
-    let binding =
-        std::cell::OnceCell::<(Source, std::cell::RefCell<Box<Scanner<PathPolicy>>>)>::new();
-    let open = || {
-        let (source, scanner) = binding.get().ok_or(FileAccessError::InvalidName)?;
-        source.open(&mut scanner.borrow_mut(), &cancel)
+    let binding: Rc<RefCell<Option<Source>>> = Rc::new(RefCell::new(None));
+    let open_binding = Rc::clone(&binding);
+    let open_scanner = Arc::clone(&scanner);
+    let open_cancel = cancel.clone();
+    let open = move || {
+        let source = open_binding.borrow();
+        let source = source.as_ref().ok_or(FileAccessError::InvalidName)?;
+        let mut guard = open_scanner.lock();
+        source.open(&mut guard, &open_cancel)
     };
-    let io = LinuxIo(|_, _: &mut dyn FnMut() -> bool| open().map_err(Into::into));
+    let check_open = open.clone();
+    let io = LinuxIo(move |_, _: &mut dyn FnMut() -> bool| open().map_err(Into::into));
     let mut scheduler = Scheduler::from_inputs(
         io,
         &settings,
@@ -351,9 +385,13 @@ pub(super) fn run(
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
     let reconcile_interval = settings.settings().discovery.reconcile_interval;
+    let store_backoff = settings.settings().retry.max_backoff;
+    let on_truncate = settings.settings().rotation.on_truncate;
+    let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
+    let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     scanner_tx
         .send((
-            scanner,
+            Arc::clone(&scanner),
             reconcile_interval,
             u8::try_from(settings.settings().discovery.reconcile_jitter_percent)?,
         ))
@@ -362,18 +400,29 @@ pub(super) fn run(
     let Some((offer, seed)) = await_admission(
         &mut endpoint,
         &mut owner,
+        &scanner,
         &mut intake,
         &cancel,
         reconcile_interval,
-        settings.settings().retry.max_backoff,
+        store_backoff,
+        Context::Unrelated,
+        None,
         #[cfg(test)]
         probe.as_ref(),
     )?
     else {
         return Ok(WorkerExit::Drained);
     };
-    let _ = binding.get_or_init(|| (offer.source, std::cell::RefCell::new(offer.scanner)));
-    let _ = offer.reply.send(AdmissionReply::Committed);
+    let mut active = install_reader(
+        offer,
+        seed,
+        &binding,
+        &owner,
+        &mut scheduler,
+        delivery
+            .builder_mut(worker_now())
+            .ok_or("batcher unavailable")?,
+    )?;
     #[cfg(test)]
     {
         endpoint.test_clock = probe
@@ -381,22 +430,6 @@ pub(super) fn run(
             .and_then(|p| p.sync_clock.as_ref())
             .map(|clock| clock.now.clone());
     }
-    let id = seed.file_id;
-    let record = owner.state()?.get(&id).ok_or("missing registered file")?;
-    let key = scheduler
-        .admit(seed)
-        .map_err(|_| "reader admission failed")?;
-    delivery
-        .builder_mut(worker_now())
-        .ok_or("batcher unavailable")?
-        .register(
-            key,
-            id,
-            record.file_epoch,
-            record.committed_offset,
-            record.framing_resume,
-            &record.advisory_path,
-        )?;
     while !cancel.is_cancelled() {
         let permission = Permission {
             read: true,
@@ -421,14 +454,20 @@ pub(super) fn run(
         let _ = sync;
         if let CheckpointOutcome::Applied(_) = delivery.checkpoint(&mut owner, now)? {
             scheduler
-                .observe_applied(key, owner.state()?.get(&id).ok_or("missing checkpoint")?)
+                .observe_applied(
+                    active.key,
+                    owner
+                        .state()?
+                        .get(&active.file_id)
+                        .ok_or("missing checkpoint")?,
+                )
                 .map_err(|e| format!("apply progress: {e:?}"))?;
             #[cfg(test)]
             if let Some(probe) = &probe {
                 probe.applied(
                     owner
                         .state()?
-                        .get(&id)
+                        .get(&active.file_id)
                         .ok_or("missing checkpoint")?
                         .committed_offset,
                 );
@@ -437,31 +476,322 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
+        let mut switched = false;
         if let Some(sink) = delivery.builder_mut(now) {
-            let turn = scheduler.turn(now, permission, sink, Waker::noop(), || {
-                cancel.is_cancelled()
-            });
-            #[cfg(test)]
-            if matches!(turn.reason, Reason::Eof)
-                && let Some(probe) = &probe
-            {
-                probe.eof();
-            }
-            if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
-                sink.builder.seal()?;
-                if sink.builder.retained().is_none() {
-                    let _ = owner.sync_checkpoint()?;
-                    return Ok(WorkerExit::Drained);
+            match &mut active.transition {
+                ReaderTransition::Normal => {
+                    let turn = scheduler.turn(now, permission, sink, Waker::noop(), || {
+                        cancel.is_cancelled()
+                    });
+                    #[cfg(test)]
+                    if matches!(turn.reason, Reason::Eof)
+                        && let Some(probe) = &probe
+                    {
+                        probe.eof();
+                    }
+                    if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
+                        sink.builder.seal()?;
+                        if sink.builder.retained().is_none() {
+                            let _ = owner.sync_checkpoint()?;
+                            return Ok(WorkerExit::Drained);
+                        }
+                    }
+                    match turn.reason {
+                        Reason::Progress | Reason::Eof => deadline = Some(now),
+                        Reason::Idle | Reason::Paused | Reason::Retry(_) | Reason::OpenBackoff => {
+                            deadline = scheduler.next_deadline(permission, sink);
+                        }
+                        Reason::Cancelled => break,
+                        Reason::Transition(Transition::Shrunk | Transition::Changed)
+                            if on_truncate == TruncatePolicy::ReadNew =>
+                        {
+                            active.transition = ReaderTransition::Truncating;
+                            deadline = Some(now);
+                        }
+                        Reason::Transition(Transition::Replaced) => {
+                            active.transition = ReaderTransition::Rotating {
+                                offer: None,
+                                eof_confirmed: true,
+                                terminal_framed: true,
+                                lost_handle: true,
+                            };
+                            deadline = Some(now);
+                        }
+                        other => {
+                            return Err(format!("stable file reader stopped: {other:?}").into());
+                        }
+                    }
+                }
+                ReaderTransition::Truncating => {
+                    sink.builder.seal()?;
+                    if sink.builder.retained().is_none()
+                        && !sink.unresolved(active.key, active.epoch)
+                    {
+                        if draining {
+                            let _ = owner.sync_checkpoint()?;
+                            return Ok(WorkerExit::Drained);
+                        }
+                        let record = owner
+                            .state()?
+                            .get(&active.file_id)
+                            .ok_or("missing checkpoint")?;
+                        let old_epoch = record.file_epoch;
+                        let applied_resume = record.framing_resume;
+                        let advisory_path = record.advisory_path.clone();
+                        let next_epoch = old_epoch
+                            .checked_add(1)
+                            .ok_or("file epoch exhausted during truncate reset")?;
+                        let _ = scheduler.unpin(active.key);
+                        let (lease, handle) = scheduler
+                            .discard_for_reset(active.key, sink, applied_resume)
+                            .map_err(|e| format!("truncate reset retire: {e:?}"))?;
+                        let probed = match handle {
+                            Some(file) => probe_truncated_stream(
+                                &file,
+                                active.locator,
+                                ignored_header_bytes,
+                                fingerprint_bytes,
+                                &cancel,
+                            ),
+                            None => {
+                                let _reservation = intake
+                                    .budget
+                                    .try_reserve()
+                                    .ok_or("probe budget unavailable during truncate reset")?;
+                                check_open().and_then(|file| {
+                                    probe_truncated_stream(
+                                        &file,
+                                        active.locator,
+                                        ignored_header_bytes,
+                                        fingerprint_bytes,
+                                        &cancel,
+                                    )
+                                })
+                            }
+                        };
+                        match probed {
+                            Ok((observed_size, new_fingerprint)) => {
+                                let op =
+                                    cp::Operation::ResetAfterTruncate(cp::ResetAfterTruncate {
+                                        file_id: active.file_id,
+                                        expected_active_epoch: old_epoch,
+                                        observed_truncated_size: observed_size,
+                                        resulting_epoch: next_epoch,
+                                        new_committed_offset: 0,
+                                        new_framing_resume: cp::FramingResume::Clean,
+                                        new_fingerprint: new_fingerprint.clone(),
+                                        reset_time_unix_nano: now_unix_nano(),
+                                        reason_code: 1,
+                                    });
+                                if !append_durable(
+                                    &mut owner,
+                                    vec![op],
+                                    &mut endpoint,
+                                    store_backoff,
+                                )? {
+                                    lease.release()?;
+                                    return Ok(WorkerExit::Drained);
+                                }
+                                otel_warn!(
+                                    "filelog_receiver.truncated_reset",
+                                    old_epoch = old_epoch,
+                                    new_epoch = next_epoch,
+                                    observed_size = observed_size,
+                                    message = "Filelog detected truncation under on_truncate=read_new and reset to offset 0"
+                                );
+                                let seed = ReaderSeed {
+                                    decision: Decision::Resume(active.file_id),
+                                    file_id: active.file_id,
+                                    epoch: next_epoch,
+                                    offset: 0,
+                                    resume: cp::FramingResume::Clean,
+                                    frontier: cp::CommittedFrontierWindow::empty(),
+                                    fingerprint: new_fingerprint,
+                                    lease,
+                                };
+                                let new_key = scheduler
+                                    .admit(seed)
+                                    .map_err(|_| "reader re-admission after truncate failed")?;
+                                sink.register(
+                                    new_key,
+                                    active.file_id,
+                                    next_epoch,
+                                    0,
+                                    cp::FramingResume::Clean,
+                                    &advisory_path,
+                                )?;
+                                active.key = new_key;
+                                active.epoch = next_epoch;
+                                active.transition = ReaderTransition::Normal;
+                                scheduler.resume_sink();
+                                switched = true;
+                            }
+                            Err(FileAccessError::LocatorChanged { .. }) => {
+                                // The truncated file was concurrently replaced by a new inode.
+                                lease.release()?;
+                                let Some(next_active) = admit_replacement(
+                                    None,
+                                    &mut endpoint,
+                                    &mut owner,
+                                    &scanner,
+                                    &mut intake,
+                                    &cancel,
+                                    reconcile_interval,
+                                    store_backoff,
+                                    &binding,
+                                    &mut scheduler,
+                                    sink,
+                                    #[cfg(test)]
+                                    probe.as_ref(),
+                                )?
+                                else {
+                                    return Ok(WorkerExit::Drained);
+                                };
+                                active = next_active;
+                                switched = true;
+                            }
+                            Err(FileAccessError::Cancelled) => break,
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+                ReaderTransition::Rotating {
+                    eof_confirmed,
+                    terminal_framed,
+                    lost_handle,
+                    ..
+                } => {
+                    if !*eof_confirmed && !*lost_handle {
+                        let turn = scheduler.turn(now, permission, sink, Waker::noop(), || {
+                            cancel.is_cancelled()
+                        });
+                        if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
+                            sink.builder.seal()?;
+                            if sink.builder.retained().is_none() {
+                                let _ = owner.sync_checkpoint()?;
+                                return Ok(WorkerExit::Drained);
+                            }
+                        }
+                        match turn.reason {
+                            Reason::Progress => deadline = Some(now),
+                            Reason::Eof => *eof_confirmed = true,
+                            Reason::Transition(
+                                Transition::Replaced | Transition::Shrunk | Transition::Changed,
+                            ) => *lost_handle = true,
+                            Reason::Idle
+                            | Reason::Paused
+                            | Reason::Retry(_)
+                            | Reason::OpenBackoff => {
+                                deadline = scheduler.next_deadline(permission, sink);
+                            }
+                            Reason::Cancelled => break,
+                            other => {
+                                return Err(
+                                    format!("rotated file reader stopped: {other:?}").into()
+                                );
+                            }
+                        }
+                    }
+                    if *eof_confirmed && !*terminal_framed && !*lost_handle {
+                        match scheduler.complete_permanent_eof(active.key, sink) {
+                            Ok(true) => *terminal_framed = true,
+                            Ok(false) => {}
+                            Err(reason) => {
+                                return Err(format!(
+                                    "rotated file terminal framing stopped: {reason:?}"
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    if (*eof_confirmed && *terminal_framed) || *lost_handle {
+                        sink.builder.seal()?;
+                        if sink.builder.retained().is_none()
+                            && !sink.unresolved(active.key, active.epoch)
+                        {
+                            if draining {
+                                let _ = owner.sync_checkpoint()?;
+                                return Ok(WorkerExit::Drained);
+                            }
+                            let was_lost = *lost_handle;
+                            let ReaderTransition::Rotating { offer, .. } =
+                                std::mem::replace(&mut active.transition, ReaderTransition::Normal)
+                            else {
+                                unreachable!("checked rotating transition")
+                            };
+                            let _ = scheduler.unpin(active.key);
+                            let record = owner
+                                .state()?
+                                .get(&active.file_id)
+                                .ok_or("missing checkpoint")?;
+                            let (offset, epoch, guard, resume) = (
+                                record.committed_offset,
+                                record.file_epoch,
+                                record.committed_frontier_guard,
+                                record.framing_resume,
+                            );
+                            if !was_lost {
+                                let finalize_op =
+                                    cp::Operation::UpdateProgress(cp::UpdateProgress {
+                                        file_id: active.file_id,
+                                        expected_committed_offset: offset,
+                                        expected_file_epoch: epoch,
+                                        new_committed_offset: offset,
+                                        new_committed_frontier_guard: guard,
+                                        new_framing_resume: cp::FramingResume::Clean,
+                                        new_last_seen_time_unix_nano: now_unix_nano(),
+                                        finalize: true,
+                                    });
+                                if !append_durable(
+                                    &mut owner,
+                                    vec![finalize_op],
+                                    &mut endpoint,
+                                    store_backoff,
+                                )? {
+                                    return Ok(WorkerExit::Drained);
+                                }
+                                let lease = scheduler
+                                    .retire(active.key, sink)
+                                    .map_err(|e| format!("retire rotated reader: {e:?}"))?;
+                                lease.release()?;
+                            } else {
+                                otel_warn!(
+                                    "filelog_receiver.rotated_without_handle",
+                                    committed_offset = offset,
+                                    message = "Filelog switched after rotation without an open handle to the old inode"
+                                );
+                                let (lease, _) = scheduler
+                                    .discard_for_reset(active.key, sink, resume)
+                                    .map_err(|e| format!("retire evicted rotated reader: {e:?}"))?;
+                                lease.release()?;
+                            }
+                            let Some(next_active) = admit_replacement(
+                                offer.map(|o| *o),
+                                &mut endpoint,
+                                &mut owner,
+                                &scanner,
+                                &mut intake,
+                                &cancel,
+                                reconcile_interval,
+                                store_backoff,
+                                &binding,
+                                &mut scheduler,
+                                sink,
+                                #[cfg(test)]
+                                probe.as_ref(),
+                            )?
+                            else {
+                                return Ok(WorkerExit::Drained);
+                            };
+                            active = next_active;
+                            switched = true;
+                        }
+                    }
                 }
             }
-            deadline = match turn.reason {
-                Reason::Progress | Reason::Eof => Some(now),
-                Reason::Idle | Reason::Paused | Reason::Retry(_) | Reason::OpenBackoff => {
-                    scheduler.next_deadline(permission, sink)
-                }
-                Reason::Cancelled => break,
-                other => return Err(format!("stable file reader stopped: {other:?}").into()),
-            };
+        }
+        if switched {
+            continue;
         }
         // A drain never waits out a retry backoff to start another attempt.
         if let Some(attempt) = delivery.next_attempt(now)? {
@@ -495,8 +825,11 @@ pub(super) fn run(
                 checked_at: now,
             });
         }
+        let accept_observations = matches!(active.transition, ReaderTransition::Normal)
+            && !delivery.is_draining()
+            && permission.memory;
         let next = deadline.into_iter().chain(delivery.next_deadline()).min();
-        let next_input = match intake.wait(&mut endpoint, false, next) {
+        let next_input = match intake.wait(&mut endpoint, accept_observations, next) {
             Ok(Some(input)) => Ok(input),
             Ok(None) => continue,
             Err(error) => Err(error),
@@ -511,7 +844,7 @@ pub(super) fn run(
             #[cfg(test)]
             Ok(Input::Command(Command::Evict)) => {
                 scheduler
-                    .evict_for_test(key, delivery.builder())
+                    .evict_for_test(active.key, delivery.builder())
                     .map_err(|e| format!("eviction failed: {e:?}"))?;
             }
             #[cfg(test)]
@@ -520,11 +853,14 @@ pub(super) fn run(
                     .budget
                     .try_reserve()
                     .ok_or("unexpected reopen probe contention")?;
-                let _ = reply.try_send(open().map(drop));
+                let _ = reply.try_send(check_open().map(drop));
             }
             #[cfg(test)]
             Ok(Input::Command(Command::Inspect(reply))) => {
-                let record = owner.state()?.get(&id).ok_or("missing checkpoint")?;
+                let record = owner
+                    .state()?
+                    .get(&active.file_id)
+                    .ok_or("missing checkpoint")?;
                 let _ = reply.try_send((record.committed_offset, delivery.builder().frames));
             }
             Ok(Input::Command(Command::Drain)) => {
@@ -536,7 +872,21 @@ pub(super) fn run(
                 }
             }
             Ok(Input::Deadline) => {}
-            Ok(Input::Observation(_)) => unreachable!("intake is disabled"),
+            Ok(Input::Observation(offer)) => {
+                if offer.source.locator == active.locator {
+                    let _ = offer.reply.send(AdmissionReply::Committed(active.locator));
+                } else {
+                    // Pin the open rotated descriptor and wake it immediately to drain trailing bytes.
+                    let _ = scheduler.pin(active.key);
+                    scheduler.wake_reader(active.key);
+                    active.transition = ReaderTransition::Rotating {
+                        offer: Some(Box::new(offer)),
+                        eof_confirmed: false,
+                        terminal_framed: false,
+                        lost_handle: false,
+                    };
+                }
+            }
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => return Err(e.into()),
         }
@@ -545,14 +895,176 @@ pub(super) fn run(
     Ok(WorkerExit::Stopped)
 }
 
-/// Between preparation, each bounded association step, and commit, service worker control.
-fn await_admission(
+#[allow(clippy::too_many_arguments)]
+fn admit_replacement<O, C: Fn() -> Instant>(
+    initial_offer: Option<Offer>,
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     owner: &mut IdentityOwner,
+    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
     intake: &mut Intake,
     cancel: &Cancellation,
     reconcile_interval: Duration,
     store_backoff: Duration,
+    binding: &Rc<RefCell<Option<Source>>>,
+    scheduler: &mut Scheduler<LinuxIo<O>>,
+    sink: &mut Batcher<C>,
+    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+) -> Result<Option<ActiveReader>, Failure>
+where
+    O: FnMut(
+        ReaderKey,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<SourceFile, super::scheduler::AccessFailure>,
+{
+    let Some((offer, seed)) = await_admission(
+        endpoint,
+        owner,
+        scanner,
+        intake,
+        cancel,
+        reconcile_interval,
+        store_backoff,
+        Context::Replacement,
+        initial_offer,
+        #[cfg(test)]
+        probe,
+    )?
+    else {
+        return Ok(None);
+    };
+    let active = install_reader(offer, seed, binding, owner, scheduler, sink)?;
+    scheduler.resume_sink();
+    Ok(Some(active))
+}
+
+fn install_reader<O, C: Fn() -> Instant>(
+    offer: Offer,
+    seed: ReaderSeed,
+    binding: &Rc<RefCell<Option<Source>>>,
+    owner: &IdentityOwner,
+    scheduler: &mut Scheduler<LinuxIo<O>>,
+    sink: &mut Batcher<C>,
+) -> Result<ActiveReader, Failure>
+where
+    O: FnMut(
+        ReaderKey,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<SourceFile, super::scheduler::AccessFailure>,
+{
+    let locator = seed.lease.locator();
+    let file_id = seed.file_id;
+    let record = owner
+        .state()?
+        .get(&file_id)
+        .ok_or("missing registered file")?;
+    let epoch = record.file_epoch;
+    let committed_offset = record.committed_offset;
+    let framing_resume = record.framing_resume;
+    let advisory_path = record.advisory_path.clone();
+    *binding.borrow_mut() = Some(offer.source);
+    let _ = offer.reply.send(AdmissionReply::Committed(locator));
+    let key = scheduler
+        .admit(seed)
+        .map_err(|_| "reader admission failed")?;
+    sink.register(
+        key,
+        file_id,
+        epoch,
+        committed_offset,
+        framing_resume,
+        &advisory_path,
+    )?;
+    Ok(ActiveReader {
+        key,
+        file_id,
+        epoch,
+        locator,
+        transition: ReaderTransition::Normal,
+    })
+}
+
+/// Probe current truncated stream size and bounded prefix without entering decoding or framing.
+fn probe_truncated_stream(
+    source: &SourceFile,
+    expected: FileLocator,
+    ignored_header_bytes: u64,
+    fingerprint_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<(u64, Vec<u8>), FileAccessError> {
+    let meta = source.metadata(|| cancel.is_cancelled())?;
+    let actual = FileLocator::from_metadata(&meta);
+    if actual != expected {
+        return Err(FileAccessError::LocatorChanged { actual });
+    }
+    let observed_size = meta.len();
+    let mut buf = vec![0u8; fingerprint_bytes];
+    let mut count = 0usize;
+    let mut interrupted = 0u8;
+    while count < buf.len() {
+        let position = ignored_header_bytes
+            .checked_add(count as u64)
+            .ok_or(FileAccessError::InvalidRange)?;
+        match source.read_at(position, &mut buf[count..], || cancel.is_cancelled()) {
+            Ok(0) => break,
+            Ok(n) => count += n,
+            Err(error)
+                if error
+                    .os_error()
+                    .is_some_and(|e| e.kind() == ErrorKind::Interrupted)
+                    && interrupted < 8 =>
+            {
+                interrupted += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    buf.truncate(count);
+    Ok((observed_size, buf))
+}
+
+/// Append a required durability-synced lifecycle operation, settling any pending WAL write.
+/// Returns `Ok(false)` if shutdown drain arrived while settling.
+fn append_durable(
+    owner: &mut IdentityOwner,
+    operations: Vec<cp::Operation>,
+    endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+    backoff: Duration,
+) -> Result<bool, Failure> {
+    let mut result = owner.append_checkpoint(operations, Durability::Sync);
+    let mut draining = false;
+    while matches!(result, Err(IdentityError::PendingWrite(_))) {
+        let retry_at = Instant::now()
+            .checked_add(backoff)
+            .ok_or("checkpoint retry deadline overflow")?;
+        match endpoint.next_until(false, Some(retry_at))? {
+            Input::Command(Command::Drain) => draining = true,
+            Input::Deadline => {}
+            _ => return Err("unexpected input while settling lifecycle checkpoint".into()),
+        }
+        result = owner.resolve_pending().and_then(|resolved| {
+            if resolved.admissions.is_empty() {
+                Ok(resolved.receipt)
+            } else {
+                Err(IdentityError::StalePlan)
+            }
+        });
+    }
+    let _ = result?;
+    Ok(!draining)
+}
+
+/// Between preparation, each bounded association step, and commit, service worker control.
+#[allow(clippy::too_many_arguments)]
+fn await_admission(
+    endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+    owner: &mut IdentityOwner,
+    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
+    intake: &mut Intake,
+    cancel: &Cancellation,
+    reconcile_interval: Duration,
+    store_backoff: Duration,
+    context: Context,
+    mut initial_offer: Option<Offer>,
     #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
 ) -> Result<Option<(Offer, ReaderSeed)>, Failure> {
     let mut pending: Option<(Instant, Offer, Admission)> = None;
@@ -562,38 +1074,46 @@ fn await_admission(
         if let Some(p) = probe {
             p.observe_pause(!allowed);
         }
+        if allowed
+            && pending.is_none()
+            && let Some(offer) = initial_offer.take()
+        {
+            let admission = prepare_offer(
+                &offer,
+                owner,
+                scanner,
+                &intake.budget,
+                cancel,
+                context,
+                #[cfg(test)]
+                probe,
+            )?;
+            pending = Some((Instant::now(), offer, admission));
+            continue;
+        }
         let deadline = pending.as_ref().filter(|_| allowed).map(|(at, ..)| *at);
-        let Some(input) = intake.wait(endpoint, allowed && pending.is_none(), deadline)? else {
+        let accept_observations = allowed && pending.is_none() && initial_offer.is_none();
+        let Some(input) = intake.wait(endpoint, accept_observations, deadline)? else {
             continue;
         };
         match input {
             Input::Command(Command::Drain) => return Ok(None),
             Input::Command(_) => return Err("unexpected delivery command before admission".into()),
-            Input::Observation(mut offer) => {
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    probe.before_admission();
-                }
-                let source = &offer.source;
-                let candidate = Candidate {
-                    path: &source.path,
-                    locator: source.locator,
-                    size: source.size,
-                    fingerprint: &source.fingerprint,
-                    context: Context::Unrelated,
-                };
-                let admission = classify_admission_open(owner.prepare(
-                    candidate,
+            Input::Observation(offer) => {
+                let admission = prepare_offer(
+                    &offer,
+                    owner,
+                    scanner,
                     &intake.budget,
-                    SystemTime::now(),
-                    || source.open(&mut offer.scanner, cancel),
-                    || cancel.is_cancelled(),
-                ))?;
+                    cancel,
+                    context,
+                    #[cfg(test)]
+                    probe,
+                )?;
                 pending = Some((Instant::now(), offer, admission));
             }
             Input::Deadline => {
-                let (_, mut offer, admission) =
-                    pending.take().ok_or("missing pending admission")?;
+                let (_, offer, admission) = pending.take().ok_or("missing pending admission")?;
                 match admission {
                     Admission::Scanning(mut scan) if !scan.is_complete() => {
                         let _ = owner.advance_association(&mut scan, || cancel.is_cancelled())?;
@@ -610,7 +1130,10 @@ fn await_admission(
                             scan,
                             &intake.budget,
                             SystemTime::now(),
-                            || offer.source.open(&mut offer.scanner, cancel),
+                            || {
+                                let mut guard = scanner.lock();
+                                offer.source.open(&mut guard, cancel)
+                            },
                             || cancel.is_cancelled(),
                         ))?;
                         // A busy verification probe returns the completed cursor and its lease.
@@ -636,7 +1159,7 @@ fn await_admission(
                         return Ok(seed.map(|seed| (offer, seed)));
                     }
                     Admission::Ignored | Admission::Deferred => {
-                        let _ = offer.reply.send(AdmissionReply::Rescan(offer.scanner));
+                        let _ = offer.reply.send(AdmissionReply::Rescan);
                         #[cfg(test)]
                         if let Some(probe) = probe {
                             probe.rescan_requested();
@@ -647,6 +1170,39 @@ fn await_admission(
             }
         }
     }
+}
+
+fn prepare_offer(
+    offer: &Offer,
+    owner: &mut IdentityOwner,
+    scanner: &Arc<Mutex<Scanner<PathPolicy>>>,
+    budget: &ProbeBudget,
+    cancel: &Cancellation,
+    context: Context,
+    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+) -> Result<Admission, IdentityError> {
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        probe.before_admission();
+    }
+    let source = &offer.source;
+    let candidate = Candidate {
+        path: &source.path,
+        locator: source.locator,
+        size: source.size,
+        fingerprint: &source.fingerprint,
+        context,
+    };
+    classify_admission_open(owner.prepare(
+        candidate,
+        budget,
+        SystemTime::now(),
+        || {
+            let mut guard = scanner.lock();
+            source.open(&mut guard, cancel)
+        },
+        || cancel.is_cancelled(),
+    ))
 }
 
 /// Commit once. A pending registration and its lease remain with this owner until resolution.
@@ -748,8 +1304,17 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let path = &file;
-        let _worker = scope
-            .spawn(move || discover(scanner, out, intake, stop, Duration::from_secs(1), 0, path));
+        let _worker = scope.spawn(move || {
+            discover(
+                Arc::new(Mutex::new(scanner)),
+                out,
+                intake,
+                stop,
+                Duration::from_secs(1),
+                0,
+                path,
+            )
+        });
         let received = input.next_until(true, Some(Instant::now() + Duration::from_secs(60)));
         let _ = cancel.cancel();
         let Input::Observation(offer) = received.unwrap() else {

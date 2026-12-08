@@ -744,3 +744,122 @@ fn unpin_during_eviction_reaches_the_newly_eligible_resident() {
         }
     }
 }
+
+/// Scenario: A rotated reader hits EOF with an unterminated trailing line.
+/// Guarantees: `complete_permanent_eof` flushes the trailing line, and after applied progress `retire` frees the slot and handle.
+#[test]
+fn complete_permanent_eof_flushes_unterminated_line_and_allows_retire() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"first\ntrailing"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = lifecycle_sink(&s, now);
+    let key = ReaderKey(0, 0);
+    loop {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        if matches!(turn.reason, Reason::Eof) {
+            break;
+        }
+    }
+    assert!(s.complete_permanent_eof(key, &mut sink).unwrap());
+    // With `lifecycle_sink`'s 300-byte batch cap, the flushed unterminated line
+    // triggers carry-over after `"first\n"` (offset 6). Release both batches.
+    sink.builder.seal().unwrap();
+    let first = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(sink.builder.retained().unwrap().record_count, 1);
+    assert_eq!(first[0].new_committed_offset, 6);
+    sink.builder.release_applied(&first, now).unwrap();
+
+    sink.builder.seal().unwrap();
+    let second = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(sink.builder.retained().unwrap().record_count, 1);
+    assert_eq!(second[0].new_committed_offset, 14);
+    sink.builder.release_applied(&second, now).unwrap();
+
+    let applied = record(&s, key);
+    s.observe_applied(key, &applied).unwrap();
+    s.retire(key, &mut sink).unwrap().release().unwrap();
+    assert_eq!(s.slots, 0);
+    assert_eq!(s.io.opens.get(), 0);
+}
+
+/// Scenario: A reader parked on its EOF reprobe timer is woken explicitly when rotation begins.
+/// Guarantees: `wake_reader` moves the reader back to `ready` immediately and delivers newly appended bytes before the timer expires.
+#[test]
+fn wake_reader_moves_parked_reader_to_ready_immediately() {
+    let now = Instant::now();
+    let mut s = scheduler(&[b"one\n"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink = Sink::default();
+    park_at_eof(&mut s, &mut sink, 1, now);
+    assert_eq!(sink.frames.len(), 1);
+    s.io.files[0].bytes.extend_from_slice(b"trailing\n");
+    // Without waking, the reader would remain idle until `eof_interval`.
+    assert!(matches!(
+        s.turn(now, permission(), &mut sink, Waker::noop(), || false)
+            .reason,
+        Reason::Idle
+    ));
+    s.wake_reader(ReaderKey(0, 0));
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"trailing");
+}
+
+/// Scenario: A file shrinks while speculative unterminated bytes remain buffered after an applied line.
+/// Guarantees: `discard_for_reset` drops speculative partial state, returns the lease and resident handle, and allows re-admission on the next generation.
+#[test]
+fn discard_for_reset_discards_speculative_partial_and_returns_handle() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"ok\nspeculative"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = lifecycle_sink(&s, now);
+    let key = ReaderKey(0, 0);
+    loop {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        if matches!(turn.reason, Reason::Eof) {
+            break;
+        }
+    }
+    sink.builder.seal().unwrap();
+    let progress = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(progress[0].new_committed_offset, 3);
+    sink.builder.release_applied(&progress, now).unwrap();
+    let mut applied = record(&s, key);
+    applied.committed_offset = 3;
+    applied.committed_frontier_guard =
+        CommittedFrontierGuard::compute(3, b"ok\n").expect("frontier guard");
+    s.observe_applied(key, &applied).unwrap();
+
+    // Truncate below the uncommitted frontier so the next reprobe halts with `Shrunk`.
+    s.io.files[0].bytes.clear();
+    let next = s.next_deadline(permission(), &sink).unwrap();
+    let turn = s.turn(next, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(
+        turn.reason,
+        Reason::Transition(Transition::Shrunk)
+    ));
+
+    // `retire` refuses because speculative bytes exist, whereas `discard_for_reset` succeeds.
+    assert_eq!(
+        s.retire(key, &mut sink).unwrap_err(),
+        LifecycleRefusal::Unfinished
+    );
+    let (lease, handle) = s
+        .discard_for_reset(key, &mut sink, cp::FramingResume::Clean)
+        .unwrap();
+    assert!(handle.is_some());
+    drop(handle);
+    assert_eq!(s.slots, 0);
+    let next_key = s.admit(seed(lease, 99)).unwrap();
+    assert_ne!(next_key, key);
+}
