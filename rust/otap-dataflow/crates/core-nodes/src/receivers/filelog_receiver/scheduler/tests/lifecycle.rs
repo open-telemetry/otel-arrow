@@ -879,3 +879,182 @@ fn discard_for_reset_discards_speculative_partial_and_returns_handle() {
     let next_key = s.admit(seed(lease, 99)).unwrap();
     assert_ne!(next_key, key);
 }
+
+/// Scenario: Multiline start-pattern and end-pattern readers reach permanent EOF while the sink returns `Flow::Stop`.
+/// Guarantees: `complete_permanent_eof` pauses and resumes cleanly across `Flow::Stop`, latches `sink_stopped` even when `complete` is true on the final frame, and releases partial slots once complete.
+#[test]
+fn complete_permanent_eof_flushes_multiline_and_handles_flow_stop() {
+    let now = Instant::now();
+    let start_cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 16,
+            mode: GroupingMode::Start,
+        },
+        BoundaryPattern::compile("^START", PatternMode::Text).unwrap(),
+    );
+    let mut s = scheduler(&[b"START one\ncont\nSTART two"], 64, 64, 1, 1, start_cfg);
+    let mut sink = Sink::default();
+    let key = ReaderKey(0, 0);
+    park_at_eof(&mut s, &mut sink, 1, now);
+    assert!(sink.frames.is_empty());
+
+    // Stop the sink on the first frame so `complete_permanent_eof` yields `Ok(false)`.
+    sink.stop_at = Some(1);
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert!(s.sink_stopped);
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"START one\ncont");
+
+    // Calling again while still blocked stays paused without re-emitting.
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert_eq!(sink.frames.len(), 1);
+
+    // Resuming emits the unterminated second record and yields `Ok(false)` on the next `Flow::Stop`.
+    sink.blocked = false;
+    sink.stop_at = Some(2);
+    s.resume_sink();
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert!(s.sink_stopped);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), b"START two");
+
+    // Resuming once more observes completion and releases the partial slot.
+    sink.blocked = false;
+    sink.stop_at = None;
+    s.resume_sink();
+    assert!(s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert_eq!(s.slots, 0);
+
+    // End-pattern buffered complete lines flush in one step (`complete == true`); `Flow::Stop` must still latch `sink_stopped`.
+    let end_cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 16,
+            mode: GroupingMode::End,
+        },
+        BoundaryPattern::compile("END$", PatternMode::Text).unwrap(),
+    );
+    let mut s_end = scheduler(&[b"part1\npart2\n"], 64, 64, 1, 1, end_cfg);
+    let mut sink_end = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    park_at_eof(&mut s_end, &mut sink_end, 1, now);
+    assert!(sink_end.frames.is_empty());
+    assert!(s_end.complete_permanent_eof(key, &mut sink_end).unwrap());
+    assert!(s_end.sink_stopped);
+    assert_eq!(s_end.slots, 0);
+    assert_eq!(sink_end.frames.len(), 1);
+    assert_eq!(body(&sink_end.frames[0]), b"part1\npart2");
+}
+
+/// Scenario: `complete_permanent_eof` encounters decode errors, sink rejection, failed sinks, terminal state, or unknown keys.
+/// Guarantees: every error path reports the right `Reason`, halts or marks terminal state as required, and refuses further terminal framing.
+#[test]
+fn complete_permanent_eof_guards_errors_and_terminal_state() {
+    let now = Instant::now();
+    let key = ReaderKey(0, 0);
+
+    // Incomplete UTF-8 sequence at EOF fails under `OnDecodeError::Fail` and halts the reader.
+    let mut strict = line();
+    strict.on_decode_error = OnDecodeError::Fail;
+    let mut s_decode = scheduler(
+        &[b"ok\n\xe2\x82"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(strict),
+    );
+    let mut sink_decode = Sink::default();
+    park_at_eof(&mut s_decode, &mut sink_decode, 1, now);
+    assert_eq!(sink_decode.frames.len(), 1);
+    assert!(matches!(
+        s_decode.complete_permanent_eof(key, &mut sink_decode),
+        Err(Reason::Framing(_))
+    ));
+    assert!(matches!(
+        s_decode.readers[0].as_ref().unwrap().read_state,
+        ReadState::Halted
+    ));
+
+    // Unknown reader key reports `SourceContract` without mutating valid readers.
+    assert!(matches!(
+        s_decode.complete_permanent_eof(ReaderKey(99, 0), &mut sink_decode),
+        Err(Reason::Terminal(Fault::SourceContract))
+    ));
+
+    // Sink rejection retains the rejected output, stops the sink, and latches terminal fault.
+    let mut s_reject = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_reject = Sink::default();
+    park_at_eof(&mut s_reject, &mut sink_reject, 1, now);
+    sink_reject.reject = true;
+    assert!(matches!(
+        s_reject.complete_permanent_eof(key, &mut sink_reject),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+    assert!(s_reject.rejected.is_some());
+    assert!(s_reject.sink_stopped);
+    assert!(matches!(
+        s_reject.complete_permanent_eof(key, &mut sink_reject),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+
+    // A sink reporting `failed()` on `preflight` latches `Fault::SinkRejected`.
+    let mut s_preflight_fail = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_preflight_fail = Sink::default();
+    park_at_eof(&mut s_preflight_fail, &mut sink_preflight_fail, 1, now);
+    sink_preflight_fail.failed = true;
+    assert!(matches!(
+        s_preflight_fail.complete_permanent_eof(key, &mut sink_preflight_fail),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+
+    // A sink reporting `failed()` after `offer` also latches `Fault::SinkRejected`.
+    let mut s_offer_fail = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_offer_fail = Sink::default();
+    park_at_eof(&mut s_offer_fail, &mut sink_offer_fail, 1, now);
+    sink_offer_fail.fail_on_offer = true;
+    assert!(matches!(
+        s_offer_fail.complete_permanent_eof(key, &mut sink_offer_fail),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+}
+
+/// Scenario: `wake_reader` is invoked for an already-ready reader, a stale/unknown key, and a halted reader.
+/// Guarantees: `wake_reader` never duplicates ready entries or wakes halted/unknown readers.
+#[test]
+fn wake_reader_ignores_ready_halted_and_stale_keys() {
+    let now = Instant::now();
+    let mut s = scheduler(&[b"one\n"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let key = ReaderKey(0, 0);
+    assert_eq!(s.ready.len(), 1);
+    s.wake_reader(key);
+    assert_eq!(s.ready.len(), 1);
+
+    s.wake_reader(ReaderKey(0, 99));
+    s.wake_reader(ReaderKey(99, 0));
+    assert_eq!(s.ready.len(), 1);
+
+    let mut sink = Sink::default();
+    park_at_eof(&mut s, &mut sink, 1, now);
+    s.io.files[0].bytes.clear();
+    let next = s.next_deadline(permission(), &sink).unwrap();
+    let turn = s.turn(next, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(
+        turn.reason,
+        Reason::Transition(Transition::Shrunk)
+    ));
+    assert!(matches!(
+        s.readers[0].as_ref().unwrap().read_state,
+        ReadState::Halted
+    ));
+    s.wake_reader(key);
+    assert!(s.ready.is_empty());
+    assert!(matches!(
+        s.turn(next, permission(), &mut sink, Waker::noop(), || false)
+            .reason,
+        Reason::Idle
+    ));
+}

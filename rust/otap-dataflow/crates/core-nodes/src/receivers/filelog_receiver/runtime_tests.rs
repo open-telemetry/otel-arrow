@@ -1665,3 +1665,71 @@ fn rotate_wait_drains_late_trailing_bytes_before_finalization() {
     pipeline.shutdown();
     pipeline.join();
 }
+
+/// Scenario: a multiline start-pattern receiver rotates while a trailing multiline record is buffered and `batch.max_records: 1` causes `Flow::Stop` during terminal EOF framing.
+/// Guarantees: the buffered multiline record (including late trailing continuation bytes) flushes cleanly across `Flow::Stop`, the rotated inode finalizes as `RotatedFinalized`, and the replacement inode delivers normally.
+#[test]
+fn rename_recreate_rotation_flushes_multiline_and_handles_batch_stop() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"START first\nline2\nSTART second\nline2");
+    fixture.config["framing"] = serde_json::json!({
+        "multiline": {"line_start_pattern": "^START"}
+    });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .next("START first\nline2")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF with pending multiline record");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    writer1.write_all(b"\nline3").unwrap();
+    drop(writer1);
+    std::fs::write(&fixture.path, b"START next\nSTART tail\n").unwrap();
+
+    pipeline
+        .next("START second\nline2\nline3")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 42);
+
+    pipeline.next("START next").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 11);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let rotated_rec = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("rotated multiline record");
+    assert_eq!(
+        rotated_rec.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(rotated_rec.committed_offset, 42);
+}
