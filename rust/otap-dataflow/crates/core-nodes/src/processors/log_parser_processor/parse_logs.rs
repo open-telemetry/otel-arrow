@@ -244,8 +244,65 @@ impl Parser {
             Format::Regex => self.regex.as_ref().map(|_| self.regex_scratch_bound),
         }
         .and_then(|amount| amount.checked_add(extra))
+        .and_then(|amount| amount.checked_add(self.attributes_scratch_bound(input.len())?))
         .ok_or(DataError::Limit)?;
         Ok(scratch)
+    }
+
+    fn attributes_scratch_bound(&self, input_len: usize) -> Option<usize> {
+        if self.config.attributes.is_none() {
+            return Some(0);
+        }
+        let slot_size = size_of::<(String, AttrValue)>()
+            .max(size_of::<(std::rc::Rc<str>, AttrValue<std::rc::Rc<str>>)>());
+        match self.config.format {
+            Format::Json => {
+                let entries = self.config.limits.max_entries.get().min(input_len);
+                let slots = self
+                    .json_attr_mappings
+                    .len()
+                    .checked_add(if self.json_unpack_all { entries } else { 0 })?;
+                let vec_bytes = slots.checked_mul(slot_size)?;
+                let mapping_keys = self
+                    .json_attr_mappings
+                    .iter()
+                    .try_fold(0usize, |acc, (_, key)| acc.checked_add(key.len()))?;
+                // Each JSON float node can expand up to 24 bytes when re-serialized via ryu;
+                // strings and punctuation never exceed raw JSON input bytes.
+                let float_expansion = entries.checked_mul(24)?;
+                let max_serialized = input_len.checked_add(float_expansion)?;
+                let passes = self
+                    .json_attr_mappings
+                    .len()
+                    .checked_add(usize::from(self.json_unpack_all))?;
+                let output_bytes = passes.checked_mul(max_serialized)?;
+                // Account for reusable json_buf growth overhead on float-heavy containers while
+                // keeping default 1 MiB unpack_all configs within the 8 MiB scratch default.
+                let buf_overhead = if passes > 0 {
+                    float_expansion.checked_mul(2)?
+                } else {
+                    0
+                };
+                vec_bytes
+                    .checked_add(mapping_keys)?
+                    .checked_add(output_bytes)?
+                    .checked_add(buf_overhead)
+            }
+            Format::Regex => {
+                let count = self.regex_attr_groups.len();
+                if count == 0 {
+                    return Some(0);
+                }
+                let vec_bytes = count.checked_mul(slot_size)?;
+                let key_bytes = self
+                    .regex_attr_groups
+                    .iter()
+                    .try_fold(0usize, |acc, (_, key)| acc.checked_add(key.len()))?;
+                let value_bytes = count.checked_mul(input_len)?;
+                vec_bytes.checked_add(key_bytes)?.checked_add(value_bytes)
+            }
+            Format::Csv => Some(0),
+        }
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -453,6 +510,13 @@ impl Parser {
         attributes: &mut Vec<(S, AttrValue<S>)>,
         intern: &mut impl FnMut(&str) -> S,
     ) {
+        let reserve_count = self.json_attr_mappings.len()
+            + if self.json_unpack_all {
+                document.top_level_count()
+            } else {
+                0
+            };
+        attributes.reserve(reserve_count);
         let mut json_buf = Vec::new();
         for (tokens, target_key) in &self.json_attr_mappings {
             if let Some(value) = document.lookup_attr_with(tokens, &mut json_buf, intern) {

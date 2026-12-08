@@ -42,6 +42,7 @@ pub(super) struct Document {
     key_hasher: RandomState,
     max_entries: usize,
     max_depth: usize,
+    top_level_count: usize,
     limit_hit: bool,
 }
 
@@ -74,6 +75,7 @@ impl Document {
             key_hasher: RandomState::new(),
             max_entries: capacity - 1,
             max_depth,
+            top_level_count: 0,
             limit_hit: false,
         };
         let mut deserializer = serde_json::Deserializer::from_str(input);
@@ -211,6 +213,10 @@ impl Document {
     ) -> Option<AttrValue<S>> {
         self.lookup_index(tokens)
             .and_then(|index| self.node_to_attr_with(index, json_buf, intern))
+    }
+
+    pub(super) fn top_level_count(&self) -> usize {
+        self.top_level_count
     }
 
     pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
@@ -431,6 +437,9 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
                 key,
                 depth: self.depth + 1,
             })?;
+            if self.index == 0 {
+                self.document.top_level_count += 1;
+            }
             self.document.index_key(node_index);
         }
         Ok(())

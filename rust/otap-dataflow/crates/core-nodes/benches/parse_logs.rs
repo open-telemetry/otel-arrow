@@ -34,6 +34,7 @@ fn main() {
     let limits = json!({"max_input_bytes":1048576,"max_scratch_bytes":8388608,
         "max_pattern_bytes":4096,"max_compiled_regex_bytes":1048576,"max_json_depth":32,"max_entries":4096});
     json_width_probe(&mut output, &limits);
+    attributes_scratch_probe(&mut output, &limits);
     if std::env::args().any(|argument| argument == "--json-width-only") {
         return;
     }
@@ -208,6 +209,110 @@ fn json_width_probe(output: &mut impl Write, limits: &serde_json::Value) {
             "mode=json_width fields={fields} input_bytes={} requested_peak_bytes={peak} reserved_bytes={bound} rejected_peak_bytes={rejected_peak} iterations={iterations} records_per_second={records_per_second:.1} nanos_per_field={nanos_per_field:.1}",
             input.len(),
         ).expect("write JSON width result");
+    }
+}
+
+fn attributes_scratch_probe(output: &mut impl Write, limits: &serde_json::Value) {
+    // 1. Wide JSON unpack_all (4096 short-key fields).
+    let wide_object: serde_json::Map<String, serde_json::Value> = (0..4096)
+        .map(|index| (format!("k{index}"), json!(index)))
+        .collect();
+    let wide_json = serde_json::to_string(&wide_object).expect("serialize wide json");
+
+    // 2. Float-heavy nested JSON array where ryu expands 1e15 to 18 bytes.
+    let floats: Vec<serde_json::Value> = (0..1024).map(|_| json!(1e15)).collect();
+    let float_json = serde_json::to_string(&json!({"vals": floats})).expect("serialize float json");
+
+    // 3. Overlapping JSON pointer mappings over the same nested object.
+    let nested_json = json!({"a": {"b": "x".repeat(4096)}}).to_string();
+
+    // 4. Overlapping nested regex capture groups.
+    let nested_regex = format!(
+        "{}{}{}",
+        (0..16).map(|i| format!("(?P<g{i}>")).collect::<String>(),
+        ".*",
+        ")".repeat(16)
+    );
+    let regex_input = "a".repeat(2048);
+
+    let cases: [(&str, serde_json::Value, &str); 4] = [
+        (
+            "json_wide_unpack_all",
+            json!({
+                "format": "json",
+                "on_error": "preserve",
+                "limits": limits,
+                "attributes": {"unpack_all": true}
+            }),
+            &wide_json,
+        ),
+        (
+            "json_nested_floats_unpack_all",
+            json!({
+                "format": "json",
+                "on_error": "preserve",
+                "limits": limits,
+                "attributes": {"unpack_all": true}
+            }),
+            &float_json,
+        ),
+        (
+            "json_overlapping_mappings",
+            json!({
+                "format": "json",
+                "on_error": "preserve",
+                "limits": limits,
+                "attributes": {
+                    "unpack_all": true,
+                    "mapping": {"": "root", "/a": "sub_a", "/a/b": "sub_b"}
+                }
+            }),
+            &nested_json,
+        ),
+        (
+            "regex_overlapping_captures",
+            json!({
+                "format": "regex",
+                "pattern": nested_regex,
+                "on_error": "preserve",
+                "limits": limits,
+                "attributes": {"unpack_all": true}
+            }),
+            &regex_input,
+        ),
+    ];
+
+    for (name, mut config, input) in cases {
+        let bound = BenchLogParser::new(config.clone()).scratch_bound(input);
+        config["limits"]["max_scratch_bytes"] = bound.into();
+        let parser = BenchLogParser::new(config.clone());
+        let profiler = dhat::Profiler::builder().testing().build();
+        assert!(parser.parse(input), "{name} should succeed at exact bound");
+        let peak = dhat::HeapStats::get().max_bytes;
+        drop(profiler);
+        assert!(
+            peak <= bound,
+            "{name}: requested peak {peak} exceeds reserved {bound}"
+        );
+        config["limits"]["max_scratch_bytes"] = (bound - 1).into();
+        let insufficient = BenchLogParser::new(config);
+        let profiler = dhat::Profiler::builder().testing().build();
+        assert!(
+            !insufficient.parse(input),
+            "{name} should reject at bound - 1"
+        );
+        let rejected_peak = dhat::HeapStats::get().max_bytes;
+        drop(profiler);
+        assert_eq!(
+            rejected_peak, 0,
+            "{name}: scratch rejection must precede allocations"
+        );
+        writeln!(
+            output,
+            "mode=attributes_scratch case={name} input_bytes={} requested_peak_bytes={peak} reserved_bytes={bound} rejected_peak_bytes={rejected_peak}",
+            input.len()
+        )
+        .expect("write attributes scratch result");
     }
 }
 
