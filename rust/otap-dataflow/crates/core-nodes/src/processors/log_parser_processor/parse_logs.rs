@@ -28,20 +28,32 @@ pub(super) enum DataError {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum AttrValue {
-    Str(String),
+pub(super) enum AttrValue<S = String> {
+    Str(S),
     Int(i64),
     Double(f64),
     Bool(bool),
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct Candidate {
-    pub body: Option<String>,
+#[derive(Debug, PartialEq)]
+pub(super) struct Candidate<S = String> {
+    pub body: Option<S>,
     pub timestamp: Option<u64>,
-    pub severity: Option<(String, u8)>,
+    pub severity: Option<(S, u8)>,
     pub fallback: bool,
-    pub attributes: Vec<(String, AttrValue)>,
+    pub attributes: Vec<(S, AttrValue<S>)>,
+}
+
+impl<S> Default for Candidate<S> {
+    fn default() -> Self {
+        Self {
+            body: None,
+            timestamp: None,
+            severity: None,
+            fallback: false,
+            attributes: Vec::new(),
+        }
+    }
 }
 
 /// Lazy DFA cache capacity for non-onepass regex patterns.
@@ -236,12 +248,23 @@ impl Parser {
         Ok(scratch)
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub(super) fn parse(
         &self,
         input: &str,
         event: u64,
         observed: u64,
     ) -> Result<Candidate, DataError> {
+        self.parse_with(input, event, observed, &mut str::to_owned)
+    }
+
+    pub(super) fn parse_with<S>(
+        &self,
+        input: &str,
+        event: u64,
+        observed: u64,
+        intern: &mut impl FnMut(&str) -> S,
+    ) -> Result<Candidate<S>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
         }
@@ -268,9 +291,10 @@ impl Parser {
                     |index| document.lookup(&self.sources[index]),
                     event,
                     observed,
+                    intern,
                 )?;
                 if !self.json_attr_mappings.is_empty() || self.json_unpack_all {
-                    self.extract_json_attributes(&document, &mut candidate.attributes);
+                    self.extract_json_attributes(&document, &mut candidate.attributes, intern);
                 }
                 Ok(candidate)
             }
@@ -295,14 +319,15 @@ impl Parser {
                     },
                     event,
                     observed,
+                    intern,
                 )?;
                 if !self.regex_attr_groups.is_empty() {
                     candidate.attributes.reserve(self.regex_attr_groups.len());
                     for (group_index, target_key) in &self.regex_attr_groups {
                         if let Some(span) = captures.get_group(*group_index) {
                             candidate.attributes.push((
-                                target_key.clone(),
-                                AttrValue::Str(input[span.start..span.end].to_owned()),
+                                intern(target_key.as_str()),
+                                AttrValue::Str(intern(&input[span.start..span.end])),
                             ));
                         }
                     }
@@ -318,7 +343,7 @@ impl Parser {
                     .ok_or(DataError::Extraction)?
                     .as_bytes()[0];
                 if input.is_empty() && columns.len() == 1 {
-                    return self.map(|_| Ok(Some("")), event, observed);
+                    return self.map(|_| Ok(Some("")), event, observed, intern);
                 }
                 let fields = validate_csv(input, delimiter)?;
                 if fields > self.config.limits.max_entries.get() {
@@ -370,26 +395,26 @@ impl Parser {
                     },
                     event,
                     observed,
+                    intern,
                 )
             }
         }
     }
 
-    fn map<'input>(
+    fn map<'input, S>(
         &self,
         mut lookup: impl FnMut(usize) -> Result<Option<&'input str>, ()>,
         event: u64,
         observed: u64,
-    ) -> Result<Candidate, DataError> {
+        intern: &mut impl FnMut(&str) -> S,
+    ) -> Result<Candidate<S>, DataError> {
         let mut result = Candidate::default();
         let mut index = 0;
         if self.config.body.is_some() {
-            result.body = Some(
-                lookup(index)
-                    .map_err(|_| DataError::Body)?
-                    .ok_or(DataError::Body)?
-                    .to_owned(),
-            );
+            let value = lookup(index)
+                .map_err(|_| DataError::Body)?
+                .ok_or(DataError::Body)?;
+            result.body = Some(intern(value));
             index += 1;
         }
         if let Some(mapping) = &self.config.timestamp {
@@ -417,19 +442,21 @@ impl Parser {
                 .map_err(|_| DataError::Severity)?
                 .ok_or(DataError::Severity)?;
             let number = mapping.mapping.get(text).ok_or(DataError::Severity)?;
-            result.severity = Some((text.to_owned(), *number));
+            result.severity = Some((intern(text), *number));
         }
         Ok(result)
     }
 
-    fn extract_json_attributes(
+    fn extract_json_attributes<S>(
         &self,
         document: &json::Document,
-        attributes: &mut Vec<(String, AttrValue)>,
+        attributes: &mut Vec<(S, AttrValue<S>)>,
+        intern: &mut impl FnMut(&str) -> S,
     ) {
+        let mut json_buf = Vec::new();
         for (tokens, target_key) in &self.json_attr_mappings {
-            if let Some(value) = document.lookup_attr(tokens) {
-                attributes.push((target_key.clone(), value));
+            if let Some(value) = document.lookup_attr_with(tokens, &mut json_buf, intern) {
+                attributes.push((intern(target_key.as_str()), value));
             }
         }
         if self.json_unpack_all {
@@ -437,8 +464,9 @@ impl Parser {
                 if key.is_empty() || self.json_skip_keys.contains(key) {
                     continue;
                 }
-                if let Some(value) = document.node_to_attr(node_index) {
-                    attributes.push((key.to_owned(), value));
+                if let Some(value) = document.node_to_attr_with(node_index, &mut json_buf, intern)
+                {
+                    attributes.push((intern(key), value));
                 }
             }
         }

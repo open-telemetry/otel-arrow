@@ -197,9 +197,20 @@ impl Document {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn lookup_attr(&self, tokens: &[String]) -> Option<AttrValue> {
+        let mut buf = Vec::new();
+        self.lookup_attr_with(tokens, &mut buf, &mut str::to_owned)
+    }
+
+    pub(super) fn lookup_attr_with<S>(
+        &self,
+        tokens: &[String],
+        json_buf: &mut Vec<u8>,
+        intern: &mut impl FnMut(&str) -> S,
+    ) -> Option<AttrValue<S>> {
         self.lookup_index(tokens)
-            .and_then(|index| self.node_to_attr(index))
+            .and_then(|index| self.node_to_attr_with(index, json_buf, intern))
     }
 
     pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
@@ -211,24 +222,40 @@ impl Document {
             .map(|(index, node)| (&self.text[node.key.clone()], index))
     }
 
+    #[cfg(test)]
     pub(super) fn node_to_attr(&self, index: usize) -> Option<AttrValue> {
+        let mut buf = Vec::new();
+        self.node_to_attr_with(index, &mut buf, &mut str::to_owned)
+    }
+
+    pub(super) fn node_to_attr_with<S>(
+        &self,
+        index: usize,
+        json_buf: &mut Vec<u8>,
+        intern: &mut impl FnMut(&str) -> S,
+    ) -> Option<AttrValue<S>> {
         match &self.nodes[index].value {
             Value::Null => None,
             Value::Bool(value) => Some(AttrValue::Bool(*value)),
             Value::Int(value) => Some(AttrValue::Int(*value)),
-            Value::UInt(value) => Some(
-                i64::try_from(*value)
-                    .map(AttrValue::Int)
-                    .unwrap_or_else(|_| AttrValue::Str(value.to_string())),
-            ),
+            Value::UInt(value) => match i64::try_from(*value) {
+                Ok(int_val) => Some(AttrValue::Int(int_val)),
+                Err(_) => {
+                    json_buf.clear();
+                    let _ = write!(json_buf, "{value}");
+                    let s =
+                        std::str::from_utf8(json_buf).expect("u64 formatting produces valid UTF-8");
+                    Some(AttrValue::Str(intern(s)))
+                }
+            },
             Value::Float(value) => Some(AttrValue::Double(*value)),
-            Value::String(range) => Some(AttrValue::Str(self.text[range.clone()].to_owned())),
+            Value::String(range) => Some(AttrValue::Str(intern(&self.text[range.clone()]))),
             Value::Object | Value::Array => {
-                let mut buf = Vec::new();
-                let _ = self.write_json_node(index, &mut buf);
-                Some(AttrValue::Str(
-                    String::from_utf8(buf).expect("JSON serialization produces valid UTF-8"),
-                ))
+                json_buf.clear();
+                let _ = self.write_json_node(index, json_buf);
+                let s = std::str::from_utf8(json_buf)
+                    .expect("JSON serialization produces valid UTF-8");
+                Some(AttrValue::Str(intern(s)))
             }
         }
     }
