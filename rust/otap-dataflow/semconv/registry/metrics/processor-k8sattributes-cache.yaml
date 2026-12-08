@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: processor.k8sattributes.cache.lookups
+  brief: Number of resource pod lookups evaluated against the in-memory kubelet cache.
+  instrument: counter
+  unit: '{resource}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: result
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.k8sattributes.cache
+      availability: feature = "k8sattributes"

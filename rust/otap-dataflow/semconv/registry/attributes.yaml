@@ -2125,6 +2125,10 @@ attributes:
       value: ack
       brief: Downstream processing acknowledged the publish.
       stability: development
+    - id: hit
+      value: hit
+      brief: Pod metadata was found in the in-memory cache.
+      stability: development
     - id: ignored_propagation_disabled
       value: ignored_propagation_disabled
       brief: Control ignored because Ack/Nack propagation is disabled.
@@ -2132,6 +2136,10 @@ attributes:
     - id: invalid_or_untracked_id
       value: invalid_or_untracked_id
       brief: Control carrying an id not tracked by the topic runtime.
+      stability: development
+    - id: miss
+      value: miss
+      brief: Pod metadata was not present in the in-memory cache.
       stability: development
     - id: missing_calldata
       value: missing_calldata

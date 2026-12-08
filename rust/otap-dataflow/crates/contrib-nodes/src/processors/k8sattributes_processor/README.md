@@ -75,16 +75,12 @@ nodes:
 
 ## Telemetry
 
-Metric set `processor.k8sattributes`:
+Metric sets `processor.k8sattributes` and `processor.k8sattributes.cache`:
 
-- `cache.hits` (`{resource}`) - Resource pod lookups satisfied from the
-  in-memory cache.
-- `cache.misses` (`{resource}`) - Resource pod lookups that missed the
-  in-memory cache.
-- `refresh.successes` (`{refresh}`) - Successful background kubelet `/pods`
-  refreshes.
-- `refresh.failures` (`{refresh}`) - Failed background kubelet `/pods`
-  refreshes.
+- `processor.k8sattributes.cache.lookups` (`{resource}`, `result`: `hit` |
+  `miss`) - Resource pod lookups evaluated against the in-memory cache.
+- `processor.k8sattributes.refreshes` (`{refresh}`, `outcome`: `success` |
+  `failure`) - Background kubelet `/pods` refresh attempts.
 
 ## Limits
 

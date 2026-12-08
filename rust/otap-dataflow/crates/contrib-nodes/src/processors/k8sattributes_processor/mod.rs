@@ -800,7 +800,7 @@ mod tests {
                 );
                 assert!(!attrs.contains_key("k8s.pod.uid"));
 
-                // Verify telemetry reports cache_misses >= 1 and refresh_failures >= 1.
+                // Verify telemetry reports cache miss = 1 and refresh failure >= 1.
                 let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(8);
                 ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
                     metrics_reporter,
@@ -809,23 +809,31 @@ mod tests {
                 .expect("collect telemetry");
 
                 let snapshots: Vec<_> = metrics_rx.try_iter().collect();
-                let k8s_snap = snapshots
+                let cache_miss = snapshots
                     .iter()
-                    .find(|s| s.descriptor().name == "processor.k8sattributes")
-                    .expect("k8sattributes metric snapshot");
-                let mut by_name = HashMap::new();
-                for (field, val) in k8s_snap
-                    .descriptor()
-                    .metrics
+                    .find(|s| {
+                        s.descriptor().name == "processor.k8sattributes.cache"
+                            && s.measurement_attribute_value("result") == Some("miss")
+                    })
+                    .expect("k8sattributes cache miss snapshot");
+                assert_eq!(cache_miss.get_metrics()[0].to_u64_lossy(), 1);
+                assert!(!snapshots.iter().any(|s| {
+                    s.descriptor().name == "processor.k8sattributes.cache"
+                        && s.measurement_attribute_value("result") == Some("hit")
+                }));
+
+                let refresh_failure = snapshots
                     .iter()
-                    .zip(k8s_snap.get_metrics().iter())
-                {
-                    let _ = by_name.insert(field.name, val.to_u64_lossy());
-                }
-                assert_eq!(by_name.get("cache.hits"), Some(&0));
-                assert_eq!(by_name.get("cache.misses"), Some(&1));
-                assert_eq!(by_name.get("refresh.successes"), Some(&0));
-                assert!(by_name.get("refresh.failures").copied().unwrap_or(0) >= 1);
+                    .find(|s| {
+                        s.descriptor().name == "processor.k8sattributes"
+                            && s.measurement_attribute_value("outcome") == Some("failure")
+                    })
+                    .expect("k8sattributes refresh failure snapshot");
+                assert!(refresh_failure.get_metrics()[0].to_u64_lossy() >= 1);
+                assert!(!snapshots.iter().any(|s| {
+                    s.descriptor().name == "processor.k8sattributes"
+                        && s.measurement_attribute_value("outcome") == Some("success")
+                }));
 
                 server.abort();
             })
