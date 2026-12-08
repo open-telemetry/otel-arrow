@@ -219,6 +219,29 @@ A `drop` container suppresses unmapped descendants but still permits explicitly
 mapped child rules.
 This suppression also applies to virtual parents in flattened dotted keys.
 
+### Field-path matching examples
+
+The matcher retains actual JSON object-key boundaries; dots can also denote
+virtual parents inside one literal key. A wildcard does not match an arbitrary
+nested subtree.
+
+| Rule path | Actual source keys from root | Result |
+| --- | --- | --- |
+| `tags.*` | `["tags", "ai.user.id"]` | Matches; the wildcard captures the complete literal key. |
+| `tags.*` | `["tags", "ai", "user"]` | Does not match this complete path; there are two nested children. |
+| `ext.*.traceId` | `["ext.dt.traceId"]` | Matches the equivalent flattened source path. |
+| `groups.*.parent` | `["groups", "foo.bar", "parent.bad"]` | Matches the virtual parent prefix; its allow-list checks child `bad`, preserving `foo.bar` as one key. |
+
+For the final row, `allowed_keys: [ok]` rejects the event. In contrast,
+`groups.*` with `allowed_keys: [safe]` accepts
+`{"groups":{"foo.bar":{"safe":1}}}`. See
+`wildcard_parent_boundaries_enforce_allowed_keys`,
+`wildcard_trace_paths_support_dotted_keys` and
+`allowed_keys_preserve_literal_child_boundaries` in the
+[mapping regression tests](mapping_tests.rs).
+
+### Mapping rule example
+
 ```yaml
 rules:
   - path: "name"

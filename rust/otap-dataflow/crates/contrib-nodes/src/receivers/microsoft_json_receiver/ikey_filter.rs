@@ -57,11 +57,12 @@
 
 #![allow(dead_code)]
 
+use super::config_files::{read_config, resolve_config_path};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashSet;
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -415,44 +416,10 @@ pub(crate) fn compile_source(
     Ok((None, None))
 }
 
-// The source receiver uses an engine-level resolver that is not yet ported.
-// Keep the same confinement at this file-loading boundary.
-pub(crate) fn resolve_config_path(file_path: &str, config_dir: &Path) -> Result<PathBuf, String> {
-    let requested = Path::new(file_path);
-    if requested.components().any(|component| {
-        matches!(
-            component,
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir
-        )
-    }) {
-        return Err(format!(
-            "configuration path '{file_path}' must be relative to the config directory without '..' components"
-        ));
-    }
-
-    let base = config_dir.canonicalize().map_err(|error| {
-        format!(
-            "failed to resolve config directory {}: {error}",
-            config_dir.display()
-        )
-    })?;
-    let resolved = base
-        .join(requested)
-        .canonicalize()
-        .map_err(|error| format!("failed to resolve configuration file '{file_path}': {error}"))?;
-    if !resolved.starts_with(&base) {
-        return Err(format!(
-            "configuration path '{file_path}' escapes config directory {}",
-            config_dir.display()
-        ));
-    }
-    Ok(resolved)
-}
-
 /// Load and parse an external iKey filter YAML file.
 pub(crate) fn load_filter_file(path: &Path) -> Result<IkeyFilterFileConfig, String> {
-    let content = super::field_mapping::read_config(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let content =
+        read_config(path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     serde_yaml::from_str::<IkeyFilterFileConfig>(&content)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }

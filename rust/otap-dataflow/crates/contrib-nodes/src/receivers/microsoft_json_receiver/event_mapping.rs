@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded, transactional JSON-to-log mapping without HTTP or Arrow dependencies.
+//!
+//! `CompiledEndpoint::map_event` orchestrates admission and mapping for one
+//! already-parsed event; `Mapper` owns its disposable output and work allowance.
 
 #![allow(dead_code)] // Runtime integration is deliberately deferred.
 
@@ -19,7 +22,8 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Typed intermediate representation consumed by the later Arrow builder.
+/// Typed per-event staging representation consumed by the later Arrow builder.
+/// Rejection discards it without leaving a partially appended shared Arrow row.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct MappedLog {
     pub event_name: Option<String>,
@@ -59,6 +63,10 @@ pub(crate) struct MappingContext {
 }
 
 impl CompiledEndpoint {
+    /// Map an already-parsed event, returning a complete log, explicit drop or error.
+    ///
+    /// The caller must bound encoded/decompressed input and parsing allocations.
+    /// Admission selects overrides before defaults and field-local coercion/mapping.
     pub fn map_event(
         &self,
         event: &Value,
@@ -328,7 +336,11 @@ impl Mapper<'_> {
                     "unlisted flattened child key".into(),
                 ));
             }
-            suppress_unmapped |= matches!(container.rule.target, Some(MappingTarget::Drop));
+            suppress_unmapped |= container
+                .rule
+                .target
+                .as_ref()
+                .is_some_and(MappingTarget::is_drop);
         }
         let replacement;
         let mut value = if let Some(remap) = self.remap.filter(|_| path.as_slice() == ["iKey"]) {
@@ -348,6 +360,7 @@ impl Mapper<'_> {
         if let Some(compiled) = matched {
             let rule = &compiled.rule;
             if let Some(keys) = &rule.allowed_keys {
+                // Configuration validation cannot know this event's runtime type.
                 let object = value.as_object().ok_or_else(|| {
                     MappingError::Rejected("allowed_keys requires an object".into())
                 })?;
@@ -361,14 +374,7 @@ impl Mapper<'_> {
             let Some(validated) = validated.as_ref() else {
                 return Ok((None, None));
             };
-            let consumed = rule
-                .target
-                .as_ref()
-                .is_some_and(|t| !matches!(t, MappingTarget::Drop))
-                || rule
-                    .also
-                    .iter()
-                    .any(|also| !matches!(also.target, MappingTarget::Drop));
+            let consumed = rule.consumes_value();
             if let Some(target) = &rule.target {
                 self.target(target, validated, path, Some(compiled))?;
             }
@@ -394,7 +400,7 @@ impl Mapper<'_> {
                 let retained = self.retain(path)?;
                 return Ok((None, retained));
             }
-            if matches!(rule.target, Some(MappingTarget::Drop)) {
+            if rule.target.as_ref().is_some_and(MappingTarget::is_drop) {
                 // A dropped container can still have explicitly mapped children.
                 if let Value::Object(map) = value {
                     return self.children(map, path, rules, true);

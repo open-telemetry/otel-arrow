@@ -36,13 +36,25 @@ A standalone endpoint compiler and bounded JSON-to-log mapper are available.
 They are not invoked by receiver construction yet. Arrow construction and
 HTTP/runtime integration are not implemented.
 
+Receiver configuration validation participates in the engine-wide preflight:
+an invalid receiver configuration fails that preflight before pipelines start.
+With valid configuration, `NotImplemented` instead comes from constructing
+each pipeline instance that uses this receiver. Pipeline failure recovery and
+any escalation remain controller policy, not endpoint-loader behavior.
+
 ## Standalone mapping implementation
 
-The [endpoint compiler](field_mapping.rs) loads endpoint YAML files, resolves
-environment attributes once, compiles iKey filters, flattens nested rules and
-merges event overrides. Endpoint and external filter file references are
+The [startup loader](startup.rs) loads and compiles the complete route set.
+Shared [configuration-file utilities](config_files.rs) own capped UTF-8 reads
+and path confinement; neither depends on the compiler or iKey filter.
+The [endpoint compiler](field_mapping.rs) resolves environment attributes once,
+compiles iKey filters, flattens nested rules and merges event overrides.
+Endpoint and external filter file references are
 confined to the pipeline configuration directory, including symlink resolution.
 Startup loading returns either the complete route set or an explicit error.
+Loading and compilation are synchronous preparation operations. Future receiver
+wiring must keep them outside the async event-processing path; the route and
+file-size caps do not make filesystem I/O non-blocking.
 
 The [event mapper](event_mapping.rs) produces a typed intermediate log, not an
 Arrow record batch. It implements validation/coercion, required defaults,
@@ -55,10 +67,23 @@ returns an error, never a partially accepted log. Override `reject` remains a
 distinct request-payload rejection for the future runtime to propagate.
 Explicit drops remain distinguishable from errors.
 
+Configuration-independent-of-input checks run during compilation. Event-dependent
+checks, such as requiring an object for `allowed_keys`, run on the actual source
+value. Coercion and field mapping share a traversal so defaults, first-match
+precedence and child/drop rules use the same values. A separate validation pass
+would need to preserve those semantics and account for its extra traversal and
+staging costs.
+
+The intermediate log stages one event until all checks succeed. Future Arrow
+integration can reuse the existing pdata record builders, but must also handle
+resource/scope grouping and attribute/body encoding. Writing directly into a
+shared batch requires atomic row admission or rollback across its builders;
+otherwise a rejected event could leave partially appended columns.
+
 Internal safeguards bound each mapping operation:
 
 Traversal safeguards live in the receiver-local [`data_limits`](data_limits.rs)
-module, alongside capped configuration-file reads and receiver error translation.
+module, including the route and configuration-file size caps.
 These safeguards do not wire endpoint loading into the engine or introduce a new
 runtime policy.
 
@@ -82,6 +107,12 @@ When omitted, it does not impose an input cap equal to the output budget;
 request-body limits and independent traversal limits still apply.
 Encoded request size, decompression limits and request-wide batch limits must
 be enforced by the future HTTP/runtime implementation.
+The mapper accepts an already-parsed `serde_json::Value`: its checks do not
+bound the caller's initial parsing allocations. In particular, `max_event_size`
+measures compact JSON after parsing, not the original wire size. Runtime
+integration must limit encoded and decompressed bytes and enforce parser
+depth/node limits while decoding, before invoking the mapper. Post-parse
+inspection is still needed for caller-owned values and injected defaults.
 
 ## Ingestion modes
 
@@ -201,12 +232,29 @@ configuration schema covers:
 - inline or external iKey rules, origin restrictions, and iKey remapping
 - environment-variable resource attributes
 
+External files are a receiver-schema choice, not a limitation of the engine's
+node configuration, which can carry nested objects. References let multiple
+routes or receivers reuse a protocol mapping independently of listener settings.
+Inline endpoint objects are not currently supported; adding them would require
+an explicit schema change. These files are not engine-level includes or merges.
+
 The iKey filtering module includes rule compilation and evaluation, external
 YAML loading, origin restrictions, event allow-lists, and key remapping, with
 the full contract documented in [iKey filtering](Endpoint.md#ikey-filtering).
 The standalone endpoint compiler can load these files, and the mapper evaluates
 the filter before emitting a log. Wiring both into receiver startup and request
 handling remains follow-up work.
+
+### Examples and regression coverage
+
+The [browser-event mapping](azure-monitor-browser-events.yaml),
+[OneCollector mapping](onecollector-1ds-endpoint.yaml) and
+[preserving mapping](azure-monitor-envelope.yaml) are compiled by
+`all_shipped_endpoints_compile` in the [mapping regression tests](mapping_tests.rs).
+That file also tests dotted/wildcard paths, ancestor allow-list precedence,
+override merging, field coercion and atomic loading failures. The
+[field-path examples](Endpoint.md#field-path-matching-examples) explain the
+literal-key boundaries used by the matcher.
 
 ## Telemetry
 
