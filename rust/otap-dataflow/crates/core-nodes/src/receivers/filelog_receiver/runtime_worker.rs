@@ -29,10 +29,10 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    task::Waker,
+    task::{Wake, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 const SCHEDULER_STEPS_PER_TURN: usize = 64;
@@ -129,6 +129,24 @@ pub(super) struct Offer {
     reply: oneshot::Sender<()>,
 }
 
+struct ProbeWake(Notify);
+
+impl Wake for ProbeWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+enum WaitOutcome {
+    PausedChanged,
+    ProbeReady,
+    Input(Input<Offer, Command>),
+}
+
 /// Latest source-read permission shared by discovery and admission/scheduling.
 #[derive(Clone)]
 pub(super) struct Intake {
@@ -137,21 +155,30 @@ pub(super) struct Intake {
 }
 
 impl Intake {
-    /// A pressure transition wakes an idle worker even if it has no read deadline.
+    /// A pressure or probe-budget transition wakes an idle worker even without a read deadline.
     fn wait(
         &mut self,
         endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
         observations: bool,
         deadline: Option<Instant>,
-    ) -> Result<Option<Input<Offer, Command>>, super::workers::ChannelError> {
+        probe: Option<&Notify>,
+    ) -> Result<WaitOutcome, super::workers::ChannelError> {
         futures::executor::block_on(async {
             tokio::select! {
                 biased;
                 changed = self.paused.changed() => {
                     changed.map_err(|_| super::workers::ChannelError::Cancelled)?;
-                    Ok(None)
+                    Ok(WaitOutcome::PausedChanged)
                 }
-                input = endpoint.wait_until(observations, deadline) => input.map(Some),
+                _ = async {
+                    match probe {
+                        Some(notify) => notify.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => Ok(WaitOutcome::ProbeReady),
+                input = endpoint.wait_until(observations, deadline) => {
+                    input.map(WaitOutcome::Input)
+                }
             }
         })
     }
@@ -422,6 +449,8 @@ pub(super) fn run(
             .builder_mut(worker_now())
             .ok_or("batcher unavailable")?,
     )?;
+    let probe_wake = Arc::new(ProbeWake(Notify::new()));
+    let probe_waker = Waker::from(Arc::clone(&probe_wake));
     #[cfg(test)]
     {
         endpoint.test_clock = probe
@@ -479,7 +508,7 @@ pub(super) fn run(
         if let Some(sink) = delivery.builder_mut(now) {
             match &mut active.transition {
                 ReaderTransition::Normal => {
-                    let turn = scheduler.turn(now, permission, sink, Waker::noop(), || {
+                    let turn = scheduler.turn(now, permission, sink, &probe_waker, || {
                         cancel.is_cancelled()
                     });
                     #[cfg(test)]
@@ -497,7 +526,11 @@ pub(super) fn run(
                     }
                     match turn.reason {
                         Reason::Progress | Reason::Eof => deadline = Some(now),
-                        Reason::Idle | Reason::Paused | Reason::Retry(_) | Reason::OpenBackoff => {
+                        Reason::Idle
+                        | Reason::Paused
+                        | Reason::Probe
+                        | Reason::Retry(_)
+                        | Reason::OpenBackoff => {
                             deadline = scheduler.next_deadline(permission, sink);
                         }
                         Reason::Cancelled => break,
@@ -663,7 +696,7 @@ pub(super) fn run(
                     ..
                 } => {
                     if !*eof_confirmed && !*lost_handle {
-                        let turn = scheduler.turn(now, permission, sink, Waker::noop(), || {
+                        let turn = scheduler.turn(now, permission, sink, &probe_waker, || {
                             cancel.is_cancelled()
                         });
                         if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
@@ -681,6 +714,7 @@ pub(super) fn run(
                             ) => *lost_handle = true,
                             Reason::Idle
                             | Reason::Paused
+                            | Reason::Probe
                             | Reason::Retry(_)
                             | Reason::OpenBackoff => {
                                 deadline = scheduler.next_deadline(permission, sink);
@@ -832,9 +866,18 @@ pub(super) fn run(
             && !delivery.is_draining()
             && permission.memory;
         let next = deadline.into_iter().chain(delivery.next_deadline()).min();
-        let next_input = match intake.wait(&mut endpoint, accept_observations, next) {
-            Ok(Some(input)) => Ok(input),
-            Ok(None) => continue,
+        let next_input = match intake.wait(
+            &mut endpoint,
+            accept_observations,
+            next,
+            Some(&probe_wake.0),
+        ) {
+            Ok(WaitOutcome::Input(input)) => Ok(input),
+            Ok(WaitOutcome::PausedChanged) => continue,
+            Ok(WaitOutcome::ProbeReady) => {
+                scheduler.probe_available();
+                continue;
+            }
             Err(error) => Err(error),
         };
         match next_input {
@@ -1099,7 +1142,9 @@ fn await_admission(
         }
         let deadline = pending.as_ref().filter(|_| allowed).map(|(at, ..)| *at);
         let accept_observations = allowed && pending.is_none() && initial_offer.is_none();
-        let Some(input) = intake.wait(endpoint, accept_observations, deadline)? else {
+        let WaitOutcome::Input(input) =
+            intake.wait(endpoint, accept_observations, deadline, None)?
+        else {
             continue;
         };
         match input {
