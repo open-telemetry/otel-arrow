@@ -15,6 +15,10 @@ categories = ["development-tools::testing"]
 name = "quiver-e2e"
 path = "src/main.rs"
 
+# Standalone stress harness; its console events are not engine instrumentation.
+[package.metadata.semconv]
+source_inventory = false
+
 [dependencies]
 otel-arrow-dfe-quiver = { workspace = true, features = ["mmap"] }
 arrow-array.workspace = true

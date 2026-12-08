@@ -1,0 +1,116 @@
+{# Copyright The OpenTelemetry Authors; SPDX-License-Identifier: Apache-2.0 #}
+{% from "edge-path.j2" import path %}
+{% set card_width = 232 %}
+{% set card_height = 64 %}
+<svg xmlns="http://www.w3.org/2000/svg" id="entity-signal-graph" width="1280" height="760" viewBox="0 0 1280 760" role="group" aria-labelledby="diagram-title diagram-description">
+<metadata><meta xmlns="http://www.w3.org/1999/xhtml" name="viewport" content="width=device-width, initial-scale=1"/></metadata>
+<title id="diagram-title">OTel-Arrow Dataflow Engine - Entity Map &amp; Signal Catalog</title>
+<desc id="diagram-description">Registry types, not a running topology. Solid arrows show enclosing scopes; dashed arrows show scope variants. Select a type to explore its events and metrics.</desc>
+<style><![CDATA[{% include "diagram.css" %}]]></style>
+<defs>
+  <pattern id="grid" patternUnits="userSpaceOnUse" width="18" height="18"><circle cx="1" cy="1" r="0.8" class="grid-dot"/></pattern>
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M1 1 L9 5 L1 9 L3 5 Z" fill="context-stroke"/></marker>
+</defs>
+<rect class="canvas" width="100%" height="100%"/>
+<svg id="overview" width="100%" height="760" viewBox="0 0 1280 760">
+<g id="map-banner">
+<g class="masthead">
+  <image x="28" y="2" width="76" height="28" aria-label="OpenTelemetry logo" href="data:image/svg+xml;base64,{{ params.logo_base64 }}"/>
+  <text class="kicker product" x="116" y="25">OTel-Arrow<tspan id="product-engine"> Dataflow Engine</tspan><tspan class="wide">  /  Namespace: otap</tspan></text>
+  <text class="headline" x="28" y="66">Entity Map &amp; Signal Catalog</text>
+</g>
+<g id="map-key" transform="translate(790 28)">
+  <text class="totals" x="0" y="0">{{ ctx.totals.entities }} types  &#183;  {{ ctx.totals.events }} events  &#183;  {{ ctx.totals.metric_sets }} metric sets  &#183;  {{ ctx.totals.metrics }} metrics</text>
+  <path class="key-line" d="M0 25h26" marker-end="url(#arrow)"/><text class="key-label" x="36" y="29">Parent scope</text>
+  <path class="key-line scope-variant" d="M146 25h26" marker-end="url(#arrow)"/><text class="key-label" x="182" y="29">Scope variant</text>
+</g>
+<foreignObject class="theme-control" x="100%" y="8" width="90" height="34" transform="translate(-102)">
+  <label xmlns="http://www.w3.org/1999/xhtml" title="Switch between Day and Night">
+    <input id="map-theme" type="checkbox" role="switch" aria-label="Day theme"/>
+    <span id="theme-label">Day</span><span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+  </label>
+</foreignObject>
+</g>
+<g id="map-field" transform="translate(0 84)">
+  <rect class="map-fill" width="100%" height="100%"/><rect width="100%" height="100%" fill="url(#grid)"/>
+  <line class="rule" x2="100%"/>
+  <g transform="translate(16 12)">
+    <text class="deck static-hint" y="14">Registry types, not a running topology.<tspan x="0" dy="18">Open the SVG in a browser to explore its signals.</tspan></text>
+    <g id="map-shortcuts" role="group" aria-label="Keyboard shortcuts">
+      <text class="kicker" y="10">KEYBOARD</text>
+      <text class="wide" y="28"><tspan>&#8593; &#8595;</tspan> branches &#183; <tspan>&#8592; &#8594;</tspan> across a row</text>
+      <text class="compact" y="28"><tspan>&#8593; &#8595;</tspan> browse &#183; <tspan>&#8592;</tspan> parent &#183; <tspan>&#8594;</tspan> child</text>
+      <text y="45"><tspan>Enter</tspan> inspect &#183; <tspan>Esc</tspan> close &#183; <tspan>/</tspan> find</text>
+      <text y="62"><tspan>E</tspan> events &#183; <tspan>M</tspan> metric sets</text>
+    </g>
+    <g id="map-search" transform="translate(0 72)" tabindex="0" role="button" aria-label="Search all entities"><rect width="140" height="26" rx="5"/><text x="8" y="18">Search all entities</text></g>
+  </g>
+</g>
+{% for edge in ctx.edges %}
+<path class="entity-edge {{ edge.relation }}" data-from="{{ edge.from | e }}" data-to="{{ edge.to | e }}" marker-end="url(#arrow)" d="{{ path(edge, card_width, card_height) }}"/>
+{% endfor %}
+{% for node in ctx.nodes %}
+<g id="entity-{{ node.id | e }}" class="entity-node {{ node.accent | e }}" transform="translate({{ node.x }} {{ node.y }})" data-entity="{{ node.type | e }}" role="button" tabindex="0" aria-label="{{ node.type | e }}, {{ node.events | length }} events, {{ node.metric_count }} metrics" aria-expanded="false" aria-controls="inspector">
+  <title>{{ node.type | e }}: {{ node.events | length }} events, {{ node.metric_count }} metrics</title>
+  <rect class="card" width="{{ card_width }}" height="{{ card_height }}" rx="10"/>
+  <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
+  <text class="entity-name" x="15" y="26">{{ node.label | e }}</text>
+  <text class="counts" x="15" y="48">{{ node.events | length }} events  &#183;  {{ node.metric_count }} metrics</text>
+  <path class="chevron" d="M209 41l5 5-5 5"/>
+</g>
+{% endfor %}
+</svg>
+<foreignObject id="inspector" hidden="hidden" x="0" y="0" width="100%" height="1">
+<div xmlns="http://www.w3.org/1999/xhtml" class="sheet">
+  <section class="welcome dock-only"><div class="kicker">SIGNAL INSPECTOR</div>
+    <h2>Select a scope</h2><p>Pick a card on the map to explore its events and metric sets here.</p>
+    <button id="start-inspecting" type="button">Inspect engine &#8594;</button>
+    <button id="start-search" type="button">Search all entities</button>
+  </section>
+  <header class="sheet-header">
+    <div><div class="kicker">SIGNAL INSPECTOR</div><h1 id="scope-title" tabindex="-1"></h1></div>
+    <button id="back" type="button">Back to map &#8593;</button>
+  </header>
+  <p id="scope-context"></p>
+  <details id="shared-context"><summary>Shared context</summary><div id="context-body"></div></details>
+  <div class="search-tools"><label for="filter">Find a signal</label>
+    <select id="search-scope" aria-label="Search scope">
+      <option value="entity">Selected entity</option>
+      <option value="registry">All entities</option>
+    </select>
+  </div>
+  <input id="filter" type="search" placeholder="Filter by signal, metric set, or attribute key" autocomplete="off"/>
+  <p id="matches" role="status"></p>
+  <section id="registry-results" aria-label="Registry search results" tabindex="0" hidden="hidden"></section>
+  <div class="switcher" role="group" aria-label="Signals to display">
+    <button type="button" id="show-events" aria-keyshortcuts="E" aria-pressed="true">Events</button>
+    <button type="button" id="show-metrics" aria-keyshortcuts="M" aria-pressed="false">Metric sets</button>
+  </div>
+{% for p in ctx.panels %}
+<section class="detail-panel" id="detail-{{ p.id | e }}" data-context="{{ p.context | e }}" hidden="hidden">
+<div class="columns"><section><h2>Events <small>{{ p.events | length }}</small></h2><ul class="events">
+{% for event in p.events %}
+<li><code>{{ event | e }}</code></li>
+{% endfor %}
+</ul><p class="empty">No matching events.</p></section>
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>{{ p.sets | length }}</small></h2><div class="sets">
+{% for set in p.sets %}
+<details><summary><code>{{ set.name | e }}</code> <small>{{ set.metrics | length }}</small></summary><ul>
+{% for metric in set.metrics %}
+<li><code>{{ metric | e }}</code></li>
+{% endfor %}
+</ul></details>
+{% endfor %}
+</div><p class="empty">No matching metric sets.</p></section></div>
+</section>
+{% endfor %}
+</div></foreignObject>
+<g id="rail-divider" tabindex="0" role="separator" aria-orientation="vertical" aria-controls="overview inspector" aria-label="Resize map and signal inspector">
+  <title>Drag to resize. Left or Right moves the divider; Enter or double-click resets it.</title>
+  <rect class="hit" x="-9" y="0" width="18" height="1"/>
+  <path class="track" d="M0 0v1"/>
+  <g class="handle"><rect class="grip" x="-6" y="-22" width="12" height="44" rx="6"/><path class="grip-line" d="M-1.7 -7v14 M1.7 -7v14"/></g>
+</g>
+<metadata id="signal-schema"><![CDATA[{{ ctx.schema_json | replace("]]>", "]]]]><![CDATA[>") }}]]></metadata>
+<script><![CDATA[{% include "diagram.js" %}]]></script>
+</svg>

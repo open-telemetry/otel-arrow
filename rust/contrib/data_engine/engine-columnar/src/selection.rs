@@ -10,6 +10,20 @@ use crate::{
     execution_context::ExecutionContext, resolved_value::*, scalars::execute_scalar_expression, *,
 };
 
+#[derive(Debug, thiserror::Error)]
+enum SelectionError<'a> {
+    #[error(
+        "Could not search for map key '{key}' specified in accessor expression because current node is a '{value_type}' value"
+    )]
+    NotMap { key: &'a str, value_type: ValueType },
+    #[error(
+        "Could not search for array index '{index}' specified in accessor expression because current node is a '{value_type}' value"
+    )]
+    NotArray { index: i64, value_type: ValueType },
+    #[error("Array index '{0}' specified in accessor expression is invalid")]
+    InvalidIndex(i64),
+}
+
 pub fn select_from_record_table<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     execution_context: &ExecutionContext<'a, 'pipeline, TRecords>,
     root: &'a dyn RecordTable<'pipeline>,
@@ -36,19 +50,17 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                         None => None,
                     }
                     ResolvedScalarValue::Dictionary(d) => {
-                        Some(ResolvedScalarValue::Dictionary(d.transform_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
+                        Some(ResolvedScalarValue::Dictionary(d.evaluate_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
                             if let ValueOrRef::Map(m) = v {
-                                match m {
+                                Ok(match m {
                                     MapValueOrRef::Ref(m) => m.get(key.get_value()).map_or(ValueOrRef::Null, |v| v.to_value().into()),
                                     MapValueOrRef::Owned(m) => m.get_values().get(key.get_value()).map_or(ValueOrRef::Null, |v| v.clone())
-                                }
+                                })
                             } else {
-                                execution_context.add_diagnostic_if_enabled(
-                                    ColumnarEngineDiagnosticLevel::Warn,
-                                    selector,
-                                    || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), v.get_value_type()),
-                                );
-                                ValueOrRef::Null
+                                Err(SelectionError::NotMap {
+                                    key: key.get_value(),
+                                    value_type: v.get_value_type(),
+                                })
                             }
                         })))
                     }
@@ -71,7 +83,7 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                 },
                 ValueOrRef::Integer(index) => match current {
                     ResolvedScalarValue::Dictionary(d) => {
-                        Some(ResolvedScalarValue::Dictionary(d.transform_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
+                        Some(ResolvedScalarValue::Dictionary(d.evaluate_into_any(&execution_context.get_diagnostic_receiver().bind(selector), |v| {
                             if let ValueOrRef::Array(a) = v {
                                 let len = a.len();
                                 let mut index = index.get_value();
@@ -79,22 +91,15 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                                     index += len as i64;
                                 }
                                 if index < 0 || index >= len as i64 {
-                                    execution_context.add_diagnostic_if_enabled(
-                                        ColumnarEngineDiagnosticLevel::Warn,
-                                        selector,
-                                        || format!("Array index '{index}' specified in accessor expression is invalid"),
-                                    );
-                                    ValueOrRef::Null
+                                    Err(SelectionError::InvalidIndex(index))
                                 } else {
-                                    a.get(index as usize)
+                                    Ok(a.get(index as usize))
                                 }
                             } else {
-                                execution_context.add_diagnostic_if_enabled(
-                                    ColumnarEngineDiagnosticLevel::Warn,
-                                    selector,
-                                    || format!("Could not search for array index '{}' specified in accessor expression because current node is a '{}' value", index.get_value(), v.get_value_type()),
-                                );
-                                ValueOrRef::Null
+                                Err(SelectionError::NotArray {
+                                    index: index.get_value(),
+                                    value_type: v.get_value_type(),
+                                })
                             }
                         })))
                     }
