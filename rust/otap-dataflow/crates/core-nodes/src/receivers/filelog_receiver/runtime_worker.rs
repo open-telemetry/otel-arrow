@@ -764,6 +764,7 @@ pub(super) fn run(
                             {
                                 // The truncated file was concurrently replaced or unlinked.
                                 pending.lease.release()?;
+                                let _ = owner.sync_checkpoint()?;
                                 let _ = active_locator_tx.send_replace(None);
                                 let Some(next_active) = admit_replacement(
                                     None,
@@ -921,6 +922,7 @@ pub(super) fn run(
                                     .discard_for_reset(active.key, sink, resume)
                                     .map_err(|e| format!("retire evicted rotated reader: {e:?}"))?;
                                 lease.release()?;
+                                let _ = owner.sync_checkpoint()?;
                             }
                             let _ = active_locator_tx.send_replace(None);
                             let Some(next_active) = admit_replacement(
@@ -1105,6 +1107,7 @@ where
         probe,
     )?
     else {
+        let _ = owner.sync_checkpoint()?;
         return Ok(None);
     };
     let active = install_reader(offer, seed, binding, active_locator, owner, scheduler, sink)?;
