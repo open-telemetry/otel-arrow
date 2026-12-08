@@ -539,7 +539,8 @@ async fn resolve_log_ids(
         }
         let field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
         let updated = replace_with_field(output, field, Arc::new(builder.finish()))?;
-        return Ok((updated, row_ids, None));
+        // No log rows had IDs previously, so any existing LogAttrs rows are orphaned and must be dropped.
+        return Ok((updated, row_ids, Some(HashMap::new())));
     };
 
     let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
@@ -595,6 +596,7 @@ async fn update_log_attributes(
 
     if let Some(existing) = existing_attrs
         && existing.num_rows() > 0
+        && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty)
     {
         let mut overridden: HashMap<u16, HashSet<&str>> = HashMap::new();
         for (row, candidate) in candidates.iter().enumerate() {
