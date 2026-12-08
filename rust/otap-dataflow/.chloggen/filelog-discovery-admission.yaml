@@ -18,4 +18,4 @@ issues: [2844]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Migration: Setting limits.max_tracked_files to 11050 with other limits at defaults previously fit and now exceeds the budget. Reduce tracked, pending, or open-file limits until the reported estimate fits."
+subtext: "Migration: Setting limits.max_tracked_files to 11077 with other limits at defaults previously fit and now exceeds the budget. Reduce tracked, pending, or open-file limits until the reported estimate fits."

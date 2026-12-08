@@ -336,48 +336,14 @@ so rotation/admission latency still needs integrated qualification.
 
 ### Memory accounting
 
-The [conformance budget][memory] defines the common standalone allowance and
-the additional receiver startup charges. `retained_bytes` includes spare
-capacity. Recheck the index layout and buffer growth when changing the
-toolchain, allocator or hash-table dependencies.
-
-The [Linux DHAT fixture][fixture] measures reconciler-owned heap, not scanner
-inputs, checkpoint data, allocator RSS or the receiver working set. It builds
-inputs and caller-owned admission storage before starting the profiler, uses
-one calling thread and a fresh profiler per workload, and checks that all
-measured allocations have been released after dropping the reconciler. Within
-a workload the peak includes preceding phases.
-
-Reference: Linux x86_64 test environment, Rust/Cargo 1.96.1, debug test profile
-(`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`), upstream base
-`f1fe383a11d7142dd6b20f2072bca329cac56f8c` with the expanded fixture. Run
-from `rust/otap-dataflow`:
+The [conformance budget][memory] defines the standalone reconciler and receiver
+startup allowances. The [Linux heap fixture][fixture] checks retained and peak
+reconciler allocations, including spare capacity, not whole-receiver RSS. Run
+it from `rust/otap-dataflow`:
 
 ```sh
 cargo test -p otel-arrow-dfe-core-nodes --features experimental-filelog --test filelog_reconcile_memory -- --nocapture
 ```
-
-| Workload | Live bytes | Peak bytes |
-| --- | ---: | ---: |
-| Long bindings and two complete alias passes | 126,745,280 | 126,749,374 |
-| Rebind all 10,000 to their validated aliases | 126,745,280 | 126,749,375 |
-| Locator-only removal/reinsertion churn | 3,875,280 | 3,875,280 |
-| Short bindings with populated binding and parent indexes, same churn | 3,995,280 | 3,995,280 |
-| Construction at default capacities | 6,678,896 | 6,678,896 |
-| One pending candidate at those capacities | 6,683,989 | 6,683,989 |
-| Full pending and overflow sample | 113,754,128 | 113,754,128 |
-| Publish 512 admissions in one group | 115,850,768 | 115,959,408 |
-
-Tracked workloads reserve 10,000 tracked, one pending and one offer slot,
-with 16-byte fingerprints. The long workload grows each alias from 4,094
-to 4,095 bytes; the short workloads replace 40,000 IDs at constant occupancy,
-with path limit 3 (no binding) or 32 (distinct binding and parent).
-The candidate workload reserves 10,000 tracked, 10,000 pending and 512 offer
-slots. An incomplete pass selects all 512 offers from 1,024 overflow locators
-while retaining old pending slots. A complete pass grows 999-byte prefixes to
-1,000 bytes, checks the selected alias and publishes a full group. The test
-also checks candidate growth and preflight peaks independently of the unused
-tracked-path allowance.
 
 [fixture]: ../../../../tests/filelog_reconcile_memory.rs
 

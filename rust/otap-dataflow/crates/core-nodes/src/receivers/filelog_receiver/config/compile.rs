@@ -542,15 +542,13 @@ impl Config {
                 .checked_mul(batch)?
                 .checked_add(f.checked_mul(2)?)?
                 .checked_mul(2)?;
-            // Growth and transaction scratch keep the open-file allowance.
+            // Supersession rejects incompatible profiles; the old fingerprint
+            // staged by replay fits F and is covered by this transaction allowance.
             let open = f
                 .checked_mul(10)?
                 .checked_add(p.checked_mul(10)?)?
                 .checked_add(4096)?
                 .checked_mul(l.max_open_files)?;
-            // Each member of one admission group can stage one old record
-            // with a format-maximum fingerprint, independent of the selected window.
-            let historical = u64::from(l.admission_group_capacity()).checked_mul(retained_f)?;
             let records = retained_f
                 .checked_add(p)?
                 .checked_add(34 + 384)?
@@ -562,7 +560,6 @@ impl Config {
                 .checked_add(scanners)?
                 .checked_add(f)?
                 .checked_add(open)?
-                .checked_add(historical)?
                 .checked_add(records)?
                 .checked_add(margin)
         })()

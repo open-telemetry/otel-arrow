@@ -336,19 +336,6 @@ pub struct Limits {
     #[serde(deserialize_with = "bytes")]
     pub max_partial_state_bytes: u64,
 }
-
-impl Limits {
-    /// One admission may require three framed WAL operations in the same transaction.
-    pub(super) fn admission_group_capacity(&self) -> u16 {
-        use otel_arrow_dfe_filelog_checkpoint as cp;
-        let members = self
-            .max_open_files
-            .min(u64::from(cp::WAL_MAX_NON_PROGRESS_OPS_PER_TX) / 3)
-            .min(cp::WAL_MAX_TX_BODY_BYTES / (3 * (cp::MAX_OPERATION_PAYLOAD_BYTES + 8)));
-        u16::try_from(members).expect("group is bounded by the u16 WAL operation limit")
-    }
-}
-
 impl Default for Limits {
     fn default() -> Self {
         Self {
