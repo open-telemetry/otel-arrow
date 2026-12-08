@@ -78,19 +78,12 @@ impl Source {
         scanner.open_reserved(&self.path, || self.pin(cancel), || cancel.is_cancelled())
     }
 
-    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+    fn open_verified_parent(&self) -> Result<File, FileAccessError> {
         let parent = self.path.parent().ok_or(FileAccessError::InvalidName)?;
-        let name = CString::new(
-            self.path
-                .file_name()
-                .ok_or(FileAccessError::InvalidName)?
-                .as_bytes(),
-        )
-        .map_err(|_| FileAccessError::InvalidName)?;
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
         // The lexical root may be an alias. Check that it still names the
         // discovered directory, then pin the verified physical parent without
-        // following any replacement symlink. Open the leaf relative to that fd.
+        // following any replacement symlink.
         if parent != self.resolved_parent {
             let current_parent = FileLocator::from_metadata(&std::fs::metadata(parent)?);
             if current_parent != self.parent_locator {
@@ -114,6 +107,23 @@ impl Source {
                 actual: opened_parent,
             });
         }
+        Ok(directory)
+    }
+
+    /// Returns true if the verified parent directory still has the locator observed at discovery.
+    fn parent_unchanged(&self) -> bool {
+        self.open_verified_parent().is_ok()
+    }
+
+    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+        let name = CString::new(
+            self.path
+                .file_name()
+                .ok_or(FileAccessError::InvalidName)?
+                .as_bytes(),
+        )
+        .map_err(|_| FileAccessError::InvalidName)?;
+        let directory = self.open_verified_parent()?;
         PinnedSource::open_at(
             &directory,
             &name,
@@ -540,7 +550,12 @@ pub(super) fn run(
                             active.transition = ReaderTransition::Truncating;
                             deadline = Some(now);
                         }
-                        Reason::Transition(Transition::Replaced) => {
+                        Reason::Transition(Transition::Replaced)
+                            if binding
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(Source::parent_unchanged) =>
+                        {
                             active.transition = ReaderTransition::Rotating {
                                 offer: None,
                                 eof_confirmed: true,
@@ -658,7 +673,12 @@ pub(super) fn run(
                                 scheduler.resume_sink();
                                 switched = true;
                             }
-                            Err(FileAccessError::LocatorChanged { .. }) => {
+                            Err(FileAccessError::LocatorChanged { .. })
+                                if binding
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(Source::parent_unchanged) =>
+                            {
                                 // The truncated file was concurrently replaced by a new inode.
                                 lease.release()?;
                                 let _ = active_locator_tx.send_replace(None);
