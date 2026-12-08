@@ -622,6 +622,7 @@ mod tests {
     use otel_arrow_dfe_otap::pdata::OtapPdata;
     use otel_arrow_dfe_pdata::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::exemplar::Value as ExemplarValue;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::exponential_histogram_data_point::Buckets;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
         Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
@@ -1703,6 +1704,10 @@ mod tests {
                                     ExponentialHistogramDataPoint {
                                         count: 1,
                                         scale: 3,
+                                        positive: Some(Buckets {
+                                            offset: -25,
+                                            bucket_counts: vec![1],
+                                        }),
                                         attributes: vec![
                                             KeyValue::new(
                                                 "keep",
@@ -1723,6 +1728,10 @@ mod tests {
                                     ExponentialHistogramDataPoint {
                                         count: 4,
                                         scale: 3,
+                                        positive: Some(Buckets {
+                                            offset: -17,
+                                            bucket_counts: vec![4],
+                                        }),
                                         exemplars: vec![Exemplar {
                                             value: Some(ExemplarValue::AsDouble(0.25)),
                                             ..Default::default()
@@ -1956,6 +1965,10 @@ mod tests {
                                 data_points: vec![ExponentialHistogramDataPoint {
                                     count: 1,
                                     scale: 3,
+                                    positive: Some(Buckets {
+                                        offset: -19,
+                                        bucket_counts: vec![1],
+                                    }),
                                     attributes: shared_attrs.clone(),
                                     exemplars: vec![Exemplar {
                                         filtered_attributes: shared_attrs.clone(),
