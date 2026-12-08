@@ -865,14 +865,25 @@ pub(super) fn run(
                         }
                     }
                     if *eof_confirmed && !*terminal_framed && !*lost_handle {
-                        match scheduler.complete_permanent_eof(active.key, sink) {
-                            Ok(true) => *terminal_framed = true,
-                            Ok(false) => {}
-                            Err(reason) => {
-                                return Err(format!(
-                                    "rotated file terminal framing stopped: {reason:?}"
-                                )
-                                .into());
+                        sink.builder.seal()?;
+                        if sink.builder.retained().is_none()
+                            && !sink.unresolved(active.key, active.epoch)
+                        {
+                            if draining {
+                                let _ = owner.sync_checkpoint()?;
+                                return Ok(WorkerExit::Stopped);
+                            }
+                            match scheduler.complete_permanent_eof(active.key, sink) {
+                                Ok(true) => *terminal_framed = true,
+                                Ok(false) => {
+                                    sink.builder.seal()?;
+                                }
+                                Err(reason) => {
+                                    return Err(format!(
+                                        "rotated file terminal framing stopped: {reason:?}"
+                                    )
+                                    .into());
+                                }
                             }
                         }
                     }
@@ -906,7 +917,7 @@ pub(super) fn run(
                                 record.committed_frontier_guard,
                                 record.framing_resume,
                             );
-                            if !was_lost {
+                            if !was_lost && resume == cp::FramingResume::Clean {
                                 let finalize_op =
                                     cp::Operation::UpdateProgress(cp::UpdateProgress {
                                         file_id: active.file_id,
@@ -932,11 +943,13 @@ pub(super) fn run(
                                     return Ok(WorkerExit::Drained);
                                 }
                             } else {
-                                otel_warn!(
-                                    "filelog_receiver.rotated_without_handle",
-                                    committed_offset = offset,
-                                    message = "Filelog switched after rotation without an open handle to the old inode"
-                                );
+                                if was_lost {
+                                    otel_warn!(
+                                        "filelog_receiver.rotated_without_handle",
+                                        committed_offset = offset,
+                                        message = "Filelog switched after rotation without an open handle to the old inode"
+                                    );
+                                }
                                 let (lease, _) = scheduler
                                     .discard_for_reset(active.key, sink, resume)
                                     .map_err(|e| format!("retire evicted rotated reader: {e:?}"))?;
