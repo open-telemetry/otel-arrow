@@ -264,10 +264,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    fn ensure_ring_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     #[derive(Clone)]
     struct MockKubeletState {
         body: Arc<RwLock<String>>,
@@ -383,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_end_to_end_enrichment_log_file_path_and_multi_pod_split() {
-        ensure_ring_provider();
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         let token_file = tempfile::NamedTempFile::new().expect("create temp token file");
         std::fs::write(token_file.path(), "secret-k8s-sa-token\n").expect("write token");
@@ -580,7 +576,7 @@ mod tests {
 
     #[test]
     fn test_end_to_end_enrichment_from_existing_resource_attributes() {
-        ensure_ring_provider();
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         let pods_json = json!({
             "kind": "PodList",
@@ -703,7 +699,7 @@ mod tests {
 
     #[test]
     fn test_unreachable_kubelet_and_cache_miss_passthrough() {
-        ensure_ring_provider();
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         let (listener, addr) = bind_ephemeral_listener();
         let state = MockKubeletState {
@@ -813,7 +809,7 @@ mod tests {
 
     #[test]
     fn test_periodic_cache_refresh_picks_up_newly_scheduled_pod() {
-        ensure_ring_provider();
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         let initial_pods = json!({
             "kind": "PodList",
