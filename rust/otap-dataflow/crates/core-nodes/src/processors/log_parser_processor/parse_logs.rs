@@ -108,7 +108,7 @@ impl Parser {
                     }
                 }
                 if attrs.unpack_all {
-                    let consumed: HashSet<&str> = if attrs.skip_consumed {
+                    let consumed: HashSet<&str> = if attrs.skip_consumed.unwrap_or(true) {
                         config.sources().collect()
                     } else {
                         HashSet::new()
@@ -153,8 +153,12 @@ impl Parser {
         {
             for (source, target) in &attrs.mapping {
                 let tokens = parse_json_pointer(source);
-                if tokens.len() == 1 {
-                    let _ = json_skip_keys.insert(tokens[0].clone());
+                if attrs.unpack_all {
+                    if tokens.len() == 1 {
+                        let _ = json_skip_keys.insert(tokens[0].clone());
+                    }
+                    // Reserve explicit mapping targets consistently with regex `mapped_targets`.
+                    let _ = json_skip_keys.insert(target.clone());
                 }
                 json_attr_mappings.push((tokens, target.clone()));
             }
@@ -165,7 +169,7 @@ impl Parser {
                         let _ = json_skip_keys.insert(key);
                     }
                 }
-                if attrs.skip_consumed {
+                if attrs.skip_consumed.unwrap_or(true) {
                     for source_tokens in &sources {
                         if source_tokens.len() == 1 {
                             let _ = json_skip_keys.insert(source_tokens[0].clone());
@@ -429,12 +433,8 @@ impl Parser {
             }
         }
         if self.json_unpack_all {
-            let mapped_count = attributes.len();
             for (key, node_index) in document.top_level_entries() {
-                if self.json_skip_keys.contains(key) {
-                    continue;
-                }
-                if mapped_count > 0 && attributes[..mapped_count].iter().any(|(k, _)| k == key) {
+                if key.is_empty() || self.json_skip_keys.contains(key) {
                     continue;
                 }
                 if let Some(value) = document.node_to_attr(node_index) {
@@ -676,12 +676,8 @@ pub(super) struct AttributesConfig {
     pub mapping: BTreeMap<String, String>,
     #[serde(default)]
     pub exclude: Vec<String>,
-    #[serde(default = "default_true")]
-    pub skip_consumed: bool,
-}
-
-const fn default_true() -> bool {
-    true
+    #[serde(default)]
+    pub skip_consumed: Option<bool>,
 }
 
 #[derive(
@@ -827,6 +823,9 @@ impl ParseConfig {
             }
             if !attrs.unpack_all && !attrs.exclude.is_empty() {
                 return Err("attributes.exclude requires unpack_all".into());
+            }
+            if !attrs.unpack_all && attrs.skip_consumed.is_some() {
+                return Err("attributes.skip_consumed requires unpack_all".into());
             }
             let mut excluded_keys = HashSet::with_capacity(attrs.exclude.len());
             for excluded in &attrs.exclude {
