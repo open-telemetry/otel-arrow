@@ -6,7 +6,11 @@
 use chrono::{DateTime, Timelike};
 use regex_automata::{Anchored, Input, PatternID, meta, nfa::thompson, util::captures::Captures};
 use serde::Deserialize;
-use std::{cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+};
 
 mod json;
 mod update;
@@ -23,12 +27,21 @@ pub(super) enum DataError {
     ObservedFallback,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum AttrValue {
+    Str(String),
+    Int(i64),
+    Double(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Candidate {
     pub body: Option<String>,
     pub timestamp: Option<u64>,
     pub severity: Option<(String, u8)>,
     pub fallback: bool,
+    pub attributes: Vec<(String, AttrValue)>,
 }
 
 /// Lazy DFA cache capacity for non-onepass regex patterns.
@@ -46,6 +59,10 @@ pub(super) struct Parser {
     regex_workspace: RefCell<Option<(meta::Cache, Captures)>>,
     csv_workspace: RefCell<Option<Box<CsvWorkspace>>>,
     sources: Vec<Vec<String>>,
+    regex_attr_groups: Vec<(usize, String)>,
+    json_attr_mappings: Vec<(Vec<String>, String)>,
+    json_unpack_all: bool,
+    json_skip_keys: HashSet<String>,
     #[cfg(test)]
     pub(super) fail_after: Option<usize>,
 }
@@ -70,31 +87,91 @@ impl Parser {
         } else {
             (None, 0)
         };
+        let mut regex_attr_groups = Vec::new();
         if let Some(regex) = &regex {
+            let group_info = regex.group_info();
             for source in config.sources() {
-                if regex
-                    .group_info()
-                    .to_index(PatternID::ZERO, source)
-                    .is_none()
-                {
+                if group_info.to_index(PatternID::ZERO, source).is_none() {
                     return Err("unknown regex capture".into());
                 }
             }
+            if let Some(attrs) = &config.attributes {
+                for (source, target) in &attrs.mapping {
+                    let group_index = group_info
+                        .to_index(PatternID::ZERO, source)
+                        .ok_or_else(|| "unknown regex capture".to_owned())?;
+                    regex_attr_groups.push((group_index, target.clone()));
+                }
+                for excluded in &attrs.exclude {
+                    if group_info.to_index(PatternID::ZERO, excluded).is_none() {
+                        return Err("unknown regex capture".into());
+                    }
+                }
+                if attrs.unpack_all {
+                    let consumed: HashSet<&str> = if attrs.skip_consumed {
+                        config.sources().collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    let excluded: HashSet<&str> =
+                        attrs.exclude.iter().map(String::as_str).collect();
+                    let mapped_targets: HashSet<&str> =
+                        attrs.mapping.values().map(String::as_str).collect();
+                    for (group_index, name) in
+                        group_info.pattern_names(PatternID::ZERO).enumerate()
+                    {
+                        let Some(name) = name else {
+                            continue;
+                        };
+                        if attrs.mapping.contains_key(name)
+                            || excluded.contains(name)
+                            || consumed.contains(name)
+                            || mapped_targets.contains(name)
+                        {
+                            continue;
+                        }
+                        regex_attr_groups.push((group_index, name.to_owned()));
+                    }
+                }
+            }
         }
-        let sources = config
+        let sources: Vec<Vec<String>> = config
             .sources()
             .map(|source| {
                 if config.format == Format::Json {
-                    source
-                        .split('/')
-                        .skip(1)
-                        .map(|token| token.replace("~1", "/").replace("~0", "~"))
-                        .collect()
+                    parse_json_pointer(source)
                 } else {
                     vec![source.to_owned()]
                 }
             })
             .collect();
+        let mut json_attr_mappings = Vec::new();
+        let mut json_unpack_all = false;
+        let mut json_skip_keys = HashSet::new();
+        if config.format == Format::Json
+            && let Some(attrs) = &config.attributes
+        {
+            for (source, target) in &attrs.mapping {
+                let tokens = parse_json_pointer(source);
+                if tokens.len() == 1 {
+                    let _ = json_skip_keys.insert(tokens[0].clone());
+                }
+                json_attr_mappings.push((tokens, target.clone()));
+            }
+            if attrs.unpack_all {
+                json_unpack_all = true;
+                for excluded in &attrs.exclude {
+                    let _ = json_skip_keys.insert(excluded.clone());
+                }
+                if attrs.skip_consumed {
+                    for source_tokens in &sources {
+                        if source_tokens.len() == 1 {
+                            let _ = json_skip_keys.insert(source_tokens[0].clone());
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
             config,
             regex,
@@ -102,6 +179,10 @@ impl Parser {
             regex_workspace: RefCell::new(None),
             csv_workspace: RefCell::new(None),
             sources,
+            regex_attr_groups,
+            json_attr_mappings,
+            json_unpack_all,
+            json_skip_keys,
             #[cfg(test)]
             fail_after: None,
         })
@@ -177,11 +258,15 @@ impl Parser {
                         DataError::Extraction
                     }
                 })?;
-                self.map(
+                let mut candidate = self.map(
                     |index| document.lookup(&self.sources[index]),
                     event,
                     observed,
-                )
+                )?;
+                if !self.json_attr_mappings.is_empty() || self.json_unpack_all {
+                    self.extract_json_attributes(&document, &mut candidate.attributes);
+                }
+                Ok(candidate)
             }
             Format::Regex => {
                 let regex = self.regex.as_ref().ok_or(DataError::Extraction)?;
@@ -196,7 +281,7 @@ impl Parser {
                 if !captures.is_match() {
                     return Err(DataError::Extraction);
                 }
-                self.map(
+                let mut candidate = self.map(
                     |index| {
                         Ok(captures
                             .get_group_by_name(&self.sources[index][0])
@@ -204,7 +289,19 @@ impl Parser {
                     },
                     event,
                     observed,
-                )
+                )?;
+                if !self.regex_attr_groups.is_empty() {
+                    candidate.attributes.reserve(self.regex_attr_groups.len());
+                    for (group_index, target_key) in &self.regex_attr_groups {
+                        if let Some(span) = captures.get_group(*group_index) {
+                            candidate.attributes.push((
+                                target_key.clone(),
+                                AttrValue::Str(input[span.start..span.end].to_owned()),
+                            ));
+                        }
+                    }
+                }
+                Ok(candidate)
             }
             Format::Csv => {
                 let columns = self.config.columns.as_ref().ok_or(DataError::Extraction)?;
@@ -317,6 +414,32 @@ impl Parser {
             result.severity = Some((text.to_owned(), *number));
         }
         Ok(result)
+    }
+
+    fn extract_json_attributes(
+        &self,
+        document: &json::Document,
+        attributes: &mut Vec<(String, AttrValue)>,
+    ) {
+        for (tokens, target_key) in &self.json_attr_mappings {
+            if let Some(value) = document.lookup_attr(tokens) {
+                attributes.push((target_key.clone(), value));
+            }
+        }
+        if self.json_unpack_all {
+            let mapped_count = attributes.len();
+            for (key, node_index) in document.top_level_entries() {
+                if self.json_skip_keys.contains(key) {
+                    continue;
+                }
+                if mapped_count > 0 && attributes[..mapped_count].iter().any(|(k, _)| k == key) {
+                    continue;
+                }
+                if let Some(value) = document.node_to_attr(node_index) {
+                    attributes.push((key.to_owned(), value));
+                }
+            }
+        }
     }
 }
 
@@ -537,8 +660,26 @@ pub(super) struct ParseConfig {
     pub body: Option<Source>,
     pub timestamp: Option<Timestamp>,
     pub severity: Option<Severity>,
+    pub attributes: Option<AttributesConfig>,
     pub on_error: ErrorPolicy,
     pub limits: Limits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttributesConfig {
+    #[serde(default)]
+    pub unpack_all: bool,
+    #[serde(default)]
+    pub mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    pub skip_consumed: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(
@@ -673,6 +814,31 @@ impl ParseConfig {
         {
             return Err("severity mapping requires numbers in 1..=24".into());
         }
+        if let Some(attrs) = &self.attributes {
+            if self.format == Format::Csv {
+                return Err(
+                    "attributes extraction is only supported for json and regex formats".into(),
+                );
+            }
+            if !attrs.unpack_all && attrs.mapping.is_empty() {
+                return Err("attributes requires unpack_all or a non-empty mapping".into());
+            }
+            if !attrs.unpack_all && !attrs.exclude.is_empty() {
+                return Err("attributes.exclude requires unpack_all".into());
+            }
+            let mut targets = HashSet::with_capacity(attrs.mapping.len());
+            for (source, target) in &attrs.mapping {
+                if target.is_empty() {
+                    return Err("attribute target key cannot be empty".into());
+                }
+                if !targets.insert(target.as_str()) {
+                    return Err("duplicate attribute target key".into());
+                }
+                if self.format == Format::Json && !valid_pointer(source) {
+                    return Err("invalid JSON pointer".into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -683,6 +849,14 @@ impl ParseConfig {
             .chain(self.timestamp.iter().map(|mapping| mapping.source.as_str()))
             .chain(self.severity.iter().map(|mapping| mapping.source.as_str()))
     }
+}
+
+fn parse_json_pointer(source: &str) -> Vec<String> {
+    source
+        .split('/')
+        .skip(1)
+        .map(|token| token.replace("~1", "/").replace("~0", "~"))
+        .collect()
 }
 
 fn valid_pointer(source: &str) -> bool {
@@ -790,6 +964,7 @@ mod tests {
                     timestamp: Some(2_000_000_000),
                     severity: Some((severity.0.into(), severity.1)),
                     fallback: false,
+                    attributes: Vec::new(),
                 }),
                 "{format}"
             );

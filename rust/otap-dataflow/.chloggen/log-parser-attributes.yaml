@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pipeline
+note: Support unpacking JSON fields and mapping regex captures into OTAP log attributes in `log_parser_processor`.
+issues: [4895]
+subtext: |
+  Adds an optional `attributes` config (`unpack_all`, `mapping`, `exclude`, `skip_consumed`)
+  for `json` and `regex` formats while preserving existing log attributes, `on_error: preserve`,
+  and `limits.max_entries`.
