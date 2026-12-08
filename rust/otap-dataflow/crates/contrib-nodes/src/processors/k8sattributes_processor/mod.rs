@@ -44,7 +44,7 @@ use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, MessageSourceLocalEffectHandlerExtension,
 };
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
-use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
+use otel_arrow_dfe_otap::pdata::{OtapPdata, OtapPdataUpdateCause, PdataEffectHandlerExtension};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -223,30 +223,38 @@ impl local::Processor<OtapPdata> for K8sAttributesProcessor {
             Message::PData(pdata) => {
                 self.ensure_poller_started();
 
-                let arrow_pdata = match effect_handler.materialize_otap(pdata).await {
-                    Ok(arrow_pdata) => arrow_pdata,
-                    Err(error) => {
-                        let (error, pdata) = error.into_parts();
-                        effect_handler
-                            .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
-                            .await?;
-                        return Ok(());
-                    }
-                };
-
-                let (context, mut records) = arrow_pdata.into_parts();
                 let snapshot = self.cache.snapshot();
-                let stats = effect_handler.timed(&self.compute_duration, || {
-                    enrich_otap_batch(&mut records, &snapshot, &self.config.pod_association)
-                })?;
+                let association = &self.config.pod_association;
+                let compute_duration = &self.compute_duration;
 
-                self.metrics.add_cache_hits(stats.cache_hits);
-                self.metrics.add_cache_misses(stats.cache_misses);
-
-                effect_handler
-                    .send_message_with_source_node(OtapPdata::new(context, records.into()))
+                match effect_handler
+                    .update_otap(pdata, |records| {
+                        effect_handler.timed(compute_duration, || {
+                            enrich_otap_batch(records, &snapshot, association)
+                        })
+                    })
                     .await
-                    .map_err(Into::into)
+                {
+                    Ok((updated_pdata, stats)) => {
+                        self.metrics.add_cache_hits(stats.cache_hits);
+                        self.metrics.add_cache_misses(stats.cache_misses);
+                        effect_handler
+                            .send_message_with_source_node(updated_pdata.into_pdata())
+                            .await
+                            .map_err(Into::into)
+                    }
+                    Err(error) => {
+                        let (cause, pdata) = error.into_parts();
+                        let reason = match cause {
+                            OtapPdataUpdateCause::Decode(err) => err.to_string(),
+                            OtapPdataUpdateCause::Update(err) => err.to_string(),
+                        };
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent(reason, pdata))
+                            .await?;
+                        Ok(())
+                    }
+                }
             }
         }
     }
