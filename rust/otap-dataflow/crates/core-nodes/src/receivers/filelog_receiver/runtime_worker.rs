@@ -731,6 +731,10 @@ pub(super) fn run(
                                     observed_size = observed_size,
                                     message = "Filelog detected truncation under on_truncate=read_new and reset to offset 0"
                                 );
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.truncated_reset(pending.next_epoch);
+                                }
                                 let seed = ReaderSeed {
                                     decision: Decision::Resume(active.file_id),
                                     file_id: active.file_id,

@@ -96,6 +96,7 @@ pub(super) struct Probe {
     paused: tokio::sync::watch::Sender<bool>,
     rescan: flume::Sender<()>,
     drain: tokio::sync::watch::Sender<DrainEvent>,
+    truncated_reset: flume::Sender<u32>,
 }
 impl Probe {
     pub(super) fn configure_store(&self, store: &mut CheckpointStore) {
@@ -155,6 +156,9 @@ impl Probe {
         self.applied
             .try_send(offset)
             .expect("publish committed offset");
+    }
+    pub(super) fn truncated_reset(&self, epoch: u32) {
+        let _ = self.truncated_reset.try_send(epoch);
     }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
@@ -340,6 +344,7 @@ struct Pipeline {
     commands: tokio::sync::mpsc::Sender<super::runtime_worker::Command>,
     received: flume::Receiver<Received>,
     applied: flume::Receiver<u64>,
+    truncated_reset: flume::Receiver<u32>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -361,6 +366,7 @@ impl Pipeline {
         let (commands, endpoints) = flume::bounded(1);
         let (downstream, received) = flume::bounded(2);
         let (applied, offset_rx) = flume::bounded(1);
+        let (truncated_reset, truncated_reset_rx) = flume::bounded(8);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -371,6 +377,7 @@ impl Pipeline {
             admission,
             rescan,
             drain,
+            truncated_reset,
             downstream,
             paused: pause_tx,
         };
@@ -472,6 +479,7 @@ impl Pipeline {
             commands,
             received,
             applied: offset_rx,
+            truncated_reset: truncated_reset_rx,
         }
     }
     fn wait_for_drain_event(&self, predicate: impl FnMut(&DrainEvent) -> bool) -> DrainEvent {
@@ -1337,6 +1345,13 @@ fn truncate_in_place_read_new_delivers_before_and_after() {
 
     // Truncate in place (copytruncate style) to shorter content, then append more.
     std::fs::write(&fixture.path, b"after-1\n").unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("first truncate reset"),
+        2
+    );
     pipeline.next("after-1").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
 
@@ -1350,15 +1365,13 @@ fn truncate_in_place_read_new_delivers_before_and_after() {
         .truncate(true)
         .open(&fixture.path)
         .unwrap();
-    // Wait until the worker observes truncation and resets to epoch 3 offset 0 before appending.
-    let deadline = Instant::now() + LIMIT;
-    while pipeline.snapshot().0 != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for empty truncate reset"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("empty truncate reset"),
+        3
+    );
     fixture.append(b"after-empty\n");
     pipeline.next("after-empty").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
