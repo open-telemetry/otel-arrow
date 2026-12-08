@@ -759,4 +759,90 @@ mod tests {
             Err(true)
         ));
     }
+
+    /// Scenario: JSON contains nested containers with siblings, empty containers, escaped strings/keys, all scalar types, and u64 boundaries.
+    /// Guarantees: `node_to_attr` and `write_json_node` preserve exact scalar types, stringify `u64 > i64::MAX`, and advance DFS cursors cleanly.
+    #[test]
+    fn node_to_attr_handles_all_scalars_and_nested_serialization() {
+        let input = concat!(
+            r#"{"min":-9223372036854775808,"max":9223372036854775807,"#,
+            r#""over_i64":9223372036854775808,"max_u64":18446744073709551615,"#,
+            r#""flt":3.25,"t":true,"f":false,"nil":null,"#,
+            r#""empty_obj":{},"empty_arr":[],"#,
+            r#""deep":{"inner":[null,true,false,-7,18446744073709551615,1.5,"a\"b\\c\n",{},[]],"#,
+            r#""k\"\\n":{"x":1}},"after":"tail"}"#
+        );
+        let document = Document::parse(input, 64, 8).unwrap();
+        let entries: std::collections::BTreeMap<&str, Option<AttrValue>> = document
+            .top_level_entries()
+            .map(|(key, idx)| (key, document.node_to_attr(idx)))
+            .collect();
+
+        assert_eq!(entries.get("min"), Some(&Some(AttrValue::Int(i64::MIN))));
+        assert_eq!(entries.get("max"), Some(&Some(AttrValue::Int(i64::MAX))));
+        assert_eq!(
+            entries.get("over_i64"),
+            Some(&Some(AttrValue::Str("9223372036854775808".into())))
+        );
+        assert_eq!(
+            entries.get("max_u64"),
+            Some(&Some(AttrValue::Str("18446744073709551615".into())))
+        );
+        assert_eq!(entries.get("flt"), Some(&Some(AttrValue::Double(3.25))));
+        assert_eq!(entries.get("t"), Some(&Some(AttrValue::Bool(true))));
+        assert_eq!(entries.get("f"), Some(&Some(AttrValue::Bool(false))));
+        assert_eq!(entries.get("nil"), Some(&None));
+        assert_eq!(
+            entries.get("empty_obj"),
+            Some(&Some(AttrValue::Str("{}".into())))
+        );
+        assert_eq!(
+            entries.get("empty_arr"),
+            Some(&Some(AttrValue::Str("[]".into())))
+        );
+        assert_eq!(
+            entries.get("deep"),
+            Some(&Some(AttrValue::Str(
+                r#"{"inner":[null,true,false,-7,18446744073709551615,1.5,"a\"b\\c\n",{},[]],"k\"\\n":{"x":1}}"#
+                    .into()
+            )))
+        );
+        assert_eq!(
+            entries.get("after"),
+            Some(&Some(AttrValue::Str("tail".into())))
+        );
+    }
+
+    /// Scenario: `lookup_attr` resolves root, nested array/object pointers, missing paths, null values, and scalar traversals.
+    /// Guarantees: Valid pointers return typed attributes (or compact JSON for containers) while invalid traversals return `None`.
+    #[test]
+    fn lookup_attr_handles_pointers_and_traversal_edges() {
+        let input = r#"{"num":42,"nil":null,"arr":[10,{"ok":false},null]}"#;
+        let document = Document::parse(input, 20, 4).unwrap();
+
+        assert_eq!(
+            document.lookup_attr(&[]),
+            Some(AttrValue::Str(input.into()))
+        );
+        assert_eq!(
+            document.lookup_attr(&["arr".into(), "0".into()]),
+            Some(AttrValue::Int(10))
+        );
+        assert_eq!(
+            document.lookup_attr(&["arr".into(), "1".into(), "ok".into()]),
+            Some(AttrValue::Bool(false))
+        );
+        assert_eq!(
+            document.lookup_attr(&["arr".into(), "1".into()]),
+            Some(AttrValue::Str(r#"{"ok":false}"#.into()))
+        );
+        // Null targets, missing keys, invalid/OOB array indices, and scalar traversals return None.
+        assert_eq!(document.lookup_attr(&["nil".into()]), None);
+        assert_eq!(document.lookup_attr(&["arr".into(), "2".into()]), None);
+        assert_eq!(document.lookup_attr(&["arr".into(), "3".into()]), None);
+        assert_eq!(document.lookup_attr(&["arr".into(), "01".into()]), None);
+        assert_eq!(document.lookup_attr(&["missing".into()]), None);
+        assert_eq!(document.lookup_attr(&["num".into(), "child".into()]), None);
+        assert_eq!(document.lookup_attr(&["nil".into(), "child".into()]), None);
+    }
 }
