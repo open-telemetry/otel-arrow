@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::{
+    discovery_memory,
     framer::LineConfig,
     multiline::{GroupingMode, MultilineConfig},
     multiline_pattern::{BoundaryPattern, PatternMode},
@@ -519,21 +520,49 @@ impl Config {
         // Candidate and open-reader evidence still uses the selected window.
         let retained_f = checkpoint::FINGERPRINT_MAX_BYTES as u64;
         let p = 44 + checkpoint::ADVISORY_PATH_STORED_MAX_BYTES as u64;
+        let path = u64::try_from(discovery_memory::NATIVE_PATH_BYTES)
+            .map_err(|e| ConfigError::new("native path limit", e.to_string()))?;
         let identity_inputs = format!(
-            "max_tracked_files={}, max_pending_candidates={}, max_open_files={}, fingerprint_bytes={f}, retained_fingerprint_bytes={retained_f}",
+            "max_tracked_files={}, max_pending_candidates={}, max_open_files={}, fingerprint_bytes={f}, retained_fingerprint_bytes={retained_f}, native_path_bytes={path}, encoded_path_bytes={p}",
             l.max_tracked_files, l.max_pending_candidates, l.max_open_files,
         );
         let identity = (|| {
-            let candidates = l
-                .max_pending_candidates
-                .checked_add(l.max_open_files)?
-                .checked_mul(5 * f + 4 * p + 2048)?;
-            let open = l.max_open_files.checked_mul(10 * f + 10 * p + 4096)?;
-            let records = l.max_tracked_files.checked_mul(retained_f + p + 34 + 384)?;
-            candidates
+            let discovery = discovery_memory::standalone(
+                l.max_tracked_files,
+                l.max_pending_candidates,
+                l.max_open_files,
+                path,
+                f,
+            )?;
+            let batch = u64::try_from(discovery_memory::SCAN_BATCH).ok()?;
+            let observation = path.checked_add(f)?.checked_add(256)?;
+            // Discovery and reopen validation each reserve a full scanner batch
+            // and two probe prefixes. The worker handoff moves discovery state.
+            let scanners = observation
+                .checked_mul(batch)?
+                .checked_add(f.checked_mul(2)?)?
+                .checked_mul(2)?;
+            // Keep the transaction/growth reserve. A staged historical record can
+            // carry a format-maximum fingerprint even with a smaller selected window.
+            let open = f
+                .checked_mul(10)?
+                .checked_add(p.checked_mul(10)?)?
+                .checked_add(4096)?
+                .checked_add(retained_f)?
+                .checked_mul(l.max_open_files)?;
+            let records = retained_f
+                .checked_add(p)?
+                .checked_add(34 + 384)?
+                .checked_mul(l.max_tracked_files)?;
+            // Keep the provisional tracked allowance for simultaneous leases,
+            // locator bookkeeping and removal events outside the reconciler.
+            let runtime = l.max_tracked_files.checked_mul(1024)?;
+            discovery
+                .checked_add(scanners)?
+                .checked_add(f)?
                 .checked_add(open)?
                 .checked_add(records)?
-                .checked_add(l.max_tracked_files.checked_mul(1024)?)
+                .checked_add(runtime)
         })()
         .ok_or_else(|| {
             ConfigError::new(
@@ -541,11 +570,12 @@ impl Config {
                 format!("identity_reconciliation_bytes arithmetic overflow; {identity_inputs}"),
             )
         })?;
-        if identity > 1 << 30 {
+        if identity > discovery_memory::CEILING {
             return Err(ConfigError::new(
                 "limits/identity",
                 format!(
-                    "identity_reconciliation_bytes={identity} exceeds ceiling=1073741824; {identity_inputs}"
+                    "identity_reconciliation_bytes={identity} exceeds ceiling={}; {identity_inputs}; reduce max_tracked_files, max_pending_candidates, or max_open_files",
+                    discovery_memory::CEILING
                 ),
             ));
         }

@@ -26,41 +26,65 @@ file/recovery sums and prospective append increments remain checked.
 
 ### Candidate and identity reconciliation
 
-Let `P = 44 + ADVISORY_PATH_STORED_MAX_BYTES = 4140`, covering path kind,
-flags, full length, stored length, stored bytes, and full-path digest.
+Let `T`, `Q`, and `O` be `max_tracked_files`, `max_pending_candidates`, and
+`max_open_files`. `L = 4096` (complete native path, including terminator)
+and `B = 64` (scanner slots) are internal limits. `F` is the configured
+fingerprint length; `M = 65535` is the checkpoint format maximum.
+`P = 44 + ADVISORY_PATH_STORED_MAX_BYTES = 4140` covers the encoded advisory
+path, including its bounded stored bytes and full-path digest.
 
 ```text
-candidate_base =
-  (max_pending_candidates + max_open_files) *
-  (5 * fingerprint_bytes + 4 * P + 2048)
-
-open_candidate_amplification =
-  max_open_files *
-  (10 * fingerprint_bytes + 10 * P + 4096)
-
-checkpoint_record_state =
-  max_tracked_files *
-  (FINGERPRINT_MAX_BYTES + P + 34 + 384)
-
-discovery_tracked_state =
-  max_tracked_files * 1024
-
+standalone = T * (3*L + 512)
+           + (Q + O) * (2*(L + F) + 512)
+           + O * (L + 1024)
+           + 4096 + L + F
 identity_reconciliation =
-  candidate_base
-  + open_candidate_amplification
-  + checkpoint_record_state
-  + discovery_tracked_state
+    standalone
+  + 2 * (B * (L + F + 256) + 2*F) + F
+  + O * (10*F + 10*P + 4096 + M)
+  + T * (M + P + 34 + 384)
+  + T * 1024
 ```
 
-`identity_reconciliation` must not exceed 1 GiB. Retained checkpoint and reader
-state uses the format maximum `FINGERPRINT_MAX_BYTES = 65535`, since records
-with incompatible profiles retain evidence from older configurations. Candidate
-and open-reader evidence uses the selected `fingerprint_bytes` window.
+Standalone construction uses its own supplied limits. Both it and the
+combined startup estimate accept equality at 1 GiB (1,073,741,824 bytes).
+Charge configured capacity even when few files are present.
 
-The explicit 34-byte term is the committed-frontier guard. The coefficients
-cover simultaneously owned bounded inventories, fingerprint and path payload
-copies, update preflight, encoded transaction staging, applied-record scratch,
-maps, vectors, locators, allocation metadata, and removal-heavy event state.
+| Owner | Simultaneous storage charged at startup |
+| --- | --- |
+| Reconciler | One binding and two full-path aliases per tracked record. The 512 bytes cover dense records, ID-only indexes and worklists. Pending and overflow slots each own one path and prefix with room for geometric growth, plus 512 bytes for bookkeeping. Selected offers borrow those slots: do not add another candidate inventory. |
+| Reconciliation transients | `O*(L+1024)` covers normalized bindings, publication metadata and temporary sets up to the offer limit. `4096+L+F` covers fixed storage and one overlapping buffer replacement. |
+| Scanner and identity scratch | Each of the discovery scanner and reader validator reserves a full `B`-slot observation batch and two probe prefixes, even when idle. Reconciliation borrows observations synchronously. Identity owns one independent `F`-byte reread buffer. |
+| Worker handoff and identity group | The selected source owns a lexical path, resolved parent and prefix. The open-group reserve covers this evidence, association scans, prepared operations and reader seeds, fingerprint-growth updates, WAL encoding and retry state. Do not add these per pending candidate. An old record staged for a non-progress update can carry `M` bytes even when `F` is smaller. |
+| Checkpoint and runtime | The durable table owns its own fingerprint, advisory path and 34-byte committed-frontier guard. Keep `T*1024` for lease/locator bookkeeping and removal events outside the reconciler; do not treat it as another tracked-path allowance. |
+| Admitted reader | The seed moves its prefix and lease into the scheduler; refusal returns the seed. The reopen source retains both paths, **not** a second prefix. The [reader table](#reader-table) and shared source-turn buffer are separate from this ceiling. |
+
+**Discovery handoff contract:** transfer one discovery state at a time. The
+producer moves the scanner and reconciler with the selected source and waits
+for their return before preparing another offer. A producer, a one-slot queue
+and a reader therefore do not own three independent discovery batches. Queue
+capacity alone is not sufficient: if wiring permits independently produced,
+queued and consumed discovery batches, revise admission **before** enabling it.
+This restriction applies only to discovery handoff, not to data delivery.
+
+With `T=10000`, `Q=10000`, `O=512` and `F=1000`, standalone is 243,151,080
+bytes. Combined admission is `243,151,080 + 690,056 + 61,967,872 +
+700,930,000 + 10,240,000 = 1,016,979,008` bytes, leaving **56,762,816**.
+The previous estimate was 987,751,248 bytes. The separate default reader table
+is 748,521,072 bytes; it does not reduce this headroom. At `T=12000`, `Q=1`,
+`O=512`, `F=1000` the previous 893,928,856-byte estimate fit, but the new
+1,077,783,712-byte estimate exceeds the ceiling. Reduce a configured population;
+short paths or an empty checkpoint do not lower the startup estimate.
+
+The [component heap fixture][discovery-heap] qualifies the reconciler, not
+whole-receiver RSS. Integrated qualification must also account for both workers'
+matcher programs/caches, scanner roots, traversal and filesystem scratch,
+reader metadata (including independent projected attributes), partial state,
+checkpoint recovery/compaction, batches, allocator overhead and process
+pressure. Exclude scanner observation and prefix capacity already charged here
+when summing the remaining scanner storage.
+
+[discovery-heap]: ../crates/core-nodes/src/receivers/filelog_receiver/docs/reconciliation.md#memory-accounting
 
 ### Framer payload
 

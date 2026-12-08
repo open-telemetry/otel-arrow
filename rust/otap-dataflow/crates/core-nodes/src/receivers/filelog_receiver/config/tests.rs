@@ -56,6 +56,11 @@ fn defaults() {
     assert_eq!(s.limits.max_tracked_files, 10000);
     assert_eq!(s.limits.max_pending_candidates, 10000);
     assert_eq!(s.limits.max_open_files, 512);
+    assert_eq!(
+        c.inputs().resources().identity_reconciliation_bytes,
+        1_016_979_008
+    );
+    assert_eq!(c.inputs().resources().reader_table_bytes, 748_521_072);
     assert_eq!(s.limits.max_read_bytes_per_turn, 128 * 1024);
     assert_eq!(s.limits.max_partial_state_bytes, 256 * 1024 * 1024);
     assert_eq!(s.batch.max_records, 1024);
@@ -730,7 +735,7 @@ fn windows_paths() {
 #[test]
 fn exact_identity_ceiling() {
     let c = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24945, max_open_files: 512}",
+        "limits: {max_tracked_files: 10781, max_pending_candidates: 9781, max_open_files: 465}",
     )
     .unwrap();
     assert_eq!(
@@ -738,11 +743,41 @@ fn exact_identity_ceiling() {
         1 << 30
     );
     let e = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24946, max_open_files: 512}",
+        "limits: {max_tracked_files: 10781, max_pending_candidates: 9782, max_open_files: 465}",
     )
     .unwrap_err();
     assert!(e.reason.contains("ceiling=1073741824"));
-    assert!(e.reason.contains("max_pending_candidates=24946"));
+    assert!(e.reason.contains("max_pending_candidates=9782"));
+}
+
+/// Scenario: A tracked-heavy configuration previously fit the provisional budget.
+/// Guarantees: Compilation reports its discovery-inclusive estimate before startup.
+#[test]
+fn tracked_heavy_identity_budget() {
+    let error = compiled(
+        "limits: {max_tracked_files: 12000, max_pending_candidates: 1, max_open_files: 512}",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .reason
+            .contains("identity_reconciliation_bytes=1077783712")
+    );
+    assert!(error.reason.contains("reduce max_tracked_files"));
+}
+
+/// Scenario: Pending slots fit the population sum but their storage product overflows.
+/// Guarantees: An arithmetic failure is distinguished from a computed ceiling rejection.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn identity_storage_overflow() {
+    let error = compiled("limits: {max_pending_candidates: 4000000000000000}").unwrap_err();
+    assert!(error.reason.contains("arithmetic overflow"));
+    assert!(
+        error
+            .reason
+            .contains("max_pending_candidates=4000000000000000")
+    );
 }
 
 /// Scenario: Scanner root capacity exactly equals a derived native root length.
