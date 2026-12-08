@@ -3,20 +3,29 @@
 
 //! Staged native OTAP field updates.
 
-use super::{Candidate, DataError, Parser};
+use super::{AttrValue, Candidate, DataError, Parser};
 use arrow::{
     array::{
-        Array, ArrayRef, DictionaryArray, Int32Array, Int32Builder, RecordBatch, StringArray,
-        StringBuilder, StructArray, TimestampNanosecondArray, TimestampNanosecondBuilder,
-        UInt8Array, UInt8Builder, UInt16Builder,
+        Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int32Builder,
+        Int64Array, RecordBatch, StringArray, StringBuilder, StructArray, TimestampNanosecondArray,
+        TimestampNanosecondBuilder, UInt8Array, UInt8Builder, UInt16Array, UInt16Builder,
     },
     compute::cast,
     datatypes::{ArrowDictionaryKeyType, DataType, Field, Schema, TimeUnit, UInt8Type, UInt16Type},
 };
-use otel_arrow_dfe_pdata::arrays::{
-    MaybeDictArrayAccessor, NullableArrayAccessor, sanitize::CooperativeBudget,
+use otel_arrow_dfe_pdata::{
+    OtapArrowRecords,
+    arrays::{
+        ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
+        sanitize::CooperativeBudget,
+    },
+    encode::record::attributes::StrKeysAttributesRecordBatchBuilder,
+    error::Result,
+    otap::transform::util::sort_by_parent_then_id,
+    otlp::attributes::AttributeValueType,
+    proto::opentelemetry::arrow::v1::ArrowPayloadType,
+    schema::{FieldExt, consts},
 };
-use otel_arrow_dfe_pdata::{OtapArrowRecords, error::Result, schema::consts};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -26,11 +35,20 @@ use std::{
 #[derive(Default)]
 pub(in super::super) struct Counts([u64; 7]);
 
+#[derive(Clone)]
+enum StagedAttrValue {
+    Str(Rc<String>),
+    Int(i64),
+    Double(f64),
+    Bool(bool),
+}
+
 #[derive(Default)]
 struct StagedCandidate {
     body: Option<Rc<String>>,
     timestamp: Option<u64>,
     severity: Option<(Rc<String>, u8)>,
+    attributes: Vec<(Rc<String>, StagedAttrValue)>,
 }
 
 #[derive(Default)]
@@ -38,6 +56,7 @@ struct UpdatedFields {
     body: bool,
     timestamp: bool,
     severity: bool,
+    attributes: bool,
 }
 
 impl Counts {
@@ -176,6 +195,19 @@ impl Parser {
             )?;
             output = replace(&output, consts::SEVERITY_TEXT, texts)?;
         }
+        if updated.attributes {
+            let (new_output, new_log_attrs) = update_log_attributes(
+                &output,
+                batch.get(ArrowPayloadType::LogAttrs),
+                &candidates,
+                &mut budget,
+            )
+            .await?;
+            output = new_output;
+            if let Some(log_attrs) = new_log_attrs {
+                batch.set(ArrowPayloadType::LogAttrs, log_attrs)?;
+            }
+        }
         for candidate in candidates {
             budget.consume(1, 0).await;
             drop(candidate);
@@ -246,6 +278,7 @@ impl Parser {
                     timestamp,
                     severity,
                     fallback,
+                    attributes,
                 }) => {
                     if fallback {
                         counts.record(DataError::ObservedFallback);
@@ -253,10 +286,27 @@ impl Parser {
                     updated.body |= body.is_some();
                     updated.timestamp |= timestamp.is_some();
                     updated.severity |= severity.is_some();
+                    updated.attributes |= !attributes.is_empty();
+                    let staged_attributes = if attributes.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut staged = Vec::with_capacity(attributes.len());
+                        for (key, value) in attributes {
+                            let value = match value {
+                                AttrValue::Str(s) => StagedAttrValue::Str(intern(s)),
+                                AttrValue::Int(v) => StagedAttrValue::Int(v),
+                                AttrValue::Double(v) => StagedAttrValue::Double(v),
+                                AttrValue::Bool(v) => StagedAttrValue::Bool(v),
+                            };
+                            staged.push((intern(key), value));
+                        }
+                        staged
+                    };
                     candidates.push(StagedCandidate {
                         body: body.map(&mut intern),
                         timestamp,
                         severity: severity.map(|(text, number)| (intern(text), number)),
+                        attributes: staged_attributes,
                     });
                 }
                 Err(reason) => {
@@ -441,6 +491,300 @@ fn replace(batch: &RecordBatch, name: &str, array: ArrayRef) -> Result<RecordBat
     .map_err(arrow_error)
 }
 
+fn replace_with_field(batch: &RecordBatch, field: Field, array: ArrayRef) -> Result<RecordBatch> {
+    let mut fields = batch.schema().fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    match fields
+        .iter()
+        .position(|existing| existing.name() == field.name())
+    {
+        Some(index) => {
+            fields[index] = Arc::new(field);
+            columns[index] = array;
+        }
+        None => {
+            fields.push(Arc::new(field));
+            columns.push(array);
+        }
+    }
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            batch.schema().metadata().clone(),
+        )),
+        columns,
+    )
+    .map_err(arrow_error)
+}
+
+async fn resolve_log_ids(
+    output: &RecordBatch,
+    candidates: &[StagedCandidate],
+    budget: &mut CooperativeBudget,
+) -> Result<(RecordBatch, Vec<Option<u16>>, Option<HashMap<u16, u16>>)> {
+    let num_rows = output.num_rows();
+    let Some(id_col) = output.column_by_name(consts::ID) else {
+        if num_rows > usize::from(u16::MAX) + 1 {
+            return Err(arrow_error(arrow::error::ArrowError::ComputeError(
+                "log batch exceeds u16 id limit".into(),
+            )));
+        }
+        let mut builder = UInt16Builder::with_capacity(num_rows);
+        let mut row_ids = Vec::with_capacity(num_rows);
+        for row in 0..num_rows {
+            budget.consume(1, size_of::<u16>()).await;
+            let id = row as u16;
+            builder.append_value(id);
+            row_ids.push(Some(id));
+        }
+        let field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
+        let updated = replace_with_field(output, field, Arc::new(builder.finish()))?;
+        return Ok((updated, row_ids, None));
+    };
+
+    let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+    let mut row_ids = Vec::with_capacity(num_rows);
+    let mut needs_fill = false;
+    for (row, candidate) in candidates.iter().enumerate() {
+        budget.consume(1, size_of::<u16>()).await;
+        let id = accessor.value_at(row);
+        if id.is_none() && !candidate.attributes.is_empty() {
+            needs_fill = true;
+        }
+        row_ids.push(id);
+    }
+
+    if !needs_fill {
+        return Ok((output.clone(), row_ids, None));
+    }
+
+    if num_rows > usize::from(u16::MAX) + 1 {
+        return Err(arrow_error(arrow::error::ArrowError::ComputeError(
+            "log batch exceeds u16 id limit".into(),
+        )));
+    }
+
+    // Reassign monotonic 0..num_rows IDs so downstream root-batch sorting by
+    // (resource_id, scope_id, id) preserves original log record order, and remap
+    // existing LogAttrs parent_id values accordingly.
+    let mut old_to_new = HashMap::new();
+    let mut builder = UInt16Builder::with_capacity(num_rows);
+    for (row, slot) in row_ids.iter_mut().enumerate() {
+        budget.consume(1, size_of::<u16>()).await;
+        let new_id = row as u16;
+        if let Some(old_id) = *slot {
+            let _ = old_to_new.insert(old_id, new_id);
+        }
+        *slot = Some(new_id);
+        builder.append_value(new_id);
+    }
+    let field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
+    let updated = replace_with_field(output, field, Arc::new(builder.finish()))?;
+    Ok((updated, row_ids, Some(old_to_new)))
+}
+
+async fn update_log_attributes(
+    output: &RecordBatch,
+    existing_attrs: Option<&RecordBatch>,
+    candidates: &[StagedCandidate],
+    budget: &mut CooperativeBudget,
+) -> Result<(RecordBatch, Option<RecordBatch>)> {
+    let (updated_output, row_ids, parent_id_remap) =
+        resolve_log_ids(output, candidates, budget).await?;
+    let mut builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+
+    if let Some(existing) = existing_attrs
+        && existing.num_rows() > 0
+    {
+        let mut overridden: HashMap<u16, HashSet<&str>> = HashMap::new();
+        for (row, candidate) in candidates.iter().enumerate() {
+            if candidate.attributes.is_empty() {
+                continue;
+            }
+            let parent_id = row_ids[row].expect("assigned parent id");
+            let keys = overridden.entry(parent_id).or_default();
+            for (key, _) in &candidate.attributes {
+                let _ = keys.insert(key.as_str());
+            }
+        }
+
+        let parent_ids = MaybeDictArrayAccessor::<UInt16Array>::try_new(
+            existing.column_by_name(consts::PARENT_ID).ok_or_else(|| {
+                arrow_error(arrow::error::ArrowError::ComputeError(
+                    "LogAttrs missing parent_id column".into(),
+                ))
+            })?,
+        )?;
+        let keys = MaybeDictArrayAccessor::<StringArray>::try_new(
+            existing
+                .column_by_name(consts::ATTRIBUTE_KEY)
+                .ok_or_else(|| {
+                    arrow_error(arrow::error::ArrowError::ComputeError(
+                        "LogAttrs missing key column".into(),
+                    ))
+                })?,
+        )?;
+        let types = MaybeDictArrayAccessor::<UInt8Array>::try_new(
+            existing
+                .column_by_name(consts::ATTRIBUTE_TYPE)
+                .ok_or_else(|| {
+                    arrow_error(arrow::error::ArrowError::ComputeError(
+                        "LogAttrs missing type column".into(),
+                    ))
+                })?,
+        )?;
+        let strs = existing
+            .column_by_name(consts::ATTRIBUTE_STR)
+            .map(MaybeDictArrayAccessor::<StringArray>::try_new)
+            .transpose()?;
+        let ints = existing
+            .column_by_name(consts::ATTRIBUTE_INT)
+            .map(MaybeDictArrayAccessor::<Int64Array>::try_new)
+            .transpose()?;
+        let doubles = existing
+            .column_by_name(consts::ATTRIBUTE_DOUBLE)
+            .map(MaybeDictArrayAccessor::<Float64Array>::try_new)
+            .transpose()?;
+        let bools = existing
+            .column_by_name(consts::ATTRIBUTE_BOOL)
+            .map(|col| {
+                col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+                    arrow_error(arrow::error::ArrowError::ComputeError(
+                        "LogAttrs bool column has unexpected type".into(),
+                    ))
+                })
+            })
+            .transpose()?;
+        let bytes = existing
+            .column_by_name(consts::ATTRIBUTE_BYTES)
+            .map(ByteArrayAccessor::try_new)
+            .transpose()?;
+        let sers = existing
+            .column_by_name(consts::ATTRIBUTE_SER)
+            .map(ByteArrayAccessor::try_new)
+            .transpose()?;
+
+        for row in 0..existing.num_rows() {
+            budget.consume(1, 0).await;
+            let (Some(raw_parent_id), Some(key), Some(raw_type)) = (
+                parent_ids.value_at(row),
+                keys.str_at(row),
+                types.value_at(row),
+            ) else {
+                continue;
+            };
+            let parent_id = match &parent_id_remap {
+                Some(remap) => match remap.get(&raw_parent_id) {
+                    Some(&mapped) => mapped,
+                    None => continue,
+                },
+                None => raw_parent_id,
+            };
+            if overridden
+                .get(&parent_id)
+                .is_some_and(|set| set.contains(key))
+            {
+                continue;
+            }
+            let value_type = AttributeValueType::try_from(raw_type).map_err(|_| {
+                arrow_error(arrow::error::ArrowError::ComputeError(format!(
+                    "unsupported LogAttrs value type {raw_type}"
+                )))
+            })?;
+            builder.append_parent_id(&parent_id);
+            builder.append_key(key);
+            budget.consume(0, key.len()).await;
+            match value_type {
+                AttributeValueType::Empty => builder.any_values_builder.append_empty(),
+                AttributeValueType::Str => {
+                    if let Some(value) = strs.as_ref().and_then(|col| col.str_at(row)) {
+                        budget.consume(0, value.len()).await;
+                        builder.any_values_builder.append_str(value.as_bytes());
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Int => {
+                    if let Some(value) = ints.as_ref().and_then(|col| col.value_at(row)) {
+                        builder.any_values_builder.append_int(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Double => {
+                    if let Some(value) = doubles.as_ref().and_then(|col| col.value_at(row)) {
+                        builder.any_values_builder.append_double(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Bool => {
+                    if let Some(value) = bools
+                        .filter(|col| col.is_valid(row))
+                        .map(|col| col.value(row))
+                    {
+                        builder.any_values_builder.append_bool(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Bytes => {
+                    if let Some(value) = bytes.as_ref().and_then(|col| col.slice_at(row)) {
+                        budget.consume(0, value.len()).await;
+                        builder.any_values_builder.append_bytes(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Map => {
+                    if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        budget.consume(0, value.len()).await;
+                        builder.any_values_builder.append_map(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+                AttributeValueType::Slice => {
+                    if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        budget.consume(0, value.len()).await;
+                        builder.any_values_builder.append_slice(value);
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+            }
+        }
+    }
+
+    for (row, candidate) in candidates.iter().enumerate() {
+        if candidate.attributes.is_empty() {
+            continue;
+        }
+        let parent_id = row_ids[row].expect("assigned parent id");
+        builder.append_parent_id_n(&parent_id, candidate.attributes.len());
+        for (key, value) in &candidate.attributes {
+            budget.consume(1, key.len()).await;
+            builder.append_key(key.as_str());
+            match value {
+                StagedAttrValue::Str(s) => {
+                    budget.consume(0, s.len()).await;
+                    builder.any_values_builder.append_str(s.as_bytes());
+                }
+                StagedAttrValue::Int(v) => builder.any_values_builder.append_int(*v),
+                StagedAttrValue::Double(v) => builder.any_values_builder.append_double(*v),
+                StagedAttrValue::Bool(v) => builder.any_values_builder.append_bool(*v),
+            }
+        }
+    }
+
+    let attrs_batch = builder.finish().map_err(arrow_error)?;
+    if attrs_batch.num_rows() == 0 {
+        return Ok((updated_output, None));
+    }
+    let attrs_batch = sort_by_parent_then_id(attrs_batch)?;
+    Ok((updated_output, Some(attrs_batch)))
+}
+
 fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error::Error {
     otel_arrow_dfe_pdata::error::Error::WriteRecordBatch { source }
 }
@@ -448,7 +792,6 @@ fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::UInt16Array;
     use otel_arrow_dfe_pdata::{
         otap::transform::sanitize::sanitize_otap_batch,
         proto::opentelemetry::{common::v1::AnyValue, logs::v1::LogRecord},

@@ -6,15 +6,20 @@
 use hashbrown::HashTable;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use smallvec::SmallVec;
-use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, ops::Range};
+use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, io::Write, ops::Range};
+
+use super::AttrValue;
 
 #[derive(Debug)]
 enum Value {
     Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
     String(Range<usize>),
     Object,
     Array,
-    Other,
 }
 
 #[derive(Debug)]
@@ -145,7 +150,7 @@ impl Document {
         let _ = keys.insert_unique(entry.hash, entry, |entry| entry.hash);
     }
 
-    pub(super) fn lookup(&self, tokens: &[String]) -> Result<Option<&str>, ()> {
+    fn lookup_index(&self, tokens: &[String]) -> Option<usize> {
         let mut current = 0;
         for token in tokens {
             let mut children = self
@@ -160,24 +165,128 @@ impl Document {
                         || !token.bytes().all(|byte| byte.is_ascii_digit())
                         || (token.starts_with('0') && token.len() > 1)
                     {
-                        return Ok(None);
+                        return None;
                     }
-                    let Some(index) = token.parse::<usize>().ok() else {
-                        return Ok(None);
-                    };
+                    let index = token.parse::<usize>().ok()?;
                     children.nth(index)
                 }
-                _ => return Ok(None),
+                _ => return None,
             };
-            let Some((index, _)) = found else {
-                return Ok(None);
-            };
+            let (index, _) = found?;
             current = index;
         }
+        Some(current)
+    }
+
+    pub(super) fn lookup(&self, tokens: &[String]) -> Result<Option<&str>, ()> {
+        let Some(current) = self.lookup_index(tokens) else {
+            return Ok(None);
+        };
         match &self.nodes[current].value {
             Value::Null => Ok(None),
             Value::String(range) => Ok(Some(&self.text[range.clone()])),
             _ => Err(()),
+        }
+    }
+
+    pub(super) fn lookup_attr(&self, tokens: &[String]) -> Option<AttrValue> {
+        self.lookup_index(tokens)
+            .and_then(|index| self.node_to_attr(index))
+    }
+
+    pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, node)| node.parent == 0)
+            .map(|(index, node)| (&self.text[node.key.clone()], index))
+    }
+
+    pub(super) fn node_to_attr(&self, index: usize) -> Option<AttrValue> {
+        match &self.nodes[index].value {
+            Value::Null => None,
+            Value::Bool(value) => Some(AttrValue::Bool(*value)),
+            Value::Int(value) => Some(AttrValue::Int(*value)),
+            Value::UInt(value) => Some(
+                i64::try_from(*value)
+                    .map(AttrValue::Int)
+                    .unwrap_or_else(|_| AttrValue::Str(value.to_string())),
+            ),
+            Value::Float(value) => Some(AttrValue::Double(*value)),
+            Value::String(range) => Some(AttrValue::Str(self.text[range.clone()].to_owned())),
+            Value::Object | Value::Array => {
+                let mut buf = Vec::new();
+                let _ = self.write_json_node(index, &mut buf);
+                Some(AttrValue::Str(
+                    String::from_utf8(buf).expect("JSON serialization produces valid UTF-8"),
+                ))
+            }
+        }
+    }
+
+    // Serializes a subtree in a single O(subtree) pass by relying on DFS pre-order node layout.
+    fn write_json_node(&self, index: usize, out: &mut Vec<u8>) -> usize {
+        match &self.nodes[index].value {
+            Value::Null => {
+                out.extend_from_slice(b"null");
+                index + 1
+            }
+            Value::Bool(value) => {
+                out.extend_from_slice(if *value { b"true" } else { b"false" });
+                index + 1
+            }
+            Value::Int(value) => {
+                let _ = write!(out, "{value}");
+                index + 1
+            }
+            Value::UInt(value) => {
+                let _ = write!(out, "{value}");
+                index + 1
+            }
+            Value::Float(value) => {
+                if serde_json::to_writer(&mut *out, value).is_err() {
+                    out.extend_from_slice(b"null");
+                }
+                index + 1
+            }
+            Value::String(range) => {
+                let _ = serde_json::to_writer(&mut *out, &self.text[range.clone()]);
+                index + 1
+            }
+            Value::Object => {
+                out.push(b'{');
+                let mut cursor = index + 1;
+                let mut first = true;
+                while cursor < self.nodes.len() && self.nodes[cursor].parent == index {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    let _ = serde_json::to_writer(
+                        &mut *out,
+                        &self.text[self.nodes[cursor].key.clone()],
+                    );
+                    out.push(b':');
+                    cursor = self.write_json_node(cursor, out);
+                }
+                out.push(b'}');
+                cursor
+            }
+            Value::Array => {
+                out.push(b'[');
+                let mut cursor = index + 1;
+                let mut first = true;
+                while cursor < self.nodes.len() && self.nodes[cursor].parent == index {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    cursor = self.write_json_node(cursor, out);
+                }
+                out.push(b']');
+                cursor
+            }
         }
     }
 }
@@ -241,19 +350,24 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         Ok(())
     }
 
-    fn visit_bool<Error: de::Error>(self, _: bool) -> Result<(), Error> {
-        self.document.nodes[self.index].value = Value::Other;
+    fn visit_bool<Error: de::Error>(self, value: bool) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Bool(value);
         Ok(())
     }
 
-    fn visit_i64<Error: de::Error>(self, _: i64) -> Result<(), Error> {
-        self.visit_bool(false)
+    fn visit_i64<Error: de::Error>(self, value: i64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Int(value);
+        Ok(())
     }
-    fn visit_u64<Error: de::Error>(self, _: u64) -> Result<(), Error> {
-        self.visit_bool(false)
+
+    fn visit_u64<Error: de::Error>(self, value: u64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::UInt(value);
+        Ok(())
     }
-    fn visit_f64<Error: de::Error>(self, _: f64) -> Result<(), Error> {
-        self.visit_bool(false)
+
+    fn visit_f64<Error: de::Error>(self, value: f64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Float(value);
+        Ok(())
     }
 
     fn visit_str<Error: de::Error>(self, value: &str) -> Result<(), Error> {

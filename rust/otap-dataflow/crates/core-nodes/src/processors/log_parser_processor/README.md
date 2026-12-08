@@ -11,10 +11,10 @@
 ## Overview
 
 The log parser interprets already-framed string log bodies using regex,
-JSON Pointers, or headerless CSV. Mappings update body, event time, and severity
-atomically per record. Malformed records retain their original logical contents
-and order; valid neighbors are still parsed. Byte/map bodies and non-log signals
-pass through unchanged.
+JSON Pointers, or headerless CSV. Mappings update body, event time, severity,
+and optional log attributes atomically per record. Malformed records retain
+their original logical contents and order; valid neighbors are still parsed.
+Byte/map bodies and non-log signals pass through unchanged.
 
 This processor does not discover files, assemble multiline records, infer CSV
 headers, retry delivery, or advance checkpoints. Framing belongs upstream.
@@ -25,7 +25,7 @@ scoped or scalar parsing syntax is committed by this component.
 ## Configuration
 
 Put parser fields directly under `config`, without a `parse_logs` wrapper.
-The three examples below are complete node bodies; add graph connections to
+The examples below are complete node bodies; add graph connections to
 the default output. Unknown fields, query settings, and routing request-capacity
 settings are rejected at construction. Patterns and selectors are validated and
 compiled before records arrive.
@@ -62,6 +62,33 @@ Optional unmatched captures are missing values. Omitting `body` retains markers
 and internal newlines. Each receiver fragment is parsed independently; parsing
 does not reassemble fragments or remove provenance attributes.
 
+#### Extracting Regex Captures to Log Attributes (glog example)
+
+Use the optional `attributes` section to map named captures to specific OTAP log
+attribute keys (`mapping`) or emit all non-consumed named captures (`unpack_all: true`):
+
+```yaml
+type: processor:log_parser
+config:
+  format: regex
+  pattern: '(?s)(?P<sev>[IWEF])(?P<glog_ts>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<source_file>[^:\s]+):(?P<source_line>\d+)\]\s+(?P<message>.*)'
+  body: {source: message}
+  severity: {source: sev, mapping: {I: 9, W: 13, E: 17, F: 21}}
+  attributes:
+    mapping:
+      source_file: code.filepath
+      source_line: code.lineno
+      pid: process.pid
+  on_error: preserve
+  limits:
+    max_input_bytes: 1048576
+    max_scratch_bytes: 8388608
+    max_pattern_bytes: 4096
+    max_compiled_regex_bytes: 1048576
+    max_json_depth: 32
+    max_entries: 4096
+```
+
 ### JSON
 
 ```yaml
@@ -83,8 +110,45 @@ config:
 
 JSON requires one complete object with no duplicate keys or trailing data.
 Sources are RFC 6901 JSON Pointers: `/a~1b` selects `a/b`, and `/nested/0/value`
-selects an array element's field. Present mapped values must be strings, not
-numbers or objects. JSON null is missing for timestamp mapping.
+selects an array element's field. Present mapped values for `body`, `timestamp`,
+and `severity` must be strings, not numbers or objects. JSON null is missing for
+timestamp mapping.
+
+#### Unpacking JSON Fields to Log Attributes
+
+For structured JSON logs, configure `attributes` with `unpack_all: true` and/or
+RFC 6901 pointer `mapping` entries:
+
+```yaml
+type: processor:log_parser
+config:
+  format: json
+  body: {source: /message}
+  timestamp: {source: /ts, format: rfc3339, on_missing: observed}
+  severity: {source: /sev, mapping: {ERROR: 17, INFO: 9}}
+  attributes:
+    unpack_all: true
+    exclude: [secret]
+    skip_consumed: true
+    mapping:
+      /http/method: http.request.method
+  on_error: preserve
+  limits:
+    max_input_bytes: 1048576
+    max_scratch_bytes: 8388608
+    max_pattern_bytes: 4096
+    max_compiled_regex_bytes: 1048576
+    max_json_depth: 32
+    max_entries: 4096
+```
+
+JSON unpacking preserves scalar types (`string`, `int64`, `float64`, `bool`),
+serializes nested objects and arrays as compact JSON strings, and omits JSON
+`null` values. When `skip_consumed` is `true` (the default), top-level keys
+selected by `body`, `timestamp`, or `severity` are omitted from `unpack_all`.
+Existing log attributes on each record (such as `log.file.path`) are preserved,
+while matching keys are upserted. All JSON entries remain bounded by
+`limits.max_entries` and `limits.max_json_depth`.
 
 ### CSV
 

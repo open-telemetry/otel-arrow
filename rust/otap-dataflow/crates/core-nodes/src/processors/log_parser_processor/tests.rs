@@ -717,7 +717,7 @@ fn test_documented_parsing_yaml() {
             examples += 1;
         }
     }
-    assert_eq!(examples, 3);
+    assert_eq!(examples, 5);
     assert_eq!(composition_examples, 1);
 }
 
@@ -1521,4 +1521,430 @@ fn malformed_encoded_input_is_recoverable() {
             assert_eq!(ctx.drain_pdata().await.len(), 1);
         })
         .validate(|_| async {});
+}
+
+fn run_parser_batch(config: Value, records: Vec<LogRecord>) -> (OtapArrowRecords, Vec<LogRecord>) {
+    use std::{cell::RefCell, rc::Rc};
+
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let processor = try_create_with_config(config, &runtime).unwrap();
+    let captured: Rc<RefCell<Option<OtapArrowRecords>>> = Rc::new(RefCell::new(None));
+    let captured_out = captured.clone();
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            let batch = to_otap_logs(records);
+            ctx.process(Message::PData(OtapPdata::new_default(batch.into())))
+                .await
+                .unwrap();
+            let mut outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 1);
+            let otap = outputs
+                .pop()
+                .unwrap()
+                .payload()
+                .try_into_otap(&CodecService::new().unwrap())
+                .unwrap();
+            *captured_out.borrow_mut() = Some(otap);
+        })
+        .validate(|_| async {});
+    let otap = captured.borrow_mut().take().unwrap();
+    let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&otap) else {
+        panic!("expected logs");
+    };
+    let out_records = logs
+        .resource_logs
+        .into_iter()
+        .flat_map(|rl| rl.scope_logs)
+        .flat_map(|sl| sl.log_records)
+        .collect();
+    (otap, out_records)
+}
+
+fn attrs_map(record: &LogRecord) -> BTreeMap<String, AnyValue> {
+    let mut map = BTreeMap::new();
+    for kv in &record.attributes {
+        let prev = map.insert(kv.key.clone(), kv.value.clone().expect("attribute value"));
+        assert!(prev.is_none(), "duplicate attribute key {}", kv.key);
+    }
+    map
+}
+
+/// Scenario: JSON log records unpack top-level scalar and nested fields into OTAP log attributes.
+/// Guarantees: Native types are preserved, nulls/consumed/excluded keys are skipped, and existing attributes survive.
+#[test]
+fn test_json_attributes_unpack_all_types_and_preserve_existing() {
+    let mut config = parsing_config("json");
+    config["body"] = json!({"source": "/message"});
+    config["attributes"] = json!({
+        "unpack_all": true,
+        "exclude": ["secret"],
+        "mapping": {
+            "/nested/req_id": "request.id"
+        }
+    });
+
+    let mut record = LogRecord::build()
+        .body(AnyValue::new_string(
+            r#"{"message":"handled request","ts":"1970-01-01T00:00:02Z","sev":"INFO","http_status":200,"delta":-5,"latency_ms":12.5,"ok":true,"empty":null,"secret":"drop-me","existing":"overwritten","nested":{"req_id":"abc-123","k":1},"tags":["a","b"]}"#,
+        ))
+        .finish();
+    record.attributes = vec![
+        KeyValue::new("log.file.path", AnyValue::new_string("/var/log/app.log")),
+        KeyValue::new("log.file.name", AnyValue::new_string("app.log")),
+        KeyValue::new("existing", AnyValue::new_string("old-value")),
+        KeyValue::new("kept_int", AnyValue::new_int(7)),
+    ];
+
+    let (_otap, records) = run_parser_batch(config, vec![record]);
+    assert_eq!(records.len(), 1);
+    let out = &records[0];
+    assert_eq!(out.body, Some(AnyValue::new_string("handled request")));
+    assert_eq!(out.time_unix_nano, 2_000_000_000);
+    assert_eq!(out.severity_number, 9);
+    assert_eq!(out.severity_text, "INFO");
+
+    let attrs = attrs_map(out);
+    assert_eq!(
+        attrs.get("log.file.path"),
+        Some(&AnyValue::new_string("/var/log/app.log"))
+    );
+    assert_eq!(
+        attrs.get("log.file.name"),
+        Some(&AnyValue::new_string("app.log"))
+    );
+    assert_eq!(attrs.get("kept_int"), Some(&AnyValue::new_int(7)));
+    assert_eq!(
+        attrs.get("existing"),
+        Some(&AnyValue::new_string("overwritten"))
+    );
+    assert_eq!(attrs.get("http_status"), Some(&AnyValue::new_int(200)));
+    assert_eq!(attrs.get("delta"), Some(&AnyValue::new_int(-5)));
+    assert_eq!(attrs.get("latency_ms"), Some(&AnyValue::new_double(12.5)));
+    assert_eq!(attrs.get("ok"), Some(&AnyValue::new_bool(true)));
+    assert_eq!(
+        attrs.get("request.id"),
+        Some(&AnyValue::new_string("abc-123"))
+    );
+    assert_eq!(
+        attrs.get("nested"),
+        Some(&AnyValue::new_string(r#"{"req_id":"abc-123","k":1}"#))
+    );
+    assert_eq!(
+        attrs.get("tags"),
+        Some(&AnyValue::new_string(r#"["a","b"]"#))
+    );
+    // Consumed body/timestamp/severity keys, excluded keys, and JSON nulls are not emitted.
+    for omitted in ["message", "ts", "sev", "secret", "empty"] {
+        assert!(
+            !attrs.contains_key(omitted),
+            "expected {omitted} to be omitted"
+        );
+    }
+
+    // Setting skip_consumed=false emits consumed top-level fields as attributes too.
+    let mut keep_consumed = parsing_config("json");
+    keep_consumed["body"] = json!({"source": "/message"});
+    keep_consumed["attributes"] = json!({
+        "unpack_all": true,
+        "skip_consumed": false
+    });
+    let rec = LogRecord::build()
+        .body(AnyValue::new_string(
+            r#"{"message":"hi","ts":"1970-01-01T00:00:02Z","sev":"INFO","extra":1}"#,
+        ))
+        .finish();
+    let (_otap, records) = run_parser_batch(keep_consumed, vec![rec]);
+    let attrs = attrs_map(&records[0]);
+    assert_eq!(attrs.get("message"), Some(&AnyValue::new_string("hi")));
+    assert_eq!(attrs.get("sev"), Some(&AnyValue::new_string("INFO")));
+    assert_eq!(attrs.get("extra"), Some(&AnyValue::new_int(1)));
+}
+
+/// Scenario: A JSON record exceeds `limits.max_entries` while unpacking attributes.
+/// Guarantees: Oversized records hit the limit and preserve original body and attributes; valid neighbors unpack.
+#[test]
+fn test_json_attributes_respects_max_entries_limit() {
+    let mut config = parsing_config("json");
+    let _ = config.as_object_mut().unwrap().remove("timestamp");
+    let _ = config.as_object_mut().unwrap().remove("severity");
+    config["body"] = json!({"source": "/msg"});
+    config["limits"]["max_entries"] = 4.into();
+    config["attributes"] = json!({"unpack_all": true});
+
+    let mut small = LogRecord::build()
+        .body(AnyValue::new_string(r#"{"msg":"ok","a":1,"b":true}"#))
+        .finish();
+    small.attributes = vec![KeyValue::new(
+        "log.file.path",
+        AnyValue::new_string("a.log"),
+    )];
+
+    let oversized_body = r#"{"msg":"too-wide","k1":1,"k2":2,"k3":3,"k4":4}"#;
+    let mut wide = LogRecord::build()
+        .body(AnyValue::new_string(oversized_body))
+        .finish();
+    wide.attributes = vec![KeyValue::new(
+        "log.file.path",
+        AnyValue::new_string("b.log"),
+    )];
+
+    let (_otap, records) = run_parser_batch(config, vec![small, wide]);
+    assert_eq!(records.len(), 2);
+
+    assert_eq!(records[0].body, Some(AnyValue::new_string("ok")));
+    let attrs0 = attrs_map(&records[0]);
+    assert_eq!(
+        attrs0.get("log.file.path"),
+        Some(&AnyValue::new_string("a.log"))
+    );
+    assert_eq!(attrs0.get("a"), Some(&AnyValue::new_int(1)));
+    assert_eq!(attrs0.get("b"), Some(&AnyValue::new_bool(true)));
+
+    assert_eq!(records[1].body, Some(AnyValue::new_string(oversized_body)));
+    let attrs1 = attrs_map(&records[1]);
+    assert_eq!(attrs1.len(), 1);
+    assert_eq!(
+        attrs1.get("log.file.path"),
+        Some(&AnyValue::new_string("b.log"))
+    );
+}
+
+/// Scenario: GKE glog lines are parsed with regex named captures mapped or unpacked into log attributes.
+/// Guarantees: Severity, body, source_file, source_line, and pid extract cleanly while optional captures omit when absent.
+#[test]
+fn test_regex_glog_named_captures_to_attributes() {
+    let glog_pattern = r"(?s)(?P<sev>[IWEF])(?P<glog_ts>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<source_file>[^:\s]+):(?P<source_line>\d+)\]\s+(?:(?P<component>[a-z0-9_-]+):\s+)?(?P<message>.*)";
+
+    // Mode 1: Explicit capture mapping (e.g. OTel semantic convention attribute keys).
+    let mut mapped_config = parsing_config("regex");
+    let _ = mapped_config.as_object_mut().unwrap().remove("timestamp");
+    mapped_config["pattern"] = glog_pattern.into();
+    mapped_config["body"] = json!({"source": "message"});
+    mapped_config["severity"] = json!({
+        "source": "sev",
+        "mapping": {"I": 9, "W": 13, "E": 17, "F": 21}
+    });
+    mapped_config["attributes"] = json!({
+        "mapping": {
+            "source_file": "code.filepath",
+            "source_line": "code.lineno",
+            "pid": "process.pid",
+            "component": "k8s.component"
+        }
+    });
+
+    let mut line1 = LogRecord::build()
+        .body(AnyValue::new_string(
+            "E0415 12:34:56.789012    1234 kubelet.go:2345] sync: failed to sync pod",
+        ))
+        .finish();
+    line1.attributes = vec![KeyValue::new(
+        "log.file.path",
+        AnyValue::new_string("/var/log/kubelet.log"),
+    )];
+    let line2 = LogRecord::build()
+        .body(AnyValue::new_string(
+            "I0415 12:34:56.789013 42 pod_workers.go:1298] SyncPod completed",
+        ))
+        .finish();
+
+    let (_otap, records) = run_parser_batch(mapped_config, vec![line1.clone(), line2.clone()]);
+    assert_eq!(records.len(), 2);
+
+    assert_eq!(records[0].severity_number, 17);
+    assert_eq!(records[0].severity_text, "E");
+    assert_eq!(
+        records[0].body,
+        Some(AnyValue::new_string("failed to sync pod"))
+    );
+    let attrs0 = attrs_map(&records[0]);
+    assert_eq!(
+        attrs0.get("log.file.path"),
+        Some(&AnyValue::new_string("/var/log/kubelet.log"))
+    );
+    assert_eq!(
+        attrs0.get("code.filepath"),
+        Some(&AnyValue::new_string("kubelet.go"))
+    );
+    assert_eq!(
+        attrs0.get("code.lineno"),
+        Some(&AnyValue::new_string("2345"))
+    );
+    assert_eq!(
+        attrs0.get("process.pid"),
+        Some(&AnyValue::new_string("1234"))
+    );
+    assert_eq!(
+        attrs0.get("k8s.component"),
+        Some(&AnyValue::new_string("sync"))
+    );
+
+    assert_eq!(records[1].severity_number, 9);
+    assert_eq!(records[1].severity_text, "I");
+    assert_eq!(
+        records[1].body,
+        Some(AnyValue::new_string("SyncPod completed"))
+    );
+    let attrs1 = attrs_map(&records[1]);
+    assert_eq!(
+        attrs1.get("code.filepath"),
+        Some(&AnyValue::new_string("pod_workers.go"))
+    );
+    assert_eq!(
+        attrs1.get("code.lineno"),
+        Some(&AnyValue::new_string("1298"))
+    );
+    assert_eq!(attrs1.get("process.pid"), Some(&AnyValue::new_string("42")));
+    assert!(!attrs1.contains_key("k8s.component"));
+
+    // Mode 2: unpack_all emits all non-consumed, non-excluded named captures.
+    let mut unpack_config = parsing_config("regex");
+    let _ = unpack_config.as_object_mut().unwrap().remove("timestamp");
+    unpack_config["pattern"] = glog_pattern.into();
+    unpack_config["body"] = json!({"source": "message"});
+    unpack_config["severity"] = json!({
+        "source": "sev",
+        "mapping": {"I": 9, "W": 13, "E": 17, "F": 21}
+    });
+    unpack_config["attributes"] = json!({
+        "unpack_all": true,
+        "exclude": ["glog_ts"]
+    });
+
+    let (_otap, records) = run_parser_batch(unpack_config, vec![line1]);
+    let attrs = attrs_map(&records[0]);
+    assert_eq!(
+        attrs.get("source_file"),
+        Some(&AnyValue::new_string("kubelet.go"))
+    );
+    assert_eq!(
+        attrs.get("source_line"),
+        Some(&AnyValue::new_string("2345"))
+    );
+    assert_eq!(attrs.get("pid"), Some(&AnyValue::new_string("1234")));
+    assert_eq!(attrs.get("component"), Some(&AnyValue::new_string("sync")));
+    for omitted in ["sev", "message", "glog_ts"] {
+        assert!(!attrs.contains_key(omitted), "{omitted} should be omitted");
+    }
+}
+
+/// Scenario: A mixed batch combines valid and malformed rows with and without existing attributes.
+/// Guarantees: Parent IDs stay aligned per row, valid rows unpack/merge attributes, and failed rows preserve everything.
+#[test]
+fn test_attributes_mixed_batch_preserves_parent_ids_and_failed_rows() {
+    let mut config = parsing_config("json");
+    let _ = config.as_object_mut().unwrap().remove("timestamp");
+    let _ = config.as_object_mut().unwrap().remove("severity");
+    config["body"] = json!({"source": "/msg"});
+    config["attributes"] = json!({"unpack_all": true});
+
+    let row0 = LogRecord::build()
+        .body(AnyValue::new_string(r#"{"msg":"row0","user":"alice"}"#))
+        .finish();
+    let mut row1 = LogRecord::build()
+        .body(AnyValue::new_string("not-json-row1"))
+        .finish();
+    row1.attributes = vec![
+        KeyValue::new("log.file.path", AnyValue::new_string("/var/log/row1.log")),
+        KeyValue::new("keep", AnyValue::new_bool(true)),
+    ];
+    let mut row2 = LogRecord::build()
+        .body(AnyValue::new_string(
+            r#"{"msg":"row2","status":503,"override":"new"}"#,
+        ))
+        .finish();
+    row2.attributes = vec![
+        KeyValue::new("log.file.path", AnyValue::new_string("/var/log/row2.log")),
+        KeyValue::new("override", AnyValue::new_string("old")),
+    ];
+    let row3 = LogRecord::build()
+        .body(AnyValue::new_string("not-json-row3"))
+        .finish();
+
+    let (_otap, records) = run_parser_batch(config, vec![row0, row1, row2, row3]);
+    assert_eq!(records.len(), 4);
+
+    assert_eq!(records[0].body, Some(AnyValue::new_string("row0")));
+    assert_eq!(
+        attrs_map(&records[0]),
+        BTreeMap::from([("user".into(), AnyValue::new_string("alice"))])
+    );
+
+    assert_eq!(records[1].body, Some(AnyValue::new_string("not-json-row1")));
+    assert_eq!(
+        attrs_map(&records[1]),
+        BTreeMap::from([
+            (
+                "log.file.path".into(),
+                AnyValue::new_string("/var/log/row1.log")
+            ),
+            ("keep".into(), AnyValue::new_bool(true)),
+        ])
+    );
+
+    assert_eq!(records[2].body, Some(AnyValue::new_string("row2")));
+    assert_eq!(
+        attrs_map(&records[2]),
+        BTreeMap::from([
+            (
+                "log.file.path".into(),
+                AnyValue::new_string("/var/log/row2.log")
+            ),
+            ("override".into(), AnyValue::new_string("new")),
+            ("status".into(), AnyValue::new_int(503)),
+        ])
+    );
+
+    assert_eq!(records[3].body, Some(AnyValue::new_string("not-json-row3")));
+    assert!(records[3].attributes.is_empty());
+}
+
+/// Scenario: `attributes` is omitted from parser configuration.
+/// Guarantees: Existing behavior is unchanged and no `LogAttrs` payload is created when none existed.
+#[test]
+fn test_attributes_omitted_backward_compatibility() {
+    use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+
+    let config = parsing_config("json");
+    let rec = LogRecord::build()
+        .body(AnyValue::new_string(
+            r#"{"raw-data":"hello","ts":"1970-01-01T00:00:02Z","sev":"INFO","extra":42}"#,
+        ))
+        .finish();
+    let (otap, records) = run_parser_batch(config, vec![rec]);
+    assert!(otap.get(ArrowPayloadType::LogAttrs).is_none());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].body, Some(AnyValue::new_string("hello")));
+    assert!(records[0].attributes.is_empty());
+}
+
+/// Scenario: Invalid `attributes` configurations reach validator and factory creation.
+/// Guarantees: Unsupported formats, empty rules, duplicate targets, bad pointers and unknown captures fail early.
+#[test]
+fn test_attributes_config_validation() {
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let cases = [
+        ("csv", json!({"unpack_all": true})),
+        ("json", json!({})),
+        ("json", json!({"exclude": ["a"]})),
+        ("json", json!({"mapping": {"/a": ""}})),
+        ("json", json!({"mapping": {"/a": "dup", "/b": "dup"}})),
+        ("json", json!({"mapping": {"no_slash": "key"}})),
+        ("regex", json!({"mapping": {"absent": "key"}})),
+        ("regex", json!({"unpack_all": true, "exclude": ["absent"]})),
+        ("json", json!({"unknown_field": true})),
+    ];
+    for (format, attrs) in cases {
+        let mut config = parsing_config(format);
+        config["attributes"] = attrs.clone();
+        assert!(
+            validate_log_parser_config(&config).is_err(),
+            "{format} {attrs}"
+        );
+        assert!(
+            try_create_with_config(config, &runtime).is_err(),
+            "{format} {attrs}"
+        );
+    }
 }
