@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796755517933,
+  "lastUpdate": 1796760188005,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -106445,6 +106445,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "222020+pmariani@users.noreply.github.com",
+            "name": "Pierre Mariani",
+            "username": "pmariani"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3afd3647e5a8bc8b34ec1ce71dc29e48e5c902c7",
+          "message": "chore(rust, deps): update to rustls 0.23.48, serde_json 1.0.157; allow deprecated ring provider for compatibility; use patched Wasmtime 48.0.11 (#5041)\n\n# Change summary\n\nUpdate Rustls to 0.23.48 and allow its deprecated ring provider at\nintentional call sites in the engine, admin SDK, CLI, and test helpers.\nRing remains a supported compatibility provider, but it does not support\npost-quantum key exchange.\n\nThis suppresses deprecation warnings without changing provider selection\nor TLS behavior.\n\nDowngrade Wasmtime and Wasmtime WASI from 49.x to 48.0.11 to address\nRUSTSEC-2026-0633 while retaining compatibility with Rust 1.96.1.\n\nUpgrade serde_json from 1.0.154 to 1.0.157 to address RUSTSEC-2026-0649\nfor data engine and otap-dataflow.\n\nThese changes are necessary to unblock main branch build. \n\n## Related issue\n\n- Rustls: Existing and already accepted #3002 describes a real fix which\ninvolves picking different crypto providers per platform and replacing\nring from all call sites.\n- Wasmtime: tracked in #5039 and #417 \n\n## Validation\n\nFollowing commands succeeded:\n- `cargo xtask check` (after `rustup toolchain install stable --profile\nminimal --target wasm32-wasip3`)\n- `cargo deny check advisories`\n- `cargo --locked clippy --package otel-arrow-dfe-otap --features\ntest-utils --no-default-features -- --deny warnings` to test the\ntest-utils fallback\n\n## User-facing changes\n\nNone.\n\n---------\n\nCo-authored-by: Aaron Marten <AaronRM@users.noreply.github.com>",
+          "timestamp": "2026-12-08T19:17:58Z",
+          "tree_id": "43ebfc19ab4b4d28fdbf152767931fd6132f4bce",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/3afd3647e5a8bc8b34ec1ce71dc29e48e5c902c7"
+        },
+        "date": 1796760166519,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.78,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.8,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.34,
             "unit": "MB"
           }
         ]
