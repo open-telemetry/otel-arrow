@@ -107,9 +107,6 @@ events:
   brief: Emitted by OTAP Dataflow as `database_receiver.drain_wait_expired`.
   stability: development
   requirement_level: recommended
-  attributes:
-  - ref: source_id
-    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -202,6 +199,28 @@ events:
         - otel-arrow-dfe-scraper
         severity_levels:
         - debug
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.pending_page_deferred
+  brief: Emitted by OTAP Dataflow as `database_receiver.pending_page_deferred`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - info
         sources:
         - crates/scraper/src/controller.rs
         availability: []
