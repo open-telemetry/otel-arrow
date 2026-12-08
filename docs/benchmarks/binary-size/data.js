@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796760188005,
+  "lastUpdate": 1796762075894,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -106589,6 +106589,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "115794254+NopeCharon@users.noreply.github.com",
+            "name": "Asish",
+            "username": "NopeCharon"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "d6bead21ce57a739f7a0b9350dd82cfe3dc09ccf",
+          "message": "fix(parquet_exporter): align template schemas with the OTAP spec (#4512)\n\n# Change summary\n\nThe Parquet exporter rewrites every record batch to a fixed template\nschema (`parquet_exporter/schema.rs`) so that consecutive batches can\nshare one Parquet file. Only template columns are kept, and missing ones\nare filled with NULL, or with a default value when the template column\nis non-nullable. This PR fixes the template inaccuracies listed in the\nissue and two more of the same kind.\n\n**Missing columns.** These were silently dropped from the output:\n\n- UNIVARIATE_METRICS `is_monotonic` (from the issue)\n- SPANS `flags` (from the issue)\n- SPAN_LINKS `flags` (same problem, not listed in the issue)\n- EXP_HISTOGRAM_DATA_POINTS `zero_threshold` (same problem, not listed\nin the issue)\n\nThey are added as nullable columns with their OTAP spec types.\n\n**Exemplar `double_value` type.** It was `Int64` and is now `Float64`.\nThis was more than cosmetic. Each file's Parquet schema comes from its\nfirst batch. A file that starts with an exemplar batch without doubles\ngot an `Int64` `double_value` column, so writing a later batch with\ndouble exemplars failed with `Incompatible type. Field 'double_value'\nhas type Int64, array has type Float64`. The reverse order failed the\nsame way.\n\n**Nullability.** These columns are now nullable, so a batch that omits\nthem gets NULL instead of `0` or `\"\"`:\n\n| Payload type | Columns |\n| --- | --- |\n| LOGS | `resource`, `schema_url`, `dropped_attributes_count`, `flags` |\n| UNIVARIATE_METRICS | `scope`, `schema_url`, `description`, `unit` |\n| NUMBER_DATA_POINTS | `id` |\n| `*_DP_EXEMPLARS` | `int_value`, `double_value` |\n\nThe first three rows are the issue's table. I added the exemplar values\nbecause an exemplar uses exactly one of the two. With the old\nnon-nullable template, the unused value was filled with `0`, and when\nthe file started from a batch that lacked the column, later NULLs were\nalso written as `0`.\n\nOther spec-optional columns that the templates keep non-nullable (for\nexample timestamps and histogram `count`) are unchanged. For those, the\ndefault `0` matches the OTLP default value.\n\n## Related issue\n\n* Closes #2361\n\n## Validation\n\nNew tests in `parquet_exporter/schema.rs`, all with\n`Scenario:`/`Guarantees:` docs:\n\n- `test_keeps_spec_columns_present_in_batch`: `is_monotonic`, span and\nspan link `flags` and `zero_threshold` keep their values and nulls\nthrough the transform.\n- `test_absent_optional_columns_are_null`: each newly nullable column\n(and each added column) is nullable, is all NULL when the batch omits\nit, and has the OTAP spec type (checked against\n`pdata::schema::payloads`).\n- `test_exemplars_with_int_then_double_values_share_parquet_file`:\ntransforms an int-only and then a double-only exemplar batch, writes\nboth with one `ArrowWriter` whose schema comes from the first batch, and\nreads the values back.\n- `test_absent_non_nullable_struct_has_valid_rows`: keeps coverage of\nthe non-nullable struct fill path (metrics `resource`). The existing\nlogs test used to cover it, but LOGS `resource` is now nullable.\n\n`test_coalesces_new_columns_with_empty_columns` is updated for the new\nLOGS nullability.\n\nI ran these locally on Linux aarch64 with the pinned 1.98.1 toolchain:\n\n- On unmodified `main` templates, 4 tests fail: the three new behavior\ntests (the exemplar test with the `Incompatible type` error above) and\nthe updated logs expectations.\n- `cargo test -p otel-arrow-dfe-core-nodes --lib`: 1514 passed, 0\nfailed, including the exporter's end-to-end `test_metrics`,\n`test_traces` and adaptive-schema tests, which write and read real\nParquet files.\n- `cargo clippy -p otel-arrow-dfe-core-nodes --all-targets -- -D\nwarnings`: clean.\n- `cargo fmt --all -- --check`: clean.\n- `python3 tools/sanitycheck.py` and `make chlog-validate`: pass.\n\nI didn't run the full-workspace `cargo xtask check` locally. The change\nis limited to the `core-nodes` crate.\n\nNote for reviewers (unchanged behavior): a file's schema still comes\nfrom its first batch. If that batch carries a column as non-nullable\n(for example the logs encoder emits `dropped_attributes_count` as\nnon-nullable) and a later batch omits it, the Parquet writer stores\nthose rows as `0`, as on `main`. Fixing that would mean decoupling the\nfile schema from the first batch, which is out of scope here.\n\n## User-facing changes\n\n- Parquet output now includes metric `is_monotonic`, span and span link\n`flags`, and exponential histogram `zero_threshold`. These columns were\npreviously dropped.\n- Exemplar `double_value` is written as a double column. Mixing int and\ndouble exemplars in one file no longer fails the write.\n- When a batch omits the optional columns in the table above, they are\nwritten as NULL instead of `0` or an empty string. Files written by this\nversion have those columns as optional.\n\nChangelog entry:\n`rust/otap-dataflow/.chloggen/parquet-exporter-template-schemas.yaml`.",
+          "timestamp": "2026-12-08T19:48:22Z",
+          "tree_id": "c8dba091b71439bda037285ef1c8b9f9215c0e7e",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d6bead21ce57a739f7a0b9350dd82cfe3dc09ccf"
+        },
+        "date": 1796762053255,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.78,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.79,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.28,
             "unit": "MB"
           }
         ]
