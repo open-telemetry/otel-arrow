@@ -611,14 +611,23 @@ fn build_enriched_resource_attrs(
         };
 
         let mut attrs = Vec::with_capacity(cached_attrs.len() + 3);
-        attrs.push(("k8s.namespace.name".to_string(), pod_key.namespace.clone()));
-        attrs.push(("k8s.pod.name".to_string(), pod_key.pod_name.clone()));
+        let mut key_set = HashSet::with_capacity(cached_attrs.len() + 3);
+        // Push built-in identity keys first so overlapping `extract.labels.prefix` keys cannot
+        // shadow authoritative `k8s.*` attributes or emit duplicate rows.
+        let mut push_unique = |k: String, v: String| {
+            if key_set.insert(k.clone()) {
+                attrs.push((k, v));
+            }
+        };
+        push_unique("k8s.namespace.name".to_string(), pod_key.namespace.clone());
+        push_unique("k8s.pod.name".to_string(), pod_key.pod_name.clone());
         if let Some(container) = &pod_key.container_name {
-            attrs.push(("k8s.container.name".to_string(), container.clone()));
+            push_unique("k8s.container.name".to_string(), container.clone());
         }
-        attrs.extend(cached_attrs.iter().cloned());
+        for (k, v) in cached_attrs {
+            push_unique(k.clone(), v.clone());
+        }
 
-        let key_set: HashSet<String> = attrs.iter().map(|(k, _)| k.clone()).collect();
         let _ = overwrite_keys.insert(target_id, key_set);
         enriched_by_target.push((target_id, attrs));
     }

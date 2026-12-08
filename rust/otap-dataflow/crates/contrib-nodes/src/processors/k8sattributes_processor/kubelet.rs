@@ -146,9 +146,13 @@ impl PodMetadata {
         }
 
         if extract.labels.is_enabled() {
+            let builtin_count = attrs.len();
             for (key, value) in &self.labels {
                 if extract.labels.should_extract(key) {
-                    attrs.push((format!("{}{}", extract.labels.prefix, key), value.clone()));
+                    let attr_key = format!("{}{}", extract.labels.prefix, key);
+                    if !attrs[..builtin_count].iter().any(|(k, _)| k == &attr_key) {
+                        attrs.push((attr_key, value.clone()));
+                    }
                 }
             }
         }
