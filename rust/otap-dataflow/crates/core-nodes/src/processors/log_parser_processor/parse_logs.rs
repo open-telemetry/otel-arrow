@@ -528,8 +528,7 @@ impl Parser {
                 if key.is_empty() || self.json_skip_keys.contains(key) {
                     continue;
                 }
-                if let Some(value) = document.node_to_attr_with(node_index, &mut json_buf, intern)
-                {
+                if let Some(value) = document.node_to_attr_with(node_index, &mut json_buf, intern) {
                     attributes.push((intern(key), value));
                 }
             }
@@ -1623,5 +1622,111 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(value), None, "{value}");
         }
+    }
+
+    /// Scenario: JSON attributes use mapping-only mode, top-level renames, target collisions, escaped pointers, empty keys, and nested consumed body pointers.
+    /// Guarantees: Mapping-only skips unmapped keys, mapping targets reserve keys consistently, escaped pointers unescape cleanly, and empty top-level keys are omitted.
+    #[test]
+    fn json_attributes_mapping_only_precedence_escaped_and_empty_keys() {
+        // Mapping-only mode (unpack_all defaults to false).
+        let mut mapping_only = config("json");
+        mapping_only["attributes"] = serde_json::json!({
+            "mapping": {
+                "/arr/0": "first",
+                "/missing": "absent",
+                "/nil": "null_target"
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(mapping_only).unwrap()).unwrap();
+        let candidate = parser
+            .parse(r#"{"arr":[7,8],"nil":null,"extra":"ignored"}"#, 0, 0)
+            .unwrap();
+        assert_eq!(
+            candidate.attributes,
+            vec![("first".into(), AttrValue::Int(7))]
+        );
+
+        // Combined unpack_all + mapping + escaped exclude + empty key + nested consumed body.
+        let mut combined = config("json");
+        combined["body"] = serde_json::json!({"source": "/nested/msg"});
+        combined["attributes"] = serde_json::json!({
+            "unpack_all": true,
+            "exclude": ["/c~0d"],
+            "mapping": {
+                "/src": "dst",
+                "/a~1b": "slash.key",
+                "/nested/foo": "foo"
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(combined).unwrap()).unwrap();
+
+        // When /nested/foo is present, "foo" takes the mapped value; top-level "src", "a/b",
+        // excluded "c~d", and empty "" are not duplicated or emitted.
+        let present = parser
+            .parse(
+                r#"{"src":"renamed","a/b":"val","c~d":"drop","":"empty","foo":"top","nested":{"msg":"hi","foo":"mapped"},"keep":true}"#,
+                0,
+                0,
+            )
+            .unwrap();
+        let map: BTreeMap<String, AttrValue> = present.attributes.into_iter().collect();
+        assert_eq!(present.body.as_deref(), Some("hi"));
+        assert_eq!(map.get("dst"), Some(&AttrValue::Str("renamed".into())));
+        assert_eq!(map.get("slash.key"), Some(&AttrValue::Str("val".into())));
+        assert_eq!(map.get("foo"), Some(&AttrValue::Str("mapped".into())));
+        assert_eq!(map.get("keep"), Some(&AttrValue::Bool(true)));
+        assert!(map.contains_key("nested"));
+        for omitted in ["src", "a/b", "c~d", ""] {
+            assert!(!map.contains_key(omitted), "{omitted} must be omitted");
+        }
+
+        // When /nested/foo is absent and /src is null, target "foo" stays reserved (matching regex)
+        // and null "src" is not unpacked.
+        let absent = parser
+            .parse(
+                r#"{"src":null,"foo":"top","nested":{"msg":"hi"},"keep":1}"#,
+                0,
+                0,
+            )
+            .unwrap();
+        let map: BTreeMap<String, AttrValue> = absent.attributes.into_iter().collect();
+        assert!(!map.contains_key("foo"));
+        assert!(!map.contains_key("src"));
+        assert!(!map.contains_key("dst"));
+        assert_eq!(map.get("keep"), Some(&AttrValue::Int(1)));
+    }
+
+    /// Scenario: Regex combines unpack_all, skip_consumed=false, and explicit mapping colliding with another named capture.
+    /// Guarantees: Consumed captures emit when skip_consumed=false, mapped sources are not duplicated, and mapping targets stay reserved when optional captures miss.
+    #[test]
+    fn regex_attributes_unpack_all_with_mapping_and_skip_consumed_false() {
+        let mut cfg = config("regex");
+        cfg["pattern"] = r"(?:(?P<a>\w+) )?(?P<b>\w+) (?P<c>\w+) (?P<message>.*)".into();
+        cfg["body"] = serde_json::json!({"source": "message"});
+        cfg["attributes"] = serde_json::json!({
+            "unpack_all": true,
+            "skip_consumed": false,
+            "mapping": {
+                "a": "b",
+                "c": "renamed_c"
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(cfg).unwrap()).unwrap();
+
+        let matched = parser.parse("alpha beta gamma hello", 0, 0).unwrap();
+        assert_eq!(matched.body.as_deref(), Some("hello"));
+        let map: BTreeMap<String, AttrValue> = matched.attributes.into_iter().collect();
+        assert_eq!(map.get("b"), Some(&AttrValue::Str("alpha".into())));
+        assert_eq!(map.get("renamed_c"), Some(&AttrValue::Str("gamma".into())));
+        assert_eq!(map.get("message"), Some(&AttrValue::Str("hello".into())));
+        assert!(!map.contains_key("a"));
+        assert!(!map.contains_key("c"));
+
+        // Optional capture `a` does not match; capture `b` remains reserved by mapping target.
+        let unmatched = parser.parse("beta gamma world", 0, 0).unwrap();
+        let map: BTreeMap<String, AttrValue> = unmatched.attributes.into_iter().collect();
+        assert!(!map.contains_key("b"));
+        assert_eq!(map.get("renamed_c"), Some(&AttrValue::Str("gamma".into())));
+        assert_eq!(map.get("message"), Some(&AttrValue::Str("world".into())));
     }
 }
