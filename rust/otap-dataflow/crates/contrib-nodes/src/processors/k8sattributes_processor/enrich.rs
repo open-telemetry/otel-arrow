@@ -6,12 +6,15 @@
 use super::config::{PodAssociationConfig, PodAssociationSource};
 use super::kubelet::{PodCacheSnapshot, parse_k8s_log_path};
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Float64Array, Int64Array,
-    RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
+    Array, ArrayRef, BooleanArray, Float64Array, RecordBatch, StructArray, UInt8Array, UInt16Array,
 };
-use arrow::datatypes::{DataType, Field, Schema, UInt8Type, UInt16Type};
+use arrow::datatypes::{DataType, Field, Schema};
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_pdata::arrays::{
+    ByteArrayAccessor, Int64ArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
+    StringArrayAccessor,
+};
 use otel_arrow_dfe_pdata::encode::record::attributes::StrKeysAttributesRecordBatchBuilder;
 use otel_arrow_dfe_pdata::otap::transform::transport_optimize::remove_transport_optimized_encodings;
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
@@ -444,6 +447,7 @@ fn scan_resource_lookup_attrs(
             error: "resource attrs key column missing".to_string(),
         }
     })?;
+    let key_acc = StringArrayAccessor::try_new(key_col).map_err(conversion_err)?;
     let type_col = rb
         .column_by_name(consts::ATTRIBUTE_TYPE)
         .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
@@ -453,6 +457,7 @@ fn scan_resource_lookup_attrs(
     let Some(str_col) = rb.column_by_name(consts::ATTRIBUTE_STR) else {
         return Ok(HashMap::new());
     };
+    let str_acc = StringArrayAccessor::try_new(str_col).map_err(conversion_err)?;
 
     let mut map: HashMap<u16, ResourceLookupAttrs> = HashMap::new();
     for i in 0..rb.num_rows() {
@@ -462,13 +467,13 @@ fn scan_resource_lookup_attrs(
         if type_col.value(i) != AttributeValueType::Str as u8 {
             continue;
         }
-        let Some(key) = read_str_at(key_col, i) else {
+        let Some(key) = key_acc.str_at(i) else {
             continue;
         };
         if key != "k8s.namespace.name" && key != "k8s.pod.name" && key != file_path_attr {
             continue;
         }
-        let Some(val) = read_str_at(str_col, i) else {
+        let Some(val) = str_acc.str_at(i) else {
             continue;
         };
         if val.is_empty() {
@@ -501,6 +506,7 @@ fn scan_log_file_paths(
             error: "log attrs key column missing".to_string(),
         }
     })?;
+    let key_acc = StringArrayAccessor::try_new(key_col).map_err(conversion_err)?;
     let type_col = rb
         .column_by_name(consts::ATTRIBUTE_TYPE)
         .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
@@ -510,6 +516,7 @@ fn scan_log_file_paths(
     let Some(str_col) = rb.column_by_name(consts::ATTRIBUTE_STR) else {
         return Ok(HashMap::new());
     };
+    let str_acc = StringArrayAccessor::try_new(str_col).map_err(conversion_err)?;
 
     let mut map: HashMap<u16, String> = HashMap::new();
     for i in 0..rb.num_rows() {
@@ -519,10 +526,10 @@ fn scan_log_file_paths(
         if type_col.value(i) != AttributeValueType::Str as u8 {
             continue;
         }
-        if read_str_at(key_col, i) != Some(file_path_attr) {
+        if key_acc.str_at(i) != Some(file_path_attr) {
             continue;
         }
-        if let Some(val) = read_str_at(str_col, i)
+        if let Some(val) = str_acc.str_at(i)
             && !val.is_empty()
         {
             let _ = map.insert(parent_ids.value(i), val.to_string());
@@ -582,6 +589,7 @@ fn build_enriched_resource_attrs(
                 error: "resource attrs key column missing".to_string(),
             }
         })?;
+        let key_acc = StringArrayAccessor::try_new(key_col).map_err(conversion_err)?;
         let type_col = rb
             .column_by_name(consts::ATTRIBUTE_TYPE)
             .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
@@ -589,19 +597,41 @@ fn build_enriched_resource_attrs(
                 error: "resource attrs type column missing or not UInt8".to_string(),
             })?;
 
-        let str_col = rb.column_by_name(consts::ATTRIBUTE_STR);
-        let int_col = rb.column_by_name(consts::ATTRIBUTE_INT);
-        let double_col = rb.column_by_name(consts::ATTRIBUTE_DOUBLE);
-        let bool_col = rb.column_by_name(consts::ATTRIBUTE_BOOL);
-        let bytes_col = rb.column_by_name(consts::ATTRIBUTE_BYTES);
-        let ser_col = rb.column_by_name(consts::ATTRIBUTE_SER);
+        let str_acc = rb
+            .column_by_name(consts::ATTRIBUTE_STR)
+            .map(StringArrayAccessor::try_new)
+            .transpose()
+            .map_err(conversion_err)?;
+        let int_acc = rb
+            .column_by_name(consts::ATTRIBUTE_INT)
+            .map(Int64ArrayAccessor::try_new)
+            .transpose()
+            .map_err(conversion_err)?;
+        let double_acc = rb
+            .column_by_name(consts::ATTRIBUTE_DOUBLE)
+            .map(MaybeDictArrayAccessor::<Float64Array>::try_new)
+            .transpose()
+            .map_err(conversion_err)?;
+        let bool_col = rb
+            .column_by_name(consts::ATTRIBUTE_BOOL)
+            .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
+        let bytes_acc = rb
+            .column_by_name(consts::ATTRIBUTE_BYTES)
+            .map(ByteArrayAccessor::try_new)
+            .transpose()
+            .map_err(conversion_err)?;
+        let ser_acc = rb
+            .column_by_name(consts::ATTRIBUTE_SER)
+            .map(ByteArrayAccessor::try_new)
+            .transpose()
+            .map_err(conversion_err)?;
 
         for i in 0..rb.num_rows() {
             if parent_ids.is_null(i) || type_col.is_null(i) {
                 continue;
             }
             let orig_parent_id = parent_ids.value(i);
-            let Some(key) = read_str_at(key_col, i) else {
+            let Some(key) = key_acc.str_at(i) else {
                 continue;
             };
             let Ok(value_type) = AttributeValueType::try_from(type_col.value(i)) else {
@@ -626,12 +656,12 @@ fn build_enriched_resource_attrs(
                     key,
                     value_type,
                     i,
-                    str_col,
-                    int_col,
-                    double_col,
+                    str_acc.as_ref(),
+                    int_acc.as_ref(),
+                    double_acc.as_ref(),
                     bool_col,
-                    bytes_col,
-                    ser_col,
+                    bytes_acc.as_ref(),
+                    ser_acc.as_ref(),
                 );
             }
         }
@@ -659,58 +689,59 @@ fn append_existing_attr_row(
     key: &str,
     value_type: AttributeValueType,
     row_idx: usize,
-    str_col: Option<&ArrayRef>,
-    int_col: Option<&ArrayRef>,
-    double_col: Option<&ArrayRef>,
-    bool_col: Option<&ArrayRef>,
-    bytes_col: Option<&ArrayRef>,
-    ser_col: Option<&ArrayRef>,
+    str_acc: Option<&StringArrayAccessor<'_>>,
+    int_acc: Option<&Int64ArrayAccessor<'_>>,
+    double_acc: Option<&MaybeDictArrayAccessor<'_, Float64Array>>,
+    bool_col: Option<&BooleanArray>,
+    bytes_acc: Option<&ByteArrayAccessor<'_>>,
+    ser_acc: Option<&ByteArrayAccessor<'_>>,
 ) {
     match value_type {
         AttributeValueType::Str => {
-            if let Some(val) = str_col.and_then(|c| read_str_at(c, row_idx)) {
+            if let Some(val) = str_acc.and_then(|c| c.str_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_str(val.as_bytes());
             }
         }
         AttributeValueType::Int => {
-            if let Some(val) = int_col.and_then(|c| read_i64_at(c, row_idx)) {
+            if let Some(val) = int_acc.and_then(|c| c.value_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_int(val);
             }
         }
         AttributeValueType::Double => {
-            if let Some(val) = double_col.and_then(|c| read_f64_at(c, row_idx)) {
+            if let Some(val) = double_acc.and_then(|c| c.value_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_double(val);
             }
         }
         AttributeValueType::Bool => {
-            if let Some(val) = bool_col.and_then(|c| read_bool_at(c, row_idx)) {
+            if let Some(val) = bool_col.and_then(|c| (!c.is_null(row_idx)).then(|| c.value(row_idx)))
+            {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_bool(val);
             }
         }
         AttributeValueType::Bytes => {
-            if let Some(val) = bytes_col.and_then(|c| read_bytes_at(c, row_idx)) {
+            if let Some(val) = bytes_acc.and_then(|c| c.slice_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_bytes(val);
             }
         }
         AttributeValueType::Slice => {
-            if let Some(val) = ser_col.and_then(|c| read_bytes_at(c, row_idx)) {
+            if let Some(val) = ser_acc.and_then(|c| c.slice_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_slice(val);
             }
         }
         AttributeValueType::Map => {
-            if let Some(val) = ser_col.and_then(|c| read_bytes_at(c, row_idx)) {
+            if let Some(val) = ser_acc.and_then(|c| c.slice_at(row_idx)) {
                 builder.append_parent_id(&parent_id);
                 builder.append_key(key);
                 builder.any_values_builder.append_map(val);
@@ -722,96 +753,6 @@ fn append_existing_attr_row(
             builder.any_values_builder.append_empty();
         }
     }
-}
-
-fn read_str_at(col: &ArrayRef, idx: usize) -> Option<&str> {
-    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        return (!arr.is_null(idx)).then(|| arr.value(idx));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<StringArray>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<StringArray>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    None
-}
-
-fn read_i64_at(col: &ArrayRef, idx: usize) -> Option<i64> {
-    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-        return (!arr.is_null(idx)).then(|| arr.value(idx));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<Int64Array>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<Int64Array>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    None
-}
-
-fn read_f64_at(col: &ArrayRef, idx: usize) -> Option<f64> {
-    if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-        return (!arr.is_null(idx)).then(|| arr.value(idx));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<Float64Array>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<Float64Array>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    None
-}
-
-fn read_bool_at(col: &ArrayRef, idx: usize) -> Option<bool> {
-    col.as_any()
-        .downcast_ref::<BooleanArray>()
-        .and_then(|arr| (!arr.is_null(idx)).then(|| arr.value(idx)))
-}
-
-fn read_bytes_at(col: &ArrayRef, idx: usize) -> Option<&[u8]> {
-    if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
-        return (!arr.is_null(idx)).then(|| arr.value(idx));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<BinaryArray>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>() {
-        if dict.is_null(idx) {
-            return None;
-        }
-        let vals = dict.values().as_any().downcast_ref::<BinaryArray>()?;
-        return Some(vals.value(dict.keys().value(idx) as usize));
-    }
-    None
 }
 
 fn conversion_err(err: impl std::fmt::Display) -> EngineError {
