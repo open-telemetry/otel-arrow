@@ -336,6 +336,10 @@ attributes:
   type: string
   stability: development
   brief: The command_type value recorded by OTAP Dataflow internal telemetry.
+- key: committed_offset
+  type: int
+  stability: development
+  brief: The committed byte offset recorded for a filelog source before a rotation transition.
 - key: completeness
   type: string
   stability: development
@@ -1384,6 +1388,10 @@ attributes:
   type: string
   stability: development
   brief: The namespace value recorded by OTAP Dataflow internal telemetry.
+- key: new_epoch
+  type: int
+  stability: development
+  brief: The incremented file epoch assigned after an in-place truncation reset.
 - key: new_instance_id
   type: string
   stability: development
@@ -1457,6 +1465,10 @@ attributes:
   type: int
   stability: development
   brief: The observed_pipelines value recorded by OTAP Dataflow internal telemetry.
+- key: observed_size
+  type: int
+  stability: development
+  brief: The observed byte length of a truncated filelog source during reset.
 - key: offending_byte
   type: int
   stability: development
@@ -1465,6 +1477,10 @@ attributes:
   type: int
   stability: development
   brief: The offset value recorded by OTAP Dataflow internal telemetry.
+- key: old_epoch
+  type: int
+  stability: development
+  brief: The prior file epoch before an in-place truncation reset.
 - key: opcode
   type: int
   stability: development
