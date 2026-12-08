@@ -824,9 +824,11 @@ pub(super) fn run(
                         });
                         if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                             sink.builder.seal()?;
-                            if sink.builder.retained().is_none() {
+                            if sink.builder.retained().is_none()
+                                && !sink.unresolved(active.key, active.epoch)
+                            {
                                 let _ = owner.sync_checkpoint()?;
-                                return Ok(WorkerExit::Drained);
+                                return Ok(WorkerExit::Stopped);
                             }
                         }
                         match turn.reason {
@@ -869,7 +871,11 @@ pub(super) fn run(
                         {
                             if draining {
                                 let _ = owner.sync_checkpoint()?;
-                                return Ok(WorkerExit::Drained);
+                                return Ok(if *lost_handle {
+                                    WorkerExit::Drained
+                                } else {
+                                    WorkerExit::Stopped
+                                });
                             }
                             let was_lost = *lost_handle;
                             let ReaderTransition::Rotating { offer, .. } =
@@ -900,18 +906,19 @@ pub(super) fn run(
                                         new_last_seen_time_unix_nano: now_unix_nano(),
                                         finalize: true,
                                     });
-                                if !append_durable(
+                                let continue_after_finalize = append_durable(
                                     &mut owner,
                                     vec![finalize_op],
                                     &mut endpoint,
                                     store_backoff,
-                                )? {
-                                    return Ok(WorkerExit::Drained);
-                                }
+                                )?;
                                 let lease = scheduler
                                     .retire(active.key, sink)
                                     .map_err(|e| format!("retire rotated reader: {e:?}"))?;
                                 lease.release()?;
+                                if !continue_after_finalize {
+                                    return Ok(WorkerExit::Drained);
+                                }
                             } else {
                                 otel_warn!(
                                     "filelog_receiver.rotated_without_handle",
