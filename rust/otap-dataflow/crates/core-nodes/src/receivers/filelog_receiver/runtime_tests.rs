@@ -1430,7 +1430,7 @@ fn rename_recreate_rotation_drains_trailing_and_switches_losslessly() {
     use std::os::unix::fs::MetadataExt;
 
     let mut fixture = Fixture::new(b"pre-1\n");
-    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
     fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
     fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
     let pipeline = Pipeline::start(&fixture, None);
