@@ -760,12 +760,20 @@ fn complete_permanent_eof_flushes_unterminated_line_and_allows_retire() {
     );
     let mut sink = lifecycle_sink(&s, now);
     let key = ReaderKey(0, 0);
-    loop {
+    let mut reached_eof = false;
+    for _ in 0..16 {
         let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "unexpected turn before EOF: {:?}",
+            turn.reason
+        );
         if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
             break;
         }
     }
+    assert!(reached_eof, "reader should reach EOF within bounded turns");
     assert!(s.complete_permanent_eof(key, &mut sink).unwrap());
     // With `lifecycle_sink`'s 300-byte batch cap, the flushed unterminated line
     // triggers carry-over after `"first\n"` (offset 6). Release both batches.
@@ -824,12 +832,20 @@ fn discard_for_reset_discards_speculative_partial_and_returns_handle() {
     );
     let mut sink = lifecycle_sink(&s, now);
     let key = ReaderKey(0, 0);
-    loop {
+    let mut reached_eof = false;
+    for _ in 0..16 {
         let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "unexpected turn before EOF: {:?}",
+            turn.reason
+        );
         if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
             break;
         }
     }
+    assert!(reached_eof, "reader should reach EOF within bounded turns");
     sink.builder.seal().unwrap();
     let progress = sink.builder.retained().unwrap().progress.clone();
     assert_eq!(progress[0].new_committed_offset, 3);
