@@ -77,10 +77,14 @@ nodes:
 
 Metric set `processor.k8sattributes`:
 
-- `cache.hits` (`{resource}`) - Resource pod lookups satisfied from the in-memory cache.
-- `cache.misses` (`{resource}`) - Resource pod lookups that missed the in-memory cache.
-- `refresh.successes` (`{refresh}`) - Successful background kubelet `/pods` refreshes.
-- `refresh.failures` (`{refresh}`) - Failed background kubelet `/pods` refreshes.
+- `cache.hits` (`{resource}`) - Resource pod lookups satisfied from the
+  in-memory cache.
+- `cache.misses` (`{resource}`) - Resource pod lookups that missed the
+  in-memory cache.
+- `refresh.successes` (`{refresh}`) - Successful background kubelet `/pods`
+  refreshes.
+- `refresh.failures` (`{refresh}`) - Failed background kubelet `/pods`
+  refreshes.
 
 ## Limits
 
@@ -91,5 +95,5 @@ Metric set `processor.k8sattributes`:
 
 ## Related Docs
 
-- [Contrib Nodes Catalog](../../README.md)
-- [Configuration Guide](../../../../docs/configuration.md)
+- [Contrib Nodes Catalog](../../../README.md)
+- [Configuration Guide](../../../../../docs/configuration.md)
