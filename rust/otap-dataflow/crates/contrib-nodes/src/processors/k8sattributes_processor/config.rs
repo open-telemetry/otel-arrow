@@ -269,6 +269,11 @@ impl Config {
                 error: "ca_file cannot be empty when specified".to_string(),
             });
         }
+        if self.insecure_skip_verify && self.ca_file.is_some() {
+            return Err(ConfigError::InvalidUserConfig {
+                error: "cannot set both insecure_skip_verify and ca_file".to_string(),
+            });
+        }
 
         Ok(())
     }

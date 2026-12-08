@@ -5,10 +5,12 @@
 
 use super::config::{Config, ExtractConfig, sanitize_endpoint_for_log};
 use otel_arrow_dfe_config::error::Error as ConfigError;
+use otel_arrow_dfe_otap::tls_utils::read_file_with_limit_sync;
 use regex::Regex;
-use reqwest::{Certificate, Url};
+use reqwest::{Certificate, Url, redirect};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
@@ -417,8 +419,13 @@ pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, Conf
         });
     }
 
+    // Bypass ambient HTTP_PROXY/HTTPS_PROXY and disallow redirects so node-local kubelet
+    // requests and projected bearer tokens can never be forwarded off-node.
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(config.request_timeout)
         .timeout(config.request_timeout);
 
     if config.insecure_skip_verify {
@@ -427,13 +434,20 @@ pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, Conf
     }
 
     if let Some(ca_file) = &config.ca_file {
-        let ca_pem = std::fs::read(ca_file).map_err(|e| ConfigError::InvalidUserConfig {
-            error: format!("failed to read ca_file '{ca_file}': {e}"),
-        })?;
-        let cert = Certificate::from_pem(&ca_pem).map_err(|e| ConfigError::InvalidUserConfig {
-            error: format!("failed to parse PEM certificate in ca_file '{ca_file}': {e}"),
-        })?;
-        builder = builder.tls_certs_merge(vec![cert]);
+        let ca_pem =
+            read_file_with_limit_sync(Path::new(ca_file)).map_err(|e| ConfigError::InvalidUserConfig {
+                error: format!("failed to read ca_file '{ca_file}': {e}"),
+            })?;
+        let certs =
+            Certificate::from_pem_bundle(&ca_pem).map_err(|e| ConfigError::InvalidUserConfig {
+                error: format!("failed to parse PEM certificate bundle in ca_file '{ca_file}': {e}"),
+            })?;
+        if certs.is_empty() {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!("ca_file '{ca_file}' does not contain any PEM certificates"),
+            });
+        }
+        builder = builder.tls_certs_merge(certs);
     }
 
     builder.build().map_err(|e| ConfigError::InvalidUserConfig {
