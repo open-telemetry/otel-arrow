@@ -360,6 +360,7 @@ enum ReaderTransition {
         terminal_framed: bool,
         lost_handle: bool,
     },
+    Failing(String),
 }
 
 fn is_not_found_error(error: &FileAccessError) -> bool {
@@ -834,9 +835,20 @@ pub(super) fn run(
                         match turn.reason {
                             Reason::Progress => deadline = Some(now),
                             Reason::Eof => *eof_confirmed = true,
+                            Reason::Transition(Transition::Replaced) => *lost_handle = true,
+                            Reason::Transition(Transition::Shrunk | Transition::Changed)
+                                if on_truncate == TruncatePolicy::ReadNew =>
+                            {
+                                *lost_handle = true;
+                            }
                             Reason::Transition(
-                                Transition::Replaced | Transition::Shrunk | Transition::Changed,
-                            ) => *lost_handle = true,
+                                change @ (Transition::Shrunk | Transition::Changed),
+                            ) => {
+                                active.transition = ReaderTransition::Failing(format!(
+                                    "rotated file reader stopped: Transition({change:?})"
+                                ));
+                                continue;
+                            }
                             Reason::Idle
                             | Reason::Paused
                             | Reason::Probe
@@ -954,6 +966,15 @@ pub(super) fn run(
                             active = next_active;
                             switched = true;
                         }
+                    }
+                }
+                ReaderTransition::Failing(reason) => {
+                    sink.builder.seal()?;
+                    if sink.builder.retained().is_none()
+                        && !sink.unresolved(active.key, active.epoch)
+                    {
+                        let _ = owner.sync_checkpoint()?;
+                        return Err(reason.clone().into());
                     }
                 }
             }
