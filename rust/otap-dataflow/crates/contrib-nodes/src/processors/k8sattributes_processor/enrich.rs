@@ -166,7 +166,7 @@ pub(super) fn enrich_otap_batch(
 
     // Group rows by `(orig_res_id, matched_pod_key)` to determine whether any `orig_res_id` needs
     // splitting across multiple pods (common for multi-file `filelog` batches).
-    let mut max_res_id: u16 = orig_res_ids.iter().flatten().copied().max().unwrap_or(0);
+    let mut max_res_id: Option<u16> = orig_res_ids.iter().flatten().copied().max();
     let mut used_ids: HashSet<u16> = orig_res_ids.iter().flatten().copied().collect();
     if let Some(ref res_attrs) = decoded_res_attrs
         && let Some(parent_ids) = res_attrs
@@ -176,11 +176,12 @@ pub(super) fn enrich_otap_batch(
         for i in 0..parent_ids.len() {
             if !parent_ids.is_null(i) {
                 let id = parent_ids.value(i);
-                max_res_id = max_res_id.max(id);
+                max_res_id = Some(max_res_id.map_or(id, |cur| cur.max(id)));
                 let _ = used_ids.insert(id);
             }
         }
     }
+    let mut next_res_id: u16 = max_res_id.map_or(0, |m| m.wrapping_add(1));
 
     // Track target resource IDs assigned to each `(orig_res_id, Option<PodKey>)`.
     let mut group_to_target_id: HashMap<(Option<u16>, Option<PodKey>), u16> = HashMap::new();
@@ -206,7 +207,7 @@ pub(super) fn enrich_otap_batch(
                 Some(id) if orig_id_primary_claimed.insert(id) => id,
                 _ => {
                     root_res_ids_changed = true;
-                    allocate_next_u16_id(&mut max_res_id, &mut used_ids)?
+                    allocate_next_u16_id(&mut next_res_id, &mut used_ids)?
                 }
             };
             let _ = group_to_target_id.insert(group_key, assigned);
@@ -251,21 +252,18 @@ pub(super) fn enrich_otap_batch(
     Ok(stats)
 }
 
-fn allocate_next_u16_id(max_id: &mut u16, used: &mut HashSet<u16>) -> Result<u16, EngineError> {
-    if !used.contains(&0) && *max_id == 0 {
-        let _ = used.insert(0);
-        return Ok(0);
+fn allocate_next_u16_id(cursor: &mut u16, used: &mut HashSet<u16>) -> Result<u16, EngineError> {
+    if used.len() > usize::from(u16::MAX) {
+        return Err(EngineError::PdataConversionError {
+            error: "k8sattributes processor exceeded u16::MAX distinct resources in one batch"
+                .to_string(),
+        });
     }
     loop {
-        let Some(next) = max_id.checked_add(1) else {
-            return Err(EngineError::PdataConversionError {
-                error: "k8sattributes processor exceeded u16::MAX distinct resources in one batch"
-                    .to_string(),
-            });
-        };
-        *max_id = next;
-        if used.insert(next) {
-            return Ok(next);
+        let candidate = *cursor;
+        *cursor = cursor.wrapping_add(1);
+        if used.insert(candidate) {
+            return Ok(candidate);
         }
     }
 }
