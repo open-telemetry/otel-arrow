@@ -89,6 +89,13 @@ config:
     max_entries: 4096
 ```
 
+Regex-extracted attributes are always strings, and unmatched optional captures
+are omitted. With `unpack_all: true`, `exclude` accepts named capture names to
+omit, `skip_consumed` (default `true`) omits captures used by `body`,
+`timestamp`, or `severity`, and `mapping` source and target names take
+precedence over `unpack_all`. `exclude` and explicit `skip_consumed` require
+`unpack_all: true`.
+
 ### JSON
 
 ```yaml
@@ -143,11 +150,15 @@ config:
 ```
 
 JSON unpacking preserves scalar types (`string`, `int64`, `float64`, `bool`),
-serializes nested objects and arrays as compact JSON strings, and omits JSON
-`null` values. When `skip_consumed` is `true` (the default), top-level keys
-selected by `body`, `timestamp`, or `severity` are omitted from `unpack_all`.
-Existing log attributes on each record (such as `log.file.path`) are preserved,
-while matching keys are upserted. All JSON entries remain bounded by
+falls back to `string` for unsigned integers larger than `i64::MAX`, serializes
+nested objects and arrays as compact JSON strings, and omits JSON `null` values
+and empty top-level keys. With `unpack_all: true`, `exclude` accepts top-level
+RFC 6901 JSON Pointers (such as `[/secret]`), `skip_consumed` (default `true`)
+omits top-level keys selected by `body`, `timestamp`, or `severity`, and
+`mapping` top-level sources and target keys take precedence over `unpack_all`.
+`exclude` and explicit `skip_consumed` require `unpack_all: true`. Existing log
+attributes on each record (such as `log.file.path`) are preserved, while
+matching keys are upserted. All JSON entries remain bounded by
 `limits.max_entries` and `limits.max_json_depth`.
 
 ### CSV
@@ -224,12 +235,13 @@ CSV capacity is included in the scratch reservation before further growth.
 Regex workspace stays tied to its compiled pattern and its conservative bound.
 Workspace is initialized lazily after the per-record limit checks.
 
-Staged successful updates share equal body and severity strings within the batch,
-retaining one owned copy per distinct mapped string plus per-row references.
-Parsing still runs per record; timestamp fallback, errors and counters remain
-row-specific. Rebuilt body and severity-text columns preserve dictionary sharing
-instead of expanding unchanged strings per row. Output string bytes are checked against Arrow's signed
-32-bit offset limit before the value buffer is allocated. Dictionary updates
+Staged successful updates share equal body, severity, and extracted attribute
+strings (keys and string values) within the batch, retaining one shared copy per
+distinct string plus per-row references. Parsing still runs per record;
+timestamp fallback, errors and counters remain row-specific. Rebuilt body and
+severity-text columns preserve dictionary sharing instead of expanding unchanged
+strings per row. Output string and `LogAttrs` byte columns are checked against
+Arrow's signed 32-bit offset limit before values are appended or allocated. Dictionary updates
 retain the input key width, promoting 8-bit keys to 16-bit keys when needed;
 more than 65,536 distinct output values are rejected rather than expanded into
 plain strings. These representation failures abort the batch as internal update
