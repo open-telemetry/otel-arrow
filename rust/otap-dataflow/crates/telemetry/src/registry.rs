@@ -551,13 +551,43 @@ impl TelemetryRegistryHandle {
             MetricsIterator<'a>,
         ) -> Result<(), E>,
     {
+        self.try_collect_admin_metrics_and_reset(
+            (),
+            |(), desc, attrs, iter| f(desc, attrs, iter),
+            |()| Ok(()),
+        )
+    }
+
+    /// Visits the admin metrics accumulator into `state` under a single
+    /// registry lock, runs `finalize` on the collected state, and resets only
+    /// that accumulator if both visiting and `finalize` succeed.
+    ///
+    /// If either `visit` or `finalize` returns an error, no admin buckets are
+    /// reset. This does not consume data pending for ITS export.
+    pub fn try_collect_admin_metrics_and_reset<S, T, E, F, C>(
+        &self,
+        state: S,
+        mut visit: F,
+        finalize: C,
+    ) -> Result<T, E>
+    where
+        for<'a> F: FnMut(
+            &mut S,
+            &'static MetricsDescriptor,
+            &'a dyn AttributeSetHandler,
+            MetricsIterator<'a>,
+        ) -> Result<(), E>,
+        C: FnOnce(S) -> Result<T, E>,
+    {
         let mut reg = self.registry.lock();
         let TelemetryRegistry {
             entities, metrics, ..
         } = &mut *reg;
-        metrics.try_visit_admin_metrics_and_reset(
+        metrics.try_collect_admin_metrics_and_reset(
             entities,
-            |desc, attrs, _item, iter| f(desc, attrs, iter),
+            state,
+            |acc, desc, attrs, _item, iter| visit(acc, desc, attrs, iter),
+            finalize,
             false,
         )
     }
@@ -1600,5 +1630,70 @@ mod tests {
             vec![vec![MetricValue::U64(30), MetricValue::U64(40)]],
             "reset must clear only `first` and preserve `second`'s post-lock snapshot"
         );
+    }
+
+    /// Scenario: `try_collect_admin_metrics_and_reset` finishes visiting all active
+    /// metric sets, then `finalize` returns an error on the collected state.
+    /// Guarantees: no admin buckets are reset when `finalize` fails, while a later
+    /// succeeding `finalize` returns its value, resets admin buckets, and leaves
+    /// ITS export data untouched.
+    #[test]
+    fn test_try_collect_admin_metrics_and_reset_preserves_state_on_finalize_error() {
+        let registry = TelemetryRegistryHandle::new();
+        let ms1: MetricSet<MockMetricSet> =
+            registry.register_metric_set(MockAttributeSet::new("a".to_owned()));
+        let ms2: MetricSet<MockMetricSet> =
+            registry.register_metric_set(MockAttributeSet::new("b".to_owned()));
+
+        registry.accumulate_metric_set_snapshot(
+            ms1.metric_set_key(),
+            0,
+            &[MetricValue::U64(10), MetricValue::U64(11)],
+        );
+        registry.accumulate_metric_set_snapshot(
+            ms2.metric_set_key(),
+            0,
+            &[MetricValue::U64(20), MetricValue::U64(21)],
+        );
+
+        let err: Result<usize, &'static str> = registry.try_collect_admin_metrics_and_reset(
+            0usize,
+            |count, _, _, _| {
+                *count += 1;
+                Ok(())
+            },
+            |count| {
+                assert_eq!(count, 2);
+                Err("post-visit conflict")
+            },
+        );
+        assert_eq!(err, Err("post-visit conflict"));
+
+        let mut after_err = scraped_values(&registry);
+        after_err.sort_by_key(|vals| match vals[0] {
+            MetricValue::U64(v) => v,
+            _ => 0,
+        });
+        assert_eq!(
+            after_err,
+            vec![
+                vec![MetricValue::U64(10), MetricValue::U64(11)],
+                vec![MetricValue::U64(20), MetricValue::U64(21)],
+            ]
+        );
+
+        let ok: Result<usize, &'static str> = registry.try_collect_admin_metrics_and_reset(
+            0usize,
+            |count, _, _, _| {
+                *count += 1;
+                Ok(())
+            },
+            Ok,
+        );
+        assert_eq!(ok, Ok(2));
+        assert!(scraped_values(&registry).is_empty());
+
+        let export_batch = registry.drain_metric_export_batch_at(u64::MAX);
+        assert_eq!(export_batch.metric_sets.len(), 2);
     }
 }

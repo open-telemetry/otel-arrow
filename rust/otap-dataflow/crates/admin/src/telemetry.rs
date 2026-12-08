@@ -561,11 +561,29 @@ pub async fn get_metrics_aggregate(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let fmt = q.output_format();
+
+    if fmt == OutputFormat::Prometheus {
+        let prom_groups = aggregate_metric_groups_with_check(
+            &state.metrics_registry,
+            q.reset,
+            &group_attrs,
+            |groups| collect_agg_prometheus_metrics(&groups, Some(now.timestamp_millis())),
+        )
+        .map_err(|err| (StatusCode::CONFLICT, err))?;
+
+        let body = emit_agg_prometheus_text(prom_groups, &state.target_info);
+        let mut resp = body.into_response();
+        let _ = resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        return Ok(resp);
+    }
+
     // Aggregate groups with or without reset
     let groups = aggregate_metric_groups(&state.metrics_registry, q.reset, &group_attrs)
         .map_err(|err| (StatusCode::CONFLICT, err))?;
-
-    let fmt = q.output_format();
 
     match fmt {
         OutputFormat::Json => {
@@ -591,16 +609,7 @@ pub async fn get_metrics_aggregate(
             );
             Ok(resp)
         }
-        OutputFormat::Prometheus => {
-            let body =
-                agg_prometheus_text(&groups, Some(now.timestamp_millis()), &state.target_info);
-            let mut resp = body.into_response();
-            let _ = resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-            );
-            Ok(resp)
-        }
+        OutputFormat::Prometheus => unreachable!("Prometheus format handled above"),
     }
 }
 
@@ -609,6 +618,18 @@ fn aggregate_metric_groups(
     reset: bool,
     group_attrs: &[&str],
 ) -> Result<Vec<AggregateGroup>, String> {
+    aggregate_metric_groups_with_check(telemetry_registry, reset, group_attrs, Ok)
+}
+
+fn aggregate_metric_groups_with_check<T, C>(
+    telemetry_registry: &TelemetryRegistryHandle,
+    reset: bool,
+    group_attrs: &[&str],
+    finalize: C,
+) -> Result<T, String>
+where
+    C: FnOnce(Vec<AggregateGroup>) -> Result<T, String>,
+{
     struct AggregateAccumulator {
         attributes: HashMap<String, AttributeValue>,
         metrics: HashMap<String, MetricValue>,
@@ -618,7 +639,6 @@ fn aggregate_metric_groups(
 
     // Aggregation map keyed by (set name, sorted list of (attr, Option<val_string>))
     type GroupKey = (String, Vec<(String, Option<String>)>);
-    let mut agg: HashMap<GroupKey, AggregateAccumulator> = HashMap::new();
 
     // Build a filter set once (if grouping is requested)
     let group_filter: Option<HashSet<&str>> = if group_attrs.is_empty() {
@@ -627,9 +647,10 @@ fn aggregate_metric_groups(
         Some(group_attrs.iter().copied().collect())
     };
 
-    let mut visit = |descriptor: &'static MetricsDescriptor,
-                     attributes: &dyn AttributeSetHandler,
-                     metrics_iter: MetricsIterator<'_>|
+    let visit = |agg: &mut HashMap<GroupKey, AggregateAccumulator>,
+                 descriptor: &'static MetricsDescriptor,
+                 attributes: &dyn AttributeSetHandler,
+                 metrics_iter: MetricsIterator<'_>|
      -> Result<(), String> {
         // Single-pass collection of only the grouped attributes
         let mut selected: HashMap<&str, (String, AttributeValue)> = HashMap::new();
@@ -716,37 +737,46 @@ fn aggregate_metric_groups(
         Ok(())
     };
 
-    // Validate, aggregate, and conditionally reset under a single registry lock
-    // so a concurrent conflicting snapshot cannot slip between validation and
-    // reset and cause a 409 response to discard unreturned metrics.
-    if reset {
-        telemetry_registry.try_visit_admin_metrics_and_reset(|d, a, m| visit(d, a, m))?;
-    } else {
-        telemetry_registry.try_visit_current_metrics(|d, a, m| visit(d, a, m))?;
-    }
-
-    // Convert to vector
-    let mut groups: Vec<AggregateGroup> = Vec::with_capacity(agg.len());
-    for ((set_name, _), acc) in agg {
-        groups.push(AggregateGroup {
-            name: set_name,
-            fields: acc.fields.into_values().collect(),
-            attributes: acc.attributes,
-            metrics: acc.metrics,
-        });
-    }
-
-    // Unstable sort by set name, then number of metrics
-    groups.sort_unstable_by(|a, b| {
-        let ord = a.name.cmp(&b.name);
-        if ord == std::cmp::Ordering::Equal {
-            a.metrics.len().cmp(&b.metrics.len())
-        } else {
-            ord
+    let finalize_groups = |agg: HashMap<GroupKey, AggregateAccumulator>| -> Result<T, String> {
+        // Convert to vector.
+        let mut groups: Vec<AggregateGroup> = Vec::with_capacity(agg.len());
+        for ((set_name, _), acc) in agg {
+            groups.push(AggregateGroup {
+                name: set_name,
+                fields: acc.fields.into_values().collect(),
+                attributes: acc.attributes,
+                metrics: acc.metrics,
+            });
         }
-    });
 
-    Ok(groups)
+        // Unstable sort by set name, then number of metrics.
+        groups.sort_unstable_by(|a, b| {
+            let ord = a.name.cmp(&b.name);
+            if ord == std::cmp::Ordering::Equal {
+                a.metrics.len().cmp(&b.metrics.len())
+            } else {
+                ord
+            }
+        });
+
+        finalize(groups)
+    };
+
+    // Validate, aggregate, run format-specific checks, and conditionally reset
+    // under a single registry lock so a concurrent conflicting snapshot or a
+    // Prometheus series collision never causes a 409 response to discard
+    // unreturned metrics.
+    if reset {
+        telemetry_registry.try_collect_admin_metrics_and_reset(
+            HashMap::new(),
+            |agg, d, a, m| visit(agg, d, a, m),
+            finalize_groups,
+        )
+    } else {
+        let mut agg = HashMap::new();
+        telemetry_registry.try_visit_current_metrics(|d, a, m| visit(&mut agg, d, a, m))?;
+        finalize_groups(agg)
+    }
 }
 
 /// Validates and merges `incoming` into an existing `MetricsField` sharing the
@@ -1294,58 +1324,98 @@ pub(crate) fn render_target_info(
     out
 }
 
-fn agg_prometheus_text(
+/// Builds the canonical sorted Prometheus label string for an aggregate group.
+///
+/// Sorting by sanitized label key guarantees two groups that export the same
+/// Prometheus label set produce identical strings regardless of `HashMap`
+/// iteration order, while skipping reserved `otel_scope_*` identity labels.
+fn format_agg_prometheus_labels(group: &AggregateGroup) -> String {
+    let mut labels: BTreeMap<String, String> = BTreeMap::new();
+    // `otel_scope_version` is omitted because `MetricsDescriptor` does not
+    // carry a version (per OTel->Prometheus spec: emit only non-empty labels).
+    if !group.name.is_empty() {
+        let _ = labels.insert("otel_scope_name".to_string(), group.name.clone());
+    }
+    for (k, v) in sanitize_and_merge_label_pairs(
+        group
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_string_value())),
+        "otel_scope_",
+        RESERVED_SCOPE_LABEL_KEYS,
+    ) {
+        let _ = labels.insert(k, v);
+    }
+
+    let mut base_labels = String::new();
+    for (k, v) in &labels {
+        if !base_labels.is_empty() {
+            base_labels.push(',');
+        }
+        let _ = write!(&mut base_labels, "{}=\"{}\"", k, escape_prom_label_value(v));
+    }
+    base_labels
+}
+
+/// Records an exported Prometheus series `(metric_name, canonical_labels)` and
+/// returns an error if another aggregate field or group already exports the
+/// exact same series in this scrape.
+fn record_exported_prom_series<'a>(
+    seen: &mut HashMap<(String, String), (&'a str, &'static str)>,
+    metric_name: String,
+    canonical_labels: &str,
+    scope: &'a str,
+    field_name: &'static str,
+) -> Result<(), String> {
+    match seen.entry((metric_name, canonical_labels.to_string())) {
+        Entry::Vacant(v) => {
+            let _ = v.insert((scope, field_name));
+            Ok(())
+        }
+        Entry::Occupied(o) => {
+            let (exported_name, labels) = o.key();
+            let (prev_scope, prev_field) = *o.get();
+            let series = if labels.is_empty() {
+                exported_name.clone()
+            } else {
+                format!("{exported_name}{{{labels}}}")
+            };
+            Err(format!(
+                "duplicate Prometheus exported series '{series}': '{prev_scope}.{prev_field}' collides with '{scope}.{field_name}'"
+            ))
+        }
+    }
+}
+
+/// Collects aggregate groups into Prometheus metric families while rejecting
+/// duplicate exported series (same translated metric name and canonical labels).
+fn collect_agg_prometheus_metrics(
     groups: &[AggregateGroup],
     timestamp_millis: Option<i64>,
-    target_info: &str,
-) -> String {
-    let mut out = String::new();
+) -> Result<PromGroupedMetrics, String> {
     let ts_suffix = timestamp_millis
         .map(|ms| format!(" {ms}"))
         .unwrap_or_default();
     let mut prom_groups = PromGroupedMetrics::new();
-
-    out.push_str(target_info);
+    let mut seen_series: HashMap<(String, String), (&str, &'static str)> = HashMap::new();
 
     for g in groups {
-        // Base labels: `otel_scope_name` plus the merged sanitized attributes.
-        // `otel_scope_version` is emitted only when a non-empty version is
-        // available; the current `MetricsDescriptor` does not carry one, so
-        // the label is omitted entirely (per OTel->Prometheus spec: only
-        // labels with values are emitted).
-        let mut base_labels = String::new();
-        if !g.name.is_empty() {
-            let _ = write!(
-                &mut base_labels,
-                "otel_scope_name=\"{}\"",
-                escape_prom_label_value(&g.name)
-            );
-        }
-        // Scope attributes become `otel_scope_<key>` labels. Merge values
-        // for keys that collide after sanitization (per OTel->Prometheus
-        // spec). Emission order is unspecified -- Prometheus treats labels as
-        // an unordered set. Drop attribute keys whose prefixed labels collide
-        // with reserved `otel_scope_*` names already emitted above to avoid
-        // duplicate-label rejection by Prometheus.
-        let merged = sanitize_and_merge_label_pairs(
-            g.attributes
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.to_string_value())),
-            "otel_scope_",
-            RESERVED_SCOPE_LABEL_KEYS,
-        );
-        for (k, v) in &merged {
-            if !base_labels.is_empty() {
-                base_labels.push(',');
-            }
-            let _ = write!(&mut base_labels, "{}=\"{}\"", k, escape_prom_label_value(v));
-        }
+        let base_labels = format_agg_prometheus_labels(g);
 
-        // Collect metrics for this group
+        // Collect metrics for this group.
         for field in &g.fields {
             if let Some(value) = g.metrics.get(field.name) {
                 match value {
                     MetricValue::U64(_) | MetricValue::F64(_) => {
+                        let metric_name =
+                            build_prom_metric_name(field.name, field.unit, field.instrument);
+                        record_exported_prom_series(
+                            &mut seen_series,
+                            metric_name,
+                            &base_labels,
+                            &g.name,
+                            field.name,
+                        )?;
                         collect_scalar_metric(
                             &mut prom_groups,
                             field,
@@ -1355,6 +1425,20 @@ fn agg_prometheus_text(
                         );
                     }
                     MetricValue::Distribution(d) => {
+                        if d.is_empty() {
+                            continue;
+                        }
+                        let base_metric_name =
+                            build_prom_metric_name(field.name, field.unit, Instrument::Gauge);
+                        for suffix in ["_min", "_max", "_sum", "_count"] {
+                            record_exported_prom_series(
+                                &mut seen_series,
+                                format!("{base_metric_name}{suffix}"),
+                                &base_labels,
+                                &g.name,
+                                field.name,
+                            )?;
+                        }
                         collect_distribution_metric(
                             &mut prom_groups,
                             field,
@@ -1368,10 +1452,25 @@ fn agg_prometheus_text(
         }
     }
 
+    Ok(prom_groups)
+}
+
+fn emit_agg_prometheus_text(prom_groups: PromGroupedMetrics, target_info: &str) -> String {
+    let mut out = String::new();
+    out.push_str(target_info);
     // Emit all metric families as contiguous groups (Prometheus spec requirement).
     prom_groups.emit(&mut out);
-
     out
+}
+
+#[cfg(test)]
+fn agg_prometheus_text(
+    groups: &[AggregateGroup],
+    timestamp_millis: Option<i64>,
+    target_info: &str,
+) -> Result<String, String> {
+    let prom_groups = collect_agg_prometheus_metrics(groups, timestamp_millis)?;
+    Ok(emit_agg_prometheus_text(prom_groups, target_info))
 }
 
 /// Collects a snapshot of current metrics without resetting them.
@@ -3267,7 +3366,8 @@ mod tests {
             },
         }];
 
-        let output = agg_prometheus_text(&groups, Some(1000), "");
+        let output = agg_prometheus_text(&groups, Some(1000), "")
+            .expect("mmsc aggregate prometheus output should succeed");
 
         // Each sub-metric should have its own HELP and TYPE.
         // Unit `ms` adds the `_milliseconds` suffix per OTel->Prometheus spec.
@@ -3501,7 +3601,8 @@ mod tests {
             );
 
             // Prometheus renders each instrument once with HELP, UNIT, TYPE, and summed value.
-            let prom = agg_prometheus_text(&groups, Some(1000), "");
+            let prom = agg_prometheus_text(&groups, Some(1000), "")
+                .expect("shared-scope aggregate prometheus output should succeed");
             assert!(
                 prom.contains(
                     "# HELP failures_total Send failures\n# TYPE failures_total counter\n"
@@ -3843,7 +3944,8 @@ mod tests {
             }
             other => panic!("expected Basic distribution, got {other:?}"),
         }
-        let prom = agg_prometheus_text(&groups, Some(1000), "");
+        let prom = agg_prometheus_text(&groups, Some(1000), "")
+            .expect("mixed-tier distribution prometheus output should succeed");
         assert!(prom.contains("duration_seconds_min{"));
         assert!(prom.contains("} 0.5 1000\n"));
         assert!(prom.contains("duration_seconds_max{"));
@@ -4034,6 +4136,7 @@ mod tests {
                 Some(&MetricValue::from(42u64))
             );
             agg_prometheus_text(&groups, Some(1000), "")
+                .expect("compatible shared-scope prometheus output should succeed")
         };
 
         let prom_a = run(true);
@@ -4326,6 +4429,418 @@ mod tests {
                             (("channel.sender", "{msg}"), MetricValue::from(7u64)),
                             (("conflict.scope", "ms"), MetricValue::from(5u64)),
                             (("conflict.scope", "s"), MetricValue::from(10u64)),
+                        ])
+                    );
+                }
+            }
+        }
+    }
+
+    #[metric_set(name = "collision.scope")]
+    #[derive(Debug, Default, Clone)]
+    struct CollisionMessagesMetrics {
+        /// Messages sent
+        #[metric(unit = "{msg}")]
+        messages: Counter<u64>,
+    }
+
+    #[metric_set(name = "collision.scope")]
+    #[derive(Debug, Default, Clone)]
+    struct CollisionMessagesTotalMetrics {
+        /// Total messages sent
+        #[metric(unit = "{msg}")]
+        messages_total: Counter<u64>,
+    }
+
+    #[attribute_set(scope, name = "test.label.collision")]
+    #[derive(Debug, Clone)]
+    struct CollidingLabelScopeAttributes {
+        /// Reserved scope key dropped during Prometheus sanitization
+        #[attribute_key = "name"]
+        name: String,
+    }
+
+    #[metric_set(name = "dist.collision.scope")]
+    #[derive(Debug, Default, Clone)]
+    struct CollisionDistributionWithSiblingMetrics {
+        /// Sibling counter that keeps the bucket active while duration is empty
+        #[metric(unit = "1")]
+        events: Counter<u64>,
+        /// Request duration distribution
+        #[metric(unit = "s")]
+        duration: Mmsc,
+    }
+
+    #[metric_set(name = "dist.collision.scope")]
+    #[derive(Debug, Default, Clone)]
+    struct CollisionDurationMinGaugeMetrics {
+        /// Scalar gauge whose Prometheus name matches duration's `_min` series
+        #[metric(unit = "1")]
+        duration_seconds_min: Gauge<u64>,
+    }
+
+    /// Scenario: Two counters in the same shared-scope group have distinct original
+    /// names (`messages` and `messages.total`) with unit `{msg}` and different values,
+    /// so both translate to the same Prometheus series `messages_total`.
+    /// Guarantees: JSON endpoints retain both fields, Prometheus with `reset=true`
+    /// returns HTTP 409 before committing reset, and a subsequent read still sees both
+    /// original counter values alongside unrelated scopes.
+    #[tokio::test]
+    async fn shared_scope_prometheus_series_collision_returns_conflict_and_preserves_reset_state() {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let attrs = || SharedChannelScopeAttributes {
+            channel_id: "ch-1".to_string(),
+        };
+
+        let healthy = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(attrs());
+        let plain = registry.register_metric_set::<CollisionMessagesMetrics>(attrs());
+        let with_total = registry.register_metric_set::<CollisionMessagesTotalMetrics>(attrs());
+
+        registry.accumulate_metric_set_snapshot(
+            healthy.metric_set_key(),
+            0,
+            &[MetricValue::from(7u64)],
+        );
+        registry.accumulate_metric_set_snapshot(
+            plain.metric_set_key(),
+            0,
+            &[MetricValue::from(10u64)],
+        );
+        registry.accumulate_metric_set_snapshot(
+            with_total.metric_set_key(),
+            0,
+            &[MetricValue::from(25u64)],
+        );
+
+        // JSON retains both distinct fields with their original values.
+        let json_resp = get_metrics_aggregate(
+            State(state.clone()),
+            Query(AggregateQuery {
+                reset: false,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::Json),
+            }),
+        )
+        .await
+        .expect("aggregate JSON should retain distinct original names");
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        let json_body = to_bytes(json_resp.into_body(), usize::MAX)
+            .await
+            .expect("json body should collect");
+        let parsed: api::MetricsResponse =
+            serde_json::from_slice(&json_body).expect("json response should deserialize");
+        let collision_set = parsed
+            .metric_sets
+            .iter()
+            .find(|ms| ms.name == "collision.scope")
+            .expect("collision.scope group should be present in JSON");
+        let json_fields: BTreeMap<&str, &api::MetricValue> = collision_set
+            .metrics
+            .iter()
+            .map(|dp| (dp.metadata.name.as_str(), &dp.value))
+            .collect();
+        assert_eq!(
+            json_fields,
+            BTreeMap::from([
+                ("messages", &api::MetricValue::U64(10)),
+                ("messages.total", &api::MetricValue::U64(25)),
+            ])
+        );
+
+        // Prometheus with `reset=true` rejects the duplicate exported series with 409.
+        let err = get_metrics_aggregate(
+            State(state.clone()),
+            Query(AggregateQuery {
+                reset: true,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::Prometheus),
+            }),
+        )
+        .await
+        .expect_err("Prometheus aggregate must reject duplicate exported series");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(
+            err.1.contains("messages_total")
+                && err.1.contains("collision.scope.messages")
+                && err.1.contains("collision.scope.messages.total"),
+            "conflict error should identify exported series and colliding fields, got: {}",
+            err.1
+        );
+
+        // Prometheus with `reset=false` also rejects the collision with 409.
+        let err_no_reset = get_metrics_aggregate(
+            State(state.clone()),
+            Query(AggregateQuery {
+                reset: false,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::Prometheus),
+            }),
+        )
+        .await
+        .expect_err("Prometheus aggregate without reset must also reject collision");
+        assert_eq!(err_no_reset.0, StatusCode::CONFLICT);
+
+        // Subsequent read still sees both original values and the unrelated healthy scope.
+        let after_resp = get_metrics_aggregate(
+            State(state),
+            Query(AggregateQuery {
+                reset: false,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::JsonCompact),
+            }),
+        )
+        .await
+        .expect("subsequent JSON compact read should succeed");
+        let after_body = to_bytes(after_resp.into_body(), usize::MAX)
+            .await
+            .expect("after body should collect");
+        let after_compact: api::CompactMetricsResponse =
+            serde_json::from_slice(&after_body).expect("after compact response should deserialize");
+        let after_collision = after_compact
+            .metric_sets
+            .iter()
+            .find(|ms| ms.name == "collision.scope")
+            .expect("collision.scope must remain after failed reset=true");
+        assert_eq!(
+            after_collision.metrics,
+            BTreeMap::from([
+                ("messages".to_string(), api::MetricValue::U64(10)),
+                ("messages.total".to_string(), api::MetricValue::U64(25)),
+            ])
+        );
+        let after_healthy = after_compact
+            .metric_sets
+            .iter()
+            .find(|ms| ms.name == "channel.sender")
+            .expect("unrelated scope must also remain intact after failed reset=true");
+        assert_eq!(
+            after_healthy.metrics,
+            BTreeMap::from([("messages".to_string(), api::MetricValue::U64(7))])
+        );
+    }
+
+    /// Scenario: Two separate aggregate groups differ only by a grouped attribute
+    /// (`name`) whose prefixed Prometheus label (`otel_scope_name`) is reserved and
+    /// dropped during sanitization, collapsing both groups onto the same exported series.
+    /// Guarantees: JSON retains both groups, Prometheus with `reset=true` returns HTTP
+    /// 409, and neither group's accumulated value is reset.
+    #[tokio::test]
+    async fn aggregate_prometheus_cross_group_label_collision_returns_conflict_and_preserves_reset()
+    {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let a = registry.register_metric_set::<CollisionMessagesMetrics>(
+            CollidingLabelScopeAttributes {
+                name: "alpha".to_string(),
+            },
+        );
+        let b = registry.register_metric_set::<CollisionMessagesMetrics>(
+            CollidingLabelScopeAttributes {
+                name: "beta".to_string(),
+            },
+        );
+        registry.accumulate_metric_set_snapshot(a.metric_set_key(), 0, &[MetricValue::from(11u64)]);
+        registry.accumulate_metric_set_snapshot(b.metric_set_key(), 0, &[MetricValue::from(29u64)]);
+
+        // JSON retains both distinct groups keyed by `name`.
+        let json_resp = get_metrics_aggregate(
+            State(state.clone()),
+            Query(AggregateQuery {
+                reset: false,
+                attrs: Some("name".to_string()),
+                format: Some(OutputFormat::JsonCompact),
+            }),
+        )
+        .await
+        .expect("JSON compact should preserve both groups");
+        let json_body = to_bytes(json_resp.into_body(), usize::MAX)
+            .await
+            .expect("json body should collect");
+        let compact: api::CompactMetricsResponse =
+            serde_json::from_slice(&json_body).expect("compact response should deserialize");
+        assert_eq!(compact.metric_sets.len(), 2);
+
+        // Prometheus drops reserved `otel_scope_name` attribute collision, causing both
+        // groups to emit `messages_total{otel_scope_name="collision.scope"}`.
+        let err = get_metrics_aggregate(
+            State(state),
+            Query(AggregateQuery {
+                reset: true,
+                attrs: Some("name".to_string()),
+                format: Some(OutputFormat::Prometheus),
+            }),
+        )
+        .await
+        .expect_err("cross-group exported series collision should fail with 409");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(
+            err.1
+                .contains("messages_total{otel_scope_name=\"collision.scope\"}"),
+            "conflict error should report colliding exported series, got: {}",
+            err.1
+        );
+
+        let remaining = collect_metrics_snapshot(&registry, false);
+        assert_eq!(
+            remaining.len(),
+            2,
+            "cross-group collision on reset=true must preserve both metric sets"
+        );
+    }
+
+    /// Scenario: A distribution field (`duration`, unit `s`) shares a scope with a
+    /// scalar gauge (`duration.seconds.min`, unit `1`) whose Prometheus name collides
+    /// with the distribution's `_min` sub-metric.
+    /// Guarantees: When the distribution is empty (omitted from Prometheus output),
+    /// Prometheus rendering succeeds; once the distribution records an observation,
+    /// Prometheus with `reset=true` returns HTTP 409 without resetting metrics.
+    #[tokio::test]
+    async fn aggregate_prometheus_distribution_submetric_collision_respects_empty_distributions() {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let attrs = || SharedChannelScopeAttributes {
+            channel_id: "d-1".to_string(),
+        };
+
+        let dist_set =
+            registry.register_metric_set::<CollisionDistributionWithSiblingMetrics>(attrs());
+        let gauge_set = registry.register_metric_set::<CollisionDurationMinGaugeMetrics>(attrs());
+
+        // Bucket is active due to `events`, while `duration` has zero observations.
+        registry.accumulate_metric_set_snapshot(
+            dist_set.metric_set_key(),
+            0,
+            &[MetricValue::from(1u64), MetricValue::from(Mmsc::default())],
+        );
+        registry.accumulate_metric_set_snapshot(
+            gauge_set.metric_set_key(),
+            0,
+            &[MetricValue::from(42u64)],
+        );
+
+        let ok_resp = get_metrics_aggregate(
+            State(state.clone()),
+            Query(AggregateQuery {
+                reset: false,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::Prometheus),
+            }),
+        )
+        .await
+        .expect("empty distribution is not emitted and must not falsely collide");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_body = to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .expect("ok body should collect");
+        let ok_text = std::str::from_utf8(&ok_body).expect("prometheus body should be utf-8");
+        assert!(ok_text.contains("duration_seconds_min{"));
+
+        // Recording a distribution observation activates `duration_seconds_min` from
+        // the distribution and triggers a collision with the scalar gauge.
+        let mut observed = Mmsc::default();
+        observed.record(2.5);
+        registry.accumulate_metric_set_snapshot(
+            dist_set.metric_set_key(),
+            0,
+            &[MetricValue::from(0u64), MetricValue::from(observed)],
+        );
+
+        let err = get_metrics_aggregate(
+            State(state),
+            Query(AggregateQuery {
+                reset: true,
+                attrs: Some("channel.id".to_string()),
+                format: Some(OutputFormat::Prometheus),
+            }),
+        )
+        .await
+        .expect_err("non-empty distribution colliding with scalar gauge should fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(
+            err.1.contains("duration_seconds_min"),
+            "conflict error should name colliding distribution sub-metric, got: {}",
+            err.1
+        );
+        assert_eq!(
+            collect_metrics_snapshot(&registry, false).len(),
+            2,
+            "failed reset=true on distribution collision must preserve all metrics"
+        );
+    }
+
+    /// Scenario: An idle descriptor (`messages.total`) that collides in Prometheus
+    /// output with an active descriptor (`messages`) activates concurrently with a
+    /// Prometheus `reset=true` aggregate scrape.
+    /// Guarantees: Single-lock finalization keeps the scrape linearizable so it either
+    /// succeeds with only `messages` and leaves `messages.total` intact, or returns a
+    /// conflict error and leaves both original values intact.
+    #[test]
+    fn aggregate_prometheus_idle_colliding_descriptor_activation_preserves_atomic_reset() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        for _ in 0..64 {
+            let registry = TelemetryRegistryHandle::new();
+            let attrs = || SharedChannelScopeAttributes {
+                channel_id: "ch-1".to_string(),
+            };
+            let plain = registry.register_metric_set::<CollisionMessagesMetrics>(attrs());
+            let idle_colliding =
+                registry.register_metric_set::<CollisionMessagesTotalMetrics>(attrs());
+            registry.accumulate_metric_set_snapshot(
+                plain.metric_set_key(),
+                0,
+                &[MetricValue::from(10u64)],
+            );
+
+            let barrier = Arc::new(Barrier::new(2));
+            let bg_barrier = Arc::clone(&barrier);
+            let bg_registry = registry.clone();
+            let colliding_key = idle_colliding.metric_set_key();
+            let activator = thread::spawn(move || {
+                let _ = bg_barrier.wait();
+                bg_registry.accumulate_metric_set_snapshot(
+                    colliding_key,
+                    0,
+                    &[MetricValue::from(25u64)],
+                );
+            });
+
+            let _ = barrier.wait();
+            let prom_result =
+                aggregate_metric_groups_with_check(&registry, true, &["channel.id"], |groups| {
+                    collect_agg_prometheus_metrics(&groups, Some(1000))
+                });
+            activator
+                .join()
+                .expect("colliding descriptor activator should complete");
+
+            let remaining = collect_metrics_snapshot(&registry, false);
+            match prom_result {
+                Ok(prom_groups) => {
+                    let text = emit_agg_prometheus_text(prom_groups, "");
+                    assert!(text.contains("messages_total{"));
+                    assert!(text.contains("} 10 1000\n"));
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(remaining[0].metrics[0].metadata.name, "messages.total");
+                    assert_eq!(remaining[0].metrics[0].value, MetricValue::from(25u64));
+                }
+                Err(err) => {
+                    assert!(
+                        err.contains("messages_total"),
+                        "unexpected collision error: {err}"
+                    );
+                    assert_eq!(remaining.len(), 2);
+                    let remaining_map: BTreeMap<&str, MetricValue> = remaining
+                        .iter()
+                        .map(|ms| (ms.metrics[0].metadata.name, ms.metrics[0].value.clone()))
+                        .collect();
+                    assert_eq!(
+                        remaining_map,
+                        BTreeMap::from([
+                            ("messages", MetricValue::from(10u64)),
+                            ("messages.total", MetricValue::from(25u64)),
                         ])
                     );
                 }

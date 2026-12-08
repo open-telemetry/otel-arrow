@@ -1482,38 +1482,52 @@ impl MetricSetRegistry {
             MetricsIterator<'a>,
         ),
     {
-        let Ok(()) = self.try_visit_admin_metrics_and_reset::<_, std::convert::Infallible>(
-            entities,
-            |desc, attrs, item_attributes, iter| {
-                f(desc, attrs, item_attributes, iter);
-                Ok(())
-            },
-            keep_all_zeroes,
-        );
+        let Ok(()) = self
+            .try_collect_admin_metrics_and_reset::<_, _, std::convert::Infallible, _, _>(
+                entities,
+                (),
+                |(), desc, attrs, item_attributes, iter| {
+                    f(desc, attrs, item_attributes, iter);
+                    Ok(())
+                },
+                |()| Ok(()),
+                keep_all_zeroes,
+            );
     }
 
-    /// Visits the admin accumulator and resets visited buckets only if every
-    /// visitor call succeeds, without consuming export data.
-    pub(crate) fn try_visit_admin_metrics_and_reset<F, E>(
+    /// Visits the admin accumulator into `state`, runs `finalize(state)`, and
+    /// resets visited buckets only if both visiting and `finalize` succeed,
+    /// without consuming export data.
+    pub(crate) fn try_collect_admin_metrics_and_reset<S, T, E, F, C>(
         &mut self,
         entities: &EntityRegistry,
-        f: F,
+        mut state: S,
+        mut visit: F,
+        finalize: C,
         keep_all_zeroes: bool,
-    ) -> Result<(), E>
+    ) -> Result<T, E>
     where
         for<'a> F: FnMut(
+            &mut S,
             &'static MetricsDescriptor,
             &'a dyn AttributeSetHandler,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ) -> Result<(), E>,
+        C: FnOnce(S) -> Result<T, E>,
     {
-        // Visit all eligible buckets before mutating any state so an error in
-        // `f` leaves the admin accumulator untouched.
-        self.try_visit_current_with_item_attrs(entities, f, keep_all_zeroes)?;
+        // Visit all eligible buckets and run post-visit validation before
+        // mutating any state so an error in `visit` or `finalize` leaves the
+        // admin accumulator untouched.
+        self.try_visit_current_with_item_attrs(
+            entities,
+            |desc, attrs, dp, iter| visit(&mut state, desc, attrs, dp, iter),
+            keep_all_zeroes,
+        )?;
+        let result = finalize(state)?;
 
-        // Every visitor call succeeded under the same exclusive borrow; commit
-        // the reset for the same set of eligible buckets.
+        // Every visitor call and post-visit check succeeded under the same
+        // exclusive borrow; commit the reset for the same set of eligible buckets.
         for entry in self.metrics.values_mut() {
             if entities.get(entry.entity_key).is_none() {
                 continue;
@@ -1531,7 +1545,7 @@ impl MetricSetRegistry {
                 }
             }
         }
-        Ok(())
+        Ok(result)
     }
 
     /// Read-only variant of [`Self::visit_and_reset_with_item_attrs`] that
