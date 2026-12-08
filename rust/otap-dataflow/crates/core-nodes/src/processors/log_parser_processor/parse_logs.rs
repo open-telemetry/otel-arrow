@@ -161,7 +161,9 @@ impl Parser {
             if attrs.unpack_all {
                 json_unpack_all = true;
                 for excluded in &attrs.exclude {
-                    let _ = json_skip_keys.insert(excluded.clone());
+                    if let Some(key) = parse_json_pointer(excluded).into_iter().next() {
+                        let _ = json_skip_keys.insert(key);
+                    }
                 }
                 if attrs.skip_consumed {
                     for source_tokens in &sources {
@@ -825,6 +827,31 @@ impl ParseConfig {
             }
             if !attrs.unpack_all && !attrs.exclude.is_empty() {
                 return Err("attributes.exclude requires unpack_all".into());
+            }
+            let mut excluded_keys = HashSet::with_capacity(attrs.exclude.len());
+            for excluded in &attrs.exclude {
+                if self.format == Format::Json {
+                    if !valid_pointer(excluded) {
+                        return Err("invalid JSON pointer".into());
+                    }
+                    let tokens = parse_json_pointer(excluded);
+                    if tokens.len() != 1 || tokens[0].is_empty() {
+                        return Err(
+                            "JSON attributes.exclude must be a non-empty top-level JSON pointer"
+                                .into(),
+                        );
+                    }
+                    if !excluded_keys.insert(tokens[0].clone()) {
+                        return Err("duplicate attributes.exclude entry".into());
+                    }
+                } else {
+                    if excluded.is_empty() {
+                        return Err("attributes.exclude entry cannot be empty".into());
+                    }
+                    if !excluded_keys.insert(excluded.clone()) {
+                        return Err("duplicate attributes.exclude entry".into());
+                    }
+                }
             }
             let mut targets = HashSet::with_capacity(attrs.mapping.len());
             for (source, target) in &attrs.mapping {

@@ -128,7 +128,7 @@ config:
   severity: {source: /sev, mapping: {ERROR: 17, INFO: 9}}
   attributes:
     unpack_all: true
-    exclude: [secret]
+    exclude: [/secret]
     skip_consumed: true
     mapping:
       /http/method: http.request.method

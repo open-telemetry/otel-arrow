@@ -1578,7 +1578,7 @@ fn test_json_attributes_unpack_all_types_and_preserve_existing() {
     config["body"] = json!({"source": "/message"});
     config["attributes"] = json!({
         "unpack_all": true,
-        "exclude": ["secret"],
+        "exclude": ["/secret"],
         "mapping": {
             "/nested/req_id": "request.id"
         }
