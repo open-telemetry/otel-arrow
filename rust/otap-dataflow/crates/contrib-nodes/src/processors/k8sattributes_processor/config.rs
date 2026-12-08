@@ -4,11 +4,16 @@
 //! Configuration for the Kubernetes Attributes Processor (`k8sattributes`).
 
 use otel_arrow_dfe_config::error::Error as ConfigError;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::Duration;
 
-/// Default kubelet `/pods` endpoint template using the Downward API `HOST_IP` variable.
-pub const DEFAULT_KUBELET_ENDPOINT: &str = "https://${HOST_IP}:10250/pods";
+/// Default environment variable consulted for the node IP when `kubelet_endpoint` is omitted.
+pub const DEFAULT_HOST_IP_ENV: &str = "HOST_IP";
+
+/// Default kubelet HTTPS port used when building an endpoint from `HOST_IP`.
+pub const DEFAULT_KUBELET_PORT: u16 = 10250;
 
 /// Default Kubernetes projected service-account bearer token path.
 pub const DEFAULT_TOKEN_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -29,10 +34,14 @@ pub const DEFAULT_LABEL_PREFIX: &str = "k8s.pod.label.";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Kubelet `/pods` HTTP(S) endpoint URL. Supports `${ENV_VAR}` placeholders
-    /// (for example `https://${HOST_IP}:10250/pods`).
-    #[serde(default = "default_kubelet_endpoint")]
-    pub kubelet_endpoint: String,
+    /// Optional kubelet `/pods` HTTP(S) endpoint URL.
+    ///
+    /// Supports engine-level `${env:VAR}` substitution in YAML configs (for example
+    /// `https://${env:HOST_IP}:10250/pods`). When omitted, defaults to
+    /// `https://<HOST_IP>:10250/pods` using the `HOST_IP` environment variable (automatically
+    /// bracketing IPv6 literals).
+    #[serde(default)]
+    pub kubelet_endpoint: Option<String>,
 
     /// Optional path to a bearer token file sent as `Authorization: Bearer <token>`.
     /// Re-read on each refresh so projected Kubernetes service-account tokens rotate seamlessly.
@@ -69,7 +78,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            kubelet_endpoint: default_kubelet_endpoint(),
+            kubelet_endpoint: None,
             token_file: default_token_file(),
             ca_file: None,
             insecure_skip_verify: false,
@@ -189,10 +198,6 @@ impl LabelsConfig {
     }
 }
 
-fn default_kubelet_endpoint() -> String {
-    DEFAULT_KUBELET_ENDPOINT.to_string()
-}
-
 fn default_token_file() -> Option<String> {
     Some(DEFAULT_TOKEN_FILE.to_string())
 }
@@ -227,20 +232,9 @@ const fn default_true() -> bool {
 impl Config {
     /// Validates static configuration invariants without requiring runtime environment variables.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let endpoint = self.kubelet_endpoint.trim();
-        if endpoint.is_empty() {
-            return Err(ConfigError::InvalidUserConfig {
-                error: "kubelet_endpoint cannot be empty".to_string(),
-            });
+        if let Some(endpoint) = &self.kubelet_endpoint {
+            let _ = validate_kubelet_url(endpoint)?;
         }
-        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-            return Err(ConfigError::InvalidUserConfig {
-                error: format!(
-                    "kubelet_endpoint must start with 'http://' or 'https://', got '{endpoint}'"
-                ),
-            });
-        }
-        validate_env_placeholders(endpoint)?;
 
         if self.refresh_interval.is_zero() {
             return Err(ConfigError::InvalidUserConfig {
@@ -279,69 +273,93 @@ impl Config {
         Ok(())
     }
 
-    /// Expands `${VAR}` placeholders in `kubelet_endpoint` using process environment variables.
-    pub fn resolve_kubelet_endpoint(&self) -> Result<String, ConfigError> {
-        expand_env_vars(self.kubelet_endpoint.trim(), |name| std::env::var(name))
+    /// Resolves and validates the kubelet `/pods` URL, falling back to `HOST_IP` when omitted.
+    pub(super) fn resolve_kubelet_endpoint(&self) -> Result<Url, ConfigError> {
+        self.resolve_kubelet_endpoint_with(|name| std::env::var(name))
     }
-}
 
-fn validate_env_placeholders(input: &str) -> Result<(), ConfigError> {
-    let mut rest = input;
-    while let Some(start) = rest.find("${") {
-        let after_open = &rest[start + 2..];
-        let Some(end) = after_open.find('}') else {
+    fn resolve_kubelet_endpoint_with<F>(&self, lookup: F) -> Result<Url, ConfigError>
+    where
+        F: Fn(&str) -> Result<String, std::env::VarError>,
+    {
+        if let Some(endpoint) = &self.kubelet_endpoint {
+            return validate_kubelet_url(endpoint);
+        }
+
+        let raw_host = lookup(DEFAULT_HOST_IP_ENV).map_err(|_| ConfigError::InvalidUserConfig {
+            error: format!(
+                "kubelet_endpoint is not set and environment variable '{DEFAULT_HOST_IP_ENV}' is not set"
+            ),
+        })?;
+        let host = raw_host.trim();
+        if host.is_empty() {
             return Err(ConfigError::InvalidUserConfig {
-                error: format!("unclosed environment variable placeholder in '{input}'"),
+                error: format!(
+                    "environment variable '{DEFAULT_HOST_IP_ENV}' used for default kubelet_endpoint is empty"
+                ),
             });
-        };
-        let var_name = &after_open[..end];
-        if var_name.is_empty()
-            || !var_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        // Reject authority/path/query/fragment delimiters so an untrusted env value cannot
+        // redirect requests or leak bearer tokens to another host.
+        if host
+            .chars()
+            .any(|c| matches!(c, '@' | '/' | '?' | '#' | '\\') || c.is_whitespace())
         {
             return Err(ConfigError::InvalidUserConfig {
                 error: format!(
-                    "invalid environment variable placeholder '${{{var_name}}}' in '{input}'"
+                    "environment variable '{DEFAULT_HOST_IP_ENV}' contains invalid host characters"
                 ),
             });
         }
-        rest = &after_open[end + 1..];
+
+        let formatted_host = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
+            _ => host.to_string(),
+        };
+        validate_kubelet_url(&format!("https://{formatted_host}:{DEFAULT_KUBELET_PORT}/pods"))
     }
-    Ok(())
 }
 
-fn expand_env_vars<F>(input: &str, lookup: F) -> Result<String, ConfigError>
-where
-    F: Fn(&str) -> Result<String, std::env::VarError>,
-{
-    validate_env_placeholders(input)?;
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        let end = after_open
-            .find('}')
-            .expect("placeholder syntax validated above");
-        let var_name = &after_open[..end];
-        let val = lookup(var_name).map_err(|_| ConfigError::InvalidUserConfig {
-            error: format!(
-                "environment variable '{var_name}' referenced by kubelet_endpoint is not set"
-            ),
-        })?;
-        if val.trim().is_empty() {
-            return Err(ConfigError::InvalidUserConfig {
-                error: format!(
-                    "environment variable '{var_name}' referenced by kubelet_endpoint is empty"
-                ),
-            });
-        }
-        out.push_str(val.trim());
-        rest = &after_open[end + 1..];
+/// Validates a kubelet endpoint URL: `http`/`https`, non-empty host, and no embedded credentials.
+pub(super) fn validate_kubelet_url(raw: &str) -> Result<Url, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "kubelet_endpoint cannot be empty".to_string(),
+        });
     }
-    out.push_str(rest);
-    Ok(out)
+    let url = Url::parse(trimmed).map_err(|e| ConfigError::InvalidUserConfig {
+        error: format!("invalid kubelet_endpoint URL '{trimmed}': {e}"),
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError::InvalidUserConfig {
+            error: format!(
+                "kubelet_endpoint must use 'http' or 'https' scheme, got '{}'",
+                url.scheme()
+            ),
+        });
+    }
+    if url.host_str().is_none() {
+        return Err(ConfigError::InvalidUserConfig {
+            error: format!("kubelet_endpoint URL '{trimmed}' must include a host"),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "kubelet_endpoint must not embed userinfo credentials".to_string(),
+        });
+    }
+    Ok(url)
+}
+
+/// Returns a log-safe representation of a kubelet URL without query string or fragment.
+pub(super) fn sanitize_endpoint_for_log(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.into()
 }
 
 #[cfg(test)]
@@ -352,7 +370,7 @@ mod tests {
     #[test]
     fn test_default_config_is_valid() {
         let cfg = Config::default();
-        assert_eq!(cfg.kubelet_endpoint, DEFAULT_KUBELET_ENDPOINT);
+        assert!(cfg.kubelet_endpoint.is_none());
         assert_eq!(cfg.token_file.as_deref(), Some(DEFAULT_TOKEN_FILE));
         assert_eq!(cfg.refresh_interval, Duration::from_secs(30));
         assert_eq!(cfg.request_timeout, Duration::from_secs(5));
@@ -388,7 +406,10 @@ mod tests {
         });
         let cfg: Config = serde_json::from_value(raw).expect("valid json");
         assert!(cfg.validate().is_ok());
-        assert_eq!(cfg.kubelet_endpoint, "http://127.0.0.1:10255/pods");
+        assert_eq!(
+            cfg.kubelet_endpoint.as_deref(),
+            Some("http://127.0.0.1:10255/pods")
+        );
         assert!(cfg.token_file.is_none());
         assert!(cfg.insecure_skip_verify);
         assert_eq!(cfg.refresh_interval, Duration::from_secs(15));
@@ -408,15 +429,15 @@ mod tests {
         assert!(unknown.is_err());
 
         let mut cfg = Config {
-            kubelet_endpoint: "ftp://127.0.0.1/pods".to_string(),
+            kubelet_endpoint: Some("ftp://127.0.0.1/pods".to_string()),
             ..Config::default()
         };
         assert!(cfg.validate().is_err());
 
-        cfg.kubelet_endpoint = "https://${HOST_IP:10250/pods".to_string();
+        cfg.kubelet_endpoint = Some("https://user:pass@127.0.0.1:10250/pods".to_string());
         assert!(cfg.validate().is_err());
 
-        cfg.kubelet_endpoint = "https://127.0.0.1:10250/pods".to_string();
+        cfg.kubelet_endpoint = Some("https://127.0.0.1:10250/pods".to_string());
         cfg.refresh_interval = Duration::ZERO;
         assert!(cfg.validate().is_err());
 
@@ -426,20 +447,30 @@ mod tests {
     }
 
     #[test]
-    fn test_expand_env_vars() {
-        let resolved = expand_env_vars("https://${HOST_IP}:10250/pods", |key| {
-            if key == "HOST_IP" {
-                Ok("10.0.0.5".to_string())
-            } else {
-                Err(std::env::VarError::NotPresent)
-            }
-        })
-        .expect("expands HOST_IP");
-        assert_eq!(resolved, "https://10.0.0.5:10250/pods");
+    fn test_resolve_default_endpoint_from_host_ip() {
+        let cfg = Config::default();
 
-        let missing = expand_env_vars("https://${HOST_IP}:10250/pods", |_| {
-            Err(std::env::VarError::NotPresent)
-        });
+        let ipv4 = cfg
+            .resolve_kubelet_endpoint_with(|key| {
+                if key == DEFAULT_HOST_IP_ENV {
+                    Ok("10.0.0.5".to_string())
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                }
+            })
+            .expect("resolves IPv4 HOST_IP");
+        assert_eq!(ipv4.as_str(), "https://10.0.0.5:10250/pods");
+
+        let ipv6 = cfg
+            .resolve_kubelet_endpoint_with(|_| Ok("fd00::1".to_string()))
+            .expect("brackets IPv6 HOST_IP");
+        assert_eq!(ipv6.as_str(), "https://[fd00::1]:10250/pods");
+
+        let injected =
+            cfg.resolve_kubelet_endpoint_with(|_| Ok("x@attacker.example/pods#".to_string()));
+        assert!(injected.is_err());
+
+        let missing = cfg.resolve_kubelet_endpoint_with(|_| Err(std::env::VarError::NotPresent));
         assert!(missing.is_err());
     }
 }

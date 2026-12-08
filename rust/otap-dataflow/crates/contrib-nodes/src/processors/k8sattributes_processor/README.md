@@ -21,7 +21,7 @@ telemetry passes through unmodified without dropping data.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `kubelet_endpoint` | string | `"https://${HOST_IP}:10250/pods"` | Kubelet `/pods` URL. Supports `${ENV_VAR}` placeholders. |
+| `kubelet_endpoint` | string \| null | `null` (`https://<HOST_IP>:10250/pods`) | Kubelet `/pods` URL. Supports engine `${env:VAR}` substitution; when omitted, reads `HOST_IP` (bracketing IPv6). |
 | `token_file` | string \| null | `"/var/run/secrets/kubernetes.io/serviceaccount/token"` | Bearer token file re-read on each refresh (supports projected token rotation). Set to `null` to disable. |
 | `ca_file` | string \| null | `null` | Optional PEM CA bundle used to verify kubelet's TLS certificate. |
 | `insecure_skip_verify` | bool | `false` | Skip kubelet TLS certificate verification (useful for self-signed kubelet certs). |
@@ -54,7 +54,7 @@ nodes:
   k8sattributes:
     type: processor:k8sattributes
     config:
-      kubelet_endpoint: "https://${HOST_IP}:10250/pods"
+      kubelet_endpoint: "https://${env:HOST_IP}:10250/pods"
       token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token"
       insecure_skip_verify: true
       refresh_interval: "30s"

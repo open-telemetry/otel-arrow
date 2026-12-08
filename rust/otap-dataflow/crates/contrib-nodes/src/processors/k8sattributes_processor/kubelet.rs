@@ -3,10 +3,10 @@
 
 //! Lightweight kubelet `/pods` JSON poller, log-path parser, and lock-free-read pod metadata cache.
 
-use super::config::{Config, ExtractConfig};
+use super::config::{Config, ExtractConfig, sanitize_endpoint_for_log};
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use regex::Regex;
-use reqwest::Certificate;
+use reqwest::{Certificate, Url};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -434,7 +434,8 @@ pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, Conf
 /// Background kubelet `/pods` poller state.
 pub(super) struct KubeletPoller {
     client: reqwest::Client,
-    endpoint: String,
+    endpoint: Url,
+    log_endpoint: String,
     token_file: Option<String>,
     refresh_interval: Duration,
     extract: ExtractConfig,
@@ -446,15 +447,17 @@ impl KubeletPoller {
     #[must_use]
     pub(super) fn new(
         client: reqwest::Client,
-        endpoint: String,
+        endpoint: Url,
         token_file: Option<String>,
         refresh_interval: Duration,
         extract: ExtractConfig,
         cache: PodCache,
     ) -> Self {
+        let log_endpoint = sanitize_endpoint_for_log(&endpoint);
         Self {
             client,
             endpoint,
+            log_endpoint,
             token_file,
             refresh_interval,
             extract,
@@ -510,7 +513,7 @@ impl KubeletPoller {
                 {
                     otel_info!(
                         "k8sattributes_processor.kubelet_recovered",
-                        endpoint = self.endpoint.as_str()
+                        endpoint = self.log_endpoint.as_str()
                     );
                 }
                 true
@@ -529,7 +532,7 @@ impl KubeletPoller {
                 {
                     otel_warn!(
                         "k8sattributes_processor.kubelet_unreachable",
-                        endpoint = self.endpoint.as_str(),
+                        endpoint = self.log_endpoint.as_str(),
                         error = error.as_str()
                     );
                 }
@@ -539,7 +542,7 @@ impl KubeletPoller {
     }
 
     async fn fetch_snapshot(&self) -> Result<PodCacheSnapshot, String> {
-        let mut req = self.client.get(&self.endpoint);
+        let mut req = self.client.get(self.endpoint.clone());
 
         if let Some(token_file) = &self.token_file {
             match tokio::fs::read_to_string(token_file).await {

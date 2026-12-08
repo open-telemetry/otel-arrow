@@ -30,6 +30,7 @@ use linkme::distributed_slice;
 use metrics::K8sAttributesMetrics;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
+use otel_arrow_dfe_config::validation::deserialize_typed_config;
 use otel_arrow_dfe_engine::config::ProcessorConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{NackMsg, NodeControlMsg};
@@ -71,10 +72,7 @@ impl Drop for K8sAttributesProcessor {
 impl K8sAttributesProcessor {
     /// Creates a new `K8sAttributesProcessor` from JSON configuration.
     pub fn from_config(pipeline_ctx: PipelineContext, config: &Value) -> Result<Self, ConfigError> {
-        let cfg: Config =
-            serde_json::from_value(config.clone()).map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to parse k8sattributes processor config: {e}"),
-            })?;
+        let cfg: Config = deserialize_typed_config(config)?;
         Self::new(pipeline_ctx, cfg)
     }
 
@@ -174,11 +172,7 @@ pub static K8S_ATTRIBUTES_PROCESSOR_FACTORY: otel_arrow_dfe_engine::ProcessorFac
         context_declarations: None,
         wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
         validate_config: |config| {
-            let parsed: Config = serde_json::from_value(config.clone()).map_err(|e| {
-                ConfigError::InvalidUserConfig {
-                    error: e.to_string(),
-                }
-            })?;
+            let parsed: Config = deserialize_typed_config(config)?;
             parsed.validate()
         },
     };
@@ -369,10 +363,15 @@ mod tests {
     #[test]
     fn test_factory_validate_config() {
         (K8S_ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({
-            "kubelet_endpoint": "https://${HOST_IP}:10250/pods",
             "refresh_interval": "30s"
         }))
-        .expect("default template config validates");
+        .expect("default config validates");
+
+        (K8S_ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({
+            "kubelet_endpoint": "https://10.0.0.5:10250/pods",
+            "refresh_interval": "30s"
+        }))
+        .expect("explicit endpoint config validates");
 
         let err = (K8S_ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({
             "kubelet_endpoint": "http://127.0.0.1:10255/pods",
