@@ -7,6 +7,12 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::{self, Write};
 
+/// Maximum endpoint routes accepted during receiver configuration validation.
+pub(crate) const MAX_ENDPOINTS: usize = 64;
+
+/// Maximum endpoint or external filter configuration-text file size.
+pub(crate) const CONFIG_FILE_BYTES: usize = 1024 * 1024;
+
 /// A configuration or data-processing limit failure.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DataLimitError {
@@ -95,7 +101,8 @@ impl Budget {
     }
 }
 
-/// Inspect JSON before recursively cloning or serializing caller-owned values.
+/// Inspect caller-owned JSON before the mapper recursively clones or serializes it.
+/// This does not limit the caller's earlier parsing or allocation of the value.
 pub fn inspect_json(
     value: &Value,
     limits: Limits,

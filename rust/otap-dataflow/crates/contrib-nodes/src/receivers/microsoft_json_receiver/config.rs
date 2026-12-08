@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use super::Error;
+use super::data_limits::MAX_ENDPOINTS;
 use crate::receivers::microsoft_json_receiver::ikey_filter::IkeyFilterSource;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::ReceiverMetrics;
@@ -176,6 +177,11 @@ impl Config {
             ));
         }
 
+        if self.endpoints.len() > MAX_ENDPOINTS {
+            return Err(Error::Config(format!(
+                "endpoint count must not exceed {MAX_ENDPOINTS}"
+            )));
+        }
         for (path, endpoint) in &self.endpoints {
             if !path.starts_with('/') {
                 return Err(Error::Config(format!(
@@ -789,9 +795,8 @@ pub(crate) struct FieldRule {
     #[serde(default)]
     pub allowed_keys: Option<Vec<String>>,
 
-    /// Marks this field as required within an event override.  When present,
-    /// the field is checked after the mapping pass and the configured
-    /// `on_missing` action is taken if the field was absent.
+    /// Marks this field as required in the base or selected override mapping.
+    /// Missing fields are rejected or defaulted before ordinary field mapping.
     #[serde(default)]
     pub required: Option<Required>,
 
@@ -805,6 +810,31 @@ pub(crate) struct FieldRule {
     /// The tree is flattened into absolute paths during compilation.
     #[serde(default)]
     pub children: Option<Vec<FieldRule>>,
+}
+
+impl FieldRule {
+    /// A non-drop destination consumes the field instead of retaining it as unmapped.
+    pub fn consumes_value(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| !target.is_drop())
+            || self.also.iter().any(|also| !also.target.is_drop())
+    }
+
+    /// These policies apply to descendants even when dotted keys omit the parent object.
+    pub fn constrains_descendants(&self) -> bool {
+        self.allowed_keys.is_some() || self.target.as_ref().is_some_and(MappingTarget::is_drop)
+    }
+
+    /// Coercing an unconsumed container would replace it before child-rule traversal.
+    pub fn coerces_unmapped_value(&self) -> bool {
+        self.target.is_none()
+            && !self.consumes_value()
+            && matches!(
+                self.validate
+                    .as_ref()
+                    .and_then(|v| v.expected_type.as_ref()),
+                Some(ExpectedType::StringCoerce)
+            )
+    }
 }
 
 /// Configuration for stripping a dot-separated segment (typically an
@@ -987,6 +1017,16 @@ pub(crate) enum MappingTarget {
     Drop,
 }
 
+impl MappingTarget {
+    pub fn is_drop(&self) -> bool {
+        matches!(self, Self::Drop)
+    }
+
+    pub fn is_event_name(&self) -> bool {
+        matches!(self, Self::EventName { .. })
+    }
+}
+
 /// Which part of the instrumentation scope to set.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1114,6 +1154,8 @@ impl ValueTransform {
                 let s = val.as_str()?;
                 let mut parts = s.split(delimiter.as_str());
                 let idx = if *index < 0 {
+                    // Clone only iterator state. Reverse splitting changes the
+                    // parts for overlapping delimiters ("a---b" split by "--").
                     parts
                         .clone()
                         .count()

@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::config::{Config, EndpointConfig};
-use super::data_limits::{Budget, DataLimitError, Limits, inspect_json, json_size};
+use super::config_files::read_config;
+use super::data_limits::{
+    Budget, CONFIG_FILE_BYTES, DataLimitError, Limits, inspect_json, json_size,
+};
 use super::error::MappingError;
 use super::event_mapping::{DropReason, MappedLog, MappingContext, MappingOutcome};
-use super::field_mapping::{CONFIG_FILE_BYTES, CompiledEndpoint, load_endpoints, read_config};
+use super::field_mapping::CompiledEndpoint;
+use super::startup::load_endpoints;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -1271,7 +1275,7 @@ fn endpoint_route_limit_and_load_errors_are_explicit() {
     );
     assert!(matches!(
         load_endpoints(&config, dir.path()),
-        Err(MappingError::Limit("endpoint count"))
+        Err(MappingError::Config(message)) if message.contains("endpoint count")
     ));
     _ = config.endpoints.remove("/overflow");
     std::fs::write(dir.path().join("endpoint.yaml"), "rules: [").expect("malformed endpoint");

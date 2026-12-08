@@ -1,38 +1,25 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Endpoint compilation. No listener, global state, or background reload tasks.
+//! Endpoint semantic compilation and boundary-preserving field-path matching.
+//!
+//! Route-set loading belongs to `startup`; filesystem helpers live in `config_files`.
 
 #![allow(dead_code)] // The receiver remains non-operational until the runtime phase.
 
 use super::config::{
-    Config, EndpointConfig, EventAction, ExpectedType, FieldRule, MappingTarget, OnMissing,
-    ScopeField, ScopeSplit, ValueTransform,
+    EndpointConfig, EventAction, FieldRule, MappingTarget, OnMissing, ScopeField, ScopeSplit,
+    ValueTransform,
 };
 use super::data_limits::{Budget, Limits, inspect_json};
 use super::error::MappingError;
 use super::ikey_filter::{self, IkeyValidator};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
 use std::path::Path;
 
-/// Maximum endpoint or external filter configuration-text file size.
-pub(crate) const CONFIG_FILE_BYTES: usize = 1024 * 1024;
-
-/// Read capped UTF-8 component configuration before parsing it.
-pub(crate) fn read_config(path: &Path) -> Result<String, MappingError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| MappingError::File(format!("{}: {e}", path.display())))?;
-    let mut bytes = Vec::new();
-    _ = file
-        .take((CONFIG_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| MappingError::File(format!("{}: {e}", path.display())))?;
-    if bytes.len() > CONFIG_FILE_BYTES {
-        return Err(MappingError::Limit("configuration file bytes"));
-    }
-    String::from_utf8(bytes).map_err(|e| MappingError::File(format!("{}: {e}", path.display())))
-}
+// Conservative work units per DP state, in addition to compared string bytes:
+// state resets, transition checks, result writes and boundary merging.
+const SELECTOR_STATE_WORK: usize = 4;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledRule {
@@ -42,18 +29,27 @@ pub(crate) struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// Find the immediate child below a matching actual or virtual ancestor.
+    ///
+    /// Returns the child key and the matched parent prefix, preserving actual
+    /// object-key boundaries for precedence checks. For `groups.*.parent`,
+    /// `["groups", "foo.bar", "parent.bad"]` yields `bad` below
+    /// `["groups", "foo.bar", "parent"]`. A matching field itself is not a child.
     pub fn ancestor_child<'a>(
         &self,
         path: &'a [String],
         budget: &mut Budget,
     ) -> Result<Option<(&'a str, Vec<String>)>, MappingError> {
         budget.charge(path.iter().map(|key| key.len() + 1).sum::<usize>() + 1)?;
-        if self.path.first().is_some_and(|first| {
+        let root_mismatch = self.path.first().is_some_and(|first| {
             first != "*"
                 && path.first().and_then(|key| key.split('.').next()) != Some(first.as_str())
-        }) || path.iter().map(|key| key.split('.').count()).sum::<usize>() <= self.path.len()
-            || self.matches(path, budget)?
-        {
+        });
+        if root_mismatch {
+            return Ok(None);
+        }
+        let source_segments = path.iter().map(|key| key.split('.').count()).sum::<usize>();
+        if source_segments <= self.path.len() || self.matches(path, budget)? {
             return Ok(None);
         }
         let mut preceding_parts = 0;
@@ -89,13 +85,20 @@ impl CompiledRule {
         Ok(None)
     }
 
+    /// Match a complete source path whose entries are actual object keys.
+    ///
+    /// Exact segments may cross dotted-key boundaries; a wildcard can consume
+    /// the remainder of one literal key. Thus `tags.*` matches
+    /// `["tags", "ai.user.id"]`, without matching two separate nested keys.
+    /// `current[i]` tracks matched pattern prefixes; `boundary` retains wildcard
+    /// matches until the actual object key ends. Work is charged before DP allocation.
     pub fn matches(&self, path: &[String], budget: &mut Budget) -> Result<bool, MappingError> {
         let pattern_bytes = self.path.iter().map(String::len).sum::<usize>();
         budget.charge(pattern_bytes + path.iter().map(String::len).sum::<usize>() + 1)?;
         let parts = path.iter().map(|key| key.split('.').count()).sum::<usize>();
         // Account for every DP row, string comparison and boundary pass before
         // allocating scratch buffers or entering the multiplicative loop.
-        let row_work = pattern_bytes.saturating_add(4 * (self.path.len() + 1));
+        let row_work = pattern_bytes.saturating_add(SELECTOR_STATE_WORK * (self.path.len() + 1));
         budget
             .charge(row_work.saturating_mul(parts.saturating_add(path.len()).saturating_add(1)))?;
         let mut current = vec![false; self.path.len() + 1];
@@ -146,44 +149,10 @@ pub(crate) struct CompiledEndpoint {
     pub limits: Limits,
 }
 
-/// Load all routes at startup, atomically. No partial endpoint set on failure.
-pub(crate) fn load_endpoints(
-    config: &Config,
-    config_dir: &Path,
-) -> Result<BTreeMap<String, CompiledEndpoint>, MappingError> {
-    config
-        .validate()
-        .map_err(|e| MappingError::Config(e.to_string()))?;
-    if config.endpoints.len() > 64 {
-        return Err(MappingError::Limit("endpoint count"));
-    }
-    let mut result = BTreeMap::new();
-    let mut paths: Vec<_> = config.endpoints.iter().collect();
-    paths.sort_by_key(|(path, _)| *path);
-    for (route, reference) in paths {
-        let path = ikey_filter::resolve_config_path(&reference.config_file, config_dir)
-            .map_err(MappingError::File)?;
-        let yaml = read_config(&path)?;
-        let endpoint = serde_yaml::from_str(&yaml)
-            .map_err(|e| MappingError::Config(format!("{}: {e}", path.display())))?;
-        let compiled =
-            CompiledEndpoint::compile(&endpoint, Some(config_dir), &|name| std::env::var(name))?;
-        if compiled
-            .config
-            .max_request_body_size
-            .is_some_and(|limit| limit > config.max_request_body_size)
-        {
-            return Err(MappingError::Config(format!(
-                "route {route}: endpoint body limit exceeds receiver limit"
-            )));
-        }
-        _ = result.insert(route.clone(), compiled);
-    }
-    Ok(result)
-}
-
 impl CompiledEndpoint {
+    /// Compile one endpoint's base/override rules, policies and protocol settings.
     /// The environment resolver is injected so tests never mutate process state.
+    /// External iKey filter files are loaded synchronously when configured.
     pub fn compile(
         config: &EndpointConfig,
         config_dir: Option<&Path>,
@@ -289,7 +258,7 @@ impl CompiledEndpoint {
             }
             validate_event_name_rules(&merged, &mut budget)?;
             validate_container_rules(&merged, &mut budget)?;
-            let ancestor_constraints = compile_ancestor_constraints(&merged, &mut budget)?;
+            let ancestor_constraints = compile_ancestor_constraint_indices(&merged, &mut budget)?;
             overrides.push(CompiledOverride {
                 pattern: pattern.clone(),
                 action: entry.action.clone(),
@@ -310,7 +279,7 @@ impl CompiledEndpoint {
         }
         for mapping in &config.header_mappings {
             if mapping.header.is_empty()
-                || !mapping.header.bytes().all(is_header_token)
+                || !mapping.header.bytes().all(is_http_token_byte)
                 || !matches!(
                     mapping.target,
                     MappingTarget::Attribute { .. } | MappingTarget::Resource { .. }
@@ -357,7 +326,7 @@ impl CompiledEndpoint {
             config.allowed_methods.push("POST".into());
         }
         for method in &mut config.allowed_methods {
-            if method.is_empty() || !method.bytes().all(is_header_token) {
+            if method.is_empty() || !method.bytes().all(is_http_token_byte) {
                 return Err(MappingError::Config("invalid HTTP method".into()));
             }
             method.make_ascii_uppercase();
@@ -372,8 +341,8 @@ impl CompiledEndpoint {
             if !content_type.split_once('/').is_some_and(|(kind, subtype)| {
                 !kind.is_empty()
                     && !subtype.is_empty()
-                    && kind.bytes().all(is_header_token)
-                    && subtype.bytes().all(is_header_token)
+                    && kind.bytes().all(is_http_token_byte)
+                    && subtype.bytes().all(is_http_token_byte)
             }) {
                 return Err(MappingError::Config("invalid accepted content type".into()));
             }
@@ -384,7 +353,8 @@ impl CompiledEndpoint {
             .replace("<max-age>", &config.cors.max_age_seconds.to_string());
         let mut query_headers = std::collections::HashMap::new();
         for (parameter, header) in config.query_string_headers {
-            if parameter.is_empty() || header.is_empty() || !header.bytes().all(is_header_token) {
+            if parameter.is_empty() || header.is_empty() || !header.bytes().all(is_http_token_byte)
+            {
                 return Err(MappingError::Config(
                     "invalid query-string header promotion".into(),
                 ));
@@ -399,7 +369,7 @@ impl CompiledEndpoint {
             }
         }
         config.query_string_headers = query_headers;
-        let ancestor_constraints = compile_ancestor_constraints(&rules, &mut budget)?;
+        let ancestor_constraints = compile_ancestor_constraint_indices(&rules, &mut budget)?;
         Ok(Self {
             config,
             rules,
@@ -412,7 +382,9 @@ impl CompiledEndpoint {
     }
 }
 
-fn compile_ancestor_constraints(
+/// Index rules whose allow-list or drop policy also constrains flattened children.
+/// Preserve declaration order so the mapper can apply first-match precedence.
+fn compile_ancestor_constraint_indices(
     rules: &[CompiledRule],
     budget: &mut Budget,
 ) -> Result<Vec<usize>, MappingError> {
@@ -420,11 +392,7 @@ fn compile_ancestor_constraints(
     Ok(rules
         .iter()
         .enumerate()
-        .filter_map(|(index, rule)| {
-            (rule.rule.allowed_keys.is_some()
-                || matches!(rule.rule.target, Some(MappingTarget::Drop)))
-            .then_some(index)
-        })
+        .filter_map(|(index, rule)| rule.rule.constrains_descendants().then_some(index))
         .collect())
 }
 
@@ -438,13 +406,18 @@ fn validate_event_name_rules(
             .rule
             .also
             .iter()
-            .any(|also| matches!(also.target, MappingTarget::EventName { .. }))
+            .any(|also| also.target.is_event_name())
         {
             return Err(MappingError::Config(
                 "event_name must be a primary target, not an additional target".into(),
             ));
         }
-        if matches!(rule.rule.target, Some(MappingTarget::EventName { .. })) {
+        if rule
+            .rule
+            .target
+            .as_ref()
+            .is_some_and(MappingTarget::is_event_name)
+        {
             names += 1;
             if names > 1 || rule.path.iter().any(|segment| segment == "*") {
                 return Err(MappingError::Config(
@@ -469,21 +442,7 @@ fn validate_container_rules(
 ) -> Result<(), MappingError> {
     for (index, parent) in rules.iter().enumerate() {
         budget.charge(1)?;
-        if parent.rule.target.is_some()
-            || parent
-                .rule
-                .also
-                .iter()
-                .any(|also| !matches!(also.target, MappingTarget::Drop))
-            || !matches!(
-                parent
-                    .rule
-                    .validate
-                    .as_ref()
-                    .and_then(|v| v.expected_type.as_ref()),
-                Some(ExpectedType::StringCoerce)
-            )
-        {
+        if !parent.rule.coerces_unmapped_value() {
             continue;
         }
         budget.charge(parent.path.iter().map(|part| part.len() + 1).sum())?;
@@ -503,6 +462,8 @@ fn validate_container_rules(
     Ok(())
 }
 
+/// Check whether two configured selectors could match the same source field,
+/// including a wildcard consuming several segments inside one literal dotted key.
 fn selector_overlap(
     pattern: &[String],
     path: &[String],
@@ -511,7 +472,7 @@ fn selector_overlap(
     let bytes = pattern.iter().chain(path).map(String::len).sum::<usize>();
     budget.charge(
         bytes
-            .saturating_add(4)
+            .saturating_add(SELECTOR_STATE_WORK)
             .saturating_mul(pattern.len() + 1)
             .saturating_mul(path.len() + 1),
     )?;
@@ -535,7 +496,8 @@ fn selector_overlap(
     Ok(current[path.len()])
 }
 
-fn is_header_token(byte: u8) -> bool {
+/// RFC 9110 `tchar`, shared by header names, methods and media-type tokens.
+fn is_http_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
