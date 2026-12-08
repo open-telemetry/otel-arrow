@@ -1,18 +1,20 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Lightweight kubelet `/pods` JSON poller, log-path parser, and lock-free-read pod metadata cache.
+//! Lightweight kubelet `/pods` JSON poller, log-path parser, and single-threaded pod metadata cache.
 
 use super::config::{Config, ExtractConfig, sanitize_endpoint_for_log};
 use otel_arrow_dfe_config::error::Error as ConfigError;
+use otel_arrow_dfe_engine::entity_context::inherit_node_context;
 use otel_arrow_dfe_otap::tls_utils::{read_file_with_limit_async, read_file_with_limit_sync};
 use regex::Regex;
 use reqwest::{Certificate, Url, redirect};
 use serde::Deserialize;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -342,31 +344,30 @@ impl PodCacheSnapshot {
     }
 }
 
-/// Shared atomic counters updated by the background kubelet poller and drained during telemetry
-/// collection.
+/// Core-local counters updated by the kubelet poller and drained during telemetry collection.
 #[derive(Debug, Default)]
 pub(super) struct PollerStats {
-    refresh_successes: AtomicU64,
-    refresh_failures: AtomicU64,
-    unreachable_logged: AtomicBool,
-    token_warn_logged: AtomicBool,
+    refresh_successes: Cell<u64>,
+    refresh_failures: Cell<u64>,
+    unreachable_logged: Cell<bool>,
+    token_warn_logged: Cell<bool>,
 }
 
 impl PollerStats {
     /// Drains accumulated `(refresh_successes, refresh_failures)` deltas since the last call.
     pub(super) fn take_deltas(&self) -> (u64, u64) {
         (
-            self.refresh_successes.swap(0, Ordering::Relaxed),
-            self.refresh_failures.swap(0, Ordering::Relaxed),
+            self.refresh_successes.replace(0),
+            self.refresh_failures.replace(0),
         )
     }
 }
 
-/// Thread-safe in-memory pod metadata cache backed by an immutable `Arc<PodCacheSnapshot>`.
+/// Core-local in-memory pod metadata cache backed by an immutable `Rc<PodCacheSnapshot>`.
 #[derive(Clone)]
 pub(super) struct PodCache {
-    snapshot: Arc<RwLock<Arc<PodCacheSnapshot>>>,
-    stats: Arc<PollerStats>,
+    snapshot: Rc<RefCell<Rc<PodCacheSnapshot>>>,
+    stats: Rc<PollerStats>,
 }
 
 impl PodCache {
@@ -374,32 +375,25 @@ impl PodCache {
     #[must_use]
     pub(super) fn new() -> Self {
         Self {
-            snapshot: Arc::new(RwLock::new(Arc::new(PodCacheSnapshot::default()))),
-            stats: Arc::new(PollerStats::default()),
+            snapshot: Rc::new(RefCell::new(Rc::new(PodCacheSnapshot::default()))),
+            stats: Rc::new(PollerStats::default()),
         }
     }
 
     /// Returns a cloned handle to the current immutable cache snapshot without blocking network I/O.
     #[must_use]
-    pub(super) fn snapshot(&self) -> Arc<PodCacheSnapshot> {
-        match self.snapshot.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
-        }
+    pub(super) fn snapshot(&self) -> Rc<PodCacheSnapshot> {
+        Rc::clone(&self.snapshot.borrow())
     }
 
-    /// Atomically replaces the cached pod metadata snapshot.
+    /// Replaces the cached pod metadata snapshot.
     pub(super) fn replace(&self, next: PodCacheSnapshot) {
-        let next = Arc::new(next);
-        match self.snapshot.write() {
-            Ok(mut guard) => *guard = next,
-            Err(poisoned) => *poisoned.into_inner() = next,
-        }
+        *self.snapshot.borrow_mut() = Rc::new(next);
     }
 
     /// Returns the shared poller telemetry counters.
     #[must_use]
-    pub(super) fn stats(&self) -> &Arc<PollerStats> {
+    pub(super) fn stats(&self) -> &Rc<PollerStats> {
         &self.stats
     }
 }
@@ -492,13 +486,18 @@ impl KubeletPoller {
         }
     }
 
-    /// Spawns the periodic background refresh task and returns its shutdown sender and join handle.
+    /// Spawns the periodic background refresh task on the pipeline's `LocalRuntime` while
+    /// inheriting the current node telemetry context.
     #[must_use]
     pub(super) fn spawn(self) -> (watch::Sender<bool>, JoinHandle<()>) {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(async move {
-            // Perform an initial fetch immediately so warm kubelet metadata is ready quickly.
-            let _ = self.refresh_once().await;
+        let handle = tokio::task::spawn_local(inherit_node_context(async move {
+            // Perform an initial fetch immediately, interrupting promptly on shutdown.
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                _ = self.refresh_once() => {}
+            }
 
             let mut interval = tokio::time::interval(self.refresh_interval);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -508,36 +507,30 @@ impl KubeletPoller {
             loop {
                 tokio::select! {
                     biased;
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = interval.tick() => {
-                        let _ = self.refresh_once().await;
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                            _ = self.refresh_once() => {}
+                        }
                     }
                 }
             }
-        });
+        }));
         (shutdown_tx, handle)
     }
 
-    /// Performs a single `/pods` HTTP fetch and atomically updates the cache on success.
+    /// Performs a single `/pods` HTTP fetch and updates the local cache on success.
     pub(super) async fn refresh_once(&self) -> bool {
         match self.fetch_snapshot().await {
             Ok(snapshot) => {
                 self.cache.replace(snapshot);
-                let _ = self
-                    .cache
+                self.cache
                     .stats
                     .refresh_successes
-                    .fetch_add(1, Ordering::Relaxed);
-                if self
-                    .cache
-                    .stats
-                    .unreachable_logged
-                    .swap(false, Ordering::Relaxed)
-                {
+                    .set(self.cache.stats.refresh_successes.get().saturating_add(1));
+                if self.cache.stats.unreachable_logged.replace(false) {
                     otel_info!(
                         "k8sattributes_processor.kubelet_recovered",
                         endpoint = self.log_endpoint.as_str()
@@ -546,17 +539,11 @@ impl KubeletPoller {
                 true
             }
             Err(error) => {
-                let _ = self
-                    .cache
+                self.cache
                     .stats
                     .refresh_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                if !self
-                    .cache
-                    .stats
-                    .unreachable_logged
-                    .swap(true, Ordering::Relaxed)
-                {
+                    .set(self.cache.stats.refresh_failures.get().saturating_add(1));
+                if !self.cache.stats.unreachable_logged.replace(true) {
                     otel_warn!(
                         "k8sattributes_processor.kubelet_unreachable",
                         endpoint = self.log_endpoint.as_str(),
@@ -575,18 +562,10 @@ impl KubeletPoller {
             match read_token_file(token_file).await {
                 Ok(token) => {
                     req = req.bearer_auth(token);
-                    self.cache
-                        .stats
-                        .token_warn_logged
-                        .store(false, Ordering::Relaxed);
+                    self.cache.stats.token_warn_logged.set(false);
                 }
                 Err(err) => {
-                    if !self
-                        .cache
-                        .stats
-                        .token_warn_logged
-                        .swap(true, Ordering::Relaxed)
-                    {
+                    if !self.cache.stats.token_warn_logged.replace(true) {
                         otel_warn!(
                             "k8sattributes_processor.token_read_failed",
                             path = token_file.as_str(),
@@ -621,6 +600,10 @@ impl KubeletPoller {
 
         Ok(PodCacheSnapshot { pods })
     }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stop| stop).await;
 }
 
 async fn read_token_file(path: &str) -> Result<String, String> {
