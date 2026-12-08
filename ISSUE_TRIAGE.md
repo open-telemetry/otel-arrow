@@ -116,6 +116,12 @@ Repository access alone does not permit editing Project fields. See the
 [triager roster](./CONTRIBUTING.md#triagers) and
 [membership guide][membership].
 
+The optional [issue-triage skill][triage-skill] can gather implementation
+evidence and suggest Priority, Triage, Status, Workstream, Type, labels, and
+a next action. Treat its output as hints, not decisions. **Human judgement is
+required:** triagers must verify the evidence and recommendations before
+changing fields, commenting, or closing an issue. The skill is read-only.
+
 ### Approvers and maintainers
 
 Resolve proposal scope and disputed priorities, sponsor substantial work,
@@ -148,3 +154,4 @@ Stale view to revive, preserve, consolidate, or close inactive work.
 [pr-dashboard]: https://github.com/open-telemetry/otel-arrow/issues/3493
 [statuses]: https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses
 [membership]: https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md
+[triage-skill]: ./.github/skills/issue-triage/SKILL.md

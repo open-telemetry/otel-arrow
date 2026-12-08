@@ -52,7 +52,9 @@ Scalar `LineFramer::next()` accepts at most four fresh bytes per call. In
 standalone UTF-8 line mode, `scheduler_step()` can consume one complete eligible
 ASCII line of up to 512 bytes including LF. A 512-byte line qualifies when it
 meets the other eligibility conditions. A 513-byte line falls back to scalar
-steps. The configured body size limit still excludes LF.
+steps. The configured body size limit still excludes LF. An eligible standalone
+line owns its exact ASCII bytes as text and has `source_body: None`, including
+under `PreserveRaw`. Scalar text frames retain their usual source shadow.
 
 `next` handles at most one decoded event or retained overflow unit. Empty input
 drains work without completing an incomplete line. On `Err(LineFailure)`, advance
@@ -91,10 +93,10 @@ Boundaries never cut a [source unit](decoder.md#malformed-unit-and-bom-contract)
 ### Representation and evidence
 
 Every preserve-raw split fragment uses exact bytes, including clean fragments.
-Clean unsplit/truncated prefixes can remain text; `source_body` retains exact
-bytes for multiline representation changes without rereading. Byte bodies need
-no shadow. Malformed truncate tails count in `malformed_units` without changing
-a clean prefix's representation.
+Clean unsplit/truncated prefixes can remain text. Scalar frames keep exact bytes
+in `source_body` for multiline representation changes without rereading. Byte bodies
+need no shadow. Malformed truncate tails count in `malformed_units` without
+changing a clean prefix's representation.
 `discarded_source_bytes` excludes LF. Output transfers body and shadow ownership;
 consumers charge both buffers by capacity.
 

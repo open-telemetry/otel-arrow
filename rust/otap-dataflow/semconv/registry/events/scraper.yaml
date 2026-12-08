@@ -1,5 +1,33 @@
 file_format: definition/2
 events:
+- name: database_checkpoint.cleanup_failed
+  brief: A database checkpoint was committed, but a cleanup operation failed and will be retried on a subsequent write.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: operation
+    requirement_level: required
+    note: The cleanup operation that failed (open_directory, read_directory, or remove_file).
+  - ref: path
+    requirement_level: required
+    note: The filesystem path on which the cleanup operation failed.
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/checkpoint.rs
+        availability: []
 - name: database_receiver.cancellation_failed
   brief: Emitted by OTAP Dataflow as `database_receiver.cancellation_failed`.
   stability: development

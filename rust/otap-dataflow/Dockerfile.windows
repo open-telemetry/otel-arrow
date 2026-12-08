@@ -25,7 +25,7 @@
 # nanoserver base may work here and would cut several GB from the per-run image
 # pull. Left as servercore until that is verified.
 
-FROM mcr.microsoft.com/windows/servercore:ltsc2025@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1
+FROM mcr.microsoft.com/windows/servercore:ltsc2025@sha256:38d61956eefb7902210f85f77ccb4b5f8a9d31ee31dba75191db0207a3ba2e55
 
 WORKDIR C:\\dataflow
 

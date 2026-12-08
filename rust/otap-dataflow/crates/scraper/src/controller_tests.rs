@@ -3060,6 +3060,7 @@ struct CheckpointProbe {
     case: CheckpointStopCase,
     stop_deadline: Rc<Cell<Option<Instant>>>,
     release_reply: SyncSender<()>,
+    retry_ready: oneshot::Sender<()>,
 }
 
 #[async_trait(?Send)]
@@ -3098,6 +3099,7 @@ impl local::Receiver<OtapPdata> for CheckpointProbe {
         let admission = poll_admission();
         let mut failures = 0;
         let candidate = checkpoint(0, 1).cursor;
+        let mut retry_ready = Some(self.retry_ready);
         let outcome = {
             let commit = commit_checkpoint(
                 &worker,
@@ -3120,6 +3122,21 @@ impl local::Receiver<OtapPdata> for CheckpointProbe {
                 &stopping,
                 &admission,
             );
+            tokio::pin!(commit);
+            let commit = std::future::poll_fn(|cx| {
+                let result = commit.as_mut().poll(cx);
+                // A failed reply interrupts admission before arming the retry.
+                // Pending proves this poll reached the backoff, not just the writer.
+                if !during_write
+                    && !already_draining
+                    && result.is_pending()
+                    && admission.cycle_interrupted.get()
+                    && let Some(ready) = retry_ready.take()
+                {
+                    ready.send(()).expect("retry observer");
+                }
+                result
+            });
             tokio::pin!(commit);
             if already_draining {
                 tokio::select! {
@@ -3227,6 +3244,7 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
         CheckpointStopCase::WriteDrain | CheckpointStopCase::WriteShutdown
     );
     let (release_reply, reply_gate) = sync_channel(1);
+    let (retry_ready, retry_started) = oneshot::channel();
     // Coordinates the local test driver with the actual blocking store writer.
     let control = Arc::new(WriteControl {
         gate_reply_at: if during_write {
@@ -3260,6 +3278,7 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
             case,
             stop_deadline: Rc::clone(&stop_deadline),
             release_reply,
+            retry_ready,
         },
         test_node(runtime.config().name.clone()),
         Arc::new(NodeUserConfig::new_receiver_config(
@@ -3275,9 +3294,9 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
                     if during_write {
                         started.reply_ready.notified().await;
                     } else {
-                        while started.completed.load(Ordering::SeqCst) == 0 {
-                            tokio::task::yield_now().await;
-                        }
+                        retry_started
+                            .await
+                            .expect("controller entered retry backoff");
                     }
                 })
                 .await
@@ -3318,7 +3337,7 @@ fn checkpoint_retries_honor_existing_drain_deadline() {
     run_checkpoint_probe(CheckpointStopCase::InheritedDrain);
 }
 
-/// Scenario: Drain and Shutdown are received during an active checkpoint write or its first retry backoff.
+/// Scenario: Drain and Shutdown arrive during a gated write or after the controller observes its first failed reply and enters backoff.
 /// Guarantees: Each message counts once, preserves its stop kind/deadline, leaves no checkpoint, and joins the worker before lease release.
 #[test]
 fn checkpoint_write_and_retry_count_lifecycle_messages_once() {

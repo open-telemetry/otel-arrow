@@ -91,6 +91,62 @@ fn driver_sql(config: &SqlServerReceiverConfig) -> String {
         .unwrap()
 }
 
+/// Scenario: SQL Server labels, state paths, host case, or initial positions change.
+/// Guarantees: Logical identity ignores deployment details and overlapping start positions while retaining endpoint and canonical SQL semantics.
+#[test]
+fn logical_identity_is_path_independent() {
+    let original = parse(composite());
+    let mut changed = composite();
+    changed["source_id"] = "another-label".into();
+    changed["checkpoint"]["directory"] = "another-state-dir".into();
+    changed["connection"]["host"] = "SQL.EXAMPLE.TEST".into();
+    changed["watermark"]["tie_breaker"]["initial"] = 100.into();
+    assert_eq!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+    let mut changed = composite();
+    changed["connection"]["database"] = "another-database".into();
+    assert_ne!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+    let mut changed = composite();
+    changed["query"]["statement"] =
+        format!("  {} ; ", changed["query"]["statement"].as_str().unwrap()).into();
+    assert_eq!(
+        original.logical_source_id(),
+        parse(changed).logical_source_id()
+    );
+}
+
+/// Scenario: SQL Server principal, default schema, or visibility revision is explicitly declared.
+/// Guarantees: Context introduction and changes invalidate saved-progress compatibility for every watermark mode.
+#[test]
+fn source_context_invalidates_progress() {
+    for mut raw in [
+        composite(),
+        scalar(json!({"type":"int64","value":0})),
+        snapshot("SELECT PAYLOAD FROM dbo.EVENTS"),
+    ] {
+        let legacy = parse(raw.clone());
+        raw["source_context"] = json!({"principal":"reader","schema":"dbo"});
+        let contextual = parse(raw.clone());
+        assert_ne!(legacy.config_fingerprint(), contextual.config_fingerprint());
+        assert_ne!(legacy.logical_source_id(), contextual.logical_source_id());
+        for field in ["principal", "schema", "revision"] {
+            let mut changed = raw.clone();
+            changed["source_context"][field] = "changed".into();
+            let changed = parse(changed);
+            assert_ne!(
+                contextual.config_fingerprint(),
+                changed.config_fingerprint()
+            );
+            assert_ne!(contextual.logical_source_id(), changed.logical_source_id());
+        }
+    }
+}
+
 /// Scenario: A SQL Server integer cursor query projects an independent event timestamp.
 /// Guarantees: Event-time configuration preserves checkpoint identity and rejects blank names.
 #[test]
@@ -114,6 +170,41 @@ fn scalar_event_time_column_is_independent_of_sql_server_cursor() {
     rejects(raw.clone());
     raw["query"]["event_time_column"] = json!("event_id");
     rejects(raw);
+}
+
+/// Scenario: An explicit SQL Server event alias is blank, oversized, or contains controls.
+/// Guarantees: Shared blank-name errors precede vendor checks, which still enforce 128 UTF-16 units and reject controls.
+#[test]
+fn event_time_alias_validation_preserves_shared_and_vendor_rules() {
+    let mut raw = snapshot("SELECT CREATED_AT AS EVENT_TS FROM dbo.EVENTS");
+    for name in ["", " "] {
+        raw["query"]["event_time_column"] = json!(name);
+        let error = serde_json::from_value::<SqlServerReceiverConfig>(raw.clone())
+            .expect_err("blank alias");
+        assert_eq!(
+            error.to_string(),
+            "query.event_time_column names must not be empty"
+        );
+    }
+    for name in [
+        "x".repeat(129),
+        "\u{1f680}".repeat(65),
+        "EVENT\nTS".into(),
+        "EVENT\0TS".into(),
+    ] {
+        raw["query"]["event_time_column"] = json!(name);
+        let error = serde_json::from_value::<SqlServerReceiverConfig>(raw.clone())
+            .expect_err("invalid vendor alias");
+        assert_eq!(
+            error.to_string(),
+            "SQL Server result names must contain 1..128 UTF-16 units without control characters",
+        );
+    }
+    for name in ["x".repeat(128), "\u{1f680}".repeat(64)] {
+        raw["query"]["statement"] = json!(format!("SELECT CREATED_AT AS [{name}] FROM dbo.EVENTS"));
+        raw["query"]["event_time_column"] = json!(name);
+        assert!(serde_json::from_value::<SqlServerReceiverConfig>(raw.clone()).is_ok());
+    }
 }
 
 /// Scenario: A SQL Server snapshot projects a timestamp alias without defining a cursor.
