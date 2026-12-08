@@ -18,4 +18,5 @@ issues: [4689]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext:
+subtext: |
+  Migration: This restores Go Collector parity, but existing Rust pipelines may rely on delete or hash to scrub metric metadata, or to scrub exemplar attributes on gauges, sums, and explicit histograms. Those users should redact the affected fields upstream before upgrading.
