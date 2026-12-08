@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796770419320,
+  "lastUpdate": 1796771731216,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -107165,6 +107165,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea9a063ba3f5eb6ed3cd6d1f10ff5513525e42c9",
+          "message": "perf(log_parser_processor): use bounded regex_automata::meta::Regex (#5054)\n\nReplaces direct `PikeVM` execution in `log_parser_processor` with a\nbounded `regex_automata::meta::Regex` (`pool_capacity(0)`,\n`backtrack(false)`) so anchored log patterns run on one-pass DFA and\ndense/lazy DFA accelerators instead of falling back to NFA simulation on\nevery record.\n\nCompilation validates the forward NFA within `max_compiled_regex_bytes`,\nprefers a one-pass DFA when explicit captures fit inside the compiled\nbudget (avoiding reverse NFA and lazy-DFA scratch), and falls back to\ndense/lazy DFA plus `PikeVM`, or `PikeVM`-only when accelerators exceed\n`max_compiled_regex_bytes` or do not fit `max_scratch_bytes` with full\n`max_input_bytes` headroom. Bounded backtracking stays disabled because\n`meta::Config` does not bound `visited_capacity` and the backtracker's\nframe stack grows without a fixed bound while retaining capacity across\nrecords.\n\nIn microbenchmarks across CRI, glog (ASCII/Unicode), TSL/TF C++, and\nbasic regex rules, geomean per-record latency drops by 70.7% (4.1x to\n6.5x faster on one-pass matches and 1.7x to 10.0x faster on non-matches,\nwhile non-one-pass matches stay on `PikeVM` with unchanged steady-state\nallocations).\n\n<details>\n<summary>Benchmarks (benchstat, base f1fe383a1 vs 28cb47bf3)</summary>\n\nBefore:\n[f1fe383a1](https://github.com/open-telemetry/otel-arrow/commit/f1fe383a11d7142dd6b20f2072bca329cac56f8c)\nAfter:\n[28cb47bf3](https://github.com/bwplotka/otel-arrow/commit/28cb47bf3af4c4336b5ad6e93d7c8acfe7c7900e)\n\n```text\ngoos: linux\ngoarch: amd64\npkg: log_parser_processor\ncpu: Intel(R) Xeon(R) CPU @ 2.20GHz\n                            │  before.txt   │             after.txt              │\n                            │    sec/op     │   sec/op     vs base               │\nRegexCriMatch-24               6.732µ ±  5%   6.550µ ± 2%   -2.71% (p=0.002 n=6)\nRegexCriNonMatch-24           415.20n ±  2%   41.34n ± 2%  -90.04% (p=0.002 n=6)\nRegexGlogAsciiMatch-24        3788.5n ±  3%   646.8n ± 1%  -82.93% (p=0.002 n=6)\nRegexGlogAsciiNonMatch-24      88.68n ±  9%   52.62n ± 2%  -40.66% (p=0.002 n=6)\nRegexGlogUnicodeMatch-24       3.884µ ± 19%   4.162µ ± 1%        ~ (p=0.065 n=6)\nRegexGlogUnicodeNonMatch-24    88.19n ± 27%   36.75n ± 0%  -58.32% (p=0.002 n=6)\nRegexTslTfCppMatch-24         4426.0n ±  7%   676.1n ± 1%  -84.73% (p=0.002 n=6)\nRegexTslTfCppNonMatch-24      371.35n ±  2%   99.95n ± 4%  -73.08% (p=0.002 n=6)\nRegexBasicMatch-24            2450.0n ±  4%   593.3n ± 9%  -75.78% (p=0.002 n=6)\nRegexBasicNonMatch-24         808.85n ± 65%   86.83n ± 2%  -89.27% (p=0.002 n=6)\ngeomean                        1.005µ         294.5n       -70.69%\n\n                            │  before.txt  │             after.txt              │\n                            │     B/op     │    B/op     vs base                │\nRegexCriMatch-24              65.00 ± 0%     65.00 ± 0%       ~ (p=1.000 n=6) ¹\nRegexCriNonMatch-24           0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogAsciiMatch-24        32.00 ± 0%     32.00 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogAsciiNonMatch-24     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogUnicodeMatch-24      32.00 ± 0%     32.00 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogUnicodeNonMatch-24   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexTslTfCppMatch-24         30.00 ± 0%     30.00 ± 0%       ~ (p=1.000 n=6) ¹\nRegexTslTfCppNonMatch-24      0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexBasicMatch-24            12.00 ± 0%     12.00 ± 0%       ~ (p=1.000 n=6) ¹\nRegexBasicNonMatch-24         0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\ngeomean                                  ²               +0.00%               ²\n¹ all samples are equal\n² summaries must be >0 to compute geomean\n\n                            │  before.txt  │             after.txt              │\n                            │  allocs/op   │ allocs/op   vs base                │\nRegexCriMatch-24              1.000 ± 0%     1.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexCriNonMatch-24           0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogAsciiMatch-24        2.000 ± 0%     2.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogAsciiNonMatch-24     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogUnicodeMatch-24      2.000 ± 0%     2.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexGlogUnicodeNonMatch-24   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexTslTfCppMatch-24         2.000 ± 0%     2.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexTslTfCppNonMatch-24      0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexBasicMatch-24            2.000 ± 0%     2.000 ± 0%       ~ (p=1.000 n=6) ¹\nRegexBasicNonMatch-24         0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=6) ¹\ngeomean                                  ²               +0.00%               ²\n¹ all samples are equal\n² summaries must be >0 to compute geomean\n```\n\n</details>\n\n<details>\n<summary>Verification</summary>\n\n- `cargo test -p otel-arrow-dfe-core-nodes --lib log_parser_processor`\n(53 passed)\n- `cargo test -p otel-arrow-dfe-core-nodes --features bench --bench\nparse_logs` (dhat peak 8,044 B -> 188 B on basic regex; all dhat peak <=\nreserved checks pass including `captures=16` and `captures=64`)\n- `cargo clippy -p otel-arrow-dfe-core-nodes --lib --tests --benches\n--features bench -- -D warnings`\n- `cargo fmt --all -- --check`\n- `python3 tools/sanitycheck.py` and `make chlog-validate`\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-08T22:15:18Z",
+          "tree_id": "7c42839fc315944a2702a7fcc024b9ee767df539",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/ea9a063ba3f5eb6ed3cd6d1f10ff5513525e42c9"
+        },
+        "date": 1796771706149,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.95,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.4,
             "unit": "MB"
           }
         ]
