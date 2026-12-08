@@ -407,6 +407,16 @@ impl Default for PodCache {
 
 /// Builds the `reqwest::Client` configured for kubelet `/pods` polling.
 pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, ConfigError> {
+    if !otel_arrow_dfe_otap::crypto::is_crypto_provider_installed() {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "k8sattributes processor requires a rustls CryptoProvider, but none is \
+                    installed. Build with exactly one of the crypto-* features (crypto-ring, \
+                    crypto-aws-lc, crypto-openssl, crypto-symcrypt) and ensure \
+                    otel_arrow_dfe_otap::crypto::install_crypto_provider() runs at startup."
+                .to_string(),
+        });
+    }
+
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(config.request_timeout);
