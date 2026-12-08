@@ -71,19 +71,12 @@ pub(super) fn append_header(
     Ok(())
 }
 
-pub(super) fn mark_message(
-    message: &mut Vec<u8>,
-    structured_data: &[u8],
-    body_start: usize,
-) -> Result<usize, CodecError> {
+pub(super) fn mark_message(message: &mut Vec<u8>, body_start: usize) -> Result<usize, CodecError> {
     let body = &message[body_start..];
-    // The receiver skips spaces when looking for another SD element and strips
-    // one leading BOM. Mark Unicode as UTF-8 and protect those boundaries without
-    // changing a literal BOM already present in the semantic message.
-    if !body.is_ascii()
-        || body.is_empty()
-        || (structured_data != b"-" && body.iter().find(|byte| **byte != b' ') == Some(&b'['))
-    {
+    // Mark non-ASCII text as UTF-8. The decoder removes one BOM, so a BOM
+    // already in the message text is kept.
+    // Mark empty messages only if the BOM fits.
+    if !body.is_ascii() || (body.is_empty() && message.len() <= MAX_MESSAGE_SIZE - UTF8_BOM.len()) {
         append_bytes(message, UTF8_BOM)?;
         message[body_start..].rotate_right(UTF8_BOM.len());
         return Ok(body_start + UTF8_BOM.len());

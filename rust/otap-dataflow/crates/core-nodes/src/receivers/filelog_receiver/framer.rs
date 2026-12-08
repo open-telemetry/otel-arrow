@@ -155,6 +155,7 @@ pub struct LineFrame {
     pub body: LineBody,
     /// Exact body bytes for clean preserve-raw text, needed if later multiline
     /// content changes the grouped representation. Byte bodies need no shadow.
+    /// Validated standalone ASCII lines already own the exact text and omit the shadow.
     /// Charge this buffer's capacity separately from the decoded body.
     pub source_body: Option<Vec<u8>>,
     /// Exact source bytes represented by the body.
@@ -319,20 +320,16 @@ impl LineFramer {
         let Some((body, end)) = self.take_ascii_line(input) else {
             return self.next(self.next_expected_input_offset(), input);
         };
+        debug_assert!(self.text.is_empty() && self.raw.is_empty());
         let consumed = body.len() + 1;
         self.text
             .try_reserve_exact(body.len())
             .map_err(|_| self.failure(LineError::Allocation, consumed))?;
         self.text.push_str(body);
-        if self.keeps_raw() {
-            self.raw
-                .try_reserve_exact(body.len())
-                .map_err(|_| self.failure(LineError::Allocation, consumed))?;
-            self.raw.extend_from_slice(body.as_bytes());
-        }
         self.body_range.end = end - 1;
+        // Validation covered the complete line. The owned text contains its exact body bytes.
         let frame = self
-            .emit(end, end - 1, LineEnding::Lf)
+            .emit_with_shadow(end, end - 1, LineEnding::Lf, false)
             .map_err(|error| self.failure(error, consumed))?;
         Ok(LineStep {
             consumed,
@@ -602,6 +599,16 @@ impl LineFramer {
         body_end: u64,
         ending: LineEnding,
     ) -> Result<LineFrame, LineError> {
+        self.emit_with_shadow(end, body_end, ending, self.keeps_raw())
+    }
+
+    fn emit_with_shadow(
+        &mut self,
+        end: u64,
+        body_end: u64,
+        ending: LineEnding,
+        keep_text_shadow: bool,
+    ) -> Result<LineFrame, LineError> {
         let is_last = ending != LineEnding::Split;
         let (fragment, continuation) = if let State::Split(coordinates) = self.state {
             let continuation = if is_last {
@@ -633,7 +640,7 @@ impl LineFramer {
             self.text.clear();
             (LineBody::Bytes(std::mem::take(&mut self.raw)), None)
         } else {
-            let shadow = self.keeps_raw().then(|| std::mem::take(&mut self.raw));
+            let shadow = keep_text_shadow.then(|| std::mem::take(&mut self.raw));
             (LineBody::Text(std::mem::take(&mut self.text)), shadow)
         };
         let frame = LineFrame {

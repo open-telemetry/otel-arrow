@@ -18,6 +18,7 @@
 /rust/otap-dataflow/crates/ @open-telemetry/arrow-approvers
 /rust/otap-dataflow/crates/telemetry*/ @lquerel @jmacd @drewrelmas @cijothomas
 /rust/otap-dataflow/crates/pdata*/ @lquerel @jmacd @albertlockett @JakeDern
+/rust/otap-dataflow/crates/pdata-codec/src/codecs/syslog/ @albertlockett @drewrelmas @JakeDern @jmacd @lquerel @utpilla
 /rust/otap-dataflow/crates/query-engine*/ @lquerel @jmacd @albertlockett
 /rust/otap-dataflow/crates/quiver/ @lquerel @jmacd @AaronRM
 /rust/otap-dataflow/crates/wasm-host/ @lquerel @jmacd @AaronRM
