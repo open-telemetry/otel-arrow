@@ -1920,31 +1920,124 @@ fn test_attributes_omitted_backward_compatibility() {
 }
 
 /// Scenario: Invalid `attributes` configurations reach validator and factory creation.
-/// Guarantees: Unsupported formats, empty rules, duplicate targets, bad pointers and unknown captures fail early.
+/// Guarantees: Unsupported formats, empty rules, duplicate targets, bad pointers, exclude/skip_consumed rules, and unknown captures fail with the expected diagnostic.
 #[test]
 fn test_attributes_config_validation() {
     let runtime = TestRuntime::<OtapPdata>::new();
     let cases = [
-        ("csv", json!({"unpack_all": true})),
-        ("json", json!({})),
-        ("json", json!({"exclude": ["a"]})),
-        ("json", json!({"mapping": {"/a": ""}})),
-        ("json", json!({"mapping": {"/a": "dup", "/b": "dup"}})),
-        ("json", json!({"mapping": {"no_slash": "key"}})),
-        ("regex", json!({"mapping": {"absent": "key"}})),
-        ("regex", json!({"unpack_all": true, "exclude": ["absent"]})),
-        ("json", json!({"unknown_field": true})),
+        (
+            "csv",
+            json!({"unpack_all": true}),
+            "only supported for json and regex",
+        ),
+        (
+            "json",
+            json!({}),
+            "attributes requires unpack_all or a non-empty mapping",
+        ),
+        (
+            "json",
+            json!({"mapping": {"/a": "a"}, "exclude": ["/b"]}),
+            "attributes.exclude requires unpack_all",
+        ),
+        (
+            "regex",
+            json!({"mapping": {"message": "msg"}, "exclude": ["ts"]}),
+            "attributes.exclude requires unpack_all",
+        ),
+        (
+            "json",
+            json!({"mapping": {"/a": "a"}, "skip_consumed": false}),
+            "attributes.skip_consumed requires unpack_all",
+        ),
+        (
+            "regex",
+            json!({"mapping": {"message": "msg"}, "skip_consumed": true}),
+            "attributes.skip_consumed requires unpack_all",
+        ),
+        (
+            "json",
+            json!({"unpack_all": true, "exclude": ["secret"]}),
+            "invalid JSON pointer",
+        ),
+        (
+            "json",
+            json!({"unpack_all": true, "exclude": ["/nested/secret"]}),
+            "top-level JSON pointer",
+        ),
+        (
+            "json",
+            json!({"unpack_all": true, "exclude": ["/"]}),
+            "top-level JSON pointer",
+        ),
+        (
+            "json",
+            json!({"unpack_all": true, "exclude": [""]}),
+            "top-level JSON pointer",
+        ),
+        (
+            "json",
+            json!({"unpack_all": true, "exclude": ["/a", "/a"]}),
+            "duplicate attributes.exclude entry",
+        ),
+        (
+            "regex",
+            json!({"unpack_all": true, "exclude": [""]}),
+            "attributes.exclude entry cannot be empty",
+        ),
+        (
+            "regex",
+            json!({"unpack_all": true, "exclude": ["ts", "ts"]}),
+            "duplicate attributes.exclude entry",
+        ),
+        (
+            "json",
+            json!({"mapping": {"/a": ""}}),
+            "attribute target key cannot be empty",
+        ),
+        (
+            "json",
+            json!({"mapping": {"/a": "dup", "/b": "dup"}}),
+            "duplicate attribute target key",
+        ),
+        (
+            "json",
+            json!({"mapping": {"no_slash": "key"}}),
+            "invalid JSON pointer",
+        ),
+        (
+            "json",
+            json!({"mapping": {"/bad~2": "key"}}),
+            "invalid JSON pointer",
+        ),
+        (
+            "regex",
+            json!({"mapping": {"absent": "key"}}),
+            "unknown regex capture",
+        ),
+        (
+            "regex",
+            json!({"unpack_all": true, "exclude": ["absent"]}),
+            "unknown regex capture",
+        ),
+        ("json", json!({"unknown_field": true}), "unknown field"),
     ];
-    for (format, attrs) in cases {
+    for (format, attrs, expected_err) in cases {
         let mut config = parsing_config(format);
         config["attributes"] = attrs.clone();
+        let validate_err = validate_log_parser_config(&config)
+            .expect_err(&format!("expected validate error for {format} {attrs}"));
         assert!(
-            validate_log_parser_config(&config).is_err(),
-            "{format} {attrs}"
+            validate_err.to_string().contains(expected_err),
+            "{format} {attrs}: expected error containing {expected_err:?}, got {validate_err}"
         );
+        let create_err = match try_create_with_config(config, &runtime) {
+            Ok(_) => panic!("expected create error for {format} {attrs}"),
+            Err(err) => err,
+        };
         assert!(
-            try_create_with_config(config, &runtime).is_err(),
-            "{format} {attrs}"
+            create_err.to_string().contains(expected_err),
+            "{format} {attrs}: expected create error containing {expected_err:?}, got {create_err}"
         );
     }
 }
