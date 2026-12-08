@@ -32,7 +32,7 @@ use std::{
     task::Waker,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 const SCHEDULER_STEPS_PER_TURN: usize = 64;
@@ -124,21 +124,16 @@ impl Source {
     }
 }
 
-enum AdmissionReply {
-    Rescan,
-    Committed(FileLocator),
-}
-
 pub(super) struct Offer {
     source: Source,
-    reply: oneshot::Sender<AdmissionReply>,
+    reply: oneshot::Sender<()>,
 }
 
 /// Latest source-read permission shared by discovery and admission/scheduling.
 #[derive(Clone)]
 pub(super) struct Intake {
     pub(super) budget: Arc<ProbeBudget>,
-    pub(super) paused: tokio::sync::watch::Receiver<bool>,
+    pub(super) paused: watch::Receiver<bool>,
 }
 
 impl Intake {
@@ -162,8 +157,10 @@ impl Intake {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn discover(
     mut scanner: Scanner<PathPolicy>,
+    active_locator: watch::Receiver<Option<FileLocator>>,
     channels: Discovery<Offer>,
     mut intake: Intake,
     cancel: Cancellation,
@@ -173,7 +170,6 @@ pub(super) fn discover(
 ) {
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
-    let mut committed: Option<FileLocator> = None;
     while !cancel.is_cancelled() {
         if *intake.paused.borrow() {
             let resumed = futures::executor::block_on(async {
@@ -192,8 +188,8 @@ pub(super) fn discover(
             return;
         }
         if let Ok(source) = observed {
-            // Skip re-offering while the configured path still resolves to the committed inode.
-            if committed != Some(source.locator) {
+            // Skip re-offering while the configured path still resolves to the active inode.
+            if *active_locator.borrow() != Some(source.locator) {
                 let (reply, result) = oneshot::channel();
                 if let Err(error) = channels.observe(Offer { source, reply }) {
                     if !cancel.is_cancelled() {
@@ -206,17 +202,15 @@ pub(super) fn discover(
                     }
                     return;
                 }
-                let decision = futures::executor::block_on(async {
+                let settled = futures::executor::block_on(async {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => None,
-                        result = result => result.ok(),
+                        _ = cancel.cancelled() => false,
+                        result = result => result.is_ok(),
                     }
                 });
-                match decision {
-                    Some(AdmissionReply::Committed(locator)) => committed = Some(locator),
-                    Some(AdmissionReply::Rescan) => {}
-                    None => return,
+                if !settled {
+                    return;
                 }
             }
         } else if let Err((reason, errno)) = observed
@@ -294,7 +288,12 @@ fn lookup_literal(
     }
 }
 
-pub(super) type ScannerSetup = (Scanner<PathPolicy>, Duration, u8);
+pub(super) type ScannerSetup = (
+    Scanner<PathPolicy>,
+    watch::Receiver<Option<FileLocator>>,
+    Duration,
+    u8,
+);
 
 struct ActiveReader {
     key: ReaderKey,
@@ -386,9 +385,11 @@ pub(super) fn run(
     let on_truncate = settings.settings().rotation.on_truncate;
     let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
     let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
+    let (active_locator_tx, active_locator_rx) = watch::channel(None);
     scanner_tx
         .send((
             scanner,
+            active_locator_rx,
             reconcile_interval,
             u8::try_from(settings.settings().discovery.reconcile_jitter_percent)?,
         ))
@@ -414,6 +415,7 @@ pub(super) fn run(
         offer,
         seed,
         &binding,
+        &active_locator_tx,
         &owner,
         &mut scheduler,
         delivery
@@ -626,6 +628,7 @@ pub(super) fn run(
                             Err(FileAccessError::LocatorChanged { .. }) => {
                                 // The truncated file was concurrently replaced by a new inode.
                                 lease.release()?;
+                                let _ = active_locator_tx.send_replace(None);
                                 let Some(next_active) = admit_replacement(
                                     None,
                                     &mut endpoint,
@@ -636,6 +639,7 @@ pub(super) fn run(
                                     reconcile_interval,
                                     store_backoff,
                                     &binding,
+                                    &active_locator_tx,
                                     &mut scheduler,
                                     sink,
                                     #[cfg(test)]
@@ -762,6 +766,7 @@ pub(super) fn run(
                                     .map_err(|e| format!("retire evicted rotated reader: {e:?}"))?;
                                 lease.release()?;
                             }
+                            let _ = active_locator_tx.send_replace(None);
                             let Some(next_active) = admit_replacement(
                                 offer.map(|o| *o),
                                 &mut endpoint,
@@ -772,6 +777,7 @@ pub(super) fn run(
                                 reconcile_interval,
                                 store_backoff,
                                 &binding,
+                                &active_locator_tx,
                                 &mut scheduler,
                                 sink,
                                 #[cfg(test)]
@@ -871,7 +877,7 @@ pub(super) fn run(
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(offer)) => {
                 if offer.source.locator == active.locator {
-                    let _ = offer.reply.send(AdmissionReply::Committed(active.locator));
+                    let _ = offer.reply.send(());
                 } else {
                     // Pin the open rotated descriptor and wake it immediately to drain trailing bytes.
                     let _ = scheduler.pin(active.key);
@@ -903,6 +909,7 @@ fn admit_replacement<O, C: Fn() -> Instant>(
     reconcile_interval: Duration,
     store_backoff: Duration,
     binding: &Rc<RefCell<Option<Source>>>,
+    active_locator: &watch::Sender<Option<FileLocator>>,
     scheduler: &mut Scheduler<LinuxIo<O>>,
     sink: &mut Batcher<C>,
     #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
@@ -929,7 +936,7 @@ where
     else {
         return Ok(None);
     };
-    let active = install_reader(offer, seed, binding, owner, scheduler, sink)?;
+    let active = install_reader(offer, seed, binding, active_locator, owner, scheduler, sink)?;
     scheduler.resume_sink();
     Ok(Some(active))
 }
@@ -938,6 +945,7 @@ fn install_reader<O, C: Fn() -> Instant>(
     offer: Offer,
     seed: ReaderSeed,
     binding: &Rc<RefCell<Option<Source>>>,
+    active_locator: &watch::Sender<Option<FileLocator>>,
     owner: &IdentityOwner,
     scheduler: &mut Scheduler<LinuxIo<O>>,
     sink: &mut Batcher<C>,
@@ -959,7 +967,8 @@ where
     let framing_resume = record.framing_resume;
     let advisory_path = record.advisory_path.clone();
     *binding.borrow_mut() = Some(offer.source);
-    let _ = offer.reply.send(AdmissionReply::Committed(locator));
+    let _ = active_locator.send_replace(Some(locator));
+    let _ = offer.reply.send(());
     let key = scheduler
         .admit(seed)
         .map_err(|_| "reader admission failed")?;
@@ -1156,7 +1165,7 @@ fn await_admission(
                         return Ok(seed.map(|seed| (offer, seed)));
                     }
                     Admission::Ignored | Admission::Deferred => {
-                        let _ = offer.reply.send(AdmissionReply::Rescan);
+                        let _ = offer.reply.send(());
                         #[cfg(test)]
                         if let Some(probe) = probe {
                             probe.rescan_requested();
@@ -1296,13 +1305,24 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
         cancel.clone(),
         cancel.clone(),
     );
-    let (_pause, paused) = tokio::sync::watch::channel(false);
+    let (_pause, paused) = watch::channel(false);
+    let (_active_tx, active_rx) = watch::channel(None);
     let intake = Intake { budget, paused };
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let path = &file;
-        let _worker = scope
-            .spawn(move || discover(scanner, out, intake, stop, Duration::from_secs(1), 0, path));
+        let _worker = scope.spawn(move || {
+            discover(
+                scanner,
+                active_rx,
+                out,
+                intake,
+                stop,
+                Duration::from_secs(1),
+                0,
+                path,
+            )
+        });
         let received = input.next_until(true, Some(Instant::now() + Duration::from_secs(60)));
         let _ = cancel.cancel();
         let Input::Observation(offer) = received.unwrap() else {

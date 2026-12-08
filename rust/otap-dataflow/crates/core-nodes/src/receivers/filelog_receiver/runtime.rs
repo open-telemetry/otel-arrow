@@ -154,9 +154,11 @@ impl local::Receiver<OtapPdata> for Receiver {
         let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
-                if let Ok((scanner, interval, jitter)) = scanner_rx.blocking_recv() {
+                if let Ok((scanner, active_locator, interval, jitter)) = scanner_rx.blocking_recv()
+                {
                     runtime_worker::discover(
                         scanner,
+                        active_locator,
                         observations,
                         discovery_intake,
                         cancel,
