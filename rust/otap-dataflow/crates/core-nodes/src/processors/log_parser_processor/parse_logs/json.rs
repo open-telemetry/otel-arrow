@@ -100,23 +100,32 @@ impl Document {
         start..self.text.len()
     }
 
-    fn contains_key(&self, hash: u64, parent: usize, key: &str) -> bool {
+    fn find_key_hashed(&self, hash: u64, parent: usize, key: &str) -> Option<usize> {
         self.keys
             .find(hash, |entry| {
                 let node = &self.nodes[entry.node_index];
                 node.parent == parent && &self.text[node.key.clone()] == key
             })
-            .is_some()
+            .map(|entry| entry.node_index)
     }
 
-    fn has_key(&self, parent: usize, key: &str) -> bool {
+    #[cfg(test)]
+    fn contains_key(&self, hash: u64, parent: usize, key: &str) -> bool {
+        self.find_key_hashed(hash, parent, key).is_some()
+    }
+
+    fn find_key(&self, parent: usize, key: &str) -> Option<usize> {
         if self.keys.capacity() == 0 {
-            return self.inline_keys.iter().any(|node_index| {
-                let node = &self.nodes[*node_index];
+            return self.inline_keys.iter().copied().find(|&node_index| {
+                let node = &self.nodes[node_index];
                 node.parent == parent && &self.text[node.key.clone()] == key
             });
         }
-        self.contains_key(self.key_hasher.hash_one((parent, key)), parent, key)
+        self.find_key_hashed(self.key_hasher.hash_one((parent, key)), parent, key)
+    }
+
+    fn has_key(&self, parent: usize, key: &str) -> bool {
+        self.find_key(parent, key).is_some()
     }
 
     fn index_key(&mut self, node_index: usize) {
@@ -153,13 +162,8 @@ impl Document {
     fn lookup_index(&self, tokens: &[String]) -> Option<usize> {
         let mut current = 0;
         for token in tokens {
-            let mut children = self
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| node.parent == current);
-            let found = match self.nodes[current].value {
-                Value::Object => children.find(|(_, node)| &self.text[node.key.clone()] == token),
+            current = match self.nodes[current].value {
+                Value::Object => self.find_key(current, token)?,
                 Value::Array => {
                     if token.is_empty()
                         || !token.bytes().all(|byte| byte.is_ascii_digit())
@@ -168,12 +172,16 @@ impl Document {
                         return None;
                     }
                     let index = token.parse::<usize>().ok()?;
-                    children.nth(index)
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .skip(current + 1)
+                        .filter(|(_, node)| node.parent == current)
+                        .nth(index)?
+                        .0
                 }
                 _ => return None,
             };
-            let (index, _) = found?;
-            current = index;
         }
         Some(current)
     }
