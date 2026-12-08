@@ -329,7 +329,9 @@ impl Config {
             Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
             _ => host.to_string(),
         };
-        validate_kubelet_url(&format!("https://{formatted_host}:{DEFAULT_KUBELET_PORT}/pods"))
+        validate_kubelet_url(&format!(
+            "https://{formatted_host}:{DEFAULT_KUBELET_PORT}/pods"
+        ))
     }
 }
 
@@ -380,6 +382,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Scenario: Constructing the default `k8sattributes` processor configuration.
+    /// Guarantees: Default field values match documented defaults and pass static validation.
     #[test]
     fn test_default_config_is_valid() {
         let cfg = Config::default();
@@ -395,6 +399,8 @@ mod tests {
         assert!(cfg.validate().is_ok());
     }
 
+    /// Scenario: Deserializing a fully customized `k8sattributes` JSON configuration.
+    /// Guarantees: Custom durations, association sources, and label allowlists deserialize cleanly.
     #[test]
     fn test_deserialize_custom_config() {
         let raw = json!({
@@ -436,29 +442,153 @@ mod tests {
         assert!(!cfg.extract.labels.should_extract("other"));
     }
 
+    /// Scenario: Validating invalid `Config` fields and unknown nested JSON keys.
+    /// Guarantees: Static validation and `deny_unknown_fields` reject every invalid combination.
     #[test]
     fn test_rejects_unknown_fields_and_invalid_values() {
-        let unknown: Result<Config, _> = serde_json::from_value(json!({"bogus": true}));
-        assert!(unknown.is_err());
+        for raw in [
+            json!({"bogus": true}),
+            json!({"pod_association": {"bogus": true}}),
+            json!({"extract": {"bogus": true}}),
+            json!({"extract": {"labels": {"bogus": true}}}),
+        ] {
+            let parsed: Result<Config, _> = serde_json::from_value(raw);
+            assert!(parsed.is_err());
+        }
 
-        let mut cfg = Config {
-            kubelet_endpoint: Some("ftp://127.0.0.1/pods".to_string()),
+        let cases: Vec<(&str, Config)> = vec![
+            (
+                "empty endpoint",
+                Config {
+                    kubelet_endpoint: Some("   ".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "unsupported scheme",
+                Config {
+                    kubelet_endpoint: Some("ftp://127.0.0.1/pods".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "embedded userinfo",
+                Config {
+                    kubelet_endpoint: Some("https://user:pass@127.0.0.1:10250/pods".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "zero refresh interval",
+                Config {
+                    refresh_interval: Duration::ZERO,
+                    ..Config::default()
+                },
+            ),
+            (
+                "zero request timeout",
+                Config {
+                    request_timeout: Duration::ZERO,
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty association sources",
+                Config {
+                    pod_association: PodAssociationConfig {
+                        sources: Vec::new(),
+                        ..PodAssociationConfig::default()
+                    },
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty file_path_attribute",
+                Config {
+                    pod_association: PodAssociationConfig {
+                        file_path_attribute: "   ".to_string(),
+                        ..PodAssociationConfig::default()
+                    },
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty label prefix when all enabled",
+                Config {
+                    extract: ExtractConfig {
+                        labels: LabelsConfig {
+                            prefix: String::new(),
+                            all: true,
+                            allowlist: Vec::new(),
+                        },
+                        ..ExtractConfig::default()
+                    },
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty label prefix when allowlist enabled",
+                Config {
+                    extract: ExtractConfig {
+                        labels: LabelsConfig {
+                            prefix: String::new(),
+                            all: false,
+                            allowlist: vec!["app".to_string()],
+                        },
+                        ..ExtractConfig::default()
+                    },
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty token_file",
+                Config {
+                    token_file: Some("  ".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "empty ca_file",
+                Config {
+                    ca_file: Some("  ".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "both insecure_skip_verify and ca_file",
+                Config {
+                    ca_file: Some("/etc/ssl/ca.pem".to_string()),
+                    insecure_skip_verify: true,
+                    ..Config::default()
+                },
+            ),
+        ];
+
+        for (label, cfg) in cases {
+            assert!(
+                cfg.validate().is_err(),
+                "expected validation failure for case: {label}"
+            );
+        }
+
+        // Empty label prefix is permitted when label extraction is disabled.
+        let disabled_labels = Config {
+            extract: ExtractConfig {
+                labels: LabelsConfig {
+                    prefix: String::new(),
+                    all: false,
+                    allowlist: Vec::new(),
+                },
+                ..ExtractConfig::default()
+            },
             ..Config::default()
         };
-        assert!(cfg.validate().is_err());
-
-        cfg.kubelet_endpoint = Some("https://user:pass@127.0.0.1:10250/pods".to_string());
-        assert!(cfg.validate().is_err());
-
-        cfg.kubelet_endpoint = Some("https://127.0.0.1:10250/pods".to_string());
-        cfg.refresh_interval = Duration::ZERO;
-        assert!(cfg.validate().is_err());
-
-        cfg.refresh_interval = Duration::from_secs(10);
-        cfg.pod_association.sources.clear();
-        assert!(cfg.validate().is_err());
+        assert!(disabled_labels.validate().is_ok());
     }
 
+    /// Scenario: Resolving the default kubelet endpoint from `HOST_IP` and sanitizing URLs for logs.
+    /// Guarantees: IPv4 resolves directly, IPv6 is bracketed, injection/empty/missing `HOST_IP`
+    /// fails, and query/fragment portions are stripped before logging.
     #[test]
     fn test_resolve_default_endpoint_from_host_ip() {
         let cfg = Config::default();
@@ -466,7 +596,7 @@ mod tests {
         let ipv4 = cfg
             .resolve_kubelet_endpoint_with(|key| {
                 if key == DEFAULT_HOST_IP_ENV {
-                    Ok("10.0.0.5".to_string())
+                    Ok(" 10.0.0.5\n".to_string())
                 } else {
                     Err(std::env::VarError::NotPresent)
                 }
@@ -479,11 +609,24 @@ mod tests {
             .expect("brackets IPv6 HOST_IP");
         assert_eq!(ipv6.as_str(), "https://[fd00::1]:10250/pods");
 
-        let injected =
-            cfg.resolve_kubelet_endpoint_with(|_| Ok("x@attacker.example/pods#".to_string()));
-        assert!(injected.is_err());
+        assert!(
+            cfg.resolve_kubelet_endpoint_with(|_| Ok("   ".to_string()))
+                .is_err()
+        );
+        assert!(
+            cfg.resolve_kubelet_endpoint_with(|_| Ok("x@attacker.example/pods#".to_string()))
+                .is_err()
+        );
+        assert!(
+            cfg.resolve_kubelet_endpoint_with(|_| Err(std::env::VarError::NotPresent))
+                .is_err()
+        );
 
-        let missing = cfg.resolve_kubelet_endpoint_with(|_| Err(std::env::VarError::NotPresent));
-        assert!(missing.is_err());
+        let url = validate_kubelet_url("https://10.0.0.5:10250/pods?token=secret#frag")
+            .expect("valid url");
+        assert_eq!(
+            sanitize_endpoint_for_log(&url),
+            "https://10.0.0.5:10250/pods"
+        );
     }
 }

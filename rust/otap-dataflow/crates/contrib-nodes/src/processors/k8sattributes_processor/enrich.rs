@@ -425,12 +425,10 @@ fn replace_resource_ids(
             None
         };
 
-        let new_struct =
-            StructArray::try_new(child_fields.clone().into(), child_arrays, new_nulls).map_err(
-                |e| EngineError::PdataConversionError {
-                    error: format!("failed to rebuild resource struct: {e}"),
-                },
-            )?;
+        let new_struct = StructArray::try_new(child_fields.clone().into(), child_arrays, new_nulls)
+            .map_err(|e| EngineError::PdataConversionError {
+                error: format!("failed to rebuild resource struct: {e}"),
+            })?;
 
         let existing_field = &fields[res_idx];
         fields[res_idx] = Arc::new(
@@ -766,7 +764,9 @@ fn append_existing_attr_row(
             builder.any_values_builder.append_str(val.as_bytes());
         }
         AttributeValueType::Int => {
-            let val = int_acc.and_then(|c| c.value_at(row_idx)).unwrap_or_default();
+            let val = int_acc
+                .and_then(|c| c.value_at(row_idx))
+                .unwrap_or_default();
             builder.any_values_builder.append_int(val);
         }
         AttributeValueType::Double => {
@@ -813,5 +813,786 @@ fn append_existing_attr_row(
 fn conversion_err(err: impl std::fmt::Display) -> EngineError {
     EngineError::PdataConversionError {
         error: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{DictionaryArray, Int64Array, StringArray, UInt32Array};
+    use arrow::datatypes::{UInt8Type, UInt16Type};
+    use bytes::BytesMut;
+    use otel_arrow_dfe_pdata::TryIntoWithOptions;
+    use otel_arrow_dfe_pdata::otap::Logs;
+    use otel_arrow_dfe_pdata::otap::transform::transport_optimize::apply_transport_optimized_encodings;
+    use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::{
+        collector::{
+            logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+            trace::v1::ExportTraceServiceRequest,
+        },
+        common::v1::{AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList},
+        logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber},
+        metrics::v1::{Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics},
+        resource::v1::Resource,
+        trace::v1::{ResourceSpans, ScopeSpans, Span},
+    };
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
+    use prost::Message as ProstMessage;
+
+    fn logs_to_otap(req: &ExportLogsServiceRequest) -> OtapArrowRecords {
+        let mut bytes = BytesMut::new();
+        req.encode(&mut bytes).expect("encode logs");
+        let payload: OtapPayload = OtlpProtoBytes::ExportLogsRequest(bytes.freeze()).into();
+        payload.try_into_with_default().expect("logs to otap")
+    }
+
+    fn otap_to_logs(records: OtapArrowRecords) -> ExportLogsServiceRequest {
+        let otlp: OtlpProtoBytes = OtapPayload::from_otap(records)
+            .try_into_with_default()
+            .expect("otap to logs");
+        let OtlpProtoBytes::ExportLogsRequest(bytes) = otlp else {
+            panic!("expected ExportLogsRequest");
+        };
+        ExportLogsServiceRequest::decode(bytes.as_ref()).expect("decode logs")
+    }
+
+    fn metrics_to_otap(req: &ExportMetricsServiceRequest) -> OtapArrowRecords {
+        let mut bytes = BytesMut::new();
+        req.encode(&mut bytes).expect("encode metrics");
+        let payload: OtapPayload = OtlpProtoBytes::ExportMetricsRequest(bytes.freeze()).into();
+        payload.try_into_with_default().expect("metrics to otap")
+    }
+
+    fn otap_to_metrics(records: OtapArrowRecords) -> ExportMetricsServiceRequest {
+        let otlp: OtlpProtoBytes = OtapPayload::from_otap(records)
+            .try_into_with_default()
+            .expect("otap to metrics");
+        let OtlpProtoBytes::ExportMetricsRequest(bytes) = otlp else {
+            panic!("expected ExportMetricsRequest");
+        };
+        ExportMetricsServiceRequest::decode(bytes.as_ref()).expect("decode metrics")
+    }
+
+    fn traces_to_otap(req: &ExportTraceServiceRequest) -> OtapArrowRecords {
+        let mut bytes = BytesMut::new();
+        req.encode(&mut bytes).expect("encode traces");
+        let payload: OtapPayload = OtlpProtoBytes::ExportTracesRequest(bytes.freeze()).into();
+        payload.try_into_with_default().expect("traces to otap")
+    }
+
+    fn otap_to_traces(records: OtapArrowRecords) -> ExportTraceServiceRequest {
+        let otlp: OtlpProtoBytes = OtapPayload::from_otap(records)
+            .try_into_with_default()
+            .expect("otap to traces");
+        let OtlpProtoBytes::ExportTracesRequest(bytes) = otlp else {
+            panic!("expected ExportTracesRequest");
+        };
+        ExportTraceServiceRequest::decode(bytes.as_ref()).expect("decode traces")
+    }
+
+    fn unique_attrs(resource: Option<&Resource>) -> HashMap<String, AnyValue> {
+        let mut map = HashMap::new();
+        if let Some(res) = resource {
+            for kv in &res.attributes {
+                let val = kv.value.clone().unwrap_or_default();
+                let prev = map.insert(kv.key.clone(), val);
+                assert!(
+                    prev.is_none(),
+                    "duplicate resource attribute key: {}",
+                    kv.key
+                );
+            }
+        }
+        map
+    }
+
+    /// Scenario: Enriching an `OtapArrowRecords` batch with no root batch or zero rows.
+    /// Guarantees: Enrichment succeeds as a no-op with zero hits and zero misses.
+    #[test]
+    fn test_enrich_empty_batch_is_noop() {
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        let snapshot = PodCacheSnapshot::default();
+        let stats = enrich_otap_batch(&mut records, &snapshot, &PodAssociationConfig::default())
+            .expect("empty batch should succeed");
+        assert_eq!(stats, EnrichmentStats::default());
+    }
+
+    /// Scenario: Enriching Metrics and Traces batches via `k8s.namespace.name` and `k8s.pod.name`.
+    /// Guarantees: Resource attributes are enriched and child payloads (`NumberDataPoints`,
+    /// `Span` fields, and scope attributes) survive intact through OTLP round-trip.
+    #[test]
+    fn test_enrich_metrics_and_traces_preserve_child_payloads() {
+        let snapshot = PodCacheSnapshot::from_entries(vec![(
+            "prod",
+            "api-0",
+            vec![
+                ("k8s.pod.uid", "uid-api-0"),
+                ("k8s.node.name", "node-a"),
+                ("k8s.statefulset.name", "api"),
+            ],
+        )]);
+        let assoc = PodAssociationConfig::default();
+
+        // Metrics batch.
+        let metrics_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics::new(
+                Resource {
+                    attributes: vec![
+                        KeyValue::new("k8s.namespace.name", AnyValue::new_string("prod")),
+                        KeyValue::new("k8s.pod.name", AnyValue::new_string("api-0")),
+                    ],
+                    ..Default::default()
+                },
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build().name("meter").finish(),
+                    vec![
+                        Metric::build()
+                            .name("requests_total")
+                            .data_gauge(Gauge::new(vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(100u64)
+                                    .value_double(42.5)
+                                    .finish(),
+                            ]))
+                            .finish(),
+                    ],
+                )],
+            )],
+        };
+        let mut metrics_otap = metrics_to_otap(&metrics_req);
+        let m_stats = enrich_otap_batch(&mut metrics_otap, &snapshot, &assoc).expect("metrics");
+        assert_eq!(
+            m_stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 0
+            }
+        );
+        let m_out = otap_to_metrics(metrics_otap);
+        let m_attrs = unique_attrs(m_out.resource_metrics[0].resource.as_ref());
+        assert_eq!(
+            m_attrs.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("uid-api-0"))
+        );
+        assert_eq!(
+            m_attrs.get("k8s.statefulset.name"),
+            Some(&AnyValue::new_string("api"))
+        );
+        assert_eq!(
+            m_out.resource_metrics[0].scope_metrics[0].metrics[0].name,
+            "requests_total"
+        );
+
+        // Traces batch.
+        let traces_req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans::new(
+                Resource {
+                    attributes: vec![
+                        KeyValue::new("k8s.namespace.name", AnyValue::new_string("prod")),
+                        KeyValue::new("k8s.pod.name", AnyValue::new_string("api-0")),
+                    ],
+                    ..Default::default()
+                },
+                vec![ScopeSpans::new(
+                    InstrumentationScope::build().name("tracer").finish(),
+                    vec![
+                        Span::build()
+                            .trace_id(vec![1u8; 16])
+                            .span_id(vec![2u8; 8])
+                            .name("GET /health")
+                            .start_time_unix_nano(10u64)
+                            .end_time_unix_nano(20u64)
+                            .finish(),
+                    ],
+                )],
+            )],
+        };
+        let mut traces_otap = traces_to_otap(&traces_req);
+        let t_stats = enrich_otap_batch(&mut traces_otap, &snapshot, &assoc).expect("traces");
+        assert_eq!(
+            t_stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 0
+            }
+        );
+        let t_out = otap_to_traces(traces_otap);
+        let t_attrs = unique_attrs(t_out.resource_spans[0].resource.as_ref());
+        assert_eq!(
+            t_attrs.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("uid-api-0"))
+        );
+        assert_eq!(
+            t_attrs.get("k8s.node.name"),
+            Some(&AnyValue::new_string("node-a"))
+        );
+        assert_eq!(
+            t_out.resource_spans[0].scope_spans[0].spans[0].name,
+            "GET /health"
+        );
+    }
+
+    /// Scenario: Enriching transport-optimized (delta/quasi-delta encoded) OTAP log batches on both
+    /// cache hit and cache miss.
+    /// Guarantees: Cache hits decode transport encodings and enrich cleanly, while cache misses
+    /// leave the incoming transport-encoded batch completely untouched.
+    #[test]
+    fn test_enrich_transport_optimized_batches_hit_and_miss() {
+        let req = ExportLogsServiceRequest::new(vec![
+            ResourceLogs::new(
+                Resource {
+                    attributes: vec![
+                        KeyValue::new("k8s.namespace.name", AnyValue::new_string("ns")),
+                        KeyValue::new("k8s.pod.name", AnyValue::new_string("pod-1")),
+                    ],
+                    ..Default::default()
+                },
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        LogRecord::build()
+                            .time_unix_nano(1u64)
+                            .severity_number(SeverityNumber::Info)
+                            .body(AnyValue::new_string("msg1"))
+                            .finish(),
+                    ],
+                )],
+            ),
+            ResourceLogs::new(
+                Resource {
+                    attributes: vec![
+                        KeyValue::new("k8s.namespace.name", AnyValue::new_string("ns")),
+                        KeyValue::new("k8s.pod.name", AnyValue::new_string("pod-2")),
+                    ],
+                    ..Default::default()
+                },
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        LogRecord::build()
+                            .time_unix_nano(2u64)
+                            .severity_number(SeverityNumber::Info)
+                            .body(AnyValue::new_string("msg2"))
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+
+        let mut encoded = logs_to_otap(&req);
+        for payload_type in [ArrowPayloadType::Logs, ArrowPayloadType::ResourceAttrs] {
+            if let Some(rb) = encoded.get(payload_type).cloned() {
+                let (opt, _) = apply_transport_optimized_encodings(&payload_type, &rb)
+                    .expect("apply transport optimization");
+                encoded.set(payload_type, opt).expect("set opt batch");
+            }
+        }
+
+        // Cache miss leaves the batch untouched.
+        let mut miss_batch = encoded.clone();
+        let miss_stats = enrich_otap_batch(
+            &mut miss_batch,
+            &PodCacheSnapshot::default(),
+            &PodAssociationConfig::default(),
+        )
+        .expect("miss succeeds");
+        assert_eq!(
+            miss_stats,
+            EnrichmentStats {
+                cache_hits: 0,
+                cache_misses: 2
+            }
+        );
+        assert_eq!(miss_batch, encoded);
+
+        // Cache hit enriches pod-1 while preserving pod-2.
+        let snapshot =
+            PodCacheSnapshot::from_entries(vec![("ns", "pod-1", vec![("k8s.pod.uid", "uid-1")])]);
+        let hit_stats =
+            enrich_otap_batch(&mut encoded, &snapshot, &PodAssociationConfig::default())
+                .expect("hit succeeds");
+        assert_eq!(
+            hit_stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 1
+            }
+        );
+        let out = otap_to_logs(encoded);
+        assert_eq!(out.resource_logs.len(), 2);
+        let pod1 = out
+            .resource_logs
+            .iter()
+            .find(|rl| {
+                unique_attrs(rl.resource.as_ref()).get("k8s.pod.name")
+                    == Some(&AnyValue::new_string("pod-1"))
+            })
+            .expect("pod-1 resource");
+        assert_eq!(
+            unique_attrs(pod1.resource.as_ref()).get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("uid-1"))
+        );
+    }
+
+    /// Scenario: Enriching a batch whose existing resource attributes contain OTAP default values
+    /// (`""`, `0`, `0.0`, `b""`) alongside non-default `Double`, `Bool`, `Bytes`, `Slice`, `Map`,
+    /// and `Empty` attributes.
+    /// Guarantees: Every existing attribute type and default value is preserved without silent drop.
+    #[test]
+    fn test_enrich_preserves_otap_default_valued_and_all_typed_attributes() {
+        let req = ExportLogsServiceRequest::new(vec![ResourceLogs::new(
+            Resource {
+                attributes: vec![
+                    KeyValue::new("k8s.namespace.name", AnyValue::new_string("default")),
+                    KeyValue::new("k8s.pod.name", AnyValue::new_string("worker-0")),
+                    KeyValue::new("default.str", AnyValue::new_string("")),
+                    KeyValue::new("default.int", AnyValue::new_int(0)),
+                    KeyValue::new("default.double", AnyValue::new_double(0.0)),
+                    KeyValue::new("default.bytes", AnyValue::new_bytes(Vec::new())),
+                    KeyValue::new("nondefault.double", AnyValue::new_double(3.25)),
+                    KeyValue::new("nondefault.bool", AnyValue::new_bool(false)),
+                    KeyValue::new("nondefault.bytes", AnyValue::new_bytes(vec![0xde, 0xad])),
+                    KeyValue::new(
+                        "nondefault.slice",
+                        AnyValue::new_array(ArrayValue::new(vec![AnyValue::new_string("a")])),
+                    ),
+                    KeyValue::new(
+                        "nondefault.map",
+                        AnyValue::new_kvlist(KeyValueList::new(vec![KeyValue::new(
+                            "nested",
+                            AnyValue::new_int(7),
+                        )])),
+                    ),
+                    KeyValue {
+                        key: "explicit.empty".to_string(),
+                        value: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![ScopeLogs::new(
+                InstrumentationScope::default(),
+                vec![
+                    LogRecord::build()
+                        .time_unix_nano(1u64)
+                        .severity_number(SeverityNumber::Info)
+                        .body(AnyValue::new_string("hello"))
+                        .finish(),
+                ],
+            )],
+        )]);
+
+        let mut records = logs_to_otap(&req);
+        let snapshot = PodCacheSnapshot::from_entries(vec![(
+            "default",
+            "worker-0",
+            vec![("k8s.pod.uid", "uid-worker-0")],
+        )]);
+        let stats = enrich_otap_batch(&mut records, &snapshot, &PodAssociationConfig::default())
+            .expect("enrichment succeeds");
+        assert_eq!(stats.cache_hits, 1);
+
+        let out = otap_to_logs(records);
+        let attrs = unique_attrs(out.resource_logs[0].resource.as_ref());
+        assert_eq!(
+            attrs.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("uid-worker-0"))
+        );
+        assert_eq!(attrs.get("default.str"), Some(&AnyValue::new_string("")));
+        assert_eq!(attrs.get("default.int"), Some(&AnyValue::new_int(0)));
+        assert_eq!(
+            attrs.get("default.double"),
+            Some(&AnyValue::new_double(0.0))
+        );
+        assert_eq!(
+            attrs.get("default.bytes"),
+            Some(&AnyValue::new_bytes(Vec::new()))
+        );
+        assert_eq!(
+            attrs.get("nondefault.double"),
+            Some(&AnyValue::new_double(3.25))
+        );
+        assert_eq!(
+            attrs.get("nondefault.bool"),
+            Some(&AnyValue::new_bool(false))
+        );
+        assert_eq!(
+            attrs.get("nondefault.bytes"),
+            Some(&AnyValue::new_bytes(vec![0xde, 0xad]))
+        );
+        assert!(attrs.contains_key("nondefault.slice"));
+        assert!(attrs.contains_key("nondefault.map"));
+        assert!(attrs.contains_key("explicit.empty"));
+    }
+
+    /// Scenario: Enriching a batch whose `resource` `StructArray` has null rows (with non-null
+    /// stale sibling values underneath) where only row 0 matches a pod and row 1 stays unmatched,
+    /// plus a batch missing the `resource` column entirely.
+    /// Guarantees: Row 0 becomes valid in the rebuilt `StructArray` with its stale sibling column
+    /// masked to null, row 1 stays null, and missing `resource` columns gain a new struct.
+    #[test]
+    fn test_enrich_partial_null_resource_struct_sibling_masking_and_missing_resource_col() {
+        let id_field =
+            Arc::new(Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding());
+        let schema_url_field = Arc::new(Field::new(consts::SCHEMA_URL, DataType::Utf8, false));
+        let dropped_field = Arc::new(Field::new(
+            consts::DROPPED_ATTRIBUTES_COUNT,
+            DataType::UInt32,
+            false,
+        ));
+
+        // Both rows have struct-level NULL, masking stale values in `schema_url` and `dropped`.
+        let res_struct = StructArray::try_new(
+            vec![id_field, schema_url_field, dropped_field].into(),
+            vec![
+                Arc::new(UInt16Array::from(vec![None, None])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["stale-url-0", "stale-url-1"])) as ArrayRef,
+                Arc::new(UInt32Array::from(vec![99u32, 88u32])) as ArrayRef,
+            ],
+            Some(NullBuffer::from(vec![false, false])),
+        )
+        .expect("build null resource struct");
+
+        let root_schema = Arc::new(Schema::new(vec![
+            Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),
+            Field::new(consts::RESOURCE, res_struct.data_type().clone(), true),
+        ]));
+        let root_rb = RecordBatch::try_new(
+            root_schema,
+            vec![
+                Arc::new(UInt16Array::from(vec![Some(0u16), Some(1u16)])) as ArrayRef,
+                Arc::new(res_struct) as ArrayRef,
+            ],
+        )
+        .expect("root batch");
+
+        let mut log_attrs_builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+        log_attrs_builder.append_parent_id(&0);
+        log_attrs_builder.append_key("log.file.path");
+        log_attrs_builder
+            .any_values_builder
+            .append_str(b"/var/log/pods/ns_pod-a_uid/app/0.log");
+        let log_attrs_rb = log_attrs_builder.finish().expect("log attrs");
+
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records
+            .set(ArrowPayloadType::Logs, root_rb)
+            .expect("set logs");
+        records
+            .set(ArrowPayloadType::LogAttrs, log_attrs_rb.clone())
+            .expect("set log attrs");
+
+        let snapshot =
+            PodCacheSnapshot::from_entries(vec![("ns", "pod-a", vec![("k8s.pod.uid", "uid-a")])]);
+        let stats = enrich_otap_batch(&mut records, &snapshot, &PodAssociationConfig::default())
+            .expect("enrich partial null");
+        assert_eq!(
+            stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 0
+            }
+        );
+
+        let updated = records.get(ArrowPayloadType::Logs).expect("updated logs");
+        let updated_struct = updated
+            .column_by_name(consts::RESOURCE)
+            .expect("resource col")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("StructArray");
+        assert!(updated_struct.is_valid(0), "matched row 0 must be non-null");
+        assert!(updated_struct.is_null(1), "unmatched row 1 must stay null");
+
+        let url_col = updated_struct
+            .column_by_name(consts::SCHEMA_URL)
+            .expect("schema_url")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert!(
+            url_col.is_null(0),
+            "stale schema_url on unmasked row 0 must be nulled"
+        );
+        let dropped_col = updated_struct
+            .column_by_name(consts::DROPPED_ATTRIBUTES_COUNT)
+            .expect("dropped")
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .expect("UInt32Array");
+        assert!(
+            dropped_col.is_null(0),
+            "stale dropped count on unmasked row 0 must be nulled"
+        );
+
+        // Root batch missing the `resource` column completely should gain a new `resource` struct.
+        let no_res_schema = Arc::new(Schema::new(vec![
+            Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),
+        ]));
+        let no_res_root = RecordBatch::try_new(
+            no_res_schema,
+            vec![Arc::new(UInt16Array::from(vec![Some(0u16)])) as ArrayRef],
+        )
+        .expect("root without resource");
+        let mut no_res_records = OtapArrowRecords::Logs(Logs::default());
+        no_res_records
+            .set(ArrowPayloadType::Logs, no_res_root)
+            .expect("set root");
+        no_res_records
+            .set(ArrowPayloadType::LogAttrs, log_attrs_rb)
+            .expect("set log attrs");
+        let stats2 = enrich_otap_batch(
+            &mut no_res_records,
+            &snapshot,
+            &PodAssociationConfig::default(),
+        )
+        .expect("enrich without resource col");
+        assert_eq!(stats2.cache_hits, 1);
+        let root2 = no_res_records.get(ArrowPayloadType::Logs).expect("root2");
+        assert!(root2.column_by_name(consts::RESOURCE).is_some());
+    }
+
+    /// Scenario: Allocating a new `u16` resource ID when `u16::MAX` is already used vs when all
+    /// 65,536 IDs are occupied.
+    /// Guarantees: Sparse batches containing `u16::MAX` wrap around to unused lower IDs instead of
+    /// failing prematurely, and genuine exhaustion returns `EngineError::PdataConversionError`.
+    #[test]
+    fn test_allocate_u16_wraps_around_u16_max_and_errors_when_exhausted() {
+        let mut used: HashSet<u16> = HashSet::from([u16::MAX]);
+        let mut cursor: u16 = u16::MAX.wrapping_add(1);
+        let allocated = allocate_next_u16_id(&mut cursor, &mut used).expect("wraps to 0");
+        assert_eq!(allocated, 0);
+
+        let mut full: HashSet<u16> = (0..=u16::MAX).collect();
+        let mut full_cursor = 0u16;
+        assert!(allocate_next_u16_id(&mut full_cursor, &mut full).is_err());
+    }
+
+    /// Scenario: Enriching records with stale `k8s.*` attributes, colliding label keys, custom
+    /// `PodAssociationSource` ordering, resource `file_path_attribute` fallback, and multiple
+    /// containers from the same pod.
+    /// Guarantees: Stale `k8s.*` values are overwritten without duplicates, built-in `k8s.*` keys
+    /// win over colliding cached entries, association ordering and fallbacks work as configured,
+    /// and multi-container same-pod logs split `resource.id` while counting a single pod hit.
+    #[test]
+    fn test_enrich_upsert_prefix_collision_association_order_and_stats_dedup() {
+        let snapshot = PodCacheSnapshot::from_entries(vec![
+            (
+                "ns-a",
+                "pod-a",
+                vec![
+                    ("k8s.pod.uid", "fresh-uid-a"),
+                    // Simulate a colliding key that matches a built-in identity attribute.
+                    ("k8s.pod.name", "spoofed-pod-name"),
+                ],
+            ),
+            ("ns-b", "pod-b", vec![("k8s.pod.uid", "fresh-uid-b")]),
+        ]);
+
+        // 1. Stale `k8s.pod.uid` is overwritten without duplicates and `k8s.pod.name` stays intact.
+        //    When `ResourceAttributes` is listed first, it wins over `LogFilePath`.
+        let req = ExportLogsServiceRequest::new(vec![ResourceLogs::new(
+            Resource {
+                attributes: vec![
+                    KeyValue::new("k8s.namespace.name", AnyValue::new_string("ns-a")),
+                    KeyValue::new("k8s.pod.name", AnyValue::new_string("pod-a")),
+                    KeyValue::new("k8s.pod.uid", AnyValue::new_string("stale-uid")),
+                    KeyValue::new(
+                        "custom.path",
+                        AnyValue::new_string("/var/log/pods/ns-b_pod-b_uid/sidecar/0.log"),
+                    ),
+                ],
+                ..Default::default()
+            },
+            vec![ScopeLogs::new(
+                InstrumentationScope::default(),
+                vec![
+                    LogRecord::build()
+                        .time_unix_nano(1u64)
+                        .severity_number(SeverityNumber::Info)
+                        .body(AnyValue::new_string("log1"))
+                        .finish(),
+                ],
+            )],
+        )]);
+
+        let mut records_res_first = logs_to_otap(&req);
+        let assoc_res_first = PodAssociationConfig {
+            sources: vec![
+                PodAssociationSource::ResourceAttributes,
+                PodAssociationSource::LogFilePath,
+            ],
+            file_path_attribute: "custom.path".to_string(),
+        };
+        let _ = enrich_otap_batch(&mut records_res_first, &snapshot, &assoc_res_first)
+            .expect("res first");
+        let attrs_a = unique_attrs(
+            otap_to_logs(records_res_first).resource_logs[0]
+                .resource
+                .as_ref(),
+        );
+        assert_eq!(
+            attrs_a.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("fresh-uid-a"))
+        );
+        assert_eq!(
+            attrs_a.get("k8s.pod.name"),
+            Some(&AnyValue::new_string("pod-a"))
+        );
+
+        // 2. Reversing to `LogFilePath` first resolves `pod-b` from resource `custom.path`.
+        let mut records_path_first = logs_to_otap(&req);
+        let assoc_path_first = PodAssociationConfig {
+            sources: vec![PodAssociationSource::LogFilePath],
+            file_path_attribute: "custom.path".to_string(),
+        };
+        let _ = enrich_otap_batch(&mut records_path_first, &snapshot, &assoc_path_first)
+            .expect("path first");
+        let attrs_b = unique_attrs(
+            otap_to_logs(records_path_first).resource_logs[0]
+                .resource
+                .as_ref(),
+        );
+        assert_eq!(
+            attrs_b.get("k8s.pod.name"),
+            Some(&AnyValue::new_string("pod-b"))
+        );
+        assert_eq!(
+            attrs_b.get("k8s.container.name"),
+            Some(&AnyValue::new_string("sidecar"))
+        );
+        assert_eq!(
+            attrs_b.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("fresh-uid-b"))
+        );
+
+        // 3. Two containers in the same pod split resource.id while deduplicating pod hit count.
+        let multi_container = ExportLogsServiceRequest::new(vec![ResourceLogs::new(
+            Resource::default(),
+            vec![ScopeLogs::new(
+                InstrumentationScope::default(),
+                vec![
+                    LogRecord::build()
+                        .time_unix_nano(1u64)
+                        .severity_number(SeverityNumber::Info)
+                        .body(AnyValue::new_string("c1"))
+                        .attributes(vec![KeyValue::new(
+                            "log.file.path",
+                            AnyValue::new_string("/var/log/pods/ns-a_pod-a_uid/app/0.log"),
+                        )])
+                        .finish(),
+                    LogRecord::build()
+                        .time_unix_nano(2u64)
+                        .severity_number(SeverityNumber::Info)
+                        .body(AnyValue::new_string("c2"))
+                        .attributes(vec![KeyValue::new(
+                            "log.file.path",
+                            AnyValue::new_string("/var/log/pods/ns-a_pod-a_uid/envoy/0.log"),
+                        )])
+                        .finish(),
+                ],
+            )],
+        )]);
+        let mut mc_records = logs_to_otap(&multi_container);
+        let mc_stats =
+            enrich_otap_batch(&mut mc_records, &snapshot, &PodAssociationConfig::default())
+                .expect("multi-container");
+        assert_eq!(
+            mc_stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 0
+            }
+        );
+        let mc_out = otap_to_logs(mc_records);
+        assert_eq!(mc_out.resource_logs.len(), 2);
+    }
+
+    /// Scenario: Preserving resource attributes encoded as `DictionaryArray<UInt8Type>` and
+    /// `DictionaryArray<UInt16Type>` columns.
+    /// Guarantees: Both dictionary key widths decode cleanly and retain all attribute values.
+    #[test]
+    fn test_enrich_dictionary_encoded_u8_and_u16_attribute_columns() {
+        let keys_u8: DictionaryArray<UInt8Type> =
+            vec!["k8s.namespace.name", "k8s.pod.name", "extra.int"]
+                .into_iter()
+                .collect();
+        let strs_u16: DictionaryArray<UInt16Type> =
+            vec![Some("ns"), Some("pod-d"), None].into_iter().collect();
+        let ints_dict = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![None, None, Some(0u16)]),
+            Arc::new(Int64Array::from(vec![77i64])),
+        )
+        .expect("int dict");
+
+        let res_attrs_schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_KEY, keys_u8.data_type().clone(), false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_STR, strs_u16.data_type().clone(), true),
+            Field::new(consts::ATTRIBUTE_INT, ints_dict.data_type().clone(), true),
+        ]));
+        let res_attrs_rb = RecordBatch::try_new(
+            res_attrs_schema,
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 0, 0])) as ArrayRef,
+                Arc::new(keys_u8) as ArrayRef,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Int as u8,
+                ])) as ArrayRef,
+                Arc::new(strs_u16) as ArrayRef,
+                Arc::new(ints_dict) as ArrayRef,
+            ],
+        )
+        .expect("dict resource attrs");
+
+        let id_field =
+            Arc::new(Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding());
+        let res_struct = StructArray::try_new(
+            vec![id_field].into(),
+            vec![Arc::new(UInt16Array::from(vec![Some(0u16)])) as ArrayRef],
+            None,
+        )
+        .expect("resource struct");
+        let root_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                consts::RESOURCE,
+                res_struct.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(res_struct) as ArrayRef],
+        )
+        .expect("root rb");
+
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records
+            .set(ArrowPayloadType::Logs, root_rb)
+            .expect("set root");
+        records
+            .set(ArrowPayloadType::ResourceAttrs, res_attrs_rb)
+            .expect("set attrs");
+
+        let snapshot =
+            PodCacheSnapshot::from_entries(vec![("ns", "pod-d", vec![("k8s.pod.uid", "uid-d")])]);
+        let stats = enrich_otap_batch(&mut records, &snapshot, &PodAssociationConfig::default())
+            .expect("dict enrichment succeeds");
+        assert_eq!(
+            stats,
+            EnrichmentStats {
+                cache_hits: 1,
+                cache_misses: 0
+            }
+        );
+
+        let out = otap_to_logs(records);
+        let attrs = unique_attrs(out.resource_logs[0].resource.as_ref());
+        assert_eq!(
+            attrs.get("k8s.pod.uid"),
+            Some(&AnyValue::new_string("uid-d"))
+        );
+        assert_eq!(attrs.get("extra.int"), Some(&AnyValue::new_int(77)));
     }
 }

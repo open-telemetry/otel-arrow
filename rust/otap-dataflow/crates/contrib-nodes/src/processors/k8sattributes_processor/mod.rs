@@ -273,9 +273,13 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
     use bytes::BytesMut;
+    use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::context::ControllerContext;
-    use otel_arrow_dfe_engine::control::NodeControlMsg;
+    use otel_arrow_dfe_engine::control::{
+        NodeControlMsg, PipelineCompletionMsg, pipeline_completion_msg_channel,
+    };
     use otel_arrow_dfe_engine::testing::{node::test_node, processor::TestRuntime};
+    use otel_arrow_dfe_otap::testing::{TestCallData, next_nack};
     use otel_arrow_dfe_pdata::TryIntoWithOptions;
     use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::opentelemetry::{
@@ -419,9 +423,8 @@ mod tests {
             controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
         node_config.config = cfg;
-        let processor =
-            K8sAttributesProcessor::from_config(pipeline_ctx, &node_config.config)
-                .expect("create processor");
+        let processor = K8sAttributesProcessor::from_config(pipeline_ctx, &node_config.config)
+            .expect("create processor");
         let refresh_rx = processor.subscribe_refreshes();
         let wrapper = ProcessorWrapper::local(
             processor,
@@ -433,12 +436,10 @@ mod tests {
     }
 
     async fn wait_for_refresh(refresh_rx: &mut watch::Receiver<u64>, target: u64) {
-        let res = tokio::time::timeout(
-            TEST_WAIT_TIMEOUT,
-            refresh_rx.wait_for(|&seq| seq >= target),
-        )
-        .await
-        .map(|inner| inner.map(|g| *g));
+        let res =
+            tokio::time::timeout(TEST_WAIT_TIMEOUT, refresh_rx.wait_for(|&seq| seq >= target))
+                .await
+                .map(|inner| inner.map(|g| *g));
         match res {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => panic!("refresh watch closed before reaching {target}: {e}"),
@@ -488,17 +489,40 @@ mod tests {
     }
 
     fn resource_attrs_map(rl: &ResourceLogs) -> HashMap<String, AnyValue> {
-        rl.resource
-            .as_ref()
-            .map(|r| {
-                r.attributes
-                    .iter()
-                    .filter_map(|kv| kv.value.clone().map(|v| (kv.key.clone(), v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut attrs = HashMap::new();
+        if let Some(r) = rl.resource.as_ref() {
+            for kv in &r.attributes {
+                if let Some(v) = kv.value.clone() {
+                    let prev = attrs.insert(kv.key.clone(), v);
+                    assert!(
+                        prev.is_none(),
+                        "duplicate resource attribute key: {}",
+                        kv.key
+                    );
+                }
+            }
+        }
+        attrs
     }
 
+    fn log_bodies(rl: &ResourceLogs) -> Vec<String> {
+        rl.scope_logs
+            .iter()
+            .flat_map(|sl| sl.log_records.iter())
+            .filter_map(|lr| match lr.body.as_ref() {
+                Some(AnyValue {
+                    value:
+                        Some(
+                            otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value::StringValue(s),
+                        ),
+                }) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Scenario: Validating static configuration JSON via `K8S_ATTRIBUTES_PROCESSOR_FACTORY`.
+    /// Guarantees: Default and valid explicit endpoints succeed while unknown fields are rejected.
     #[test]
     fn test_factory_validate_config() {
         (K8S_ATTRIBUTES_PROCESSOR_FACTORY.validate_config)(&json!({
@@ -520,6 +544,11 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
+    /// Scenario: Enriching a multi-pod `filelog`-style batch with bearer token auth against a mock
+    /// kubelet `/pods` server.
+    /// Guarantees: Mixed logs split cleanly by `resource.id` with each log body paired to its pod's
+    /// metadata, allowlisted labels are emitted without duplicates, and positive cache/refresh
+    /// metrics report and drain cleanly.
     #[test]
     fn test_end_to_end_enrichment_log_file_path_and_multi_pod_split() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -653,7 +682,7 @@ mod tests {
                 let decoded = decode_logs(out.into_iter().next().expect("one output"));
                 assert_eq!(decoded.resource_logs.len(), 2);
 
-                let by_pod: HashMap<String, HashMap<String, AnyValue>> = decoded
+                let by_pod: HashMap<String, (HashMap<String, AnyValue>, Vec<String>)> = decoded
                     .resource_logs
                     .iter()
                     .map(|rl| {
@@ -664,11 +693,14 @@ mod tests {
                             }) => s.clone(),
                             other => panic!("missing k8s.pod.name: {other:?}"),
                         };
-                        (pod, attrs)
+                        (pod, (attrs, log_bodies(rl)))
                     })
                     .collect();
 
-                let fe = by_pod.get("frontend-7d4b8c9f5b-abcde").expect("frontend resource");
+                let (fe, fe_bodies) = by_pod
+                    .get("frontend-7d4b8c9f5b-abcde")
+                    .expect("frontend resource");
+                assert_eq!(fe_bodies, &vec!["frontend log".to_string()]);
                 assert_eq!(fe.get("cluster.name"), Some(&AnyValue::new_string("gke-us-central1")));
                 assert_eq!(fe.get("host.cpu.count"), Some(&AnyValue::new_int(8)));
                 assert_eq!(fe.get("k8s.namespace.name"), Some(&AnyValue::new_string("prod")));
@@ -684,13 +716,56 @@ mod tests {
                 assert_eq!(fe.get("k8s.pod.label.tier"), Some(&AnyValue::new_string("web")));
                 assert!(!fe.contains_key("k8s.pod.label.ignored"));
 
-                let db = by_pod.get("db-0").expect("db resource");
+                let (db, db_bodies) = by_pod.get("db-0").expect("db resource");
+                assert_eq!(db_bodies, &vec!["db log".to_string()]);
                 assert_eq!(db.get("cluster.name"), Some(&AnyValue::new_string("gke-us-central1")));
                 assert_eq!(db.get("k8s.namespace.name"), Some(&AnyValue::new_string("storage")));
                 assert_eq!(db.get("k8s.container.name"), Some(&AnyValue::new_string("postgres")));
                 assert_eq!(db.get("k8s.pod.uid"), Some(&AnyValue::new_string("uid-db-0")));
                 assert_eq!(db.get("k8s.statefulset.name"), Some(&AnyValue::new_string("db")));
                 assert_eq!(db.get("k8s.pod.label.app"), Some(&AnyValue::new_string("postgres")));
+
+                // Verify positive telemetry counters report and drain across consecutive collects.
+                let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(8);
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter,
+                }))
+                .await
+                .expect("collect telemetry");
+                let snapshots: Vec<_> = metrics_rx.try_iter().collect();
+                let cache_hit = snapshots
+                    .iter()
+                    .find(|s| {
+                        s.descriptor().name == "processor.k8sattributes.cache"
+                            && s.measurement_attribute_value("result") == Some("hit")
+                    })
+                    .expect("cache hit snapshot");
+                assert_eq!(cache_hit.get_metrics()[0].to_u64_lossy(), 2);
+                let refresh_ok = snapshots
+                    .iter()
+                    .find(|s| {
+                        s.descriptor().name == "processor.k8sattributes"
+                            && s.measurement_attribute_value("outcome") == Some("success")
+                    })
+                    .expect("refresh success snapshot");
+                assert!(refresh_ok.get_metrics()[0].to_u64_lossy() >= 1);
+
+                // Second collection with no new activity reports zero new cache lookups.
+                let (metrics_rx2, metrics_reporter2) = MetricsReporter::create_new_and_receiver(8);
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: metrics_reporter2,
+                }))
+                .await
+                .expect("second collect telemetry");
+                let snapshots2: Vec<_> = metrics_rx2.try_iter().collect();
+                let cache_hit2 = snapshots2.iter().find(|s| {
+                    s.descriptor().name == "processor.k8sattributes.cache"
+                        && s.measurement_attribute_value("result") == Some("hit")
+                });
+                assert!(
+                    cache_hit2.is_none_or(|s| s.get_metrics()[0].to_u64_lossy() == 0),
+                    "expected zero delta on second collect"
+                );
 
                 ctx.process(Message::Control(NodeControlMsg::Shutdown {
                     deadline: std::time::Instant::now() + Duration::from_secs(1),
@@ -703,6 +778,10 @@ mod tests {
             .validate(|_| async move {});
     }
 
+    /// Scenario: Enriching logs already carrying `k8s.namespace.name` and `k8s.pod.name` with
+    /// `extract.labels.all = true`.
+    /// Guarantees: DaemonSet metadata, pod UID, node name, and all pod labels are attached while
+    /// preserving non-string resource attributes.
     #[test]
     fn test_end_to_end_enrichment_from_existing_resource_attributes() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -815,6 +894,9 @@ mod tests {
             .validate(|_| async move {});
     }
 
+    /// Scenario: Processing telemetry while kubelet returns HTTP 500 and the cache is empty.
+    /// Guarantees: Telemetry passes through untouched without dropping data and failure/miss
+    /// metrics record the outage accurately.
     #[test]
     fn test_unreachable_kubelet_and_cache_miss_passthrough() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -925,6 +1007,9 @@ mod tests {
             .validate(|_| async move {});
     }
 
+    /// Scenario: A new pod appears in kubelet `/pods` on a subsequent periodic refresh.
+    /// Guarantees: Batches pass through unenriched before the refresh and are enriched with the new
+    /// pod's metadata once the refresh completes.
     #[test]
     fn test_periodic_cache_refresh_picks_up_newly_scheduled_pod() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -1057,6 +1142,200 @@ mod tests {
                 .await
                 .expect("shutdown");
                 server.shutdown().await;
+            })
+            .validate(|_| async move {});
+    }
+
+    /// Scenario: Receiving malformed `OtlpProtoBytes` with `Interests::NACKS | RETURN_DATA`.
+    /// Guarantees: The processor sends a permanent NACK returning the original payload, emits
+    /// nothing downstream, returns `Ok(())`, and continues processing subsequent valid batches.
+    #[test]
+    fn test_malformed_pdata_sends_permanent_nack_and_keeps_processor_alive() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+
+        let (listener, addr) = bind_ephemeral_listener();
+        let state = MockKubeletState::new(
+            StatusCode::OK,
+            json!({"kind": "PodList", "items": []}).to_string(),
+            None,
+        );
+        let cfg = json!({
+            "kubelet_endpoint": format!("http://{addr}/pods"),
+            "token_file": null,
+            "refresh_interval": "5s"
+        });
+
+        let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+        let (proc, mut refresh_rx) = create_test_processor(cfg, "k8sattributes-nack-test", &rt);
+        let phase = rt.set_processor(proc);
+
+        phase
+            .run_test(move |mut ctx| async move {
+                let server = MockKubeletServer::spawn(listener, state);
+                let (completion_tx, mut completion_rx) = pipeline_completion_msg_channel(8);
+                ctx.set_pipeline_completion_sender(completion_tx);
+
+                let bad_bytes = bytes::Bytes::from_static(&[0xff, 0xff, 0xff, 0xff]);
+                let malformed = OtapPdata::new_default(
+                    OtlpProtoBytes::ExportLogsRequest(bad_bytes.clone()).into(),
+                )
+                .test_subscribe_to(
+                    Interests::NACKS | Interests::RETURN_DATA,
+                    TestCallData::default().into(),
+                    42,
+                );
+
+                // First PData also starts the deferred poller cleanly.
+                ctx.process(Message::PData(malformed))
+                    .await
+                    .expect("malformed pdata must not crash processor");
+                wait_for_refresh(&mut refresh_rx, 1).await;
+
+                assert!(ctx.drain_pdata().await.is_empty());
+                match tokio::time::timeout(TEST_WAIT_TIMEOUT, completion_rx.recv())
+                    .await
+                    .expect("nack timeout")
+                    .expect("nack msg")
+                {
+                    PipelineCompletionMsg::DeliverNack { nack } => {
+                        let (node_id, nack) = next_nack(nack).expect("nack subscriber");
+                        assert_eq!(node_id, 42);
+                        assert!(nack.permanent, "decode error must be permanent nack");
+                        let returned: OtlpProtoBytes = nack
+                            .refused
+                            .payload()
+                            .try_into_with_default()
+                            .expect("returned otlp payload");
+                        match returned {
+                            OtlpProtoBytes::ExportLogsRequest(returned_bytes) => {
+                                assert_eq!(returned_bytes, bad_bytes);
+                            }
+                            other => panic!("unexpected returned payload variant: {other:?}"),
+                        }
+                    }
+                    other => panic!("expected DeliverNack, got {other:?}"),
+                }
+
+                // Subsequent valid batch still processes normally.
+                let valid = encode_logs(ExportLogsServiceRequest::new(vec![ResourceLogs::new(
+                    Resource::default(),
+                    vec![ScopeLogs::new(
+                        InstrumentationScope::default(),
+                        vec![
+                            LogRecord::build()
+                                .time_unix_nano(1u64)
+                                .severity_number(SeverityNumber::Info)
+                                .body(AnyValue::new_string("still alive"))
+                                .finish(),
+                        ],
+                    )],
+                )]));
+                ctx.process(Message::PData(valid))
+                    .await
+                    .expect("valid batch after nack");
+                assert_eq!(ctx.drain_pdata().await.len(), 1);
+
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "test complete".to_string(),
+                }))
+                .await
+                .expect("shutdown");
+                server.shutdown().await;
+            })
+            .validate(|_| async move {});
+    }
+
+    /// Scenario: Starting the deferred poller on `CollectTelemetry` and shutting down via
+    /// `NodeControlMsg::Shutdown` (including shutdown before startup).
+    /// Guarantees: `CollectTelemetry` warms the cache without waiting for `PData`, and `Shutdown`
+    /// stops the poller and prevents later messages from spawning a new poller.
+    #[test]
+    fn test_collect_telemetry_starts_poller_and_shutdown_prevents_restart() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+
+        let (listener, addr) = bind_ephemeral_listener();
+        let state = MockKubeletState::new(
+            StatusCode::OK,
+            json!({"kind": "PodList", "items": []}).to_string(),
+            None,
+        );
+        let cfg = json!({
+            "kubelet_endpoint": format!("http://{addr}/pods"),
+            "token_file": null,
+            "refresh_interval": "50ms"
+        });
+
+        let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+        let (proc, mut refresh_rx) =
+            create_test_processor(cfg.clone(), "k8sattributes-lifecycle-test", &rt);
+        let phase = rt.set_processor(proc);
+        let state_for_test = state.clone();
+
+        phase
+            .run_test(move |mut ctx| async move {
+                let server = MockKubeletServer::spawn(listener, state_for_test.clone());
+
+                // CollectTelemetry triggers initial poller startup without any PData or TimerTick.
+                let (_rx, reporter) = MetricsReporter::create_new_and_receiver(8);
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: reporter,
+                }))
+                .await
+                .expect("collect telemetry starts poller");
+                wait_for_refresh(&mut refresh_rx, 1).await;
+
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "lifecycle test".to_string(),
+                }))
+                .await
+                .expect("shutdown");
+
+                // Subsequent control message after shutdown must not restart the poller.
+                let reqs_after_shutdown = state_for_test.requests.load(Ordering::SeqCst);
+                ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
+                    .await
+                    .expect("timer tick after shutdown");
+                assert_eq!(
+                    state_for_test.requests.load(Ordering::SeqCst),
+                    reqs_after_shutdown
+                );
+
+                server.shutdown().await;
+            })
+            .validate(|_| async move {});
+
+        // Verify Shutdown before any startup clears `pending_poller` so no HTTP requests are sent.
+        let (listener2, addr2) = bind_ephemeral_listener();
+        let state2 = MockKubeletState::new(
+            StatusCode::OK,
+            json!({"kind": "PodList", "items": []}).to_string(),
+            None,
+        );
+        let cfg2 = json!({
+            "kubelet_endpoint": format!("http://{addr2}/pods"),
+            "token_file": null,
+            "refresh_interval": "50ms"
+        });
+        let rt2: TestRuntime<OtapPdata> = TestRuntime::new();
+        let (proc2, _rx2) = create_test_processor(cfg2, "k8sattributes-pre-shutdown-test", &rt2);
+        let phase2 = rt2.set_processor(proc2);
+        let state2_for_test = state2.clone();
+        phase2
+            .run_test(move |mut ctx| async move {
+                let server2 = MockKubeletServer::spawn(listener2, state2_for_test.clone());
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "early shutdown".to_string(),
+                }))
+                .await
+                .expect("early shutdown");
+                ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
+                    .await
+                    .expect("post-shutdown tick");
+                assert_eq!(state2_for_test.requests.load(Ordering::SeqCst), 0);
+                server2.shutdown().await;
             })
             .validate(|_| async move {});
     }

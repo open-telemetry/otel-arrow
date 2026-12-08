@@ -342,6 +342,24 @@ impl PodCacheSnapshot {
             .and_then(|ns_pods| ns_pods.get(pod_name))
             .map(Vec::as_slice)
     }
+
+    /// Builds a snapshot directly from `(namespace, pod_name, attrs)` entries for unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn from_entries(entries: Vec<(&str, &str, Vec<(&str, &str)>)>) -> Self {
+        let mut pods: HashMap<String, HashMap<String, Vec<(String, String)>>> = HashMap::new();
+        for (ns, pod, attrs) in entries {
+            let owned = attrs
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let _ = pods
+                .entry(ns.to_string())
+                .or_default()
+                .insert(pod.to_string(), owned);
+        }
+        Self { pods }
+    }
 }
 
 /// Core-local counters updated by the kubelet poller and drained during telemetry collection.
@@ -448,13 +466,16 @@ pub(super) fn build_http_client(config: &Config) -> Result<reqwest::Client, Conf
     }
 
     if let Some(ca_file) = &config.ca_file {
-        let ca_pem =
-            read_file_with_limit_sync(Path::new(ca_file)).map_err(|e| ConfigError::InvalidUserConfig {
+        let ca_pem = read_file_with_limit_sync(Path::new(ca_file)).map_err(|e| {
+            ConfigError::InvalidUserConfig {
                 error: format!("failed to read ca_file '{ca_file}': {e}"),
-            })?;
+            }
+        })?;
         let certs =
             Certificate::from_pem_bundle(&ca_pem).map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to parse PEM certificate bundle in ca_file '{ca_file}': {e}"),
+                error: format!(
+                    "failed to parse PEM certificate bundle in ca_file '{ca_file}': {e}"
+                ),
             })?;
         if certs.is_empty() {
             return Err(ConfigError::InvalidUserConfig {
@@ -594,7 +615,9 @@ impl KubeletPoller {
                     }
                     // Fail closed when token authentication is configured so we never issue
                     // unauthenticated requests or mask a broken token mount.
-                    return Err(format!("failed to load kubelet token '{token_file}': {err}"));
+                    return Err(format!(
+                        "failed to load kubelet token '{token_file}': {err}"
+                    ));
                 }
             }
         }
@@ -630,7 +653,8 @@ async fn read_token_file(path: &str) -> Result<String, String> {
     let bytes = read_file_with_limit_async(Path::new(path))
         .await
         .map_err(|e| e.to_string())?;
-    let raw = String::from_utf8(bytes).map_err(|e| format!("token file is not valid UTF-8: {e}"))?;
+    let raw =
+        String::from_utf8(bytes).map_err(|e| format!("token file is not valid UTF-8: {e}"))?;
     let token = raw.trim();
     if token.is_empty() {
         return Err("token file is empty".to_string());
@@ -638,7 +662,10 @@ async fn read_token_file(path: &str) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
@@ -673,7 +700,17 @@ async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Res
 mod tests {
     use super::*;
     use crate::processors::k8sattributes_processor::config::LabelsConfig;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+    use tokio::sync::oneshot;
 
+    /// Scenario: Parsing Linux, rotated, and Windows `/var/log/containers/...` paths.
+    /// Guarantees: Pod name, namespace, and container name are extracted accurately while nested
+    /// paths or rotated suffixes containing `-<hex>.log` do not corrupt `container_name`.
     #[test]
     fn test_parse_var_log_containers_path() {
         let path = "/var/log/containers/frontend-7d4b8c9f5b-abcde_prod-ns_my-sidecar-app-0123456789abcdef0123456789abcdef.log";
@@ -687,8 +724,25 @@ mod tests {
         assert_eq!(id.namespace, "default");
         assert_eq!(id.pod_name, "web-0");
         assert_eq!(id.container_name, "nginx");
+
+        let windows = r"C:\var\log\containers\frontend-abc_prod_app-sidecar-0123abcd.log";
+        let id = parse_k8s_log_path(windows).expect("should match Windows container log path");
+        assert_eq!(id.namespace, "prod");
+        assert_eq!(id.pod_name, "frontend-abc");
+        assert_eq!(id.container_name, "app-sidecar");
+
+        // Rotated filename ending with `-<hex>.log` must not capture across `.log`.
+        let rotated_double = "/var/log/containers/pod_ns_app-deadbeef.log.bak-abcd.log";
+        let id =
+            parse_k8s_log_path(rotated_double).expect("should stop container name before .log");
+        assert_eq!(id.container_name, "app");
+
+        // Nested subdirectories after `containers/` must not be absorbed into `container_name`.
+        assert!(parse_k8s_log_path("/var/log/containers/a_b_c/d/e-1234.log").is_none());
     }
 
+    /// Scenario: Parsing Linux and Windows `/var/log/pods/...` container log paths.
+    /// Guarantees: Namespace, pod name, and container name are extracted for both path styles.
     #[test]
     fn test_parse_var_log_pods_path() {
         let path = "/var/log/pods/kube-system_coredns-5dd5756b68-7kx2p_12345678-1234-1234-1234-123456789abc/coredns/0.log";
@@ -696,14 +750,25 @@ mod tests {
         assert_eq!(id.namespace, "kube-system");
         assert_eq!(id.pod_name, "coredns-5dd5756b68-7kx2p");
         assert_eq!(id.container_name, "coredns");
+
+        let windows = r"C:\var\log\pods\kube-system_coredns-abc_uid123\coredns\0.log";
+        let id = parse_k8s_log_path(windows).expect("should match Windows pod log path");
+        assert_eq!(id.namespace, "kube-system");
+        assert_eq!(id.pod_name, "coredns-abc");
+        assert_eq!(id.container_name, "coredns");
     }
 
+    /// Scenario: Parsing non-Kubernetes log paths.
+    /// Guarantees: Unrecognized file paths return `None`.
     #[test]
     fn test_parse_non_k8s_path_returns_none() {
         assert!(parse_k8s_log_path("/var/log/syslog").is_none());
         assert!(parse_k8s_log_path("/tmp/app.log").is_none());
     }
 
+    /// Scenario: Parsing a kubelet `PodList` with Deployment, StatefulSet, and DaemonSet pods.
+    /// Guarantees: Valid pods are indexed by `(namespace, pod_name)`, invalid empty-name entries
+    /// are skipped, and configured attributes plus allowlisted labels are materialized.
     #[test]
     fn test_parse_pod_list_owners_and_labels() {
         let json = br#"{
@@ -837,5 +902,349 @@ mod tests {
             ds_pod.owner,
             Some(WorkloadOwner::DaemonSet("fluentbit".to_string()))
         );
+    }
+
+    /// Scenario: Parsing kubelet `PodList` responses containing explicit JSON `null` fields.
+    /// Guarantees: Empty nodes (`"items": null`) and pods with `"labels": null`,
+    /// `"ownerReferences": null`, or `"metadata": null` deserialize without error.
+    #[test]
+    fn test_parse_pod_list_handles_explicit_json_nulls() {
+        let empty = parse_pod_list(br#"{"kind":"PodList","items":null}"#)
+            .expect("items: null should parse as empty");
+        assert!(empty.is_empty());
+
+        let with_null_fields = parse_pod_list(
+            br#"{
+                "kind": "PodList",
+                "items": [
+                    { "metadata": null, "spec": null },
+                    {
+                        "metadata": {
+                            "name": "bare-pod",
+                            "namespace": "default",
+                            "uid": null,
+                            "labels": null,
+                            "ownerReferences": null
+                        },
+                        "spec": { "nodeName": null }
+                    }
+                ]
+            }"#,
+        )
+        .expect("explicit null fields should parse");
+        assert_eq!(with_null_fields.len(), 1);
+        let pod = with_null_fields
+            .get(&("default".to_string(), "bare-pod".to_string()))
+            .expect("bare-pod");
+        assert!(pod.uid.is_empty());
+        assert!(pod.node_name.is_none());
+        assert!(pod.owner.is_none());
+        assert!(pod.labels.is_empty());
+    }
+
+    /// Scenario: Inferring Deployment names from ReplicaSets and resolving workload owner kinds.
+    /// Guarantees: `pod-template-hash` takes precedence (including all-letter hashes), standalone
+    /// ReplicaSets do not fabricate Deployment names, non-controller fallback skips custom CRDs,
+    /// and extraction disable flags plus overlapping label prefix deduplication behave accurately.
+    #[test]
+    fn test_owner_resolution_replicaset_boundaries_and_extract_flags() {
+        let empty_labels = BTreeMap::new();
+        assert_eq!(
+            infer_deployment_from_replicaset("api-server", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("web-canary", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("app-1234", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("app-12345", &empty_labels).as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("my-app-name-1234567890", &empty_labels).as_deref(),
+            Some("my-app-name")
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("app-12345678901", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("app-ABC12", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("-12345", &empty_labels),
+            None
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("nohyphen", &empty_labels),
+            None
+        );
+
+        let mut hash_labels = BTreeMap::new();
+        let _ = hash_labels.insert("pod-template-hash".to_string(), "bcdfgh".to_string());
+        assert_eq!(
+            infer_deployment_from_replicaset("payments-bcdfgh", &hash_labels).as_deref(),
+            Some("payments")
+        );
+        assert_eq!(
+            infer_deployment_from_replicaset("payments-other", &hash_labels),
+            None
+        );
+
+        // Non-controller fallback skips unrecognized CRD and picks recognized Deployment.
+        let refs = vec![
+            OwnerReference {
+                kind: "ArgoRollout".to_string(),
+                name: "rollout-1".to_string(),
+                controller: Some(false),
+            },
+            OwnerReference {
+                kind: "Job".to_string(),
+                name: "nightly-backup".to_string(),
+                controller: None,
+            },
+        ];
+        assert_eq!(
+            resolve_owner(&refs, &empty_labels),
+            Some(WorkloadOwner::Job("nightly-backup".to_string()))
+        );
+
+        // Controller CRD returns None rather than falling back to non-controller owner.
+        let crd_ctrl = vec![
+            OwnerReference {
+                kind: "ArgoRollout".to_string(),
+                name: "rollout-1".to_string(),
+                controller: Some(true),
+            },
+            OwnerReference {
+                kind: "Deployment".to_string(),
+                name: "should-not-use".to_string(),
+                controller: Some(false),
+            },
+        ];
+        assert_eq!(resolve_owner(&crd_ctrl, &empty_labels), None);
+
+        // Direct Deployment and ReplicationController owners plus disable flags and prefix collision.
+        let mut labels = BTreeMap::new();
+        let _ = labels.insert("uid".to_string(), "spoofed-uid".to_string());
+        let _ = labels.insert("app".to_string(), "orders".to_string());
+        let meta = PodMetadata {
+            uid: "real-uid".to_string(),
+            node_name: Some("node-1".to_string()),
+            owner: Some(WorkloadOwner::ReplicationController("rc-web".to_string())),
+            labels,
+        };
+
+        let disabled = ExtractConfig {
+            pod_uid: false,
+            node_name: false,
+            owner_references: false,
+            labels: LabelsConfig::default(),
+        };
+        assert!(meta.to_resource_attributes(&disabled).is_empty());
+
+        let colliding = ExtractConfig {
+            pod_uid: true,
+            node_name: false,
+            owner_references: true,
+            labels: LabelsConfig {
+                prefix: "k8s.pod.".to_string(),
+                all: true,
+                allowlist: Vec::new(),
+            },
+        };
+        let attrs = meta.to_resource_attributes(&colliding);
+        assert!(attrs.contains(&("k8s.pod.uid".to_string(), "real-uid".to_string())));
+        assert!(!attrs.contains(&("k8s.pod.uid".to_string(), "spoofed-uid".to_string())));
+        assert!(attrs.contains(&("k8s.pod.app".to_string(), "orders".to_string())));
+        assert!(attrs.contains(&(
+            "k8s.replicationcontroller.name".to_string(),
+            "rc-web".to_string()
+        )));
+    }
+
+    /// Scenario: Constructing the kubelet HTTP client with invalid, empty, single-cert, and
+    /// multi-cert PEM `ca_file` bundles.
+    /// Guarantees: Missing or empty/garbage PEM files fail with `ConfigError`, while single and
+    /// multi-certificate PEM bundles succeed.
+    #[test]
+    fn test_build_http_client_ca_bundle_validation() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+
+        let missing_cfg = Config {
+            ca_file: Some("/nonexistent/k8sattributes-ca.pem".to_string()),
+            ..Config::default()
+        };
+        assert!(build_http_client(&missing_cfg).is_err());
+
+        let garbage = tempfile::NamedTempFile::new().expect("temp garbage file");
+        std::fs::write(garbage.path(), "not a pem certificate").expect("write garbage");
+        let garbage_cfg = Config {
+            ca_file: Some(garbage.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        assert!(build_http_client(&garbage_cfg).is_err());
+
+        let ca1 = otel_arrow_dfe_test_tls_certs::generate_ca("k8s-ca-1");
+        let ca2 = otel_arrow_dfe_test_tls_certs::generate_ca("k8s-ca-2");
+        let bundle = tempfile::NamedTempFile::new().expect("temp ca bundle");
+        std::fs::write(bundle.path(), format!("{}\n{}", ca1.cert_pem, ca2.cert_pem))
+            .expect("write ca bundle");
+        let bundle_cfg = Config {
+            ca_file: Some(bundle.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        assert!(build_http_client(&bundle_cfg).is_ok());
+    }
+
+    /// Scenario: Running `KubeletPoller::refresh_once` across token rotation, unreadable/empty
+    /// token fail-closed errors, HTTP 500 / malformed JSON outages, recovery, and response-size
+    /// bounds.
+    /// Guarantees: Rotating tokens are re-read on every refresh, broken token files never send
+    /// unauthenticated requests, last-good snapshots survive transient outages, `take_deltas`
+    /// drains counters cleanly, and oversized HTTP responses are rejected.
+    #[tokio::test]
+    async fn test_poller_token_rotation_fail_closed_outage_recovery_and_body_cap() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+
+        #[derive(Clone)]
+        struct PollerTestServer {
+            expected_auth: Arc<RwLock<String>>,
+            response: Arc<RwLock<(StatusCode, String)>>,
+            requests: Arc<AtomicUsize>,
+        }
+
+        async fn handler(
+            State(state): State<PollerTestServer>,
+            headers: HeaderMap,
+        ) -> (StatusCode, String) {
+            let _ = state.requests.fetch_add(1, Ordering::SeqCst);
+            let expected = state.expected_auth.read().expect("auth lock").clone();
+            let actual = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if actual != expected {
+                return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+            }
+            state.response.read().expect("response lock").clone()
+        }
+
+        let pod_a = serde_json::json!({
+            "kind": "PodList",
+            "items": [{
+                "metadata": { "name": "pod-a", "namespace": "ns", "uid": "uid-a" }
+            }]
+        })
+        .to_string();
+        let pod_b = serde_json::json!({
+            "kind": "PodList",
+            "items": [{
+                "metadata": { "name": "pod-b", "namespace": "ns", "uid": "uid-b" }
+            }]
+        })
+        .to_string();
+
+        let state = PollerTestServer {
+            expected_auth: Arc::new(RwLock::new("Bearer token-v1".to_string())),
+            response: Arc::new(RwLock::new((StatusCode::OK, pod_a))),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let app = Router::new()
+            .route("/pods", get(handler))
+            .with_state(state.clone());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let token_file = tempfile::NamedTempFile::new().expect("temp token file");
+        tokio::fs::write(token_file.path(), "token-v1\n")
+            .await
+            .expect("write token v1");
+
+        let cfg = Config {
+            kubelet_endpoint: Some(format!("http://{addr}/pods")),
+            token_file: Some(token_file.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let client = build_http_client(&cfg).expect("build client");
+        let endpoint = cfg.resolve_kubelet_endpoint().expect("endpoint url");
+        let cache = PodCache::new();
+        let poller = KubeletPoller::new(
+            client.clone(),
+            endpoint.clone(),
+            cfg.token_file.clone(),
+            Duration::from_secs(30),
+            ExtractConfig::default(),
+            cache.clone(),
+        );
+
+        // 1. Initial refresh succeeds with token-v1 and populates cache.
+        assert!(poller.refresh_once().await);
+        assert_eq!(cache.stats().take_deltas(), (1, 0));
+        assert_eq!(cache.stats().take_deltas(), (0, 0));
+        let snap1 = cache.snapshot();
+        assert!(snap1.get("ns", "pod-a").is_some());
+        assert!(snap1.get("ns", "unknown").is_none());
+        assert!(snap1.get("other-ns", "pod-a").is_none());
+
+        // 2. Empty token file fails closed without sending any HTTP request.
+        let reqs_before = state.requests.load(Ordering::SeqCst);
+        tokio::fs::write(token_file.path(), "   \n")
+            .await
+            .expect("write empty token");
+        assert!(!poller.refresh_once().await);
+        assert_eq!(state.requests.load(Ordering::SeqCst), reqs_before);
+        assert_eq!(cache.stats().take_deltas(), (0, 1));
+        assert!(cache.snapshot().get("ns", "pod-a").is_some());
+
+        // 3. Token rotation succeeds on next refresh and swaps snapshot while old handle stays valid.
+        tokio::fs::write(token_file.path(), "token-v2")
+            .await
+            .expect("write token v2");
+        *state.expected_auth.write().expect("auth write") = "Bearer token-v2".to_string();
+        *state.response.write().expect("resp write") = (StatusCode::OK, pod_b);
+        assert!(poller.refresh_once().await);
+        assert_eq!(cache.stats().take_deltas(), (1, 0));
+        assert!(snap1.get("ns", "pod-a").is_some());
+        assert!(cache.snapshot().get("ns", "pod-b").is_some());
+
+        // 4. Malformed JSON and HTTP 500 fail while retaining last-good snapshot, then recover.
+        *state.response.write().expect("resp write") = (StatusCode::OK, "{not json".to_string());
+        assert!(!poller.refresh_once().await);
+        *state.response.write().expect("resp write") =
+            (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string());
+        assert!(!poller.refresh_once().await);
+        assert_eq!(cache.stats().take_deltas(), (0, 2));
+        assert!(cache.snapshot().get("ns", "pod-b").is_some());
+
+        // 5. Verify `read_bounded_body` rejects responses exceeding the configured cap.
+        *state.response.write().expect("resp write") = (StatusCode::OK, "x".repeat(64));
+        let resp = client
+            .get(endpoint)
+            .bearer_auth("token-v2")
+            .send()
+            .await
+            .expect("send request");
+        assert!(read_bounded_body(resp, 32).await.is_err());
+
+        let _ = shutdown_tx.send(());
+        server_handle.await.expect("mock server exited cleanly");
     }
 }
