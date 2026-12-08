@@ -142,6 +142,11 @@ impl K8sAttributesProcessor {
         self.metrics.add_refresh_successes(successes);
         self.metrics.add_refresh_failures(failures);
     }
+
+    #[cfg(test)]
+    fn subscribe_refreshes(&self) -> watch::Receiver<u64> {
+        self.cache.subscribe_refreshes()
+    }
 }
 
 /// Factory function to create a Kubernetes Attributes Processor.
@@ -286,22 +291,48 @@ mod tests {
     use std::collections::HashMap;
     use std::net::TcpListener as StdTcpListener;
     use std::sync::RwLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[derive(Clone)]
     struct MockKubeletState {
-        body: Arc<RwLock<String>>,
+        response: Arc<RwLock<(u64, StatusCode, String)>>,
         expected_auth: Option<String>,
-        requests: Arc<AtomicUsize>,
-        status: Arc<RwLock<StatusCode>>,
+        requests: Arc<AtomicU64>,
+        // Publishes `(body_version, request_seq)` whenever a request reads a given body version.
+        served_version_req: Arc<watch::Sender<(u64, u64)>>,
+    }
+
+    impl MockKubeletState {
+        fn new(status: StatusCode, body: String, expected_auth: Option<String>) -> Self {
+            let (served_version_req, _) = watch::channel((0, 0));
+            Self {
+                response: Arc::new(RwLock::new((1, status, body))),
+                expected_auth,
+                requests: Arc::new(AtomicU64::new(0)),
+                served_version_req: Arc::new(served_version_req),
+            }
+        }
+
+        fn update_body(&self, version: u64, status: StatusCode, body: String) {
+            *self.response.write().expect("response write lock") = (version, status, body);
+        }
+
+        fn subscribe_served(&self) -> watch::Receiver<(u64, u64)> {
+            self.served_version_req.subscribe()
+        }
     }
 
     async fn mock_pods_handler(
         State(state): State<MockKubeletState>,
         headers: HeaderMap,
     ) -> (StatusCode, String) {
-        let _ = state.requests.fetch_add(1, Ordering::SeqCst);
+        let req_seq = state.requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let (version, status, body) = state.response.read().expect("response lock").clone();
+        let _ = state.served_version_req.send((version, req_seq));
         if let Some(expected) = &state.expected_auth {
             let actual = headers
                 .get("authorization")
@@ -311,8 +342,6 @@ mod tests {
                 return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
             }
         }
-        let status = *state.status.read().expect("status lock");
-        let body = state.body.read().expect("body lock").clone();
         (status, body)
     }
 
@@ -325,15 +354,119 @@ mod tests {
         (listener, addr)
     }
 
-    fn spawn_mock_kubelet(listener: StdTcpListener, state: MockKubeletState) -> JoinHandle<()> {
-        let app = Router::new()
-            .route("/pods", get(mock_pods_handler))
-            .with_state(state);
-        let tokio_listener =
-            tokio::net::TcpListener::from_std(listener).expect("convert std tcp listener");
-        tokio::spawn(async move {
-            let _ = axum::serve(tokio_listener, app).await;
-        })
+    struct MockKubeletServer {
+        shutdown_tx: Option<oneshot::Sender<()>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockKubeletServer {
+        fn spawn(listener: StdTcpListener, state: MockKubeletState) -> Self {
+            let app = Router::new()
+                .route("/pods", get(mock_pods_handler))
+                .with_state(state);
+            let tokio_listener =
+                tokio::net::TcpListener::from_std(listener).expect("convert std tcp listener");
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let handle = tokio::task::spawn_local(async move {
+                let _ = axum::serve(tokio_listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+            Self {
+                shutdown_tx: Some(shutdown_tx),
+                handle: Some(handle),
+            }
+        }
+
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(mut handle) = self.handle.take() {
+                match tokio::time::timeout(TEST_WAIT_TIMEOUT, &mut handle).await {
+                    Ok(join_res) => join_res.expect("mock kubelet server panicked"),
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                        panic!("timed out waiting for mock kubelet server shutdown");
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for MockKubeletServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    fn create_test_processor(
+        cfg: Value,
+        node_name: &'static str,
+        rt: &TestRuntime<OtapPdata>,
+    ) -> (ProcessorWrapper<OtapPdata>, watch::Receiver<u64>) {
+        let registry = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(registry);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
+        node_config.config = cfg;
+        let processor =
+            K8sAttributesProcessor::from_config(pipeline_ctx, &node_config.config)
+                .expect("create processor");
+        let refresh_rx = processor.subscribe_refreshes();
+        let wrapper = ProcessorWrapper::local(
+            processor,
+            test_node(node_name),
+            Arc::new(node_config),
+            rt.config(),
+        );
+        (wrapper, refresh_rx)
+    }
+
+    async fn wait_for_refresh(refresh_rx: &mut watch::Receiver<u64>, target: u64) {
+        let res = tokio::time::timeout(
+            TEST_WAIT_TIMEOUT,
+            refresh_rx.wait_for(|&seq| seq >= target),
+        )
+        .await
+        .map(|inner| inner.map(|g| *g));
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("refresh watch closed before reaching {target}: {e}"),
+            Err(_) => panic!(
+                "timed out waiting for refresh_seq >= {target} (last observed: {})",
+                *refresh_rx.borrow()
+            ),
+        }
+    }
+
+    async fn wait_for_served_version(
+        served_rx: &mut watch::Receiver<(u64, u64)>,
+        target_version: u64,
+    ) -> u64 {
+        let res = tokio::time::timeout(
+            TEST_WAIT_TIMEOUT,
+            served_rx.wait_for(|&(ver, _)| ver >= target_version),
+        )
+        .await
+        .map(|inner| inner.map(|g| g.1));
+        match res {
+            Ok(Ok(req_seq)) => req_seq,
+            Ok(Err(e)) => panic!("served version watch closed before {target_version}: {e}"),
+            Err(_) => panic!(
+                "timed out waiting for mock kubelet to serve version >= {target_version} (last: {:?})",
+                *served_rx.borrow()
+            ),
+        }
     }
 
     fn encode_logs(req: ExportLogsServiceRequest) -> OtapPdata {
@@ -364,21 +497,6 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    async fn wait_for_requests(counter: &AtomicUsize, target: usize) {
-        for _ in 0..100 {
-            if counter.load(Ordering::SeqCst) >= target {
-                // Give the poller a brief moment to swap the parsed snapshot after writing response.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "timed out waiting for mock kubelet request count >= {target} (got {})",
-            counter.load(Ordering::SeqCst)
-        );
     }
 
     #[test]
@@ -451,12 +569,11 @@ mod tests {
         .to_string();
 
         let (listener, addr) = bind_ephemeral_listener();
-        let state = MockKubeletState {
-            body: Arc::new(RwLock::new(pods_json)),
-            expected_auth: Some("Bearer secret-k8s-sa-token".to_string()),
-            requests: Arc::new(AtomicUsize::new(0)),
-            status: Arc::new(RwLock::new(StatusCode::OK)),
-        };
+        let state = MockKubeletState::new(
+            StatusCode::OK,
+            pods_json,
+            Some("Bearer secret-k8s-sa-token".to_string()),
+        );
 
         let cfg = json!({
             "kubelet_endpoint": format!("http://{addr}/pods"),
@@ -473,33 +590,20 @@ mod tests {
             }
         });
 
-        let registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(registry);
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let rt: TestRuntime<OtapPdata> = TestRuntime::new();
-        let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
-        node_config.config = cfg;
-        let proc = create_k8sattributes_processor(
-            pipeline_ctx,
-            test_node("k8sattributes-test"),
-            Arc::new(node_config),
-            rt.config(),
-        )
-        .expect("create processor");
-
+        let (proc, mut refresh_rx) = create_test_processor(cfg, "k8sattributes-test", &rt);
         let phase = rt.set_processor(proc);
         let state_for_test = state.clone();
 
         phase
             .run_test(move |mut ctx| async move {
-                let server = spawn_mock_kubelet(listener, state_for_test.clone());
+                let server = MockKubeletServer::spawn(listener, state_for_test.clone());
 
                 // Kick off the background poller via a TimerTick control message and wait for initial sync.
                 ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
                     .await
                     .expect("timer tick");
-                wait_for_requests(&state_for_test.requests, 1).await;
+                wait_for_refresh(&mut refresh_rx, 1).await;
 
                 // Single ResourceLogs containing two log records from two different pods
                 // (mirroring multi-file batches emitted by `filelog_receiver`).
@@ -594,7 +698,7 @@ mod tests {
                 }))
                 .await
                 .expect("shutdown");
-                server.abort();
+                server.shutdown().await;
             })
             .validate(|_| async move {});
     }
@@ -623,12 +727,7 @@ mod tests {
         .to_string();
 
         let (listener, addr) = bind_ephemeral_listener();
-        let state = MockKubeletState {
-            body: Arc::new(RwLock::new(pods_json)),
-            expected_auth: None,
-            requests: Arc::new(AtomicUsize::new(0)),
-            status: Arc::new(RwLock::new(StatusCode::OK)),
-        };
+        let state = MockKubeletState::new(StatusCode::OK, pods_json, None);
 
         let cfg = json!({
             "kubelet_endpoint": format!("http://{addr}/pods"),
@@ -641,31 +740,19 @@ mod tests {
             }
         });
 
-        let registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(registry);
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let rt: TestRuntime<OtapPdata> = TestRuntime::new();
-        let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
-        node_config.config = cfg;
-        let proc = create_k8sattributes_processor(
-            pipeline_ctx,
-            test_node("k8sattributes-res-attrs-test"),
-            Arc::new(node_config),
-            rt.config(),
-        )
-        .expect("create processor");
-
+        let (proc, mut refresh_rx) =
+            create_test_processor(cfg, "k8sattributes-res-attrs-test", &rt);
         let phase = rt.set_processor(proc);
         let state_for_test = state.clone();
 
         phase
             .run_test(move |mut ctx| async move {
-                let server = spawn_mock_kubelet(listener, state_for_test.clone());
+                let server = MockKubeletServer::spawn(listener, state_for_test.clone());
                 ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
                     .await
                     .expect("timer tick");
-                wait_for_requests(&state_for_test.requests, 1).await;
+                wait_for_refresh(&mut refresh_rx, 1).await;
 
                 let input = ExportLogsServiceRequest::new(vec![ResourceLogs::new(
                     Resource {
@@ -717,7 +804,13 @@ mod tests {
                 );
                 assert_eq!(attrs.get("keep.bool"), Some(&AnyValue::new_bool(true)));
 
-                server.abort();
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "test complete".to_string(),
+                }))
+                .await
+                .expect("shutdown");
+                server.shutdown().await;
             })
             .validate(|_| async move {});
     }
@@ -727,12 +820,11 @@ mod tests {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         let (listener, addr) = bind_ephemeral_listener();
-        let state = MockKubeletState {
-            body: Arc::new(RwLock::new("server error".to_string())),
-            expected_auth: None,
-            requests: Arc::new(AtomicUsize::new(0)),
-            status: Arc::new(RwLock::new(StatusCode::INTERNAL_SERVER_ERROR)),
-        };
+        let state = MockKubeletState::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server error".to_string(),
+            None,
+        );
 
         let cfg = json!({
             "kubelet_endpoint": format!("http://{addr}/pods"),
@@ -740,31 +832,18 @@ mod tests {
             "refresh_interval": "5s"
         });
 
-        let registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(registry);
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let rt: TestRuntime<OtapPdata> = TestRuntime::new();
-        let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
-        node_config.config = cfg;
-        let proc = create_k8sattributes_processor(
-            pipeline_ctx,
-            test_node("k8sattributes-miss-test"),
-            Arc::new(node_config),
-            rt.config(),
-        )
-        .expect("create processor");
-
+        let (proc, mut refresh_rx) = create_test_processor(cfg, "k8sattributes-miss-test", &rt);
         let phase = rt.set_processor(proc);
         let state_for_test = state.clone();
 
         phase
             .run_test(move |mut ctx| async move {
-                let server = spawn_mock_kubelet(listener, state_for_test.clone());
+                let server = MockKubeletServer::spawn(listener, state_for_test.clone());
                 ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
                     .await
                     .expect("timer tick");
-                wait_for_requests(&state_for_test.requests, 1).await;
+                wait_for_refresh(&mut refresh_rx, 1).await;
 
                 let input = ExportLogsServiceRequest::new(vec![ResourceLogs::new(
                     Resource {
@@ -835,7 +914,13 @@ mod tests {
                         && s.measurement_attribute_value("outcome") == Some("success")
                 }));
 
-                server.abort();
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "test complete".to_string(),
+                }))
+                .await
+                .expect("shutdown");
+                server.shutdown().await;
             })
             .validate(|_| async move {});
     }
@@ -858,12 +943,7 @@ mod tests {
         .to_string();
 
         let (listener, addr) = bind_ephemeral_listener();
-        let state = MockKubeletState {
-            body: Arc::new(RwLock::new(initial_pods)),
-            expected_auth: None,
-            requests: Arc::new(AtomicUsize::new(0)),
-            status: Arc::new(RwLock::new(StatusCode::OK)),
-        };
+        let state = MockKubeletState::new(StatusCode::OK, initial_pods, None);
 
         let cfg = json!({
             "kubelet_endpoint": format!("http://{addr}/pods"),
@@ -871,31 +951,19 @@ mod tests {
             "refresh_interval": "50ms"
         });
 
-        let registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(registry);
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let rt: TestRuntime<OtapPdata> = TestRuntime::new();
-        let mut node_config = NodeUserConfig::new_processor_config(K8S_ATTRIBUTES_PROCESSOR_URN);
-        node_config.config = cfg;
-        let proc = create_k8sattributes_processor(
-            pipeline_ctx,
-            test_node("k8sattributes-refresh-test"),
-            Arc::new(node_config),
-            rt.config(),
-        )
-        .expect("create processor");
-
+        let (proc, mut refresh_rx) = create_test_processor(cfg, "k8sattributes-refresh-test", &rt);
         let phase = rt.set_processor(proc);
         let state_for_test = state.clone();
 
         phase
             .run_test(move |mut ctx| async move {
-                let server = spawn_mock_kubelet(listener, state_for_test.clone());
+                let mut served_rx = state_for_test.subscribe_served();
+                let server = MockKubeletServer::spawn(listener, state_for_test.clone());
                 ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
                     .await
                     .expect("timer tick");
-                wait_for_requests(&state_for_test.requests, 1).await;
+                wait_for_refresh(&mut refresh_rx, 1).await;
 
                 let make_new_pod_batch = || {
                     encode_logs(ExportLogsServiceRequest::new(vec![ResourceLogs::new(
@@ -953,9 +1021,9 @@ mod tests {
                     }]
                 })
                 .to_string();
-                *state_for_test.body.write().expect("body write lock") = updated_pods;
-                let current_reqs = state_for_test.requests.load(Ordering::SeqCst);
-                wait_for_requests(&state_for_test.requests, current_reqs + 2).await;
+                state_for_test.update_body(2, StatusCode::OK, updated_pods);
+                let v2_req_seq = wait_for_served_version(&mut served_rx, 2).await;
+                wait_for_refresh(&mut refresh_rx, v2_req_seq).await;
 
                 // After periodic refresh, `new-pod-1` is enriched from the updated cache.
                 ctx.process(Message::PData(make_new_pod_batch()))
@@ -982,7 +1050,13 @@ mod tests {
                     Some(&AnyValue::new_string("worker"))
                 );
 
-                server.abort();
+                ctx.process(Message::Control(NodeControlMsg::Shutdown {
+                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    reason: "test complete".to_string(),
+                }))
+                .await
+                .expect("shutdown");
+                server.shutdown().await;
             })
             .validate(|_| async move {});
     }

@@ -368,15 +368,21 @@ impl PollerStats {
 pub(super) struct PodCache {
     snapshot: Rc<RefCell<Rc<PodCacheSnapshot>>>,
     stats: Rc<PollerStats>,
+    #[cfg(test)]
+    refresh_seq: Rc<watch::Sender<u64>>,
 }
 
 impl PodCache {
     /// Creates an empty pod cache.
     #[must_use]
     pub(super) fn new() -> Self {
+        #[cfg(test)]
+        let (refresh_seq, _) = watch::channel(0u64);
         Self {
             snapshot: Rc::new(RefCell::new(Rc::new(PodCacheSnapshot::default()))),
             stats: Rc::new(PollerStats::default()),
+            #[cfg(test)]
+            refresh_seq: Rc::new(refresh_seq),
         }
     }
 
@@ -395,6 +401,17 @@ impl PodCache {
     #[must_use]
     pub(super) fn stats(&self) -> &Rc<PollerStats> {
         &self.stats
+    }
+
+    /// Subscribes to completed refresh sequence numbers (incremented after cache and stats update).
+    #[cfg(test)]
+    pub(super) fn subscribe_refreshes(&self) -> watch::Receiver<u64> {
+        self.refresh_seq.subscribe()
+    }
+
+    #[cfg(test)]
+    fn notify_refresh_completed(&self) {
+        self.refresh_seq.send_modify(|seq| *seq += 1);
     }
 }
 
@@ -523,7 +540,7 @@ impl KubeletPoller {
 
     /// Performs a single `/pods` HTTP fetch and updates the local cache on success.
     pub(super) async fn refresh_once(&self) -> bool {
-        match self.fetch_snapshot().await {
+        let succeeded = match self.fetch_snapshot().await {
             Ok(snapshot) => {
                 self.cache.replace(snapshot);
                 self.cache
@@ -552,7 +569,10 @@ impl KubeletPoller {
                 }
                 false
             }
-        }
+        };
+        #[cfg(test)]
+        self.cache.notify_refresh_completed();
+        succeeded
     }
 
     async fn fetch_snapshot(&self) -> Result<PodCacheSnapshot, String> {
