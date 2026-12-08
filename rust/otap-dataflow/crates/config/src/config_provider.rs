@@ -694,6 +694,8 @@ mod tests {
     static CRYPTO_INIT: Once = Once::new();
     fn ensure_crypto_provider() {
         CRYPTO_INIT.call_once(|| {
+            // ring remains a supported compatibility provider without post-quantum key exchange.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
     }
