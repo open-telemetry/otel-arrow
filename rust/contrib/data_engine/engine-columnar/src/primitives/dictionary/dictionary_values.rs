@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Borrow, fmt::Display, marker::PhantomData, rc::Rc};
+use std::{borrow::Borrow, fmt::Display, hash::Hash, marker::PhantomData, rc::Rc};
 
 use arrow::buffer::BooleanBuffer;
 
@@ -33,7 +33,7 @@ pub(crate) struct IndexedFailure<TError = ExpressionError> {
 pub(crate) type ValueEvaluationOutcome<'a, TError> =
     TransformOutcome<SetWithLookup<ValueOrRef<'a>>, Vec<IndexedFailure<TError>>>;
 
-// Infallible Boolean transforms only need category totals.
+// Infallible transforms only need category totals.
 #[derive(Default)]
 struct ConversionFailures {
     integer: usize,
@@ -92,6 +92,21 @@ impl DictionaryValueArray<'_> {
 }
 
 impl<'a> DictionaryValueArray<'a> {
+    pub fn into_string_array<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    ) -> (StringArray, IndexLookup) {
+        self.transform_into_array(
+            diagnostic_receiver,
+            |a| match a {
+                DictionaryArrowValueArray::Utf8(s) => Ok(s),
+                a => Err(a),
+            },
+            |v| Some(v.to_string()),
+            StringArray::from_iter_values,
+        )
+    }
+
     pub fn get_value_at(&self, index: usize) -> Result<ValueOrRef<'a>, DictionaryValueError> {
         match self {
             DictionaryValueArray::Array(a) => a.get_value_at(index),
@@ -225,6 +240,40 @@ impl<'a> DictionaryValueArray<'a> {
             outcome.failures.into_iter().map(|failure| failure.error),
         );
         outcome.output
+    }
+
+    /// Reuses matching Arrow storage, otherwise transforms and deduplicates stored values.
+    /// Conversion failures and warning aggregation follow `transform_into_set`.
+    pub fn transform_into_array<
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        TArray: Array,
+        T: Hash + Eq,
+        FAsArray,
+        FTransform,
+        FBuild,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        as_array: FAsArray,
+        transform: FTransform,
+        build: FBuild,
+    ) -> (TArray, IndexLookup)
+    where
+        FAsArray: FnOnce(DictionaryArrowValueArray) -> Result<TArray, DictionaryArrowValueArray>,
+        FTransform: FnMut(&ValueOrRef<'a>) -> Option<T>,
+        FBuild: FnOnce(indexmap::set::IntoIter<T>) -> TArray,
+    {
+        let values = match self {
+            Self::Array(array) => match as_array(array) {
+                Ok(array) => return (array, None),
+                Err(array) => Self::Array(array),
+            },
+            values => values,
+        };
+        let outcome = values.collect_values(GenericSetValueCollector(transform));
+        outcome.failures.report(diagnostic_receiver);
+        let (values, lookup) = outcome.output;
+        (build(values.into_iter()), lookup)
     }
 
     fn collect_values<TCollector>(self, mut collector: TCollector) -> TCollector::Output
@@ -688,6 +737,39 @@ where
     }
 }
 
+struct GenericSetValueCollector<FTransform>(FTransform);
+
+impl<'a, T: Hash + Eq, FTransform> DictionaryValueCollector<'a>
+    for GenericSetValueCollector<FTransform>
+where
+    FTransform: FnMut(&ValueOrRef<'a>) -> Option<T>,
+{
+    type Output = TransformOutcome<SetWithLookup<T>, ConversionFailures>;
+
+    fn collect<I>(&mut self, values: I) -> Self::Output
+    where
+        I: Iterator<Item = Result<ValueOrRef<'a>, DictionaryValueError>> + ExactSizeIterator,
+    {
+        let mut failures = ConversionFailures::default();
+        let output = iter_into_generic_set(values.map(|value| {
+            let value = recover_value_conversion(value, |error| failures.record(error));
+            (self.0)(&value)
+        }));
+        TransformOutcome { output, failures }
+    }
+
+    fn collect_infallible<I, TValue>(&mut self, values: I) -> Self::Output
+    where
+        I: Iterator<Item = TValue> + ExactSizeIterator,
+        TValue: Borrow<ValueOrRef<'a>>,
+    {
+        TransformOutcome {
+            output: iter_into_generic_set(values.map(|value| (self.0)(value.borrow()))),
+            failures: ConversionFailures::default(),
+        }
+    }
+}
+
 struct BooleanValueCollector<FTransform>(FTransform);
 
 impl<'a, FTransform> DictionaryValueCollector<'a> for BooleanValueCollector<FTransform>
@@ -1084,16 +1166,29 @@ fn iter_into_set<'a, I>(values: I) -> SetWithLookup<ValueOrRef<'a>>
 where
     I: Iterator<Item = ValueOrRef<'a>> + ExactSizeIterator,
 {
+    iter_into_generic_set(values.map(|value| match value {
+        ValueOrRef::Null => None,
+        value => Some(value),
+    }))
+}
+
+fn iter_into_boolean_array<TIterator>(values: TIterator) -> BooleanArray
+where
+    TIterator: Iterator<Item = Option<bool>> + ExactSizeIterator,
+{
+    values.collect()
+}
+
+fn iter_into_generic_set<T: Hash + Eq, I>(values: I) -> SetWithLookup<T>
+where
+    I: Iterator<Item = Option<T>> + ExactSizeIterator,
+{
     let capacity = values.len();
     let mut set = IndexSet::with_capacity_and_hasher(capacity, RandomState::new());
     let mut lookup = None;
 
     for (value_index, value) in values.enumerate() {
-        if matches!(value, ValueOrRef::Null) {
-            lookup
-                .get_or_insert_with(|| init_lookup(capacity, value_index))
-                .push(None);
-        } else {
+        if let Some(value) = value {
             let (index, inserted) = set.insert_full(value);
 
             if !inserted {
@@ -1103,17 +1198,14 @@ where
             } else if let Some(lookup) = lookup.as_mut() {
                 lookup.push(Some(index));
             }
+        } else {
+            lookup
+                .get_or_insert_with(|| init_lookup(capacity, value_index))
+                .push(None);
         }
     }
 
     (set, lookup)
-}
-
-fn iter_into_boolean_array<TIterator>(values: TIterator) -> BooleanArray
-where
-    TIterator: Iterator<Item = Option<bool>> + ExactSizeIterator,
-{
-    values.collect()
 }
 
 struct StringArrayIter<'a, 'b, T: OffsetSizeTrait> {
@@ -1249,7 +1341,7 @@ mod tests {
     use half::f16;
 
     use super::*;
-    use crate::test_helpers::run_bound_diagnostic_test;
+    use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
 
     fn assert_exact_remaining<'a>(
         mut iter: impl ExactSizeIterator<Item = ValueOrRef<'a>>,
@@ -1265,6 +1357,292 @@ mod tests {
             assert_eq!(iter.len(), 0);
             assert_eq!(iter.size_hint(), (0, Some(0)));
             assert!(iter.next().is_none());
+        }
+    }
+
+    /// Scenario: A sliced UTF-8 array already matches the requested string output and contains duplicates and a null.
+    /// Guarantees: The fast path retains the original buffers, values, and nulls without creating a lookup.
+    #[test]
+    fn transform_into_array_reuses_matching_arrow_storage() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let source =
+                    StringArray::from(vec![Some("prefix"), Some("a"), None, Some("a")]).slice(1, 3);
+                let (output, lookup) =
+                    DictionaryValueArray::from(&source).into_string_array(receiver);
+                assert_eq!(output, source);
+                assert_eq!(output.values().as_ptr(), source.values().as_ptr());
+                assert_eq!(output.value_offsets(), source.value_offsets());
+                assert_eq!(lookup, None);
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Array, vector, set, and Boolean storage transform to typed integers with empty, unique, duplicate, and null results.
+    /// Guarantees: Stateful callbacks visit every stored entry and remaps preserve source order while dropping nulls and deduplicating results.
+    #[test]
+    fn transform_into_array_builds_complete_lookup_only_when_needed() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let cases = [
+                    (
+                        DictionaryValueArray::from(Int64Array::from(Vec::<i64>::new())),
+                        vec![],
+                        None,
+                    ),
+                    (
+                        DictionaryValueArray::from(Int64Array::from(vec![10, 20, 30])),
+                        vec![10, 20, 30],
+                        None,
+                    ),
+                    (
+                        DictionaryValueArray::from(
+                            Int64Array::from(vec![
+                                Some(99),
+                                Some(10),
+                                None,
+                                Some(-10),
+                                Some(20),
+                                Some(10),
+                            ])
+                            .slice(1, 5),
+                        ),
+                        vec![10, 20],
+                        Some(vec![Some(0), None, Some(0), Some(1), Some(0)]),
+                    ),
+                    (
+                        vec![
+                            ValueOrRef::Null,
+                            ValueOrRef::Integer(10),
+                            ValueOrRef::Integer(-10),
+                            ValueOrRef::Null,
+                            ValueOrRef::Integer(20),
+                        ]
+                        .into(),
+                        vec![10, 20],
+                        Some(vec![None, Some(0), Some(0), None, Some(1)]),
+                    ),
+                    (
+                        [
+                            ValueOrRef::Integer(10),
+                            ValueOrRef::Integer(-10),
+                            ValueOrRef::Null,
+                            ValueOrRef::Integer(20),
+                        ]
+                        .into_iter()
+                        .collect::<ValueOrRefSet<'_>>()
+                        .into(),
+                        vec![10, 20],
+                        Some(vec![Some(0), Some(0), None, Some(1)]),
+                    ),
+                    (DictionaryValueArray::Boolean, vec![0, 1], None),
+                    (
+                        DictionaryValueArray::from(Int64Array::from(vec![None, None])),
+                        vec![],
+                        Some(vec![None, None]),
+                    ),
+                ];
+                for (values, expected_values, expected_lookup) in cases {
+                    let length = values.len();
+                    let mut calls = 0;
+                    let (output, lookup) = values.transform_into_array(
+                        receiver,
+                        Err,
+                        |value| {
+                            calls += 1;
+                            match value {
+                                ValueOrRef::Integer(value) => Some(value.abs()),
+                                ValueOrRef::Boolean(value) => Some(i64::from(*value)),
+                                ValueOrRef::Null => None,
+                                _ => panic!("unexpected input: {value:?}"),
+                            }
+                        },
+                        Int64Array::from_iter_values,
+                    );
+                    assert_eq!(calls, length);
+                    assert_eq!(output, Int64Array::from(expected_values));
+                    assert_eq!(lookup, expected_lookup);
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Sliced timestamps in all four units contain negative and positive instants, nulls, duplicates, and timezone metadata.
+    /// Guarantees: Array transforms receive exact DateTime instants and compact them with the same null and duplicate remapping.
+    #[test]
+    fn transform_into_array_converts_all_timestamp_units() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let cases = [
+                    (
+                        DictionaryValueArray::from(
+                            TimestampSecondArray::from(vec![
+                                Some(99),
+                                Some(-2),
+                                Some(-1),
+                                None,
+                                Some(1),
+                                Some(-1),
+                            ])
+                            .with_timezone("+05:30")
+                            .slice(1, 5),
+                        ),
+                        vec![-2_000_000_000, -1_000_000_000, 1_000_000_000],
+                    ),
+                    (
+                        DictionaryValueArray::from(
+                            TimestampMillisecondArray::from(vec![
+                                Some(99),
+                                Some(-2_000),
+                                Some(-1_500),
+                                None,
+                                Some(1_500),
+                                Some(-1_500),
+                            ])
+                            .slice(1, 5),
+                        ),
+                        vec![-2_000_000_000, -1_500_000_000, 1_500_000_000],
+                    ),
+                    (
+                        DictionaryValueArray::from(
+                            TimestampMicrosecondArray::from(vec![
+                                Some(99),
+                                Some(-2_000_000),
+                                Some(-1_500_001),
+                                None,
+                                Some(1_500_001),
+                                Some(-1_500_001),
+                            ])
+                            .slice(1, 5),
+                        ),
+                        vec![-2_000_000_000, -1_500_001_000, 1_500_001_000],
+                    ),
+                    (
+                        DictionaryValueArray::from(
+                            TimestampNanosecondArray::from(vec![
+                                Some(99),
+                                Some(-2_000_000_000),
+                                Some(-1_500_001_001),
+                                None,
+                                Some(1_500_001_001),
+                                Some(-1_500_001_001),
+                            ])
+                            .slice(1, 5),
+                        ),
+                        vec![-2_000_000_000, -1_500_001_001, 1_500_001_001],
+                    ),
+                ];
+                for (values, expected) in cases {
+                    let (output, lookup) = values.transform_into_array(
+                        receiver,
+                        Err,
+                        |value| match value {
+                            ValueOrRef::DateTime(value) => Some(
+                                value
+                                    .timestamp_nanos_opt()
+                                    .expect("instant fits nanoseconds"),
+                            ),
+                            ValueOrRef::Null => None,
+                            _ => panic!("unexpected input: {value:?}"),
+                        },
+                        Int64Array::from_iter_values,
+                    );
+                    assert_eq!(output, Int64Array::from(expected));
+                    assert_eq!(lookup, Some(vec![Some(0), Some(1), None, Some(2), Some(1)]));
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: UInt64 and timestamp conversions fail repeatedly before all outputs deduplicate, with warnings enabled or disabled.
+    /// Guarantees: Each failed conversion supplies a null callback input and enabled warnings count failing source entries and retain their expression.
+    #[test]
+    fn transform_into_array_reports_conversion_failures_before_deduplication() {
+        let cases = [
+            (
+                DictionaryValueArray::from(UInt64Array::from(vec![
+                    Some(i64::MAX as u64),
+                    Some(i64::MAX as u64 + 1),
+                    Some(u64::MAX),
+                    None,
+                    Some(u64::MAX),
+                ])),
+                "Encountered 3 UInt64 value(s) which could not be converted into 'Integer'",
+            ),
+            (
+                DictionaryValueArray::from(TimestampSecondArray::from(vec![
+                    Some(0),
+                    Some(i64::MIN),
+                    Some(i64::MAX),
+                    None,
+                    Some(i64::MAX),
+                ])),
+                "Encountered 3 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+            (
+                DictionaryValueArray::from(TimestampMillisecondArray::from(vec![
+                    Some(0),
+                    Some(i64::MIN),
+                    Some(i64::MAX),
+                    None,
+                    Some(i64::MAX),
+                ])),
+                "Encountered 3 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+            (
+                DictionaryValueArray::from(TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(i64::MIN),
+                    Some(i64::MAX),
+                    None,
+                    Some(i64::MAX),
+                ])),
+                "Encountered 3 Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+        ];
+        for (values, message) in cases {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let mut inputs = Vec::new();
+                        let (output, lookup) = values.clone().transform_into_array(
+                            receiver,
+                            Err,
+                            |value| {
+                                inputs.push(value.clone());
+                                Some(7_i64)
+                            },
+                            Int64Array::from_iter_values,
+                        );
+                        match &inputs[0] {
+                            ValueOrRef::Integer(value) => assert_eq!(*value, i64::MAX),
+                            ValueOrRef::DateTime(value) => assert_eq!(value.timestamp(), 0),
+                            value => panic!("unexpected input: {value:?}"),
+                        }
+                        assert_eq!(&inputs[1..], &[const { ValueOrRef::Null }; 4]);
+                        assert_eq!(output, Int64Array::from(vec![7]));
+                        assert_eq!(lookup, Some(vec![Some(0); 5]));
+                    },
+                    |diagnostics| {
+                        let enabled = level == ColumnarEngineDiagnosticLevel::Warn;
+                        assert_eq!(diagnostics.len(), usize::from(enabled));
+                        if enabled {
+                            assert_eq!(
+                                diagnostics[0].get_diagnostic_level(),
+                                ColumnarEngineDiagnosticLevel::Warn,
+                            );
+                            assert_eq!(diagnostics[0].get_message(), message);
+                        }
+                    },
+                );
+            }
         }
     }
 
