@@ -87,6 +87,7 @@ pub fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
     metrics.record_acquisition(Outcome::Failure, 0.005);
 
     assert_eq!(metrics.terminal_snapshots().len(), 2);
+    assert!(metrics.terminal_snapshots().is_empty());
 
     let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(4);
     metrics.record_acquisition(Outcome::Success, 0.01);
