@@ -158,6 +158,10 @@ impl DictionaryKeyArray {
 
     /// Materializes remapped keys, replacing negative or unrepresentable indexes with nulls.
     /// Overflow warnings count rejected input and output rows, excluding null or missing lookup entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the output key buffer's byte length overflows `usize`.
     pub fn into_key_array<
         'a,
         KOutput: ArrowDictionaryKeyType,
@@ -622,27 +626,24 @@ pub(crate) struct DictionaryKeyArrayBuilder<K: ArrowDictionaryKeyType> {
 
 impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
     pub fn new(key_length: usize) -> DictionaryKeyArrayBuilder<K> {
+        let key_byte_length = size_of::<K::Native>()
+            .checked_mul(key_length)
+            .expect("dictionary key buffer size overflow");
         let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
 
         Self {
             key_length,
             key_bit_length,
-            key_buffer: MutableBuffer::from_len_zeroed(size_of::<K::Native>() * key_length),
+            key_buffer: MutableBuffer::from_len_zeroed(key_byte_length),
             null_buffer: None,
             marker: Default::default(),
         }
     }
 
     pub fn new_null(key_length: usize) -> DictionaryKeyArrayBuilder<K> {
-        let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
-
-        Self {
-            key_length,
-            key_bit_length,
-            key_buffer: MutableBuffer::from_len_zeroed(size_of::<K::Native>() * key_length),
-            null_buffer: Some(MutableBuffer::from_len_zeroed(key_bit_length)),
-            marker: Default::default(),
-        }
+        let mut builder = Self::new(key_length);
+        builder.null_buffer = Some(MutableBuffer::from_len_zeroed(builder.key_bit_length));
+        builder
     }
 
     pub fn get_writer(&mut self) -> DictionaryKeyArrayWriter<'_, K> {
@@ -1014,6 +1015,39 @@ mod tests {
                     "Encountered 2 value(s) which could not be stored due to key overflow",
                 );
             },
+        );
+    }
+
+    /// Scenario: Implicit unique keys would overflow the UInt64 output buffer's byte length.
+    /// Guarantees: Materialization panics before allocation or unchecked writes, even without overflow checks enabled.
+    #[test]
+    #[should_panic(expected = "dictionary key buffer size overflow")]
+    fn key_builder_rejects_overflowing_unique_allocation() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let length = usize::MAX / size_of::<u64>() + 1;
+                let keys = DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt64, length);
+                keys.into_key_array::<UInt64Type, _>(receiver, None);
+            },
+            |_| {},
+        );
+    }
+
+    /// Scenario: A null-only scalar would overflow the UInt64 output buffer's byte length.
+    /// Guarantees: The null builder rejects oversized allocations before allocating either keys or validity.
+    #[test]
+    #[should_panic(expected = "dictionary key buffer size overflow")]
+    fn key_builder_rejects_overflowing_null_allocation() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let keys = DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::UInt64,
+                    length: usize::MAX / size_of::<u64>() + 1,
+                    value_index: None,
+                };
+                keys.into_key_array::<UInt64Type, _>(receiver, None);
+            },
+            |_| {},
         );
     }
 
