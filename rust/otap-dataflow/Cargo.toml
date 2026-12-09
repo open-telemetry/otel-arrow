@@ -510,7 +510,7 @@ restriction = { level = "allow", priority = -1 }
 unwrap_used = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
-must-use-candidate = "warn"
+must_use_candidate = "warn"
 await_holding_lock = "warn"
 manual_async_fn = "warn"
 dbg_macro = "warn"
