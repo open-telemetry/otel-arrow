@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+	<channel>
+		<title>OTel-Arrow Blog</title>
+		<link>https://open-telemetry.github.io/otel-arrow/blog/</link>
+		<description>Recent content on OTel-Arrow Blog</description>
+		<generator>Hugo</generator>
+		<language>en-US</language>
+		
+		
+		
+		
+			<lastBuildDate>Mon, 07 Dec 2026 00:00:00 +0000</lastBuildDate>
+		
+			<atom:link href="https://open-telemetry.github.io/otel-arrow/blog/index.xml" rel="self" type="application/rss+xml" />
+			<item>
+				<title>Smaller compressed logs, same OTLP fields</title>
+				<link>https://open-telemetry.github.io/otel-arrow/blog/otlp-log-field-order/</link>
+				<pubDate>Mon, 07 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://open-telemetry.github.io/otel-arrow/blog/otlp-log-field-order/</guid>
+				<description>&lt;p&gt;A compressor sees a stream of bytes, not a log record. Two encoders can&#xA;produce the same OTLP fields and values, yet give a compressor different&#xA;patterns to work with.&lt;/p&gt;&#xA;&lt;h2 id=&#34;what-changed&#34;&gt;What changed&lt;/h2&gt;&#xA;&lt;p&gt;The Rust OTAP-to-OTLP encoder used to write the event timestamp near the&#xA;start of a log record and the observed timestamp near the end. An&#xA;&lt;a href=&#34;https://github.com/open-telemetry/otel-arrow/pull/4730&#34;&gt;encoder change&lt;/a&gt; moved the two timestamps together and wrote attribute&#xA;values before their keys, following the order used by the Go encoder.&#xA;The field numbers and values did not change.&lt;/p&gt;</description>
+			</item>
+	</channel>
+</rss>
