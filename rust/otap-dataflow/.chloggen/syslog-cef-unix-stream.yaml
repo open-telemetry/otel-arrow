@@ -1,0 +1,10 @@
+change_type: enhancement
+
+component: pipeline
+
+note: Add Unix domain stream socket (`unix_stream`) transport support to `exporter:syslog_cef`.
+
+issues: [5035]
+
+subtext: |
+  Supports `protocol.unix_stream.path` with `newline` (default) or `octet_counting` framing on Unix targets, reusing existing timeout, validation, telemetry, and reconnect semantics.

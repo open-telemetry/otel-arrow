@@ -40,10 +40,10 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-#[cfg(unix)]
-use tokio::net::UnixDatagram;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+#[cfg(unix)]
+use tokio::net::{UnixDatagram, UnixStream};
 use tokio::time::timeout;
 
 /// Component URN for the syslog CEF exporter.
@@ -78,6 +78,8 @@ struct TransportState {
     #[cfg(unix)]
     unix_datagram: Option<UnixDatagram>,
     #[cfg(unix)]
+    unix_stream: Option<UnixStream>,
+    #[cfg(unix)]
     unix_datagram_max_bytes: OnceLock<Option<usize>>,
 }
 
@@ -88,6 +90,7 @@ impl TransportState {
         #[cfg(unix)]
         {
             self.unix_datagram = None;
+            self.unix_stream = None;
         }
     }
 
@@ -554,18 +557,12 @@ impl SyslogCefExporter {
                 return Err("empty syslog message cannot be forwarded".into());
             }
             match &self.config.protocol {
-                Protocol::Tcp(TcpConfig {
-                    framing: TcpFraming::Newline,
-                    ..
-                }) => {
-                    if message.contains(&b'\n') {
-                        return Err(
-                            "newline framing cannot preserve a message containing LF".into()
-                        );
-                    }
-                    if message.len() + 1 > MAX_MESSAGE_SIZE {
-                        return Err("newline-framed message exceeds receiver size limit".into());
-                    }
+                Protocol::Tcp(TcpConfig { framing, .. }) => {
+                    validate_stream_framing(*framing, message)?;
+                }
+                #[cfg(unix)]
+                Protocol::UnixStream(UnixStreamConfig { framing, .. }) => {
+                    validate_stream_framing(*framing, message)?;
                 }
                 Protocol::Udp(_) if message.len() >= MAX_MESSAGE_SIZE => {
                     return Err("UDP message reaches receiver truncation limit".into());
@@ -611,17 +608,7 @@ impl SyslogCefExporter {
                         Some(io_timeout(TcpStream::connect(&config.endpoint), io_duration).await?);
                 }
                 let stream = transports.tcp.as_mut().expect("connected TCP stream");
-                match config.framing {
-                    TcpFraming::Newline => {
-                        io_timeout(stream.write_all(message), io_duration).await?;
-                        io_timeout(stream.write_all(b"\n"), io_duration).await?;
-                    }
-                    TcpFraming::OctetCounting => {
-                        let prefix = format!("{} ", message.len());
-                        io_timeout(stream.write_all(prefix.as_bytes()), io_duration).await?;
-                        io_timeout(stream.write_all(message), io_duration).await?;
-                    }
-                }
+                write_framed_message(stream, config.framing, message, io_duration).await?;
             }
             Protocol::Udp(config) => {
                 if transports.udp.is_none() {
@@ -698,9 +685,66 @@ impl SyslogCefExporter {
                     "unix_datagram transport is only supported on Unix platforms",
                 ));
             }
+            #[cfg(unix)]
+            Protocol::UnixStream(config) => {
+                if transports.unix_stream.is_none() {
+                    transports.unix_stream =
+                        Some(io_timeout(UnixStream::connect(&config.path), io_duration).await?);
+                }
+                let stream = transports
+                    .unix_stream
+                    .as_mut()
+                    .expect("connected Unix stream");
+                write_framed_message(stream, config.framing, message, io_duration).await?;
+            }
+            #[cfg(not(unix))]
+            Protocol::UnixStream(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix_stream transport is only supported on Unix platforms",
+                ));
+            }
         }
         Ok(())
     }
+}
+
+fn validate_stream_framing(framing: StreamFraming, message: &[u8]) -> Result<(), String> {
+    if matches!(framing, StreamFraming::Newline) {
+        if message.contains(&b'\n') {
+            return Err("newline framing cannot preserve a message containing LF".into());
+        }
+        if message.len() + 1 > MAX_MESSAGE_SIZE {
+            return Err("newline-framed message exceeds receiver size limit".into());
+        }
+    }
+    Ok(())
+}
+
+async fn write_framed_message<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    framing: StreamFraming,
+    message: &[u8],
+    io_duration: Duration,
+) -> io::Result<()> {
+    io_timeout(
+        async {
+            match framing {
+                StreamFraming::Newline => {
+                    stream.write_all(message).await?;
+                    stream.write_all(b"\n").await?;
+                }
+                StreamFraming::OctetCounting => {
+                    let prefix = format!("{} ", message.len());
+                    stream.write_all(prefix.as_bytes()).await?;
+                    stream.write_all(message).await?;
+                }
+            }
+            Ok(())
+        },
+        io_duration,
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -1002,6 +1046,35 @@ mod tests {
             }));
             assert!(unix.validate_transport(&[b""]).is_err());
             assert!(unix.validate_transport(&[b"<13>hello"]).is_ok());
+
+            let unix_stream_newline = exporter(Protocol::UnixStream(UnixStreamConfig {
+                path: std::path::PathBuf::from("/var/run/syslog.sock"),
+                framing: StreamFraming::Newline,
+            }));
+            assert!(unix_stream_newline.validate_transport(&[b""]).is_err());
+            assert!(unix_stream_newline.validate_transport(&[b"a\nb"]).is_err());
+            assert!(
+                unix_stream_newline
+                    .validate_transport(&[&vec![b'x'; MAX_MESSAGE_SIZE]])
+                    .is_err()
+            );
+            assert!(
+                unix_stream_newline
+                    .validate_transport(&[b"<13>hello"])
+                    .is_ok()
+            );
+
+            let unix_stream_octet = exporter(Protocol::UnixStream(UnixStreamConfig {
+                path: std::path::PathBuf::from("/var/run/syslog.sock"),
+                framing: StreamFraming::OctetCounting,
+            }));
+            assert!(unix_stream_octet.validate_transport(&[b""]).is_err());
+            assert!(unix_stream_octet.validate_transport(&[b"a\nb"]).is_ok());
+            assert!(
+                unix_stream_octet
+                    .validate_transport(&[&vec![b'x'; MAX_MESSAGE_SIZE]])
+                    .is_ok()
+            );
         }
     }
 
@@ -1146,14 +1219,101 @@ mod tests {
                 batch_timeout: DEFAULT_BATCH_TIMEOUT,
             };
             assert!(valid_non_utf8.validate().is_ok());
+
+            let unix_stream_cfg = SyslogCefExporterConfig::parse(&json!({
+                "protocol": {"unix_stream": {"path": "  /var/run/syslog.sock  "}}
+            }))
+            .unwrap();
+            match unix_stream_cfg.protocol {
+                Protocol::UnixStream(unix) => {
+                    assert_eq!(unix.path, std::path::Path::new("/var/run/syslog.sock"));
+                    assert_eq!(unix.framing, StreamFraming::Newline);
+                }
+                _ => unreachable!(),
+            }
+            let unix_stream_octet = SyslogCefExporterConfig::parse(&json!({
+                "protocol": {
+                    "unix_stream": {
+                        "path": "/var/run/syslog.sock",
+                        "framing": "octet_counting"
+                    }
+                }
+            }))
+            .unwrap();
+            match unix_stream_octet.protocol {
+                Protocol::UnixStream(unix) => {
+                    assert_eq!(unix.framing, StreamFraming::OctetCounting);
+                }
+                _ => unreachable!(),
+            }
+            // Empty unix_stream path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": ""}}
+                }))
+                .is_err()
+            );
+            // Whitespace-only unix_stream path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": "   "}}
+                }))
+                .is_err()
+            );
+            // NUL byte in unix_stream path rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": "/tmp/a\0b"}}
+                }))
+                .is_err()
+            );
+            // Invalid framing in unix_stream rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": "/var/run/syslog.sock", "framing": "bogus"}}
+                }))
+                .is_err()
+            );
+            // Unknown field in unix_stream rejected
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": "/var/run/syslog.sock", "endpoint": "127.0.0.1:514"}}
+                }))
+                .is_err()
+            );
+            // Overlong unix_stream path rejected at validation time
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": overlong}}
+                }))
+                .is_err()
+            );
+            // Non-UTF-8 PathBuf containing embedded NUL byte rejected for unix_stream
+            let stream_non_utf8_nul = SyslogCefExporterConfig {
+                protocol: Protocol::UnixStream(UnixStreamConfig {
+                    path: std::path::PathBuf::from(OsString::from_vec(vec![0xff, 0x00])),
+                    framing: StreamFraming::Newline,
+                }),
+                io_timeout: DEFAULT_IO_TIMEOUT,
+                batch_timeout: DEFAULT_BATCH_TIMEOUT,
+            };
+            assert!(stream_non_utf8_nul.validate().is_err());
         }
         #[cfg(not(unix))]
-        assert!(
-            SyslogCefExporterConfig::parse(&json!({
-                "protocol": {"unix_datagram": {"path": "/dev/log"}}
-            }))
-            .is_err()
-        );
+        {
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_datagram": {"path": "/dev/log"}}
+                }))
+                .is_err()
+            );
+            assert!(
+                SyslogCefExporterConfig::parse(&json!({
+                    "protocol": {"unix_stream": {"path": "/var/run/syslog.sock"}}
+                }))
+                .is_err()
+            );
+        }
     }
 
     /// Scenario: A batch has a valid first message and an invalid second message (contains LF in newline framing).
@@ -2041,6 +2201,295 @@ mod tests {
                 let mut buf = [0u8; 128];
                 let err = receiver_sock.recv(&mut buf).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            });
+    }
+
+    /// Scenario: Unix stream destination uses newline framing for two original messages.
+    /// Guarantees: A reused Unix stream connection carries exact message bytes plus one delimiter each.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_stream_newline_sends_original_messages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let _ = stream.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        let mut exporter = exporter(Protocol::UnixStream(UnixStreamConfig {
+            path: socket_path,
+            framing: StreamFraming::Newline,
+        }));
+        exporter.send_message(b"<13>first").await.unwrap();
+        exporter.send_message(b"CEF:0|second").await.unwrap();
+        drop(exporter);
+        let bytes = timeout(Duration::from_secs(10), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"<13>first\nCEF:0|second\n");
+    }
+
+    /// Scenario: Unix stream destination selects RFC 6587 octet-counted framing.
+    /// Guarantees: Length prefixes match original message byte lengths exactly, preserving embedded newlines.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_stream_octet_counting_sends_length_prefix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let _ = stream.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        let mut exporter = exporter(Protocol::UnixStream(UnixStreamConfig {
+            path: socket_path,
+            framing: StreamFraming::OctetCounting,
+        }));
+        exporter.send_message(b"a\nb").await.unwrap();
+        drop(exporter);
+        let bytes = timeout(Duration::from_secs(10), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"3 a\nb");
+    }
+
+    /// Scenario: Batch contains a valid message and one incompatible with newline framing over unix_stream.
+    /// Guarantees: Batch-wide pre-validation permanently NACKs without connecting to the Unix stream listener.
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_rejects_invalid_batch_before_send() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_stream": {"path": &socket_path, "framing": "newline"}}}),
+        )
+        .unwrap();
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                let pdata = syslog_pdata(&[b"<13>valid_msg", b"invalid\nmsg"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::default().into(),
+                    1,
+                );
+                ctx.send_pdata(pdata).await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                assert_nack(
+                    &mut ctx,
+                    true,
+                    "newline framing cannot preserve a message containing LF",
+                    NackCause::Refused,
+                )
+                .await;
+            });
+
+        let err = listener.accept().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// Scenario: Exporter exports a multi-message syslog batch over Unix stream socket.
+    /// Guarantees: Both framed messages are delivered on one stream and the batch is ACKed.
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_export_acks_batch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_stream": {"path": &socket_path}}}),
+        )
+        .unwrap();
+
+        let receiver = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let _ = io::Read::read_to_end(&mut conn, &mut bytes).unwrap();
+            bytes
+        });
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                let pdata = syslog_pdata(&[b"<13>first", b"CEF:0|second"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::default().into(),
+                    1,
+                );
+                ctx.send_pdata(pdata).await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                assert_ack(&mut ctx).await;
+                let bytes = receiver.join().unwrap();
+                assert_eq!(bytes, b"<13>first\nCEF:0|second\n");
+            });
+    }
+
+    /// Scenario: Unix domain stream path does not exist.
+    /// Guarantees: Exporter emits a retryable NACK with transport failure context.
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_missing_socket_nacks_retryable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing_path = dir.path().join("missing.sock");
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_stream": {"path": missing_path}}}),
+        )
+        .unwrap();
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                let pdata = syslog_pdata(&[b"<13>msg1"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::default().into(),
+                    1,
+                );
+                ctx.send_pdata(pdata).await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                assert_nack(
+                    &mut ctx,
+                    false,
+                    "syslog transport send failed",
+                    NackCause::Unspecified,
+                )
+                .await;
+            });
+    }
+
+    /// Scenario: Local syslog daemon restarts, closes the accepted stream, and replaces the socket file.
+    /// Guarantees: Failed write resets the cached Unix stream so the next batch reconnects cleanly and succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_reconnects_after_socket_replacement() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("syslog.sock");
+        let listener1 = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+
+        let exporter = create_exporter_from_factory(
+            &SYSLOG_CEF_EXPORTER,
+            json!({"protocol": {"unix_stream": {"path": &socket_path}}}),
+        )
+        .unwrap();
+
+        let (replaced_tx, replaced_rx) = tokio::sync::oneshot::channel();
+        let (received_after_tx, received_after_rx) = tokio::sync::oneshot::channel();
+        let receiver_path = socket_path.clone();
+        let receiver = std::thread::spawn(move || {
+            use io::BufRead;
+            let (conn1, _) = listener1.accept().unwrap();
+            conn1
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader1 = io::BufReader::new(conn1);
+            let mut first = String::new();
+            let _ = reader1.read_line(&mut first).unwrap();
+
+            // Simulate daemon restart: close active connection and replace the socket file.
+            let conn1 = reader1.into_inner();
+            let _ = conn1.shutdown(std::net::Shutdown::Both);
+            drop(conn1);
+            drop(listener1);
+            std::fs::remove_file(&receiver_path).unwrap();
+            let listener2 = std::os::unix::net::UnixListener::bind(&receiver_path).unwrap();
+            let _ = replaced_tx.send(());
+
+            let (conn2, _) = listener2.accept().unwrap();
+            conn2
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader2 = io::BufReader::new(conn2);
+            let mut second = String::new();
+            let _ = reader2.read_line(&mut second).unwrap();
+            let _ = received_after_tx.send(());
+            (first.into_bytes(), second.into_bytes())
+        });
+
+        TestRuntime::new()
+            .set_exporter(exporter)
+            .run_test(move |ctx| async move {
+                let batch1 = syslog_pdata(&[b"<13>before_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(1, 1).into(),
+                    1,
+                );
+                ctx.send_pdata(batch1).await.unwrap();
+                replaced_rx.await.unwrap();
+
+                // Second batch fails writing to the closed stream (NACKed and resets cached stream).
+                let batch2 = syslog_pdata(&[b"<13>during_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(2, 2).into(),
+                    1,
+                );
+                ctx.send_pdata(batch2).await.unwrap();
+
+                // Third batch reconnects to the replacement listener and delivers.
+                let batch3 = syslog_pdata(&[b"<13>after_restart"]).test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS,
+                    TestCallData::new_with(3, 3).into(),
+                    1,
+                );
+                ctx.send_pdata(batch3).await.unwrap();
+                received_after_rx.await.unwrap();
+                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                    .await
+                    .unwrap();
+            })
+            .run_validation(move |mut ctx, result| async move {
+                result.unwrap();
+                let mut rx = ctx.take_pipeline_completion_receiver().unwrap();
+                let c1 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(c1, PipelineCompletionMsg::DeliverAck { .. }));
+
+                let c2 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    c2,
+                    PipelineCompletionMsg::DeliverNack { nack } if !nack.permanent
+                ));
+
+                let c3 = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(c3, PipelineCompletionMsg::DeliverAck { .. }));
+
+                let (first, second) = receiver.join().unwrap();
+                assert_eq!(first, b"<13>before_restart\n");
+                assert_eq!(second, b"<13>after_restart\n");
             });
     }
 }

@@ -21,16 +21,19 @@ const fn default_batch_timeout() -> Duration {
     DEFAULT_BATCH_TIMEOUT
 }
 
-/// Framing method for syslog messages over TCP.
+/// Framing method for syslog messages over stream transports (TCP and Unix stream).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TcpFraming {
+pub enum StreamFraming {
     /// Delimited by a newline character (`\n`).
     #[default]
     Newline,
     /// RFC 6587 octet counting (message length prefix followed by space and message).
     OctetCounting,
 }
+
+/// Backward-compatible alias for [`StreamFraming`].
+pub type TcpFraming = StreamFraming;
 
 /// TCP transport configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,7 +43,7 @@ pub struct TcpConfig {
     pub endpoint: String,
     /// Framing mode for TCP messages.
     #[serde(default)]
-    pub framing: TcpFraming,
+    pub framing: StreamFraming,
 }
 
 /// UDP transport configuration.
@@ -59,6 +62,17 @@ pub struct UnixDatagramConfig {
     pub path: PathBuf,
 }
 
+/// Unix domain stream socket transport configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnixStreamConfig {
+    /// Filesystem path of the target Unix domain stream socket (e.g., `/var/run/syslog.sock`).
+    pub path: PathBuf,
+    /// Framing mode for Unix stream messages.
+    #[serde(default)]
+    pub framing: StreamFraming,
+}
+
 /// Selected transport protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,13 +83,15 @@ pub enum Protocol {
     Udp(UdpConfig),
     /// Unix domain datagram socket transport (Unix only).
     UnixDatagram(UnixDatagramConfig),
+    /// Unix domain stream socket transport (Unix only).
+    UnixStream(UnixStreamConfig),
 }
 
 /// Configuration for the syslog/CEF exporter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyslogCefExporterConfig {
-    /// Transport protocol configuration (TCP, UDP, or Unix datagram).
+    /// Transport protocol configuration (TCP, UDP, Unix datagram, or Unix stream).
     pub protocol: Protocol,
     /// Timeout for individual socket I/O operations (connect, send, write).
     #[serde(default = "default_io_timeout", with = "humantime_serde")]
@@ -108,11 +124,23 @@ impl SyslogCefExporterConfig {
             Protocol::Tcp(tcp) => sanitize_and_validate_endpoint(&mut tcp.endpoint)?,
             Protocol::Udp(udp) => sanitize_and_validate_endpoint(&mut udp.endpoint)?,
             #[cfg(unix)]
-            Protocol::UnixDatagram(unix) => sanitize_and_validate_unix_path(&mut unix.path)?,
+            Protocol::UnixDatagram(unix) => {
+                sanitize_and_validate_unix_path(&mut unix.path, "unix_datagram")?
+            }
             #[cfg(not(unix))]
             Protocol::UnixDatagram(_) => {
                 return Err(ConfigError::InvalidUserConfig {
                     error: "unix_datagram transport is only supported on Unix platforms".into(),
+                });
+            }
+            #[cfg(unix)]
+            Protocol::UnixStream(unix) => {
+                sanitize_and_validate_unix_path(&mut unix.path, "unix_stream")?
+            }
+            #[cfg(not(unix))]
+            Protocol::UnixStream(_) => {
+                return Err(ConfigError::InvalidUserConfig {
+                    error: "unix_stream transport is only supported on Unix platforms".into(),
                 });
             }
         }
@@ -131,7 +159,10 @@ impl SyslogCefExporterConfig {
 }
 
 #[cfg(unix)]
-fn sanitize_and_validate_unix_path(path: &mut PathBuf) -> Result<(), ConfigError> {
+fn sanitize_and_validate_unix_path(
+    path: &mut PathBuf,
+    transport_name: &str,
+) -> Result<(), ConfigError> {
     if let Some(raw) = path.to_str() {
         let trimmed = raw.trim();
         if trimmed.len() != raw.len() {
@@ -140,12 +171,15 @@ fn sanitize_and_validate_unix_path(path: &mut PathBuf) -> Result<(), ConfigError
     }
     if path.as_os_str().is_empty() {
         return Err(ConfigError::InvalidUserConfig {
-            error: "unix_datagram path cannot be empty".into(),
+            error: format!("{transport_name} path cannot be empty"),
         });
     }
     _ = std::os::unix::net::SocketAddr::from_pathname(path.as_path()).map_err(|error| {
         ConfigError::InvalidUserConfig {
-            error: format!("invalid unix_datagram path '{}': {error}", path.display()),
+            error: format!(
+                "invalid {transport_name} path '{}': {error}",
+                path.display()
+            ),
         }
     })?;
     Ok(())
