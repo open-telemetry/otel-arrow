@@ -28,6 +28,37 @@ fn config_from_json(value: serde_json::Value) -> Result<Config, ConfigError> {
     parse_config(&value)
 }
 
+/// Re-runs the named test in a child process with `GCE_METADATA_HOST` removed
+/// when that variable is inherited, because `google-cloud-auth` gives
+/// `GCE_METADATA_HOST` precedence over an explicit `mds::Builder` endpoint.
+async fn reexec_without_gce_metadata_host(test_name: &str) -> bool {
+    if std::env::var_os("GCE_METADATA_HOST").is_none() {
+        return false;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env_remove("GCE_METADATA_HOST")
+        .output()
+        .await
+        .expect("run isolated gcp_auth test child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated test {test_name} failed:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
+
+/// Compares a bearer token against an expected fixture without echoing the
+/// actual token value in panic output.
+fn assert_token_eq(actual: &otel_arrow_dfe_engine::capability::auth::BearerToken, expected: &str) {
+    assert!(
+        actual.expose_token() == expected,
+        "acquired token did not match expected fixture (actual token redacted)"
+    );
+}
+
 fn make_tracker() -> BackgroundProviderMetricsTracker<GcpAuthMetrics> {
     let registry = TelemetryRegistryHandle::new();
     let metric_set = registry.register_metric_set::<GcpAuthMetrics>(EmptyAttributes());
@@ -192,18 +223,25 @@ fn config_validation_rejects_invalid_values() {
 /// scope, and the acquired token is exposed both via `get_token()` and `token_stream()`.
 #[tokio::test]
 async fn acquires_token_with_metadata_flavor_header_and_default_scope() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::acquires_token_with_metadata_flavor_header_and_default_scope",
+    )
+    .await
+    {
+        return;
+    }
     let server = start_metadata_server(Some(DEFAULT_SCOPE), "gcp-test-token", 3599).await;
     let ext = make_extension(&server.uri());
 
     let token = ext.get_token().await.expect("token acquisition succeeds");
-    assert_eq!(token.expose_token(), "gcp-test-token");
+    assert_token_eq(&token, "gcp-test-token");
 
     let mut stream = ext.token_stream();
     let streamed = tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("token stream yields immediately")
         .expect("stream is open");
-    assert_eq!(streamed.expose_token(), "gcp-test-token");
+    assert_token_eq(&streamed, "gcp-test-token");
 }
 
 /// Scenario: `endpoint` is omitted (`None`) so Application Default Credentials (ADC) discovery runs
@@ -364,15 +402,22 @@ async fn adc_credentials_acquire_and_cache_token_when_endpoint_is_omitted() {
 /// hitting the metadata server again.
 #[tokio::test]
 async fn get_token_and_fetch_outcome_reuse_cached_token_without_refetching() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::get_token_and_fetch_outcome_reuse_cached_token_without_refetching",
+    )
+    .await
+    {
+        return;
+    }
     let server = start_metadata_server(Some(DEFAULT_SCOPE), "gcp-cached-token", 3599).await;
     let consumer_a = make_extension(&server.uri());
     let consumer_b = consumer_a.clone();
 
     let first = consumer_a.get_token().await.expect("first acquisition");
-    assert_eq!(first.expose_token(), "gcp-cached-token");
+    assert_token_eq(&first, "gcp-cached-token");
 
     let second = consumer_b.get_token().await.expect("cached acquisition");
-    assert_eq!(second.expose_token(), "gcp-cached-token");
+    assert_token_eq(&second, "gcp-cached-token");
 
     let requests = server.received_requests().await.expect("requests recorded");
     assert_eq!(
@@ -387,7 +432,7 @@ async fn get_token_and_fetch_outcome_reuse_cached_token_without_refetching() {
     assert!(matches!(outcome_1, BackgroundFetchOutcome::Updated(_)));
     let outcome_2 = auth.fetch_outcome().await.expect("second fetch_outcome");
     assert!(matches!(outcome_2, BackgroundFetchOutcome::Unchanged(_)));
-    assert_eq!(outcome_2.into_value().expose_token(), "gcp-cached-token");
+    assert_token_eq(&outcome_2.into_value(), "gcp-cached-token");
 }
 
 /// Scenario: The active extension runs its periodic poll loop across an unchanged tick and a
@@ -397,6 +442,13 @@ async fn get_token_and_fetch_outcome_reuse_cached_token_without_refetching() {
 /// subscribers.
 #[tokio::test]
 async fn background_poll_loop_publishes_rotated_token_without_duplicate_emissions() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::background_poll_loop_publishes_rotated_token_without_duplicate_emissions",
+    )
+    .await
+    {
+        return;
+    }
     #[derive(Debug, PartialEq, Eq)]
     enum PollOutcome {
         Updated,
@@ -535,14 +587,8 @@ async fn background_poll_loop_publishes_rotated_token_without_duplicate_emission
 
     probe.wait_ready().await.expect("initial token ready");
     assert_eq!(polled_rx.recv().await, Some(PollOutcome::Updated));
-    assert_eq!(
-        stream
-            .next()
-            .await
-            .expect("initial token emitted")
-            .expose_token(),
-        "gcp-token-v1"
-    );
+    let initial = stream.next().await.expect("initial token emitted");
+    assert_token_eq(&initial, "gcp-token-v1");
     // Barrier: proves the initial refresh finished and armed the 15s poll timer before pausing.
     let initial_snapshot = sync_and_collect_metrics(&ctrl_tx)
         .await
@@ -572,7 +618,7 @@ async fn background_poll_loop_publishes_rotated_token_without_duplicate_emission
         .await
         .expect("rotated token published after google-cloud-auth refresh")
         .expect("stream is open");
-    assert_eq!(rotated.expose_token(), "gcp-token-v2");
+    assert_token_eq(&rotated, "gcp-token-v2");
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), polled_rx.recv())
             .await
@@ -590,6 +636,13 @@ async fn background_poll_loop_publishes_rotated_token_without_duplicate_emission
 /// only once.
 #[tokio::test]
 async fn get_token_error_maps_to_capability_error_and_throttles_retries() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::get_token_error_maps_to_capability_error_and_throttles_retries",
+    )
+    .await
+    {
+        return;
+    }
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(
@@ -624,6 +677,13 @@ async fn get_token_error_maps_to_capability_error_and_throttles_retries() {
 /// empty `scopes` list omits the `scopes` query parameter entirely.
 #[tokio::test]
 async fn multiple_scopes_and_empty_scopes_are_handled_correctly() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::multiple_scopes_and_empty_scopes_are_handled_correctly",
+    )
+    .await
+    {
+        return;
+    }
     let multi_server = start_metadata_server(
         Some("https://www.googleapis.com/auth/monitoring.write,https://www.googleapis.com/auth/logging.write"),
         "gcp-multi-scope-token",
@@ -641,7 +701,7 @@ async fn multiple_scopes_and_empty_scopes_are_handled_correctly() {
     .expect("valid config");
     let multi_auth = Auth::new(&multi_cfg).expect("auth builds");
     let token = multi_auth.fetch().await.expect("acquisition succeeds");
-    assert_eq!(token.expose_token(), "gcp-multi-scope-token");
+    assert_token_eq(&token, "gcp-multi-scope-token");
 
     let empty_server = start_metadata_server(None, "gcp-no-scope-token", 1800).await;
     let empty_cfg = config_from_json(serde_json::json!({
@@ -651,7 +711,7 @@ async fn multiple_scopes_and_empty_scopes_are_handled_correctly() {
     .expect("valid config");
     let empty_auth = Auth::new(&empty_cfg).expect("auth builds");
     let empty_token = empty_auth.fetch().await.expect("acquisition succeeds");
-    assert_eq!(empty_token.expose_token(), "gcp-no-scope-token");
+    assert_token_eq(&empty_token, "gcp-no-scope-token");
 
     let requests = empty_server
         .received_requests()
@@ -672,6 +732,13 @@ async fn multiple_scopes_and_empty_scopes_are_handled_correctly() {
 /// its cached credentials on error, and succeeds once the metadata server returns a valid token.
 #[tokio::test]
 async fn invalid_token_responses_and_http_errors_are_rejected_and_recover() {
+    if reexec_without_gce_metadata_host(
+        "gcp_auth::tests::invalid_token_responses_and_http_errors_are_rejected_and_recover",
+    )
+    .await
+    {
+        return;
+    }
     let recovery_server = MockServer::start().await;
     let token_path = "/computeMetadata/v1/instance/service-accounts/default/token";
     Mock::given(method("GET"))
@@ -761,7 +828,7 @@ async fn invalid_token_responses_and_http_errors_are_rejected_and_recover() {
         .fetch()
         .await
         .expect("Auth resets dead TokenCache after error and recovers");
-    assert_eq!(recovered.expose_token(), "recovered-token");
+    assert_token_eq(&recovered, "recovered-token");
     auth.shutdown_in_flight().await;
     let shutdown_err = auth
         .fetch()
