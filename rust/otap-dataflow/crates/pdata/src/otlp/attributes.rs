@@ -528,18 +528,20 @@ mod test {
     }
 
     /// Scenario: `encode_any_value_field` encodes `Bytes`, `Str`, and `Map` rows whose valid
-    /// UInt8 dictionary keys point to null value entries with nonempty backing bytes.
+    /// UInt16 dictionary keys point to null value entries with nonempty backing bytes.
     /// Guarantees: None of the stale backing bytes are emitted; `Bytes` and `Str` encode as
     /// typed empty values (empty bytes and `""`), while `Map` encodes as an unset `AnyValue`.
     #[test]
     fn test_null_dictionary_value_with_nonempty_backing_bytes_not_emitted() {
-        use arrow::array::{ArrayRef, BinaryArray, DictionaryArray, StringArray, UInt8Array};
+        use arrow::array::{
+            ArrayRef, BinaryArray, DictionaryArray, StringArray, UInt8Array, UInt16Array,
+        };
         use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
-        use arrow::datatypes::{DataType, Field, UInt8Type};
+        use arrow::datatypes::{DataType, Field, UInt16Type};
 
         let nulls = Some(NullBuffer::from(vec![false]));
-        let bytes_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
-            UInt8Array::from(vec![Some(0), None, None]),
+        let bytes_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![Some(0), None, None]),
             Arc::new(
                 BinaryArray::try_new(
                     OffsetBuffer::from_lengths([5]),
@@ -549,8 +551,8 @@ mod test {
                 .unwrap(),
             ),
         )) as ArrayRef;
-        let str_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
-            UInt8Array::from(vec![None, Some(0), None]),
+        let str_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, Some(0), None]),
             Arc::new(
                 StringArray::try_new(
                     OffsetBuffer::from_lengths([5]),
@@ -560,8 +562,8 @@ mod test {
                 .unwrap(),
             ),
         )) as ArrayRef;
-        let ser_dict = Arc::new(DictionaryArray::<UInt8Type>::new(
-            UInt8Array::from(vec![None, None, Some(0)]),
+        let ser_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, None, Some(0)]),
             Arc::new(
                 BinaryArray::try_new(
                     OffsetBuffer::from_lengths([1]),
