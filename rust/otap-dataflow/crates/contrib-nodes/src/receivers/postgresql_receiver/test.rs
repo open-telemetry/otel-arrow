@@ -343,7 +343,8 @@ macro_rules! postgresql_module_tests {
                                 adapter
                                     .connect(
                                         &Operation::default(),
-                                        &super::super::tests::fixed_credential()
+                                        &super::super::tests::fixed_credential(),
+                                        Instant::now() + 2 * CONNECTION_TIMEOUT,
                                     )
                                     .await,
                                 Err(Error::Unavailable)
@@ -718,6 +719,59 @@ macro_rules! postgresql_module_tests {
                     .await;
             }
 
+            /// Scenario: Cold connection setup is waiting on trust material as the operation deadline expires.
+            /// Guarantees: Even if trust becomes ready at expiry, cleanup cannot start the next connection stage.
+            #[tokio::test(start_paused = true)]
+            async fn cold_connect_does_not_resume_during_timeout_cleanup() {
+                let op = Operation::default();
+                let cancel = CancelSlot::default();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let (trust_ready, trust) = tokio::sync::oneshot::channel();
+                let started_tcp = Cell::new(false);
+                let setup = async {
+                    trust.await.unwrap();
+                    started_tcp.set(true);
+                    Ok(())
+                };
+                let attempt = await_operation(
+                    async { Ok(await_connection_setup(deadline, Error::Timeout, setup).await?) },
+                    &op, &cancel, deadline, &|| {},
+                );
+                tokio::pin!(attempt);
+                assert!(futures::poll!(&mut attempt).is_pending());
+                trust_ready.send(()).unwrap();
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(matches!(attempt.await, OperationCompletion::Completed(Err(Error::Timeout))));
+                assert!(!started_tcp.get());
+            }
+
+            /// Scenario: Transaction rollback completion and the operation deadline are ready on the same poll.
+            /// Guarantees: Confirmed rollback preserves a snapshot limit, rollback failure takes precedence, and a late page is rejected.
+            #[tokio::test(start_paused = true)]
+            async fn timeout_preserves_known_errors_after_rollback() {
+                let limit = Error::SnapshotRowLimit { limit: 2 };
+                for (query, rollback, expected) in [
+                    (Err(limit), Ok(()), limit),
+                    (Err(limit), Err(Error::Unavailable), Error::Unavailable),
+                    (Ok(()), Ok(()), Error::Timeout),
+                ] {
+                    let op = Operation::default();
+                    let cancel = CancelSlot::default();
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let (complete, response) = tokio::sync::oneshot::channel();
+                    let attempt = await_operation(
+                        finish_transaction(query, async { response.await.unwrap(); rollback }, &op),
+                        &op, &cancel, deadline, &|| {},
+                    );
+                    tokio::pin!(attempt);
+                    assert!(futures::poll!(&mut attempt).is_pending());
+                    complete.send(()).unwrap();
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    assert!(matches!(attempt.await, OperationCompletion::Completed(Err(error)) if error == expected));
+                    assert_eq!(op.check(), Err(Error::Cancelled));
+                }
+            }
+
             /// Scenario: A fetch and its local connection driver both remain silent after timeout and cancellation.
             /// Guarantees: Failure metrics stop at timeout before cleanup; the joined driver and server fence still gate retry.
             #[tokio::test(start_paused = true)]
@@ -749,7 +803,7 @@ macro_rules! postgresql_module_tests {
                         let on_failure = || cancellation.cancel();
                         let completion = {
                             let completion = await_operation(
-                                future::pending::<Result<Reply>>(),
+                                future::pending::<std::result::Result<Reply, OperationError>>(),
                                 &operation,
                                 &cancel,
                                 Instant::now() + Duration::from_secs(5),

@@ -406,6 +406,25 @@ enum OperationCompletion<T> {
     Incomplete(Error),
 }
 
+enum OperationError {
+    Query(Error),
+    Rollback(Error),
+}
+
+impl From<Error> for OperationError {
+    fn from(error: Error) -> Self {
+        Self::Query(error)
+    }
+}
+
+impl OperationError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Query(error) | Self::Rollback(error) => error,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionClose {
     Graceful,
@@ -546,7 +565,7 @@ where
 }
 
 async fn await_operation<T>(
-    future: impl Future<Output = Result<T>>,
+    future: impl Future<Output = std::result::Result<T, OperationError>>,
     operation: &Operation,
     cancel: &CancelSlot,
     deadline: Instant,
@@ -560,6 +579,9 @@ async fn await_operation<T>(
             operation.cancel();
             cancel_native(cancel).await;
             match tokio::time::timeout(CANCEL_COMPLETION_TIMEOUT, &mut future).await {
+                Ok(Err(OperationError::Rollback(error) | OperationError::Query(error @ Error::Cleanup))) => {
+                    OperationCompletion::Completed(Err(error))
+                }
                 Ok(_) => OperationCompletion::Completed(Err(Error::Cancelled)),
                 Err(_) => OperationCompletion::Incomplete(Error::Cancelled),
             }
@@ -569,12 +591,41 @@ async fn await_operation<T>(
             operation.cancel();
             cancel_native(cancel).await;
             match tokio::time::timeout(CANCEL_COMPLETION_TIMEOUT, &mut future).await {
+                Ok(Err(OperationError::Rollback(error) | OperationError::Query(error @ (
+                    Error::Cleanup | Error::Metadata | Error::Value | Error::Limit
+                    | Error::SnapshotRowLimit { .. } | Error::SnapshotByteLimit { .. }
+                )))) => OperationCompletion::Completed(Err(error)),
                 Ok(_) => OperationCompletion::Completed(Err(Error::Timeout)),
                 Err(_) => OperationCompletion::Incomplete(Error::Timeout),
             }
         }
-        result = &mut future => OperationCompletion::Completed(result),
+        result = &mut future => OperationCompletion::Completed(result.map_err(OperationError::into_error)),
     }
+}
+
+async fn await_connection_setup<T>(
+    deadline: Instant,
+    timeout_error: Error,
+    setup: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(timeout_error),
+        result = setup => result,
+    }
+}
+
+async fn finish_transaction<T>(
+    result: Result<T>,
+    rollback: impl Future<Output = Result<()>>,
+    op: &Operation,
+) -> std::result::Result<T, OperationError> {
+    rollback.await.map_err(OperationError::Rollback)?;
+    // Cancellation must not hide an error already detected before rollback.
+    if result.is_ok() {
+        op.check()?;
+    }
+    Ok(result?)
 }
 
 fn session_options(timeout: Duration) -> String {
@@ -599,7 +650,7 @@ impl PostgreSqlAdapter {
     ) -> Result<Reply> {
         let cancel = self.cancel.clone();
         let completion = await_operation(
-            self.perform(action, operation, credential, on_failure),
+            self.perform(action, operation, credential, deadline, on_failure),
             operation,
             &cancel,
             deadline,
@@ -743,7 +794,12 @@ impl PostgreSqlAdapter {
         Ok(SessionClose::Graceful)
     }
 
-    async fn connect(&mut self, op: &Operation, credential: &BasicAuthCredential) -> Result<()> {
+    async fn connect(
+        &mut self,
+        op: &Operation,
+        credential: &BasicAuthCredential,
+        operation_deadline: Instant,
+    ) -> Result<()> {
         if self.poisoned {
             return Err(Error::Cleanup);
         }
@@ -783,12 +839,29 @@ impl PostgreSqlAdapter {
         } else {
             limits
         };
-        let connected = tokio::time::timeout(CONNECTION_TIMEOUT, async {
+        let cap = Instant::now() + CONNECTION_TIMEOUT;
+        let deadline = operation_deadline.min(cap);
+        let timeout_error = if operation_deadline <= cap {
+            Error::Timeout
+        } else {
+            Error::Unavailable
+        };
+        let check_setup = || {
+            op.check()?;
+            if Instant::now() >= deadline {
+                return Err(timeout_error);
+            }
+            Ok(())
+        };
+        let setup = async {
+            check_setup()?;
             let mut tls = tls_connector(config).await?;
+            check_setup()?;
             let cancel_tls = tls.clone();
             let stream = tokio::net::TcpStream::connect((config.host.as_str(), config.port))
                 .await
                 .map_err(|_| Error::Unavailable)?;
+            check_setup()?;
             let address = stream.peer_addr().map_err(|_| Error::Unavailable)?;
             // Match the native driver's socket setting when supplying our own stream.
             stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
@@ -820,6 +893,7 @@ impl PostgreSqlAdapter {
                             }
                         })
                     })?;
+                check_setup()?;
                 let driver = spawn_driver(connection, driver_failure);
                 (client, driver)
             } else {
@@ -828,15 +902,15 @@ impl PostgreSqlAdapter {
                     .connect_raw(stream, tokio_postgres::NoTls)
                     .await
                     .map_err(|error| receive_failure.get().unwrap_or_else(|| database(error)))?;
+                check_setup()?;
                 let driver = spawn_driver(connection, driver_failure);
                 (client, driver)
             };
             Ok::<_, Error>((client, driver, address, cancel_tls))
-        })
-        .await;
-        drop(pg);
-        let (client, driver, address, tls) =
-            connected.map_err(|_| receive_failure.get().unwrap_or(Error::Unavailable))??;
+        };
+        let (client, driver, address, tls) = await_connection_setup(deadline, timeout_error, setup)
+            .await
+            .map_err(|error| receive_failure.get().unwrap_or(error))?;
         *self.cancel.borrow_mut() = Some(CancelSession {
             token: client.cancel_token(),
             address,
@@ -860,18 +934,19 @@ impl PostgreSqlAdapter {
         action: Action,
         op: &Operation,
         credential: &BasicAuthCredential,
+        deadline: Instant,
         on_failure: &dyn Fn(),
-    ) -> Result<Reply> {
+    ) -> std::result::Result<Reply, OperationError> {
         op.check()?;
         if self.poisoned {
-            return Err(Error::Cleanup);
+            return Err(Error::Cleanup.into());
         }
         if matches!(action, Action::Reconnect) {
-            self.connect(op, credential).await?;
+            self.connect(op, credential, deadline).await?;
             return Ok(Reply::Done);
         }
         if self.session.is_none() {
-            self.connect(op, credential).await?;
+            self.connect(op, credential, deadline).await?;
         }
         let session = self.session.as_mut().ok_or(Error::Cleanup)?;
         let tx = session
@@ -1036,10 +1111,7 @@ impl PostgreSqlAdapter {
         // Rollback also closes discarded portal rows. Never hold a snapshot over ACK.
         // An error discards the entire partial page; rollback failure takes precedence
         // so no otherwise-successful page escapes without transaction cleanup.
-        let rollback = tx.rollback().await.map_err(database);
-        rollback?;
-        op.check()?;
-        result
+        finish_transaction(result, async { tx.rollback().await.map_err(database) }, op).await
     }
 }
 
