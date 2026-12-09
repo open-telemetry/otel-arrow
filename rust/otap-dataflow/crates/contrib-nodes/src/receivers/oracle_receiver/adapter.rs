@@ -2076,6 +2076,10 @@ oracle_module_tests!(adapter);
 mod deadline_tests;
 
 #[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
+
+#[cfg(test)]
 #[path = "scalar_adapter_tests.rs"]
 mod scalar_tests;
 

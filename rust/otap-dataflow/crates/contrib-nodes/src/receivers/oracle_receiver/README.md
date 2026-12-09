@@ -423,10 +423,13 @@ The affected source pauses without emitting or checkpointing a partial result;
 other pipeline sources continue. Split the query or increase the bound, then
 restart or reconfigure this source.
 
-NACK and restart re-run the full query against current data. No historical result
-is retained, so transient or deleted rows may not be replayable. Unchanged rows
-are intentionally emitted on every poll; snapshot mode offers neither CDC nor
-deduplication. The keyset source-ordering requirements below apply only to scalar
+Retryable NACKs replay the retained immutable encoded snapshot and candidate
+without re-querying or re-encoding; edits to source rows do not change that
+retained observation. This buffer is not durable: restart and opt-in
+permanent-rejection retry re-run the full query against current data, so changed
+or deleted rows may not be reproducible. Unchanged rows are intentionally emitted
+on every poll; snapshot mode offers neither CDC nor deduplication.
+The keyset source-ordering requirements below apply only to scalar
 and composite modes. Snapshot checkpoints still use source ownership, identity
 validation, and the configured permanent-NACK policy. Changing SQL, database,
 source identity, or mode requires a compatible checkpoint identity; it never
@@ -445,9 +448,9 @@ are required.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `checkpoint.directory` | string | **required** | Non-empty state directory without `..` components. Supports the `${engine.state_dir}` prefix; keep this directory persistent across restarts. |
-| `checkpoint.on_nack` | string | **required** | Only `rewind`: retain committed progress and re-query after a matching retryable NACK. |
+| `checkpoint.on_nack` | string | **required** | Only `rewind`: keep committed progress unchanged and replay the retained encoded page and candidate after a matching retryable NACK. |
 | `checkpoint.on_permanent_nack` | string | `pause` | Pause until repair and restart, or explicitly `retry` with shared capped backoff. Neither policy skips rows. |
-| `checkpoint.nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Fixed NACK replay delay; also used between checkpoint-write retries. |
+| `checkpoint.nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Initial retryable-NACK delay; doubles per NACK up to the greater of this value and `30s`. Also used between checkpoint-write retries. |
 | `checkpoint.max_consecutive_failures` | integer | **required** | Between `1` and `1000`. Consecutive checkpoint-write failures before termination; not a query-error or NACK retry limit. |
 
 See [Live configuration changes](#live-configuration-changes) for source
@@ -559,7 +562,7 @@ duplicates are possible; exactly-once delivery is not provided.
 | --- | --- |
 | Commit-visible cursor ordering | Once progress passes a cursor, no transaction may later expose a row at or before that cursor. Increasing IDs or append-only storage alone do not ensure this. |
 | Unique cursor | Rows must not share the same scalar key or timestamp/tie-breaker pair; otherwise a page boundary can exclude an unread row with an equal cursor. |
-| Stable cursor and selected values | A NACK executes the query again, rather than replaying an immutable saved payload. Updates can change both which rows qualify and what they contain. |
+| Stable cursor and selected values | Live retryable-NACK replay preserves the encoded page, but restart and opt-in permanent-rejection retry re-query. Updates can change both which rows qualify and what they contain on those paths. |
 | Sufficient retention | Keep rows available and unchanged throughout the maximum outage, downstream retry, and checkpoint-recovery window. Deletion or expiration before replay can lose the original data. |
 | Stable query semantics | The selected cursor must match the predicate/order values, and the query must continue to describe the same logical stream. |
 
@@ -568,10 +571,12 @@ Transaction B commits a row at 10:05, which is delivered and checkpointed.
 If A commits afterward, the next query starts after 10:05 and misses A.
 **Append-only data does not prevent this late-commit case.**
 
-Likewise, if a returned row is changed or deleted before a NACK retry, the
-original row cannot necessarily be reproduced. Backdated inserts, late commits
-behind the checkpoint, cursor reuse, mutable selected values, and insufficient
-retention are unsupported for the at-least-once guarantee.
+Likewise, if a returned row is changed or deleted before restart replay or opt-in
+permanent-rejection retry, the original row cannot necessarily be reproduced.
+Live retryable-NACK replay retains the original encoded bytes despite source
+edits; it does not make the buffer durable. Backdated inserts, late commits behind
+the checkpoint, cursor reuse, mutable selected values, and insufficient retention
+are unsupported for the at-least-once guarantee.
 
 ### Downstream Acknowledgement Boundary
 
@@ -590,8 +595,8 @@ formatting; it is not a durable production destination.
 | Condition | Receiver behavior |
 | --- | --- |
 | Matching ACK | Write the last emitted cursor to the checkpoint, then advance in-memory progress. |
-| Matching retryable NACK | Keep the committed cursor and re-query after `nack_backoff`. The returned page may differ if source rows changed. |
-| Matching permanent NACK | Pause this source by default, retaining ownership and committed progress; opt-in `retry` uses capped backoff. |
+| Matching retryable NACK | Keep committed progress unchanged and replay the retained immutable encoded bytes and candidate without querying or encoding again. Each send gets a fresh attempt ID; backoff doubles from `nack_backoff`, capped at the greater of `30s` and `nack_backoff`. Source edits do not change the retained page. |
+| Matching permanent NACK | Pause this source by default, retaining ownership and committed progress; opt-in `retry` discards the encoded page and re-queries with shared capped backoff. |
 | Stale or duplicate feedback | Do not advance progress. |
 | Empty query result | Wait for the next polling interval without advancing the cursor. |
 | Transient database availability failure | Discard failed session state and partial results; reconnect and revalidate through the shared polling runtime. |
@@ -648,8 +653,10 @@ cannot cancel a newer attempt.
 
 Permanent rejection with `pause` retains the checkpoint and lease without
 restarting the receiver; repair the destination and restart the source.
-With `retry`, shared capped backoff continues until a matching ACK is durably
-committed. The engine's separate runtime recovery policy can restart terminal
+With `retry`, re-query from committed progress after 1, 2, 4, 8, 16, then 30 seconds,
+capped at 30 seconds thereafter, until a matching ACK is durably committed.
+Subsequent retryable NACKs stay on this permanent-rejection re-query schedule
+until that commit. The engine's separate runtime recovery policy can restart terminal
 pipeline failures; disable it when testing source-local recovery in isolation.
 
 ## Live configuration changes
@@ -881,13 +888,9 @@ cleanup, native cancellation errors followed by successful or failed discard,
 and non-retryable worker/state failures or unconfirmed cleanup. Test-only hooks
 inject numeric native errors on the cancellation worker and gate discard
 completion; they do not simulate OCI interruption or destruction.
-Live qualification requires
-a disposable database and supported Instant Client/OS combinations: a slow SELECT
-or fetch sequence exceeding the total budget while individual calls complete,
-cancellation during execute/fetch/connect, session destruction after cancellation,
-and shared reconnect/revalidation from unchanged committed progress. Also test
-stop racing with expiry and a non-responsive server/cancellation path. Passing
-unit tests or the opt-in row smoke test does not establish these OCI guarantees.
+The opt-in native tests below supplement, rather than replace, these controlled
+unit tests. Passing unit tests or the row-ingestion smoke test alone does not
+establish OCI interruption or cleanup guarantees.
 
 The factory tests cover existing shared checkpoints, exact lease ownership and
 case-distinct sources. The generator regression test keeps its `NUMBER(18)`
@@ -901,6 +904,102 @@ set `OTAP_ORACLE_RECEIVER_E2E=1`, `ORACLE_CONNECT_STRING`,
 ```sh
 cargo test -p otel-arrow-dfe-contrib-nodes --features oracle emits_oracle_rows_when_live_test_is_enabled -- --nocapture
 ```
+
+#### Native qualification
+
+The existing [`ci/integration-test.json`](ci/integration-test.json) entry invokes
+[`ci/run.sh`](ci/run.sh) on Ubuntu 24.04, remains non-required, and retains its
+45-minute job budget. It uses the digest-pinned Oracle Free image and
+checksum-pinned Linux x64 Instant Client Basic Lite 23.26. The script allocates
+an owned bridge-network container and randomly named disposable schema. The
+Linux runner connects directly to the container address without publishing a
+host port. [`ci/cleanup.sh`](ci/cleanup.sh) removes only the recorded container and
+password file. The creating shell claims an exclusive fixture directory before
+registering an EXIT cleanup trap. Only that shell passes its ownership pointer
+to cleanup; the integration runner's separate cleanup invocation is harmless
+without it. A refused second invocation cannot remove the first one's state.
+The trap also cleans up when tests fail.
+
+Run the database-free invocation-ownership regressions with:
+
+```sh
+python3 crates/contrib-nodes/src/receivers/oracle_receiver/ci/test-fixtures.py
+```
+
+The pinned database image ships with `DISABLE_OOB=ON` and
+`BREAK_POLL_SKIP=1000`. The qualification fixture explicitly changes only the
+owned container's `DISABLE_OOB` to `OFF`, retaining the poll setting, before
+opening receiver connections. This enables Oracle Net out-of-band interruption;
+it changes neither production receiver settings nor an external database.
+Client and transport must support this profile. Docker's published-port proxy
+can reject an OOB-enabled handshake with ORA-12637, including on hosted Linux
+runners, so the fixture bypasses it. Docker Desktop does not expose its Linux
+bridge directly to the host; local qualification there needs a client in the
+owned database's network namespace rather than this hosted-runner entrypoint.
+
+Native investigation with Oracle Free 23.26.2 and Instant Client 23.26 showed
+that the default image profile completed the sleep function's normal marker
+despite `break_execution()` returning successfully. A standalone native
+reproduction bypassing the adapter and cancellation token behaved identically,
+including on direct container loopback. Changing only the owned server's OOB
+setting allowed the same workload to be interrupted without the completion
+marker. Client-only `DISABLE_OOB=ON` did not fix the default profile and restored
+deferred interruption even against the OOB-enabled server. These observations
+do not establish cancellation guarantees for every server or network profile.
+The unchanged five-second cleanup/quarantine rules remain necessary for
+uninterruptible work.
+
+The script seeds the existing load generator's ten rows with collision groups
+of two, then selects the smoke test and all native qualification tests:
+
+```sh
+OTAP_ORACLE_RECEIVER_E2E=1 cargo test --locked \
+  -p otel-arrow-dfe-contrib-nodes --features oracle --lib \
+  when_live_test_is_enabled -- --nocapture --test-threads=1
+```
+
+Live cases retain the entrypoint's serial execution to avoid competing database
+load during deadline qualification. Native workers and the observer still run
+concurrently within each cancellation test.
+
+In addition to the smoke test, the selected tests exercise:
+
+- Several real OCI calls inside one overall deadline. Completed-call counts
+  distinguish this from a single slow call. After expiry, the cached session
+  must be empty and its weak connection reference expired before reconnect.
+  Revalidation and the next page use a temporary durable checkpoint and must
+  return exactly the next two seeded IDs, without changing committed progress.
+  This is adapter/checkpoint qualification, not an end-to-end downstream ACK test.
+- Cancellation during OCI execute and the production SELECT/fetch path.
+  An own-schema autonomous function commits a readiness marker before a bounded
+  database sleep. An independent native connection observes that marker before
+  requesting break. The completion marker must remain absent after the call
+  joins, proving interruption rather than rejection after normal completion.
+  Session discard and both native-worker shutdown acknowledgements are awaited.
+- Connect cancellation before a session exists, against an owned loopback
+  listener that accepts TCP but never speaks Oracle Net. The accepted socket
+  stays open until the native connect timeout returns, so this is not an EOF
+  test. No late connection may be cached; shutdown must join cleanup.
+
+`CREATE PROCEDURE` is granted only to the generated disposable test user to
+create the readiness function. Existing fixture table/index privileges and
+public `DBMS_SESSION` access are also needed. These are **not production receiver
+privileges**. Function/table names are unique per test and dropped on success;
+the owned database container is removed on failure. No catalog grants are added.
+Do not run these tests in a user or production schema.
+
+The five-second production cleanup bound, fail-closed behavior, quarantine,
+and error redaction are unchanged. The loopback connect case relies on native
+connect bounds, not on OCI break being able to interrupt connection establishment.
+Stop racing with expiry, a hung OCI cancellation worker, database process death,
+server-observed session disappearance, and controller-level ACK/retry integration
+remain separate qualification gaps. Windows, other OCI versions, and other
+database/OS combinations are not covered by this Linux CI entry. A test skipped
+because the opt-in variable is absent is not native qualification.
+
+Native test output is written to `oracle-receiver-test.log` in the integration
+artifact directory and the job log. Existing CI uploads artifacts on failure;
+successful output remains in the job log.
 
 ## Telemetry
 
@@ -919,6 +1018,13 @@ Collection succeeds after query validation and encoding, including empty
 results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
 separate from collection outcomes.
 
+The `retained.bytes` gauge in scope `receiver.database` uses unit `By` and
+measures encoded payload bytes retained for delivery or replay until a matching
+ACK, before checkpoint I/O. Hard memory pressure pauses new queries, not retries
+of retained pages on their existing backoff. An ACK releases the payload, but the
+next query still waits for successful checkpoint completion and memory admission.
+The gauge is not a process-memory ceiling.
+
 ### Events
 
 | Event | Severity | Description |
@@ -935,7 +1041,8 @@ separate from collection outcomes.
 | `database_receiver.checkpoint_failed` | `warn` | Checkpoint write failed; includes attempt count. |
 | `database_receiver.checkpoint_cleanup_failed` | `warn` | Stale revisions could not be removed. |
 | `database_receiver.event_time_fallback` | `warn` | Source event time required an observation-time fallback. |
-| `database_receiver.drain_deadline_reached` | `warn` | Drain deadline reached during unresolved delivery. |
+| `database_receiver.pending_page_deferred` | `info` | Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart. |
+| `database_receiver.drain_wait_expired` | `warn` | Downstream send wait ended to reserve worker cleanup time. |
 | `database_receiver.cancellation_failed` | `warn` | An active operation could not be interrupted. |
 | `database_receiver.worker_abandoned` | `warn` | Worker cleanup could not be joined; ownership retained until process exit. |
 | `database_receiver.telemetry_failed` | `warn` | Periodic metric reporting failed. |
