@@ -8,7 +8,7 @@ change_type: enhancement
 component: dependencies
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Remove the `debug` feature from the `mimalloc` dependency to avoid debug overhead in production builds.
+note: Windows df_engine builds using mimalloc now run without allocator debug checks
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [5076]
