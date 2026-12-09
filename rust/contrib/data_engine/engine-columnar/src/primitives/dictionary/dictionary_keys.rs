@@ -156,8 +156,8 @@ impl DictionaryKeyArray {
         }
     }
 
-    /// Materializes remapped keys, replacing unrepresentable indexes with nulls.
-    /// Overflow warnings count affected rows, excluding null or missing lookup entries.
+    /// Materializes remapped keys, replacing negative or unrepresentable indexes with nulls.
+    /// Overflow warnings count rejected input and output rows, excluding null or missing lookup entries.
     pub fn into_key_array<
         'a,
         KOutput: ArrowDictionaryKeyType,
@@ -247,9 +247,11 @@ impl DictionaryKeyArray {
                 report_key_overflows(diagnostic_receiver, key_overflows);
                 builder
             }
-            DictionaryKeyArray::UniqueValues(array) => {
-                keys_into_key_builder(diagnostic_receiver, (0..array.length).map(Some), lookup)
-            }
+            DictionaryKeyArray::UniqueValues(array) => keys_into_key_builder(
+                diagnostic_receiver,
+                (0..array.length).map(|index| Ok(Some(index))),
+                lookup,
+            ),
             DictionaryKeyArray::SingleValue {
                 data_type: _,
                 length,
@@ -298,9 +300,10 @@ fn key_array_into_key_builder<
     keys: &PrimitiveArray<KInput>,
     lookup: Option<&[Option<usize>]>,
 ) -> DictionaryKeyArrayBuilder<KOutput> {
-    // Unsigned identity copies cannot overflow; signed keys still need negative-index checks.
+    // Unsigned identity copies fitting usize cannot overflow; signed keys need negative-index checks.
     if lookup.is_none()
         && KInput::DATA_TYPE == KOutput::DATA_TYPE
+        && size_of::<KInput::Native>() <= size_of::<usize>()
         && matches!(
             KOutput::DATA_TYPE,
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
@@ -322,13 +325,16 @@ fn key_array_into_key_builder<
     if keys.null_count() == 0 {
         keys_into_key_builder(
             diagnostic_receiver,
-            keys.values().iter().map(|value| Some(value.as_usize())),
+            keys.values()
+                .iter()
+                .map(|value| value.to_usize().ok_or(()).map(Some)),
             lookup,
         )
     } else {
         keys_into_key_builder(
             diagnostic_receiver,
-            keys.iter().map(|value| value.map(|value| value.as_usize())),
+            keys.iter()
+                .map(|value| value.map(|value| value.to_usize().ok_or(())).transpose()),
             lookup,
         )
     }
@@ -341,13 +347,15 @@ fn keys_into_key_builder<
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-    keys: impl ExactSizeIterator<Item = Option<usize>>,
+    keys: impl ExactSizeIterator<Item = Result<Option<usize>, ()>>,
     lookup: Option<&[Option<usize>]>,
 ) -> DictionaryKeyArrayBuilder<KOutput> {
     match lookup {
         Some(lookup) => collect_key_indexes(
             diagnostic_receiver,
-            keys.map(|index| index.and_then(|index| lookup.get(index).copied().flatten())),
+            keys.map(|index| {
+                index.map(|index| index.and_then(|index| lookup.get(index).copied().flatten()))
+            }),
         ),
         None => collect_key_indexes(diagnostic_receiver, keys),
     }
@@ -360,13 +368,20 @@ fn collect_key_indexes<
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
 >(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-    keys: impl ExactSizeIterator<Item = Option<usize>>,
+    keys: impl ExactSizeIterator<Item = Result<Option<usize>, ()>>,
 ) -> DictionaryKeyArrayBuilder<KOutput> {
     let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
     let mut writer = builder.get_writer();
     let mut key_overflows = 0;
 
     for (key_index, value_index) in keys.enumerate() {
+        let value_index = match value_index {
+            Ok(value_index) => value_index,
+            Err(()) => {
+                key_overflows += 1;
+                None
+            }
+        };
         if let Some(value_index) = value_index {
             if unsafe {
                 writer
@@ -779,7 +794,7 @@ mod tests {
         check::<UInt64Type>();
     }
 
-    /// Scenario: Narrow output types receive repeated overflows through primitive, Boolean, unique, and scalar keys.
+    /// Scenario: Narrow output types receive invalid signed keys and repeated overflows through primitive, Boolean, unique, and scalar keys.
     /// Guarantees: Boundary indexes survive, only overflowing rows become null, and one expression-bound warning counts affected rows even for cached indexes.
     #[test]
     fn key_builder_reports_overflows_for_each_referenced_row() {
@@ -804,11 +819,12 @@ mod tests {
                         Some(1),
                         None,
                         Some(2),
+                        Some(-1),
                         Some(99),
                     ])),
                     Some(vec![Some(max), Some(overflow), None]),
-                    vec![Some(max), None, None, None, None, None],
-                    2,
+                    vec![Some(max), None, None, None, None, None, None],
+                    3,
                 ),
                 (
                     DictionaryKeyArray::BooleanArray {
@@ -883,6 +899,96 @@ mod tests {
             check::<Int32Type>(i32::MAX as usize);
             check::<UInt32Type>(u32::MAX as usize);
             check::<Int64Type>(i64::MAX as usize);
+        }
+    }
+
+    /// Scenario: Sliced signed keys of every width contain repeated negatives, with and without nulls or enabled warnings.
+    /// Guarantees: Negative keys become null even for UInt64 output, valid keys survive, and one warning counts only rejected non-null rows.
+    #[test]
+    fn key_builder_rejects_negative_input_keys() {
+        fn check<K: ArrowDictionaryKeyType>()
+        where
+            K::Native: From<i8>,
+            DictionaryKeyArray: From<PrimitiveArray<K>>,
+        {
+            for nullable in [false, true] {
+                let mut values = vec![Some(-1_i8), Some(-1), Some(0), Some(1), Some(-1)];
+                let mut expected = vec![None, Some(0), Some(1), None];
+                if nullable {
+                    values.push(None);
+                    expected.push(None);
+                }
+                let input = PrimitiveArray::<K>::from_iter(
+                    values.into_iter().map(|value| value.map(K::Native::from)),
+                );
+                let input = input.slice(1, input.len() - 1);
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let output = DictionaryKeyArray::from(input.clone())
+                                .into_key_array::<UInt64Type, _>(receiver, None);
+                            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                        },
+                        |diagnostics| {
+                            let enabled = level == ColumnarEngineDiagnosticLevel::Warn;
+                            assert_eq!(diagnostics.len(), usize::from(enabled));
+                            if enabled {
+                                assert_eq!(
+                                    diagnostics[0].get_message(),
+                                    "Encountered 2 value(s) which could not be stored due to key overflow",
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        check::<Int8Type>();
+        check::<Int16Type>();
+        check::<Int32Type>();
+        check::<Int64Type>();
+    }
+
+    /// Scenario: UInt64 keys exceed a 32-bit index range, with and without nulls or remapping.
+    /// Guarantees: Keys fitting usize retain existing behavior, while oversized input indexes become null and warn even on the unsigned identity path.
+    #[test]
+    fn key_builder_checks_input_index_capacity() {
+        for nullable in [false, true] {
+            let mut input = vec![Some(u64::MAX), Some(0), Some(u64::MAX)];
+            if nullable {
+                input.push(None);
+            }
+            for lookup in [None, Some(vec![Some(7)])] {
+                let fits = usize::try_from(u64::MAX).is_ok();
+                let mut expected = if lookup.is_some() {
+                    vec![None, Some(7), None]
+                } else {
+                    vec![fits.then_some(u64::MAX), Some(0), fits.then_some(u64::MAX)]
+                };
+                if nullable {
+                    expected.push(None);
+                }
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let output = DictionaryKeyArray::from(UInt64Array::from(input.clone()))
+                            .into_key_array::<UInt64Type, _>(receiver, lookup);
+                        assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                    },
+                    |diagnostics| {
+                        assert_eq!(diagnostics.len(), usize::from(!fits));
+                        if !fits {
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                "Encountered 2 value(s) which could not be stored due to key overflow",
+                            );
+                        }
+                    },
+                );
+            }
         }
     }
 

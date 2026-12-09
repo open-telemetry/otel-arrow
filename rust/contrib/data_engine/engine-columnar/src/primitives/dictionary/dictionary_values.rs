@@ -92,6 +92,7 @@ impl DictionaryValueArray<'_> {
 }
 
 impl<'a> DictionaryValueArray<'a> {
+    /// Reuses UTF-8 storage or deduplicates string conversions, preserving nulls via the lookup.
     pub fn into_string_array<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
@@ -102,7 +103,10 @@ impl<'a> DictionaryValueArray<'a> {
                 DictionaryArrowValueArray::Utf8(s) => Ok(s),
                 a => Err(a),
             },
-            |v| Some(v.to_string()),
+            |v| match v {
+                ValueOrRef::Null => None,
+                v => Some(v.to_string()),
+            },
             StringArray::from_iter_values,
         )
     }
@@ -1374,6 +1378,44 @@ mod tests {
                 assert_eq!(output.values().as_ptr(), source.values().as_ptr());
                 assert_eq!(output.value_offsets(), source.value_offsets());
                 assert_eq!(lookup, None);
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: LargeUtf8, vector, and set storage contain both null and empty-string entries.
+    /// Guarantees: String materialization keeps null rows distinct from empty strings through its value lookup.
+    #[test]
+    fn into_string_array_preserves_fallback_nulls() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let entries = vec![
+                    ValueOrRef::Null,
+                    ValueOrRef::String(StringValueOrRef::new_ref("")),
+                    ValueOrRef::String(StringValueOrRef::new_ref("value")),
+                ];
+                let cases = [
+                    DictionaryValueArray::from(
+                        LargeStringArray::from(vec![Some("prefix"), None, Some(""), Some("value")])
+                            .slice(1, 3),
+                    ),
+                    entries.clone().into(),
+                    entries.into_iter().collect::<ValueOrRefSet<'_>>().into(),
+                ];
+                for values in cases {
+                    let length = values.len();
+                    let (output, lookup) = values.into_string_array(receiver);
+                    assert_eq!(output, StringArray::from(vec!["", "value"]));
+                    assert_eq!(lookup, Some(vec![None, Some(0), Some(1)]));
+                    let keys =
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt8, length)
+                            .into_key_array::<UInt8Type, _>(receiver, lookup);
+                    let rows = keys
+                        .iter()
+                        .map(|index| index.map(|index| output.value(usize::from(index))))
+                        .collect::<Vec<_>>();
+                    assert_eq!(rows, vec![None, Some(""), Some("value")]);
+                }
             },
             |diagnostics| assert!(diagnostics.is_empty()),
         );
