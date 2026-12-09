@@ -116,6 +116,8 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    /// Keeps console writers available until detached workers actually return.
+    workers: ThreadTracker,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -195,9 +197,11 @@ impl<
         telemetry_reporting_interval: Duration,
         memory_pressure_tx: tokio::sync::watch::Sender<MemoryPressureChanged>,
         live_config: OtelDataflowSpec,
+        workers: ThreadTracker,
     ) -> Self {
         log_filter_handle.apply(live_config.engine.telemetry.logs.level.as_ref());
         Self {
+            workers,
             pipeline_factory,
             controller_context,
             observed_state_store,

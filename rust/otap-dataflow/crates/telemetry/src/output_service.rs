@@ -308,6 +308,12 @@ pub struct ShutdownOutcome {
     pub deadline_expired: bool,
     /// Accepted frames still unwritten when the operation returned.
     pub frames_pending: u64,
+    /// Frames refused because shutdown closed the queue. Sampled by terminal shutdown only.
+    pub frames_refused: u64,
+    /// Async submissions that have not returned, including waiters not yet polled
+    /// after shutdown wakes them. Sampled by terminal shutdown only; these may
+    /// overlap with `frames_refused`.
+    pub submissions_pending: u64,
 }
 
 impl Default for ShutdownOutcome {
@@ -317,6 +323,8 @@ impl Default for ShutdownOutcome {
             writer_failed: false,
             deadline_expired: false,
             frames_pending: 0,
+            frames_refused: 0,
+            submissions_pending: 0,
         }
     }
 }
@@ -328,6 +336,10 @@ impl ShutdownOutcome {
         self.writer_failed |= other.writer_failed;
         self.deadline_expired |= other.deadline_expired;
         self.frames_pending = self.frames_pending.saturating_add(other.frames_pending);
+        self.frames_refused = self.frames_refused.saturating_add(other.frames_refused);
+        self.submissions_pending = self
+            .submissions_pending
+            .saturating_add(other.submissions_pending);
     }
 }
 
@@ -400,11 +412,23 @@ struct StreamShared {
     queue_depth_high_water: AtomicU64,
     frames_submitted: AtomicU64,
     frames_enqueue_failed: AtomicU64,
+    frames_refused: AtomicU64,
+    submissions_pending: AtomicU64,
     frames_written: AtomicU64,
     bytes_written: AtomicU64,
     write_errors: AtomicU64,
     diagnostics_dropped: AtomicU64,
     frames_dropped_shutdown: AtomicU64,
+}
+
+/// Keeps unpolled capacity waiters visible to the synchronous shutdown caller.
+/// The existing stream atomics coordinate async producers with the writer owner.
+struct PendingSubmission<'a>(&'a StreamShared);
+
+impl Drop for PendingSubmission<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.submissions_pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl StreamShared {
@@ -500,6 +524,9 @@ impl QueuedHandle {
             .shared
             .frames_enqueue_failed
             .fetch_add(1, Ordering::Relaxed);
+        if error == SubmitError::QueueClosed {
+            let _ = self.shared.frames_refused.fetch_add(1, Ordering::AcqRel);
+        }
         error
     }
 
@@ -564,6 +591,11 @@ impl StreamHandle {
         let Some(queued) = self.queued.as_ref() else {
             return write_direct(self.id, &frame);
         };
+        let _ = queued
+            .shared
+            .submissions_pending
+            .fetch_add(1, Ordering::AcqRel);
+        let _pending = PendingSubmission(&queued.shared);
         let reservation = queued
             .reservation(frame.len())
             .map_err(|error| queued.rejected(error))?;
@@ -810,15 +842,20 @@ impl OutputStream {
             let _ = worker.join();
         }
 
-        if exit == Ok(WriterExit::Drained) {
-            return ShutdownOutcome::default();
-        }
-
-        let outcome = self.pending_outcome(deadline_expired);
-        let _ = self
-            .shared
-            .frames_dropped_shutdown
-            .fetch_add(outcome.frames_pending, Ordering::Relaxed);
+        let mut outcome = if exit == Ok(WriterExit::Drained) {
+            ShutdownOutcome::default()
+        } else {
+            let outcome = self.pending_outcome(deadline_expired);
+            let _ = self
+                .shared
+                .frames_dropped_shutdown
+                .fetch_add(outcome.frames_pending, Ordering::Relaxed);
+            outcome
+        };
+        // Load pending first: a returning submit records its refusal before
+        // releasing its pending guard, so neither side of that race is missed.
+        outcome.submissions_pending = self.shared.submissions_pending.load(Ordering::Acquire);
+        outcome.frames_refused = self.shared.frames_refused.load(Ordering::Acquire);
         outcome
     }
 
@@ -829,6 +866,7 @@ impl OutputStream {
             writer_failed: self.shared.writer_failed.load(Ordering::Acquire),
             deadline_expired,
             frames_pending: self.shared.frames_pending(),
+            ..ShutdownOutcome::default()
         }
     }
 
@@ -1111,6 +1149,8 @@ impl OutputService {
     /// frames, and joins the writer threads. Only the process host may call it,
     /// because the streams do not accept frames afterwards. An engine run that
     /// shares the process with later runs uses [`OutputService::drain`] instead.
+    /// The host must finish its producers first: this samples refusals and pending
+    /// submissions, but cannot account for new calls made after it returns.
     pub fn shutdown(deadline: Duration) -> ShutdownOutcome {
         let Some(service) = SERVICE.get() else {
             return ShutdownOutcome::default();
@@ -1620,6 +1660,61 @@ mod tests {
         assert_eq!(stats.frames_submitted, 1);
         assert_eq!(stats.frames_written, stats.frames_submitted);
         assert_eq!(stats.frames_enqueue_failed, 1);
+    }
+
+    /// Scenario: a capacity waiter has not been polled after shutdown closes its semaphore,
+    /// even though every accepted frame has drained and the writer has joined.
+    /// Guarantees: shutdown exposes the unfinished submission before its refusal can be
+    /// counted, so a process host cannot mistake a clean writer exit for complete output.
+    #[tokio::test]
+    async fn shutdown_reports_unpolled_capacity_waiters() {
+        let sink = TestSink::new();
+        let stream = start(&sink, 1);
+        let handle = stream.handle();
+        // Hold the byte budget directly to control admission independently of writer timing.
+        let bytes = Arc::clone(&handle.queued.as_ref().unwrap().bytes)
+            .acquire_many_owned(TEST_BYTE_CAPACITY as u32)
+            .await
+            .unwrap();
+        let mut pending = Box::pin(handle.submit(Frame::line("waiting")));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+
+        let outcome = stream.shutdown(Duration::from_secs(10));
+        assert!(outcome.drained);
+        assert_eq!(outcome.frames_pending, 0);
+        assert_eq!(outcome.frames_refused, 0);
+        assert_eq!(outcome.submissions_pending, 1);
+        assert_eq!(pending.await, Err(SubmitError::QueueClosed));
+        drop(bytes);
+        assert_eq!(stream.shared.submissions_pending.load(Ordering::Acquire), 0);
+        assert_eq!(stream.shared.frames_refused.load(Ordering::Acquire), 1);
+    }
+
+    /// Scenario: shutdown refuses async and synchronous producers before the writer joins.
+    /// Guarantees: a clean drain preserves refusal counts independently of accepted output.
+    #[tokio::test]
+    async fn clean_writer_exit_does_not_hide_shutdown_refusals() {
+        let sink = TestSink::new();
+        let stream = start(&sink, 1);
+        let handle = stream.handle();
+        handle.submit(Frame::line("accepted")).await.unwrap();
+        // Exercise the same admission boundary as shutdown, before it samples the result.
+        let _ = stream.sender.close();
+        assert_eq!(
+            handle.submit(Frame::line("refused async")).await,
+            Err(SubmitError::QueueClosed)
+        );
+        assert_eq!(
+            handle.try_submit(Frame::line("refused sync")),
+            Err(SubmitError::QueueClosed)
+        );
+        let outcome = stream.shutdown(Duration::from_secs(10));
+        assert!(outcome.drained);
+        assert_eq!(outcome.frames_pending, 0);
+        assert_eq!(outcome.frames_refused, 2);
+        assert_eq!(outcome.submissions_pending, 0);
+        assert_eq!(sink.contents(), b"accepted\n");
     }
 
     /// Scenario: a pending `submit` is cancelled while it waits for queue capacity.

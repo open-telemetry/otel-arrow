@@ -167,53 +167,56 @@ impl<
             .runtime
             .tokio
             .clone();
-        let _handle = thread::Builder::new()
-            .name(thread_name.clone())
-            .spawn(move || {
-                let exit = match catch_unwind(AssertUnwindSafe(|| {
-                    Controller::<PData>::run_pipeline_thread(
-                        run_key,
-                        CoreId { id: core_id },
-                        pipeline_config,
-                        channel_capacity_policy,
-                        telemetry_policy,
-                        codecs_config,
-                        rate_limiter_policies,
-                        rate_limiter_scope,
-                        telemetry_reporting_interval,
-                        pipeline_factory,
-                        pipeline_ctx,
-                        engine_event_reporter,
-                        metrics_reporter,
-                        runtime_ctrl_msg_tx,
-                        runtime_ctrl_msg_rx,
-                        pipeline_completion_msg_tx,
-                        pipeline_completion_msg_rx,
-                        memory_pressure_rx,
-                        tracing_setup,
-                        local_runtime_settings,
-                        internal_telemetry,
-                        thread_startup_ready,
-                    )
-                })) {
-                    Ok(Ok(_)) => RuntimeInstanceExit::Success,
-                    Ok(Err(err)) => {
-                        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(err.to_string()))
+        let _handle = self
+            .workers
+            .spawn(
+                thread::Builder::new().name(thread_name.clone()),
+                move || {
+                    let exit = match catch_unwind(AssertUnwindSafe(|| {
+                        Controller::<PData>::run_pipeline_thread(
+                            run_key,
+                            CoreId { id: core_id },
+                            pipeline_config,
+                            channel_capacity_policy,
+                            telemetry_policy,
+                            codecs_config,
+                            rate_limiter_policies,
+                            rate_limiter_scope,
+                            telemetry_reporting_interval,
+                            pipeline_factory,
+                            pipeline_ctx,
+                            engine_event_reporter,
+                            metrics_reporter,
+                            runtime_ctrl_msg_tx,
+                            runtime_ctrl_msg_rx,
+                            pipeline_completion_msg_tx,
+                            pipeline_completion_msg_rx,
+                            memory_pressure_rx,
+                            tracing_setup,
+                            local_runtime_settings,
+                            internal_telemetry,
+                            thread_startup_ready,
+                        )
+                    })) {
+                        Ok(Ok(_)) => RuntimeInstanceExit::Success,
+                        Ok(Err(err)) => RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                            err.to_string(),
+                        )),
+                        Err(panic) => RuntimeInstanceExit::Error(RuntimeInstanceError::from_panic(
+                            PanicReport::capture(
+                                "runtime thread",
+                                panic,
+                                Some(runtime_thread_name),
+                                Some(thread_id),
+                                Some(runtime_key.core_id),
+                            ),
+                        )),
+                    };
+                    if let Some(runtime) = runtime.upgrade() {
+                        runtime.note_instance_exit(runtime_key, exit);
                     }
-                    Err(panic) => RuntimeInstanceExit::Error(RuntimeInstanceError::from_panic(
-                        PanicReport::capture(
-                            "runtime thread",
-                            panic,
-                            Some(runtime_thread_name),
-                            Some(thread_id),
-                            Some(runtime_key.core_id),
-                        ),
-                    )),
-                };
-                if let Some(runtime) = runtime.upgrade() {
-                    runtime.note_instance_exit(runtime_key, exit);
-                }
-            })
+                },
+            )
             .map_err(|e| Error::ThreadSpawnError {
                 thread_name: thread_name.clone(),
                 source: e,
@@ -651,9 +654,9 @@ impl<
             pipeline_key.pipeline_id().as_ref(),
             failed_key.core_id
         );
-        let spawn_result = thread::Builder::new()
-            .name(worker_name.clone())
-            .spawn(move || {
+        let spawn_result = self.workers.spawn(
+            thread::Builder::new().name(worker_name.clone()),
+            move || {
                 let run_result = catch_unwind(AssertUnwindSafe(|| {
                     runtime.run_runtime_recovery(
                         worker_pipeline_key.clone(),
@@ -686,7 +689,8 @@ impl<
                         report.detail_message(),
                     );
                 }
-            });
+            },
+        );
         if let Err(spawn_error) = spawn_result {
             self.clear_runtime_recovery_worker(&pipeline_key, failed_key.core_id, worker_id);
             self.fail_runtime_recovery(
@@ -1779,9 +1783,9 @@ impl<
         if coordinator_reserved {
             let restore_senders = observability_senders.clone();
             let runtime = Arc::clone(self);
-            if let Err(error) = thread::Builder::new()
-                .name("global-observability-shutdown".to_owned())
-                .spawn(move || {
+            if let Err(error) = self.workers.spawn(
+                thread::Builder::new().name("global-observability-shutdown".to_owned()),
+                move || {
                     let completion = catch_unwind(AssertUnwindSafe(|| {
                         runtime.complete_global_observability_shutdown(
                             producer_keys,
@@ -1794,8 +1798,8 @@ impl<
                     if let Err(payload) = completion {
                         std::panic::resume_unwind(payload);
                     }
-                })
-            {
+                },
+            ) {
                 self.restore_observability_senders(&restore_senders);
                 self.finish_global_shutdown_coordinator();
                 return Err(ControlPlaneError::Internal {
