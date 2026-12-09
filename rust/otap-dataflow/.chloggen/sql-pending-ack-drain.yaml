@@ -8,14 +8,14 @@ change_type: bug_fix
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: SQL receiver checkpoints reject symlinks and non-regular files without blocking on Unix FIFOs or falling back to older progress.
+note: SQL receivers begin bounded cleanup on drain without waiting for a pending page's ACK or NACK.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4110]
+issues: [3849]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext:
+subtext: ACKs observed before drain can checkpoint within the existing deadline, including during blocked shared-output sends. Unacknowledged progress may replay after restart, subject to source retention. This does not add engine support for late completions after drain.
