@@ -529,8 +529,9 @@ impl DriverAdapter for PollClockBacklogAdapter {
         &mut self,
         query: &CompiledQuery,
         cursor: &Cursor,
+        on_failure: &dyn Fn(),
     ) -> Result<QueryPage, Self::Error> {
-        self.0.execute(query, cursor).await
+        self.0.execute(query, cursor, on_failure).await
     }
 
     async fn shutdown(&mut self) -> Result<(), Self::Error> {
@@ -601,23 +602,40 @@ fn permanent_rejection_feedback_uses_current_poll_clock() {
                 ctx.send_control_msg(NodeControlMsg::Nack(nack))
                     .await
                     .expect("permanent NACK");
-                let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                 ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                     metrics_reporter: reporter,
                 })
                 .await
                 .expect("NACK barrier");
-                let snapshot = reports.recv_async().await.expect("NACK processed");
-                assert_eq!(snapshot_counter(&snapshot, "nacks"), 1);
+                let mut snapshots = Vec::new();
+                while let Ok(snapshot) = reports.recv_async().await {
+                    snapshots.push(snapshot);
+                }
+                assert_eq!(
+                    attributed_counter(
+                        &snapshots,
+                        "receiver.database.feedback",
+                        "responses",
+                        "outcome",
+                        "refused",
+                    ),
+                    1,
+                    "NACK processed",
+                );
                 assert_eq!(&*fetched.borrow(), &[0], "no immediate re-query");
                 tokio::time::advance(RETRY_INITIAL - Duration::from_millis(1)).await;
-                let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                 ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                     metrics_reporter: reporter,
                 })
                 .await
                 .expect("pre-deadline barrier");
-                let _ = reports.recv_async().await.expect("receiver responsive");
+                let mut reported = false;
+                while reports.recv_async().await.is_ok() {
+                    reported = true;
+                }
+                assert!(reported, "receiver responsive");
                 assert_eq!(&*fetched.borrow(), &[0], "full delay after NACK");
                 tokio::time::advance(Duration::from_millis(1)).await;
                 tokio::time::resume();
