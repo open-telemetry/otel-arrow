@@ -130,7 +130,10 @@ definition][project] for the original goals and project history.
 
 Use the [benchmark methodology and scenarios][benchmarks] to interpret the
 results. Batch size, signal mix, transformations, and latency budgets can
-change which pipeline is a good fit.
+change which pipeline is a good fit. The [OTel-Arrow Blog][blog] explains
+individual experiments and the evidence behind engine changes.
+
+[blog]: https://open-telemetry.github.io/otel-arrow/blog/
 
 - **Rethinking Telemetry Pipelines**, Laurent Qu&eacute;rel and Joshua MacDonald,
   KubeCon + CloudNativeCon North America Observability Day 2026.

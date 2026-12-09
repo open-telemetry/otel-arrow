@@ -104,6 +104,29 @@ fn scalar_event_time_column_matches_postgresql_result_alias() {
     assert_eq!(plan.sql, original_plan.sql);
 }
 
+/// Scenario: PostgreSQL config selects a blank event-time alias or its integer cursor column.
+/// Guarantees: Shared compilation reports the specific configuration error instead of a PostgreSQL-only substitute.
+#[test]
+fn event_time_configuration_uses_shared_validation_errors() {
+    for (column, expected) in [
+        (" ", "query.event_time_column names must not be empty"),
+        (
+            "AUDIT_ID",
+            "query.event_time_column must differ from a non-timestamp watermark.column",
+        ),
+    ] {
+        let mut raw = config(json!(0), "int64");
+        raw["query"]["event_time_column"] = json!(column);
+        assert_eq!(
+            validate(&raw)
+                .err()
+                .expect("invalid event-time column")
+                .to_string(),
+            format!("postgresql: {expected}"),
+        );
+    }
+}
+
 /// Scenario: Equivalent initial timestamps use offsets or timezone-less UTC text.
 /// Guarantees: Configuration and fingerprints retain one exact microsecond UTC value.
 #[test]
