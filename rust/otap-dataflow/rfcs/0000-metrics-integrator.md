@@ -1,3 +1,10 @@
+---
+Proposal Name: metrics-integrator
+Start Date: 2026-12-09
+RFC PR: https://github.com/open-telemetry/otel-arrow/pull/5087
+Tracking Issue: Pending
+---
+
 # RFC NNNN: Metrics integrator
 
 This RFC defines the metric and reader semantics. The separate
