@@ -9,19 +9,15 @@ mod benchmark_engine {
 
 use benchmark_engine::*;
 
-use std::{cell::RefCell, collections::HashMap, hint::black_box};
+use std::{collections::HashMap, hint::black_box};
 
 use arrow::array::StringArray;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{
-    BooleanScalarExpression, LogicalExpression, NullScalarExpression, PipelineExpression,
-    QueryLocation, ScalarExpression, StaticScalarExpression, StringScalarExpression,
-};
+use otel_arrow_contrib_data_engine_expressions::*;
 
 mod common;
 
 fn bench_logical_cast(c: &mut Criterion) {
-    let pipeline = PipelineExpression::default();
     let expression = LogicalExpression::Scalar(common::source("flag"));
     let mut group = c.benchmark_group("logical/cast_boolean");
     for (name, rows, stored, referenced, null_stride, invalid) in [
@@ -88,18 +84,13 @@ fn bench_logical_cast(c: &mut Criterion) {
         };
         let records = test_helpers::TestRecords::new()
             .with_values(HashMap::from([("flag".into(), dictionary)]));
-        let diagnostics = RefCell::new(Vec::new());
-        let context = execution_context::ExecutionContext::new(
-            ColumnarEngineDiagnosticLevel::Warn,
-            &diagnostics,
-            &pipeline,
-            Some(records),
-        );
+        let fixture = common::BenchmarkContext::default();
+        let context = fixture.context(ColumnarEngineDiagnosticLevel::Warn, records);
         common::assert_logical_output(
             logical_expressions::execute_logical_expression(&context, &expression),
             &expected,
         );
-        common::assert_diagnostics(&diagnostics, &warnings);
+        fixture.assert_diagnostics(&warnings);
         group.bench_function(
             BenchmarkId::new(name, format!("rows_{rows}_values_{stored}")),
             |b| {
@@ -108,7 +99,7 @@ fn bench_logical_cast(c: &mut Criterion) {
                         black_box(&context),
                         black_box(&expression),
                     ));
-                    diagnostics.borrow_mut().clear();
+                    fixture.clear_diagnostics();
                 });
             },
         );
@@ -117,7 +108,6 @@ fn bench_logical_cast(c: &mut Criterion) {
 }
 
 fn bench_scalar_logical_cast(c: &mut Criterion) {
-    let pipeline = PipelineExpression::default();
     let mut group = c.benchmark_group("logical/cast_scalar");
     for (name, value, expected) in [
         (
@@ -155,13 +145,8 @@ fn bench_scalar_logical_cast(c: &mut Criterion) {
             ColumnarEngineDiagnosticLevel::Warn,
             ColumnarEngineDiagnosticLevel::Error,
         ] {
-            let diagnostics = RefCell::new(Vec::new());
-            let context = execution_context::ExecutionContext::new(
-                level,
-                &diagnostics,
-                &pipeline,
-                Some(test_helpers::TestRecords::new()),
-            );
+            let fixture = common::BenchmarkContext::default();
+            let context = fixture.context(level, test_helpers::TestRecords::new());
             common::assert_logical_output(
                 logical_expressions::execute_logical_expression(&context, &expression),
                 &[expected],
@@ -173,14 +158,14 @@ fn bench_scalar_logical_cast(c: &mut Criterion) {
             } else {
                 Vec::new()
             };
-            common::assert_diagnostics(&diagnostics, &warnings);
+            fixture.assert_diagnostics(&warnings);
             group.bench_function(BenchmarkId::new(name, level.get_name()), |b| {
                 b.iter(|| {
                     black_box(logical_expressions::execute_logical_expression(
                         black_box(&context),
                         black_box(&expression),
                     ));
-                    diagnostics.borrow_mut().clear();
+                    fixture.clear_diagnostics();
                 });
             });
         }
