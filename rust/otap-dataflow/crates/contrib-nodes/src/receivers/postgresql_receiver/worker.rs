@@ -549,13 +549,12 @@ async fn await_operation<T>(
     future: impl Future<Output = Result<T>>,
     operation: &Operation,
     cancel: &CancelSlot,
-    timeout: Duration,
+    deadline: Instant,
     on_failure: &dyn Fn(),
 ) -> OperationCompletion<T> {
     tokio::pin!(future);
     tokio::select! {
         biased;
-        result = &mut future => OperationCompletion::Completed(result),
         _ = operation.notify.notified() => {
             on_failure();
             operation.cancel();
@@ -565,7 +564,7 @@ async fn await_operation<T>(
                 Err(_) => OperationCompletion::Incomplete(Error::Cancelled),
             }
         }
-        _ = tokio::time::sleep(timeout) => {
+        _ = tokio::time::sleep_until(deadline) => {
             on_failure();
             operation.cancel();
             cancel_native(cancel).await;
@@ -574,6 +573,7 @@ async fn await_operation<T>(
                 Err(_) => OperationCompletion::Incomplete(Error::Timeout),
             }
         }
+        result = &mut future => OperationCompletion::Completed(result),
     }
 }
 
@@ -594,15 +594,15 @@ impl PostgreSqlAdapter {
         action: Action,
         operation: &Operation,
         credential: &BasicAuthCredential,
+        deadline: Instant,
         on_failure: &dyn Fn(),
     ) -> Result<Reply> {
         let cancel = self.cancel.clone();
-        let timeout = self.validated.common.timeout();
         let completion = await_operation(
             self.perform(action, operation, credential, on_failure),
             operation,
             &cancel,
-            timeout,
+            deadline,
             on_failure,
         )
         .await;
@@ -688,7 +688,7 @@ impl PostgreSqlAdapter {
         );
     }
 
-    async fn await_reconnect_fence(&mut self, op: &Operation) -> Result<()> {
+    pub(crate) async fn await_reconnect_fence(&mut self, op: &Operation) -> Result<()> {
         let Some(deadline) = self.reconnect_not_before else {
             return Ok(());
         };
@@ -747,7 +747,6 @@ impl PostgreSqlAdapter {
         if self.poisoned {
             return Err(Error::Cleanup);
         }
-        self.await_reconnect_fence(op).await?;
         op.check()?;
         let config = &self.validated.config.connection;
         // Password refresh may reconnect the same principal, but switching users
@@ -868,9 +867,6 @@ impl PostgreSqlAdapter {
             return Err(Error::Cleanup);
         }
         if matches!(action, Action::Reconnect) {
-            // Any session reaching reconnect is idle: a failed operation already
-            // closed its own session before the controller retried.
-            _ = self.close_session(CloseReason::Idle).await?;
             self.connect(op, credential).await?;
             return Ok(Reply::Done);
         }

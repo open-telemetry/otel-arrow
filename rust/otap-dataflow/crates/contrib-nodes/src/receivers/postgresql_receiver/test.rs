@@ -410,8 +410,8 @@ macro_rules! postgresql_module_tests {
                 assert!(resolve_schema(&mut cache, &validated, schema).is_err());
             }
 
-            /// Scenario: Untyped preparation infers int4 for COALESCE($1, 0), while the selected cursor is bigint.
-            /// Guarantees: Discovery retries with bigint, caches the typed output, avoids unnecessary retries, and still rejects real schema drift.
+            /// Scenario: With a custom query timeout, untyped preparation may infer int4 for a bigint cursor.
+            /// Guarantees: Startup uses the configured session timeouts; discovery retries with bigint, caches the typed output, and rejects real schema drift.
             #[tokio::test]
             async fn discovery_uses_cursor_types_and_final_output_schema() {
                 use super::framing_tests::frame;
@@ -435,7 +435,7 @@ macro_rules! postgresql_module_tests {
                                 "connection":{"host":"127.0.0.1","port":port,"database":"fixture","tls":{"enabled":false}},
                                 "query":{
                                     "statement":"SELECT e.id, COALESCE(:last_id, 0) AS previous_id FROM events e WHERE e.id > :last_id ORDER BY e.id",
-                                    "fetch_size_rows":1,"max_rows_per_poll":2,"max_batch_bytes":"1 MiB"
+                                    "fetch_size_rows":1,"max_rows_per_poll":2,"max_batch_bytes":"1 MiB","timeout":"45s"
                                 },
                                 "watermark":{"mode":"scalar","column":"id","bind":"last_id","initial":{"type":"int64","value":0}},
                                 "checkpoint":{"directory":state.path()}
@@ -456,6 +456,9 @@ macro_rules! postgresql_module_tests {
                                 let mut startup = vec![0; startup_len as usize - 4];
                                 let _ = socket.read_exact(&mut startup).await.unwrap();
                                 assert_eq!(&startup[..4], &196608u32.to_be_bytes());
+                                let options = String::from_utf8_lossy(&startup[4..]);
+                                assert!(options.contains("-c statement_timeout=45000 "));
+                                assert!(options.contains("-c idle_in_transaction_session_timeout=45000 "));
                                 let mut response = frame(b'R', &0u32.to_be_bytes());
                                 response.extend(frame(b'K', &[0; 8]));
                                 response.extend(frame(b'Z', b"I"));
@@ -724,7 +727,7 @@ macro_rules! postgresql_module_tests {
                 tokio::task::LocalSet::new()
                     .run_until(async {
                         let mut adapter = PostgreSqlAdapter::new(
-                            super::super::tests::test_validated(),
+                            super::super::tests::test_validated_with_timeout("5s"),
                             super::super::tests::test_provider(),
                         )
                         .expect("adapter");
@@ -749,12 +752,12 @@ macro_rules! postgresql_module_tests {
                                 future::pending::<Result<Reply>>(),
                                 &operation,
                                 &cancel,
-                                Duration::from_secs(30),
+                                Instant::now() + Duration::from_secs(5),
                                 &on_failure,
                             );
                             tokio::pin!(completion);
                             assert!(futures::poll!(&mut completion).is_pending());
-                            tokio::time::advance(Duration::from_secs(30)).await;
+                            tokio::time::advance(Duration::from_secs(5)).await;
                             assert!(futures::poll!(&mut completion).is_pending());
                             let snapshots = metrics.terminal_snapshots();
                             assert_eq!(snapshots.len(), 2);
@@ -765,7 +768,7 @@ macro_rules! postgresql_module_tests {
                             else {
                                 panic!("processing duration");
                             };
-                            assert_eq!(duration.summary(), (1, 30.0, 30.0, 30.0));
+                            assert_eq!(duration.summary(), (1, 5.0, 5.0, 5.0));
                             tokio::time::advance(CANCEL_COMPLETION_TIMEOUT).await;
                             completion.await
                         };
@@ -792,12 +795,75 @@ macro_rules! postgresql_module_tests {
                             let reconnect = adapter.await_reconnect_fence(&reconnect_operation);
                             tokio::pin!(reconnect);
                             assert!(futures::poll!(&mut reconnect).is_pending());
-                            tokio::time::advance(Duration::from_secs(29)).await;
+                            tokio::time::advance(Duration::from_secs(4)).await;
                             assert!(futures::poll!(&mut reconnect).is_pending());
                             tokio::time::advance(Duration::from_secs(1)).await;
                             reconnect.await.expect("server query fenced");
                         }
                         assert!(adapter.reconnect_not_before.is_none());
+                    })
+                    .await;
+            }
+
+            /// Scenario: Validation waits for old server work, obtains credentials, then stalls on the database.
+            /// Guarantees: The fence does not consume the new budget, and database work gets no fresh timer after credentials.
+            #[tokio::test(start_paused = true)]
+            async fn operation_deadline_excludes_fence_and_includes_credentials() {
+                use super::framing_tests::frame;
+                use otel_arrow_dfe_scraper::database::DriverAdapter;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        let mut adapter = PostgreSqlAdapter::new(
+                            super::super::tests::test_validated_with_timeout("5s"),
+                            super::super::tests::delayed_test_provider(Duration::from_millis(4500)),
+                        )
+                        .unwrap();
+                        let (client_socket, mut server_socket) = tokio::io::duplex(8192);
+                        let mut config = tokio_postgres::Config::new();
+                        let _ = config.user("fixture");
+                        let (connected, ()) = tokio::join!(
+                            config.connect_raw(client_socket, tokio_postgres::NoTls),
+                            async {
+                                let len = server_socket.read_u32().await.unwrap();
+                                assert!((8..8192).contains(&len));
+                                let mut startup = vec![0; len as usize - 4];
+                                let _ = server_socket.read_exact(&mut startup).await.unwrap();
+                                let mut response = frame(b'R', &0u32.to_be_bytes());
+                                response.extend(frame(b'Z', b"I"));
+                                server_socket.write_all(&response).await.unwrap();
+                            }
+                        );
+                        let (client, connection) = connected.unwrap();
+                        adapter.reconnect_not_before = Some(Instant::now() + Duration::from_secs(6));
+                        let receive_failure = ReceiveFailure::default();
+                        adapter.session = Some(Session {
+                            client: Some(client),
+                            driver: spawn_driver(connection, receive_failure.clone()),
+                            statement: None,
+                            receive_failure,
+                        });
+                        _ = adapter.begin_operation().unwrap();
+                        let operation = adapter.operation.clone();
+                        let query = adapter.validated.common.clone();
+                        {
+                            let attempt = adapter.validate_query(&query);
+                            tokio::pin!(attempt);
+                            assert!(futures::poll!(&mut attempt).is_pending());
+                            tokio::time::advance(Duration::from_secs(6)).await;
+                            assert!(futures::poll!(&mut attempt).is_pending());
+                            tokio::time::advance(Duration::from_millis(4500)).await;
+                            assert!(futures::poll!(&mut attempt).is_pending());
+                            assert_eq!(operation.check(), Ok(()));
+                            tokio::time::advance(Duration::from_millis(500)).await;
+                            assert!(futures::poll!(&mut attempt).is_pending());
+                            assert_eq!(operation.check(), Err(Error::Cancelled));
+                            assert_eq!(attempt.await.err(), Some(Error::Timeout));
+                        }
+                        assert!(adapter.session.is_none());
+                        assert!(!adapter.poisoned);
+                        drop(server_socket);
                     })
                     .await;
             }
@@ -1071,7 +1137,7 @@ use otel_arrow_dfe_engine::local::capability::auth::basic_auth_provider::BasicAu
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
 
-struct TestCredentials;
+struct TestCredentials(std::time::Duration);
 
 pub(super) fn fixed_credential() -> BasicAuthCredential {
     BasicAuthCredential::new("reader", "password").expect("fixture")
@@ -1080,6 +1146,9 @@ pub(super) fn fixed_credential() -> BasicAuthCredential {
 #[async_trait::async_trait(?Send)]
 impl BasicAuthProvider for TestCredentials {
     async fn get_credential(&self) -> Result<BasicAuthCredential, CapabilityError> {
+        if !self.0.is_zero() {
+            tokio::time::sleep(self.0).await;
+        }
         Ok(fixed_credential())
     }
 
@@ -1089,7 +1158,11 @@ impl BasicAuthProvider for TestCredentials {
 }
 
 pub(super) fn test_provider() -> Box<dyn BasicAuthProvider> {
-    Box::new(TestCredentials)
+    delayed_test_provider(std::time::Duration::ZERO)
+}
+
+pub(super) fn delayed_test_provider(delay: std::time::Duration) -> Box<dyn BasicAuthProvider> {
+    Box::new(TestCredentials(delay))
 }
 
 const KEY: &str =
@@ -1117,6 +1190,31 @@ fn sql(predicate: &str) -> String {
 }
 fn validate(value: &Value) -> super::config::ValidationResult<super::config::Validated> {
     Config::parse(value)?.validate()
+}
+
+/// Scenario: A PostgreSQL source omits, tunes, or misconfigures its query timeout.
+/// Guarantees: Omission keeps 30s, only whole seconds from 1s to 5m are accepted, and tuning preserves checkpoint identity.
+#[test]
+fn query_timeout_validation_preserves_checkpoint_identity() {
+    use std::time::Duration;
+
+    let mut raw = config(&sql(KEY));
+    let original = validate(&raw).unwrap();
+    assert_eq!(original.common.timeout(), Duration::from_secs(30));
+    for (timeout, seconds) in [("1s", 1), ("1.5m", 90), ("5m", 300)] {
+        raw["query"]["timeout"] = json!(timeout);
+        let tuned = validate(&raw).unwrap();
+        assert_eq!(tuned.common.timeout(), Duration::from_secs(seconds));
+        assert_eq!(tuned.fingerprint, original.fingerprint);
+        assert_eq!(tuned.logical_source_id, original.logical_source_id);
+    }
+    for timeout in ["0s", "1.5s", "301s"] {
+        raw["query"]["timeout"] = json!(timeout);
+        assert!(matches!(
+            validate(&raw),
+            Err(super::config::ValidationError::Timeout)
+        ));
+    }
 }
 
 /// Scenario: PostgreSQL labels, state directories, endpoint case, or initial positions change.
@@ -1529,6 +1627,12 @@ fn original_identity_payloads_reopen_checkpoints() {
 }
 pub(super) fn test_validated() -> super::config::Validated {
     validate(&config(&sql(KEY))).expect("worker fixture")
+}
+
+pub(super) fn test_validated_with_timeout(timeout: &str) -> super::config::Validated {
+    let mut raw = config(&sql(KEY));
+    raw["query"]["timeout"] = json!(timeout);
+    validate(&raw).expect("timeout fixture")
 }
 
 pub(super) fn test_validated_with_ca(path: &std::path::Path) -> super::config::Validated {
