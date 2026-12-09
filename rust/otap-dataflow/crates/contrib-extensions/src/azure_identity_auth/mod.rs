@@ -15,7 +15,6 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 mod auth;
 pub mod config;
 pub mod error;
-mod metrics;
 
 #[cfg(test)]
 mod tests;
@@ -40,15 +39,15 @@ use tokio::sync::watch;
 
 use self::auth::Auth;
 use self::config::Config;
-use self::metrics::AzureIdentityAuthMetrics;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    register_auth_extension_metrics,
 };
 use crate::common::token_refresh::{NON_EXPIRING_TOKEN_REFRESH_INTERVAL, TokenProviderExtension};
 
 /// The Azure Identity Auth extension: the shared bearer-token refresher driven
 /// by an Azure credential.
-pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AzureIdentityAuthMetrics>;
+pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 
 /// URN under which this extension is registered.
 pub const AZURE_IDENTITY_AUTH_URN: &str = "urn:microsoft:extension:azure_identity_auth";
@@ -88,9 +87,9 @@ fn create(
         error: format!("failed to initialize Azure credential: {e}"),
     })?;
 
-    // Register a dedicated entity + metric set for this extension instance.
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metrics = AzureIdentityAuthMetrics::register(ext_ctx, entity_key);
+    // Register a dedicated owning handle + metric set for this extension instance.
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metrics = register_auth_extension_metrics(&telemetry, AZURE_IDENTITY_AUTH_URN);
     let tracker = BackgroundProviderMetricsTracker::new(metrics);
 
     // Empty token cache; the background refresh loop publishes the first token.
@@ -113,6 +112,7 @@ fn create(
         .active()
         .with_readiness_probe_timeout_override(config.startup_timeout)
         .shared::<AzureIdentityAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

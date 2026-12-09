@@ -11,7 +11,6 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 mod auth;
 pub mod config;
 pub mod error;
-mod metrics;
 
 #[cfg(test)]
 mod tests;
@@ -34,18 +33,18 @@ use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 use tokio::sync::watch;
 
 use crate::common::background_refresh::{
-    BackgroundProviderExtension, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
+    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
 };
 
 use self::auth::FlatFileSaslAuth;
 use self::config::Config;
-use self::metrics::FlatFileSaslAuthMetrics;
 
 /// SASL credentials using the existing shared provider cache, watch subscriptions,
 /// coalescing, retry policy, and readiness lifecycle; no protocol-specific synchronization.
 pub type FlatFileSaslAuthExtension = BackgroundProviderExtension<
     FlatFileSaslAuth,
-    FlatFileSaslAuthMetrics,
+    AuthExtensionMetrics,
     SaslCredential,
     SaslCredentialProvider,
 >;
@@ -79,8 +78,8 @@ fn create(
     let config = parse_config(&ext_config.config)?;
     let startup_timeout = config.startup_timeout;
 
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metrics = FlatFileSaslAuthMetrics::register(ext_ctx, entity_key);
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_SASL_AUTH_URN);
     let tracker = BackgroundProviderMetricsTracker::new(metrics);
     let refresh_policy = BackgroundProviderRefreshPolicy::periodic(
         config.password_secret_file_refresh,
@@ -101,6 +100,7 @@ fn create(
         .active()
         .with_readiness_probe_timeout_override(startup_timeout)
         .shared::<FlatFileSaslAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|error| ConfigError::InvalidUserConfig {
             error: error.to_string(),

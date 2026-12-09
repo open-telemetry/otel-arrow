@@ -4,6 +4,7 @@ note: "Migrate background auth extensions to dimensional outcome attributes"
 issues: [3530]
 subtext: |
   Migration: Merge auth metrics into `extension.auth` (`acquisitions`,
-  `publishes`, `duration` in `s`) by `extension.type` and `outcome`.
-  `/api/v1/telemetry/metrics/aggregate` totals all outcomes; query
+  `duration` in `s`) by `extension.type` and `outcome`, and drop the
+  separate `publishes` counter (use `acquisitions` with `outcome="success"`
+  instead). `/api/v1/telemetry/metrics/aggregate` totals all outcomes; query
   `/api/v1/telemetry/metrics?format=prometheus` with `outcome="failure"`.

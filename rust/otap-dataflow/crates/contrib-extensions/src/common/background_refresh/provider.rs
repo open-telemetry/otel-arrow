@@ -370,10 +370,9 @@ impl<S: BackgroundProviderSource<T>, M: BackgroundProviderMetrics, T: Clone, C: 
                 // `send_replace` (rather than `send`) ensures the cache is
                 // updated even when no receivers are currently subscribed.
                 let _ = self.inner.tx.send_replace(Some(value.clone()));
-                // Record success + publish under a single metrics lock.
+                // Record acquisition outcome under the metrics lock.
                 if let Ok(mut metrics) = self.inner.metrics.lock() {
                     metrics.record_success(duration_secs);
-                    metrics.record_publish();
                 }
                 // Clear the negative cache: acquisitions are healthy again.
                 if let Ok(mut failures) = self.inner.failures.lock() {

@@ -257,9 +257,6 @@ async fn once_reuses_value_acquired_before_start() {
         /// Failed acquisitions.
         #[metric(unit = "{acquisition}")]
         failures: Counter<u64>,
-        /// Publications.
-        #[metric(unit = "{publication}")]
-        publishes: Counter<u64>,
         /// Acquisition duration.
         #[metric(unit = "ms")]
         latency: Mmsc,
@@ -272,9 +269,6 @@ async fn once_reuses_value_acquired_before_start() {
                 Outcome::Failure | Outcome::Refused => self.failures.inc(),
             }
             self.latency.record(duration_secs);
-        }
-        fn record_publish(&mut self) {
-            self.publishes.inc();
         }
         fn report(
             &mut self,

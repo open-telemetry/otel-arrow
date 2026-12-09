@@ -9,7 +9,6 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 );
 
 mod auth;
-mod metrics;
 
 /// Protocol-neutral Key Vault configuration used by the SASL wrapper.
 pub mod config {
@@ -44,18 +43,14 @@ use tokio::sync::watch;
 
 use self::auth::Auth;
 use self::config::Config;
-use self::metrics::AzureKeyVaultSaslAuthMetrics;
 use crate::common::background_refresh::{
-    BackgroundProviderExtension, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
+    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
 };
 
 /// Shared cached SASL snapshot, acquired once by the active startup task.
-pub type AzureKeyVaultSaslAuthExtension = BackgroundProviderExtension<
-    Auth,
-    AzureKeyVaultSaslAuthMetrics,
-    SaslCredential,
-    SaslCredentialProvider,
->;
+pub type AzureKeyVaultSaslAuthExtension =
+    BackgroundProviderExtension<Auth, AuthExtensionMetrics, SaslCredential, SaslCredentialProvider>;
 
 /// Registered extension identifier.
 pub const AZURE_KEY_VAULT_SASL_AUTH_URN: &str = "urn:otel:extension:azure_key_vault_sasl_auth";
@@ -87,8 +82,8 @@ fn create(
     let auth = Auth::new(config).map_err(|error| ConfigError::InvalidUserConfig {
         error: error.to_string(),
     })?;
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metrics = AzureKeyVaultSaslAuthMetrics::register(ext_ctx, entity_key);
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metrics = register_auth_extension_metrics(&telemetry, AZURE_KEY_VAULT_SASL_AUTH_URN);
     let (tx, _rx) = watch::channel(None);
     let extension = AzureKeyVaultSaslAuthExtension::new(
         &name,
@@ -101,6 +96,7 @@ fn create(
         .active()
         .with_readiness_probe_timeout_override(startup_timeout)
         .shared::<AzureKeyVaultSaslAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|error| ConfigError::InvalidUserConfig {
             error: error.to_string(),

@@ -240,7 +240,7 @@ The cache, refresh loop, and capability implementation are not specific to
 Azure, so they live in the shared `crate::common::token_refresh` module and can be reused by other active bearer-token extensions (see [`oauth2_client_auth`](../oauth2_client_auth/design.md)). This extension is a type alias over that generic machinery:
 
 ```rust
-pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AzureIdentityAuthMetrics>;
+pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 ```
 
 ```rust
@@ -277,10 +277,10 @@ Only two things are Azure-specific:
   `azure_identity` credential for the configured scope, and
   `log_refresh_failure()` emits the `azure_identity_auth.token_refresh_failed`
   event.
-- `AzureIdentityAuthMetrics` (telemetry scope `extension.auth`)
-  implements `BackgroundProviderMetrics`, exposing its dimensioned acquisition
-  counter (`outcome`), publish counter, and duration histogram to the
-  generic tracker.
+- `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
+  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  exposing its dimensioned acquisition counter (`outcome`) and duration
+  histogram to the generic tracker.
 
 The `expiry_buffer` is fixed at `TOKEN_EXPIRY_BUFFER_SECS` (299 s) for this
 extension; it is not user-configurable.
@@ -455,7 +455,6 @@ Metrics are recorded in both the background refresh loop and the slow-path
 | Metric | Set | Type | Description |
 | --- | --- | --- | --- |
 | `acquisitions` | `extension.auth` | Counter | Credential acquisitions partitioned by outcome. |
-| `publishes` | `extension.auth` | Counter | Credentials or tokens published to consumers via the watch channel partitioned by outcome. |
 | `duration` | `extension.auth` | Mmsc (s) | Acquisition duration in seconds partitioned by outcome (min/max/sum/count). |
 
 ## Lifecycle
@@ -611,7 +610,7 @@ End-to-end scenario (local development):
 - A pipeline declares the extension with `method: development` and binds it to
   the Azure Monitor exporter via `capabilities: { bearer_token_provider: ... }`.
 - Verify the exporter only begins exporting once the extension publishes a
-  token, and that `acquisitions` (with `outcome: success`) / `publishes` increment.
+  token, and that `acquisitions` (with `outcome: success`) increments.
 
 Additional scenario coverage:
 

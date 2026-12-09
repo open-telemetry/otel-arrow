@@ -169,7 +169,7 @@ reused by every bearer-token extension (see
 type alias over that generic machinery:
 
 ```rust
-pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, OAuth2ClientAuthMetrics>;
+pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 ```
 
 ```rust
@@ -206,10 +206,10 @@ Only two things are OAuth-specific:
   the configured grant type (client credentials or JWT bearer), and
   `log_refresh_failure()` emits the `oauth2_client_auth.token_refresh_failed`
   event.
-- `OAuth2ClientAuthMetrics` (telemetry scope `extension.auth`)
-  implements `BackgroundProviderMetrics`, exposing its dimensioned acquisition
-  counter (`outcome`), publish counter, and duration histogram to the
-  generic tracker.
+- `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
+  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  exposing its dimensioned acquisition counter (`outcome`) and duration
+  histogram to the generic tracker.
 
 ## Configuration
 
@@ -465,7 +465,6 @@ Metrics are recorded in the background refresh loop and the slow-path
 | Metric | Set | Type | Description |
 | --- | --- | --- | --- |
 | `acquisitions` | `extension.auth` | Counter | Token acquisitions partitioned by outcome. |
-| `publishes` | `extension.auth` | Counter | Tokens published to consumers via the watch channel partitioned by outcome. |
 | `duration` | `extension.auth` | Mmsc (s) | Acquisition duration in seconds partitioned by outcome (min/max/sum/count). |
 
 ## Lifecycle
@@ -649,7 +648,7 @@ OAuth-specific coverage:
 
 - **Client-credentials happy path.** A `client_credentials` config against a test
   token endpoint publishes a token, the bound OTLP exporter only exports once a
-  token exists, and `acquisitions` (with `outcome: success`) / `publishes` increment.
+  token exists, and `acquisitions` (with `outcome: success`) increments.
 - **JWT-bearer grant.** A `jwt-bearer` config signs a JWT assertion with the
   configured key/algorithm and obtains a token; `client_credentials`-only fields
   are rejected for this grant and vice versa.

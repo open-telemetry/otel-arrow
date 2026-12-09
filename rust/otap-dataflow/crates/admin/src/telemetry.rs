@@ -1414,6 +1414,7 @@ fn format_line_protocol(
 
     let mut visit = |descriptor: &'static MetricsDescriptor,
                      attributes: &dyn AttributeSetHandler,
+                     item_attributes: &[(&str, &str)],
                      metrics_iter: MetricsIterator<'_>| {
         // Measurement is the metric set name when available; fallback to "metrics".
         let measurement_name = if descriptor.name.is_empty() {
@@ -1423,14 +1424,25 @@ fn format_line_protocol(
         };
         let measurement = escape_lp_measurement(measurement_name);
 
-        // Tags from attributes only.
+        // Tags from scope attributes and item-level measurement attributes.
         let mut tags = String::new();
         for (key, value) in attributes.iter_attributes() {
+            if item_attributes.iter().any(|(item_key, _)| *item_key == key) {
+                continue;
+            }
             let _ = write!(
                 &mut tags,
                 ",{}={}",
                 escape_lp_tag_key(key),
                 escape_lp_tag_value(&value.to_string_value())
+            );
+        }
+        for &(key, value) in item_attributes {
+            let _ = write!(
+                &mut tags,
+                ",{}={}",
+                escape_lp_tag_key(key),
+                escape_lp_tag_value(value)
             );
         }
 
@@ -1491,9 +1503,11 @@ fn format_line_protocol(
     };
 
     if reset {
-        telemetry_registry.visit_admin_metrics_and_reset(|d, a, m| visit(d, a, m));
+        telemetry_registry
+            .visit_admin_metrics_and_reset_with_item_attrs(|d, a, ia, m| visit(d, a, ia, m), false);
     } else {
-        telemetry_registry.visit_current_metrics(|d, a, m| visit(d, a, m));
+        telemetry_registry
+            .visit_current_metrics_with_item_attrs(|d, a, ia, m| visit(d, a, ia, m), false);
     }
 
     out
@@ -4521,6 +4535,189 @@ mod tests {
         assert!(
             output.contains("core_0") && output.contains("core_1"),
             "output should contain samples from both entities.\nOutput:\n{output}"
+        );
+    }
+
+    #[attribute_set(scope, name = "test.line_protocol.scope")]
+    #[derive(Debug, Clone)]
+    struct LineProtocolAuthScopeAttributes {
+        #[attribute_key = "extension.id"]
+        extension_id: String,
+    }
+
+    #[attribute_set(item, registration)]
+    #[derive(Debug, Clone)]
+    struct LineProtocolAuthRegistrationAttributes {
+        #[attribute_key = "extension.type"]
+        extension_type: String,
+    }
+
+    #[derive(Debug, Clone, Copy, AttributeEnum)]
+    enum LineProtocolAuthOutcome {
+        Success,
+        Failure,
+    }
+
+    #[attribute_set(item, measurement)]
+    #[derive(Debug, Clone, Copy)]
+    struct LineProtocolAuthOutcomeAttributes {
+        #[attribute_key = "outcome"]
+        outcome: LineProtocolAuthOutcome,
+    }
+
+    #[metric_set(
+        name = "extension.auth",
+        registration_attributes = LineProtocolAuthRegistrationAttributes,
+        measurement_attributes = LineProtocolAuthOutcomeAttributes
+    )]
+    #[derive(Debug, Default, Clone)]
+    struct LineProtocolAuthMetrics {
+        #[metric(unit = "{acquisition}")]
+        acquisitions: Counter<u64>,
+    }
+
+    // Ensures ?format=line_protocol preserves both registration and measurement item tags across scrapes.
+    #[tokio::test]
+    async fn metrics_handler_line_protocol_preserves_measurement_item_attributes() {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
+        let mut metrics = registry
+            .register_metric_set_with_registration_and_measurement_attributes::<LineProtocolAuthMetrics>(
+                LineProtocolAuthScopeAttributes {
+                    extension_id: "primary_auth".to_string(),
+                },
+                &LineProtocolAuthRegistrationAttributes {
+                    extension_type: "urn:otel:extension:test_auth".to_string(),
+                },
+            );
+        metrics
+            .with(LineProtocolAuthOutcomeAttributes {
+                outcome: LineProtocolAuthOutcome::Success,
+            })
+            .acquisitions
+            .add(2);
+        metrics
+            .with(LineProtocolAuthOutcomeAttributes {
+                outcome: LineProtocolAuthOutcome::Failure,
+            })
+            .acquisitions
+            .add(1);
+        reporter
+            .report_measurement(&mut metrics)
+            .expect("measurement metrics should report");
+
+        while let Ok(snapshot) = receiver.try_recv() {
+            registry.accumulate_metric_set_snapshot(
+                snapshot.key(),
+                snapshot.bucket(),
+                snapshot.get_metrics(),
+            );
+        }
+
+        let assert_scrape = |body_str: &str| {
+            let lines: Vec<&str> = body_str
+                .lines()
+                .filter(|line| line.starts_with("extension.auth,"))
+                .collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "expected two extension.auth points:\n{body_str}"
+            );
+
+            let success_line = lines
+                .iter()
+                .find(|line| line.contains("outcome=success"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing outcome=success line:\n{body_str}"));
+            let failure_line = lines
+                .iter()
+                .find(|line| line.contains("outcome=failure"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing outcome=failure line:\n{body_str}"));
+
+            for line in [success_line, failure_line] {
+                assert!(
+                    line.contains("extension.id=primary_auth"),
+                    "missing extension.id scope tag on line:\n{line}"
+                );
+                assert!(
+                    line.contains("extension.type=urn:otel:extension:test_auth"),
+                    "missing extension.type tag on line:\n{line}"
+                );
+            }
+            assert!(
+                success_line.contains("acquisitions=2i"),
+                "expected acquisitions=2i on success line:\n{success_line}"
+            );
+            assert!(
+                failure_line.contains("acquisitions=1i"),
+                "expected acquisitions=1i on failure line:\n{failure_line}"
+            );
+            assert_ne!(
+                success_line.split_once(' ').expect("lp tags/fields").0,
+                failure_line.split_once(' ').expect("lp tags/fields").0,
+                "measurement buckets must produce distinct tag sets:\n{body_str}"
+            );
+        };
+
+        // Non-reset scrape must preserve both item-level points.
+        let non_reset_resp = get_metrics(
+            State(state.clone()),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol non-reset scrape should render");
+        let non_reset_body = to_bytes(non_reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol non-reset body should collect");
+        assert_scrape(
+            std::str::from_utf8(&non_reset_body).expect("line protocol body should be utf-8"),
+        );
+
+        // Reset scrape must also use item-aware visitor and reset counters afterward.
+        let reset_resp = get_metrics(
+            State(state.clone()),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol reset scrape should render");
+        let reset_body = to_bytes(reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol reset body should collect");
+        assert_scrape(
+            std::str::from_utf8(&reset_body).expect("line protocol body should be utf-8"),
+        );
+
+        let after_reset_resp = get_metrics(
+            State(state),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol post-reset scrape should render");
+        let after_reset_body = to_bytes(after_reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol post-reset body should collect");
+        let after_reset_str =
+            std::str::from_utf8(&after_reset_body).expect("line protocol body should be utf-8");
+        assert!(
+            !after_reset_str
+                .lines()
+                .any(|line| line.starts_with("extension.auth")),
+            "reset scrape should clear zeroed counters:\n{after_reset_str}"
         );
     }
 }

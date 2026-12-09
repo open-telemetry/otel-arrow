@@ -173,6 +173,21 @@ fn create_builds_shared_active_bundle() {
     assert!(!shared.is_passive());
 }
 
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `FLAT_FILE_API_KEY_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+#[test]
+fn factory_registers_extension_auth_metrics() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    crate::common::background_refresh::assert_factory_registers_extension_auth_metrics(
+        &FLAT_FILE_API_KEY_AUTH_EXTENSION,
+        serde_json::json!({
+            "key_secret": "test-key",
+            "attributes": {"http.header_name": "x-api-key"}
+        }),
+        FLAT_FILE_API_KEY_AUTH_URN,
+    );
+}
+
 fn make_extension(config: Config) -> FlatFileApiKeyAuthExtension {
     let (tx, _rx) = watch::channel(None);
     let refresh_policy = if config.key_secret_file.is_some() {
@@ -182,7 +197,10 @@ fn make_extension(config: Config) -> FlatFileApiKeyAuthExtension {
         BackgroundProviderRefreshPolicy::once()
     };
     let registry = TelemetryRegistryHandle::new();
-    let metrics = FlatFileApiKeyAuthMetrics::new_test(&registry);
+    let metrics = crate::common::background_refresh::new_test_auth_extension_metrics(
+        &registry,
+        FLAT_FILE_API_KEY_AUTH_URN,
+    );
     let attributes =
         ApiKeyAttributes::from_map(config.attributes.clone()).expect("valid attributes");
     FlatFileApiKeyAuthExtension::new(

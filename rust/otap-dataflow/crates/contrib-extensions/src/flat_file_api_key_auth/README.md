@@ -63,8 +63,6 @@ The `extension.auth` telemetry scope records (with
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.
-- `publishes`: Counter of published API keys partitioned by `outcome`,
-  unit `{publication}`.
 - `duration`: Acquisition duration in seconds partitioned by `outcome`
   (`s`, min/max/sum/count).
 

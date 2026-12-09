@@ -84,7 +84,6 @@ Metric set: `extension.auth` (shared, with
 | Metric | Metric set | Type | Unit | Description |
 | --- | --- | --- | --- | --- |
 | `acquisitions` | `extension.auth` | Counter | `{acquisition}` | Credential acquisitions partitioned by `outcome` (`success`, `failure`). |
-| `publishes` | `extension.auth` | Counter | `{publication}` | Credentials or tokens published to consumers via the watch channel partitioned by `outcome`. |
 | `duration` | `extension.auth` | Mmsc | `s` | Acquisition duration in seconds partitioned by `outcome` (min/max/sum/count). |
 
 Events:

@@ -17,10 +17,10 @@ use tokio::sync::watch;
 use super::auth::Auth;
 use super::config::{AuthMethod, Config};
 use super::error::Error;
-use super::metrics::AzureIdentityAuthMetrics;
 use super::*;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 // -- Config tests -------------------------------------------
@@ -824,9 +824,9 @@ async fn shutdown_cancels_managed_identity_acquisition_with_live_caller() {
     assert_eq!(constructions.load(Ordering::SeqCst), 1);
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<AzureIdentityAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metrics = AzureIdentityAuthMetrics::new_test(&registry);
+    let metrics = new_test_auth_extension_metrics(&registry, AZURE_IDENTITY_AUTH_URN);
     BackgroundProviderMetricsTracker::new(metrics)
 }
 
@@ -927,41 +927,15 @@ async fn clones_share_one_token_cache() {
     assert_eq!(streamed.expose_token(), "shared");
 }
 
-// -- Metrics tracker tests -------------------------------------
+// -- Factory metrics registration tests -------------------------
 
 #[test]
-fn metrics_tracker_records_snapshots_and_reports() {
-    let mut tracker = make_tracker();
-
-    // A fresh tracker yields no touched measurement snapshots.
-    let before = tracker.terminal_snapshots();
-    assert!(before.is_empty(), "a fresh tracker has no touched buckets");
-
-    tracker.record_success(0.0125);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-
-    // Both acquisition outcomes (success, failure) snapshot.
-    let after = tracker.terminal_snapshots();
-    assert_eq!(after.len(), 2, "2 outcome snapshots (success and failure)");
-    assert!(
-        after
-            .iter()
-            .all(|s| s.get_metrics().iter().any(|m| !m.is_zero())),
-        "every outcome snapshot has recorded metrics"
-    );
-
-    // Reporting flushes the recorded metrics to the telemetry channel.
-    let (rx, mut reporter) =
-        otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
-    tracker.record_success(0.01);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-    tracker.report(&mut reporter).expect("report succeeds");
-    assert_eq!(
-        rx.try_iter().count(),
-        2,
-        "reporter received both metric snapshots"
+fn factory_registers_extension_auth_metrics() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    assert_factory_registers_extension_auth_metrics(
+        &AZURE_IDENTITY_AUTH_EXTENSION,
+        serde_json::json!({ "method": "managed_identity" }),
+        AZURE_IDENTITY_AUTH_URN,
     );
 }
 

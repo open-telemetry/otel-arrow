@@ -257,6 +257,21 @@ fn create_builds_a_shared_active_bundle() {
     }
 }
 
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `FLAT_FILE_USER_PASS_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+#[test]
+fn factory_registers_extension_auth_metrics() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    crate::common::background_refresh::assert_factory_registers_extension_auth_metrics(
+        &FLAT_FILE_USER_PASS_AUTH_EXTENSION,
+        serde_json::json!({
+            "username": "test_name",
+            "password_secret": "test_pass"
+        }),
+        FLAT_FILE_USER_PASS_AUTH_URN,
+    );
+}
+
 /// Scenario: The factory's `create` hook runs against a config that fails validation.
 /// Guarantees: Wiring fails fast with InvalidUserConfig instead of building a broken extension.
 #[test]
@@ -415,9 +430,12 @@ fn make_extension_with_config(config: Config) -> FlatFileUserPassAuthExtension {
     )
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<FlatFileUserPassAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metrics = FlatFileUserPassAuthMetrics::new_test(&registry);
+    let metrics = crate::common::background_refresh::new_test_auth_extension_metrics(
+        &registry,
+        FLAT_FILE_USER_PASS_AUTH_URN,
+    );
     BackgroundProviderMetricsTracker::new(metrics)
 }
 

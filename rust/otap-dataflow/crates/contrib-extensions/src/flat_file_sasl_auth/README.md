@@ -114,12 +114,10 @@ The `extension.auth` telemetry scope records (with
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.
-- `publishes`: Counter of published credentials partitioned by `outcome`,
-  unit `{publication}`.
 - `duration`: Acquisition duration in seconds partitioned by `outcome`
   (`s`, min/max/sum/count).
 
-These describe credential acquisition and publication, not Kafka login success.
+These describe credential acquisition, not Kafka login success.
 
 ## Kafka integration
 

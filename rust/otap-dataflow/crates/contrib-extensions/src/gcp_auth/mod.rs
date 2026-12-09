@@ -15,7 +15,6 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 mod auth;
 pub mod config;
 pub mod error;
-mod metrics;
 
 #[cfg(test)]
 mod tests;
@@ -39,15 +38,15 @@ use tokio::sync::watch;
 
 use self::auth::Auth;
 use self::config::Config;
-use self::metrics::GcpAuthMetrics;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    register_auth_extension_metrics,
 };
 use crate::common::token_refresh::{NON_EXPIRING_TOKEN_REFRESH_INTERVAL, TokenProviderExtension};
 
 /// The GCP Auth extension: the shared bearer-token refresher driven by the
 /// Google Cloud compute metadata server.
-pub type GcpAuthExtension = TokenProviderExtension<Auth, GcpAuthMetrics>;
+pub type GcpAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 
 /// URN under which this extension is registered.
 pub const GCP_AUTH_URN: &str = "urn:otel:extension:gcp_auth";
@@ -86,9 +85,9 @@ fn create(
         error: format!("failed to initialize GCP auth client: {e}"),
     })?;
 
-    // Register a dedicated entity + metric set for this extension instance.
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metric_set = GcpAuthMetrics::register(ext_ctx, entity_key);
+    // Register a dedicated owning handle + metric set for this extension instance.
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metric_set = register_auth_extension_metrics(&telemetry, GCP_AUTH_URN);
     let tracker = BackgroundProviderMetricsTracker::new(metric_set);
 
     // Empty token cache; the background refresh loop publishes the first token.
@@ -113,6 +112,7 @@ fn create(
         .active()
         .with_readiness_probe_timeout_override(config.startup_timeout)
         .shared::<GcpAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

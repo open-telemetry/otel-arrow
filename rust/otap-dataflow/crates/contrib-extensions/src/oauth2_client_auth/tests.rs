@@ -24,10 +24,10 @@ use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
 use super::auth::Auth;
 use super::config::{Config, GrantType, SignatureAlgorithm};
-use super::metrics::OAuth2ClientAuthMetrics;
 use super::*;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 // -- Helpers ---------------------------------------------------
@@ -45,9 +45,9 @@ fn valid_config_json(token_url: &str) -> serde_json::Value {
     })
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<OAuth2ClientAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metrics = OAuth2ClientAuthMetrics::new_test(&registry);
+    let metrics = new_test_auth_extension_metrics(&registry, OAUTH2_CLIENT_AUTH_URN);
     BackgroundProviderMetricsTracker::new(metrics)
 }
 
@@ -895,41 +895,14 @@ async fn client_secret_file_rotation_takes_effect() {
 
 // -- Metrics tracker tests -------------------------------------
 
-// Scenario: The metric tracker records a success, a failure, and a publish, then reports.
-// Guarantees: Snapshots move from all-zero to all-non-zero and reporting flushes to the channel.
+// -- Factory metrics registration tests -------------------------
+
 #[test]
-fn metrics_tracker_records_snapshots_and_reports() {
-    let mut tracker = make_tracker();
-
-    // A fresh tracker yields no touched measurement snapshots.
-    let before = tracker.terminal_snapshots();
-    assert!(before.is_empty(), "a fresh tracker has no touched buckets");
-
-    tracker.record_success(0.0125);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-
-    // Both acquisition outcomes (success, failure) snapshot.
-    let after = tracker.terminal_snapshots();
-    assert_eq!(after.len(), 2, "2 outcome snapshots (success and failure)");
-    assert!(
-        after
-            .iter()
-            .all(|s| s.get_metrics().iter().any(|m| !m.is_zero())),
-        "every outcome snapshot has recorded metrics"
-    );
-
-    // Reporting flushes the recorded metrics to the telemetry channel.
-    let (rx, mut reporter) =
-        otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
-    tracker.record_success(0.01);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-    tracker.report(&mut reporter).expect("report succeeds");
-    assert_eq!(
-        rx.try_iter().count(),
-        2,
-        "reporter received both metric snapshots"
+fn factory_registers_extension_auth_metrics() {
+    assert_factory_registers_extension_auth_metrics(
+        &OAUTH2_CLIENT_AUTH_EXTENSION,
+        valid_config_json("https://idp.example.com/token"),
+        OAUTH2_CLIENT_AUTH_URN,
     );
 }
 

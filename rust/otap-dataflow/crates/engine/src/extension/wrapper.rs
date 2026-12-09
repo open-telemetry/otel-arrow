@@ -381,6 +381,17 @@ impl ExtensionWrapper {
         }
     }
 
+    /// Returns the entity key if telemetry was already attached to this wrapper.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn entity_key(&self) -> Option<otel_arrow_dfe_telemetry::registry::EntityKey> {
+        match self {
+            ExtensionWrapper::Local { telemetry, .. }
+            | ExtensionWrapper::Shared { telemetry, .. } => {
+                telemetry.as_ref().map(|g| g.handle().entity_key())
+            }
+        }
+    }
+
     pub(crate) fn with_control_channel_metrics(
         self,
         entity_handle: &EntityTelemetryHandle,
@@ -797,33 +808,58 @@ impl ExtensionBundle {
     ) -> ExtensionEntityKeys {
         let mut keys = ExtensionEntityKeys::default();
         if let Some(w) = self.local.take() {
-            let entity_key =
-                ext_ctx.register_extension_entity(extension_id.clone(), ExtensionVariant::Local);
-            let handle = EntityTelemetryHandle::new(ext_ctx.metrics_registry(), entity_key);
-            keys.local = Some(entity_key);
-            let w = w.with_control_channel_metrics(
-                &handle,
+            let (wired, key) = wire_variant_telemetry(
+                w,
+                extension_id.clone(),
+                ExtensionVariant::Local,
                 ext_ctx,
                 channel_metrics,
                 channel_metrics_enabled,
             );
-            self.local = Some(w.with_entity_telemetry_guard(EntityTelemetryGuard::new(handle)));
+            keys.local = Some(key);
+            self.local = Some(wired);
         }
         if let Some(w) = self.shared.take() {
-            let entity_key =
-                ext_ctx.register_extension_entity(extension_id, ExtensionVariant::Shared);
-            let handle = EntityTelemetryHandle::new(ext_ctx.metrics_registry(), entity_key);
-            keys.shared = Some(entity_key);
-            let w = w.with_control_channel_metrics(
-                &handle,
+            let (wired, key) = wire_variant_telemetry(
+                w,
+                extension_id,
+                ExtensionVariant::Shared,
                 ext_ctx,
                 channel_metrics,
                 channel_metrics_enabled,
             );
-            self.shared = Some(w.with_entity_telemetry_guard(EntityTelemetryGuard::new(handle)));
+            keys.shared = Some(key);
+            self.shared = Some(wired);
         }
         keys
     }
+}
+
+fn wire_variant_telemetry(
+    mut w: ExtensionWrapper,
+    extension_id: ExtensionId,
+    variant: ExtensionVariant,
+    ext_ctx: &ExtensionContext,
+    channel_metrics: &mut ChannelMetricsRegistry,
+    channel_metrics_enabled: bool,
+) -> (
+    ExtensionWrapper,
+    otel_arrow_dfe_telemetry::registry::EntityKey,
+) {
+    let guard = w.take_telemetry_guard().unwrap_or_else(|| {
+        ext_ctx
+            .extension_telemetry_handle(extension_id, variant)
+            .into_guard()
+            .1
+    });
+    let entity_key = guard.handle().entity_key();
+    let w = w.with_control_channel_metrics(
+        guard.handle(),
+        ext_ctx,
+        channel_metrics,
+        channel_metrics_enabled,
+    );
+    (w.with_entity_telemetry_guard(guard), entity_key)
 }
 
 /// Entity keys assigned to each variant in a wired [`ExtensionBundle`].

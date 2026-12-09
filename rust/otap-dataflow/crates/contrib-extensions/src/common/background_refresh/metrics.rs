@@ -5,14 +5,15 @@
 
 use std::borrow::Cow;
 
-use otel_arrow_dfe_engine::context::ExtensionContext;
+use otel_arrow_dfe_engine::context::ExtensionTelemetryHandle;
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
 #[cfg(test)]
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
-use otel_arrow_dfe_telemetry::registry::EntityKey;
+#[cfg(test)]
+use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
@@ -36,23 +37,23 @@ pub struct AuthExtensionAcquisitionMetrics {
     /// Number of credential or token acquisitions partitioned by outcome.
     #[metric(unit = "{acquisition}")]
     pub acquisitions: Counter<u64>,
-    /// Number of credentials or tokens published to consumers via the watch channel.
-    #[metric(unit = "{publication}")]
-    pub publishes: Counter<u64>,
     /// Acquisition duration in seconds.
     #[metric(unit = "s")]
     pub duration: Mmsc,
 }
 
-/// Registers [`AuthExtensionAcquisitionMetrics`] for an extension entity with its `extension.type`.
+/// Shared metric set registered by every background auth extension.
+pub type AuthExtensionMetrics = MeasurementMetricSet<AuthExtensionAcquisitionMetrics>;
+
+/// Registers [`AuthExtensionAcquisitionMetrics`] on the owning extension
+/// telemetry handle with its `extension.type`, tracking the metric set for
+/// cleanup when the extension exits, is pruned, or fails construction.
 #[must_use]
 pub fn register_auth_extension_metrics(
-    ext_ctx: &ExtensionContext,
-    entity_key: EntityKey,
+    telemetry: &ExtensionTelemetryHandle,
     extension_type: &'static str,
-) -> MeasurementMetricSet<AuthExtensionAcquisitionMetrics> {
-    ext_ctx.register_registration_and_measurement_metric_set_for_entity::<AuthExtensionAcquisitionMetrics>(
-        entity_key,
+) -> AuthExtensionMetrics {
+    telemetry.register_registration_and_measurement_metric_set::<AuthExtensionAcquisitionMetrics>(
         &AuthExtensionRegistrationAttributes {
             extension_type: Cow::Borrowed(extension_type),
         },
@@ -63,9 +64,9 @@ pub fn register_auth_extension_metrics(
 #[cfg(test)]
 #[must_use]
 pub fn new_test_auth_extension_metrics(
-    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    registry: &TelemetryRegistryHandle,
     extension_type: &'static str,
-) -> MeasurementMetricSet<AuthExtensionAcquisitionMetrics> {
+) -> AuthExtensionMetrics {
     registry.register_metric_set_with_registration_and_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
         otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
         &AuthExtensionRegistrationAttributes {
@@ -74,16 +75,15 @@ pub fn new_test_auth_extension_metrics(
     )
 }
 
-/// Exercises recording, terminal snapshots, and reporting for an extension metrics wrapper,
-/// asserting that datapoints carry `extension.type` and `outcome`.
+/// Exercises recording, terminal snapshots, and reporting for [`BackgroundProviderMetrics`],
+/// asserting that datapoints carry `extension.type` and `outcome` without double reporting.
 #[cfg(test)]
-pub fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
+fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
     mut metrics: M,
-    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    registry: &TelemetryRegistryHandle,
     expected_type: &str,
 ) {
     metrics.record_acquisition(Outcome::Success, 0.015);
-    metrics.record_publish();
     metrics.record_acquisition(Outcome::Failure, 0.005);
 
     assert_eq!(metrics.terminal_snapshots().len(), 2);
@@ -91,7 +91,6 @@ pub fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
 
     let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(4);
     metrics.record_acquisition(Outcome::Success, 0.01);
-    metrics.record_publish();
     metrics.record_acquisition(Outcome::Failure, 0.005);
     metrics.report(&mut reporter).expect("report succeeds");
 
@@ -100,9 +99,69 @@ pub fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
     assert_reported_auth_metrics(registry, reported, expected_type);
 }
 
+/// Invokes a factory's production `create` hook and verifies it registers
+/// `extension.auth` under `expected_extension_type` with automatic cleanup.
+#[cfg(test)]
+pub fn assert_factory_registers_extension_auth_metrics(
+    factory: &otel_arrow_dfe_engine::ExtensionFactory,
+    config: serde_json::Value,
+    expected_extension_type: &str,
+) {
+    let (ext_ctx, registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+    let entities_before = registry.entity_count();
+    let metrics_before = registry.metric_set_count();
+
+    let name: otel_arrow_dfe_config::ExtensionId = "metrics-factory-test".into();
+    let user_config = std::sync::Arc::new(
+        otel_arrow_dfe_config::extension::ExtensionUserConfig::new(factory.name.into(), config),
+    );
+    let extension_config = otel_arrow_dfe_engine::config::ExtensionConfig::new(name.clone());
+    let bundle = (factory.create)(&ext_ctx, name, user_config, &extension_config)
+        .expect("factory.create succeeds");
+
+    assert_eq!(
+        registry.entity_count(),
+        entities_before + 1,
+        "factory must register exactly one owning extension entity"
+    );
+    assert_eq!(
+        registry.metric_set_count(),
+        metrics_before + 1,
+        "factory must register extension.auth metric set"
+    );
+
+    let mut observed_types = Vec::new();
+    registry.visit_current_metrics_with_item_attrs(
+        |desc, _scope, item_attrs, _iter| {
+            if desc.name == "extension.auth"
+                && let Some((_, ext_type)) = item_attrs.iter().find(|(k, _)| *k == "extension.type")
+            {
+                observed_types.push((*ext_type).to_string());
+            }
+        },
+        true,
+    );
+    assert!(
+        !observed_types.is_empty() && observed_types.iter().all(|t| t == expected_extension_type),
+        "expected extension.type={expected_extension_type}, got {observed_types:?}"
+    );
+
+    drop(bundle);
+    assert_eq!(
+        registry.metric_set_count(),
+        metrics_before,
+        "dropping unconsumed factory bundle must unregister extension.auth metric set"
+    );
+    assert_eq!(
+        registry.entity_count(),
+        entities_before,
+        "dropping unconsumed factory bundle must unregister extension entity"
+    );
+}
+
 #[cfg(test)]
 fn assert_reported_auth_metrics(
-    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    registry: &TelemetryRegistryHandle,
     reported: Vec<MetricSetSnapshot>,
     expected_type: &str,
 ) {
@@ -134,22 +193,28 @@ fn assert_reported_auth_metrics(
             && attrs.contains(&("outcome".to_string(), "success".to_string()))
             && values
                 .iter()
-                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(c) if *c >= 1))
-            && values
-                .iter()
-                .any(|(n, v)| n == "publishes" && matches!(v, MetricValue::U64(c) if *c >= 1))
-            && values.iter().any(|(n, v)| n == "duration" && !v.is_zero())
+                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(1)))
+            && values.iter().any(|(n, v)| {
+                n == "duration"
+                    && matches!(v, MetricValue::Distribution(d) if {
+                        let (count, sum, _, _) = d.summary();
+                        count == 1 && (sum - 0.01).abs() < 1e-12
+                    })
+            })
     }));
     assert!(seen.iter().any(|(attrs, values)| {
         attrs.contains(&("extension.type".to_string(), expected_type.to_string()))
             && attrs.contains(&("outcome".to_string(), "failure".to_string()))
             && values
                 .iter()
-                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(c) if *c >= 1))
-            && values
-                .iter()
-                .any(|(n, v)| n == "publishes" && matches!(v, MetricValue::U64(0)))
-            && values.iter().any(|(n, v)| n == "duration" && !v.is_zero())
+                .any(|(n, v)| n == "acquisitions" && matches!(v, MetricValue::U64(1)))
+            && values.iter().any(|(n, v)| {
+                n == "duration"
+                    && matches!(v, MetricValue::Distribution(d) if {
+                        let (count, sum, _, _) = d.summary();
+                        count == 1 && (sum - 0.005).abs() < 1e-12
+                    })
+            })
     }));
 }
 
@@ -157,27 +222,17 @@ fn assert_reported_auth_metrics(
 pub trait BackgroundProviderMetrics: Send + 'static {
     /// Records an acquisition outcome with its elapsed duration in seconds.
     fn record_acquisition(&mut self, outcome: Outcome, duration_secs: f64);
-    /// Records a credential or token publication to consumers.
-    fn record_publish(&mut self);
     /// Flushes metric sets to the telemetry reporter.
     fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError>;
     /// Takes terminal snapshots of all metric sets.
     fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot>;
 }
 
-impl BackgroundProviderMetrics for MeasurementMetricSet<AuthExtensionAcquisitionMetrics> {
+impl BackgroundProviderMetrics for AuthExtensionMetrics {
     fn record_acquisition(&mut self, outcome: Outcome, duration_secs: f64) {
         let metrics = self.with(OutcomeAttributes { outcome });
         metrics.acquisitions.inc();
         metrics.duration.record(duration_secs);
-    }
-
-    fn record_publish(&mut self) {
-        self.with(OutcomeAttributes {
-            outcome: Outcome::Success,
-        })
-        .publishes
-        .inc();
     }
 
     fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
@@ -235,17 +290,11 @@ impl<M: BackgroundProviderMetrics> BackgroundProviderMetricsTracker<M> {
         self.metrics
             .record_acquisition(Outcome::Failure, duration_secs);
     }
-
-    /// Records a token publication to consumers.
-    pub fn record_publish(&mut self) {
-        self.metrics.record_publish();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 
     #[test]
     fn shared_auth_metrics_partitioned_by_outcome() {
@@ -254,14 +303,12 @@ mod tests {
             new_test_auth_extension_metrics(&registry, "urn:otel:extension:test_auth");
 
         metrics.record_acquisition(Outcome::Success, 0.0125);
-        metrics.record_publish();
         metrics.record_acquisition(Outcome::Failure, 0.005);
 
         let success = metrics.get(OutcomeAttributes {
             outcome: Outcome::Success,
         });
         assert_eq!(success.acquisitions.get(), 1);
-        assert_eq!(success.publishes.get(), 1);
         assert_eq!(success.duration.count, 1);
         assert_eq!(success.duration.sum, 0.0125);
 
@@ -269,12 +316,12 @@ mod tests {
             outcome: Outcome::Failure,
         });
         assert_eq!(failure.acquisitions.get(), 1);
-        assert_eq!(failure.publishes.get(), 0);
         assert_eq!(failure.duration.count, 1);
         assert_eq!(failure.duration.sum, 0.005);
 
         let snapshots = metrics.terminal_snapshots();
         assert_eq!(snapshots.len(), 2);
+        assert!(metrics.terminal_snapshots().is_empty());
     }
 
     #[test]
@@ -284,19 +331,25 @@ mod tests {
         let mut tracker = BackgroundProviderMetricsTracker::new(metrics);
 
         tracker.record_success(0.025);
-        tracker.record_publish();
         tracker.record_failure(0.01);
 
         let snapshots = tracker.terminal_snapshots();
         assert_eq!(snapshots.len(), 2);
+        assert!(tracker.terminal_snapshots().is_empty());
 
         let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(4);
         tracker.record_success(0.01);
         tracker.record_failure(0.005);
-        tracker.record_publish();
         tracker.report(&mut reporter).expect("report succeeds");
         let reported: Vec<_> = rx.try_iter().collect();
         assert_eq!(reported.len(), 2);
         assert_reported_auth_metrics(&registry, reported, "urn:otel:extension:test_auth");
+    }
+
+    #[test]
+    fn shared_auth_metrics_contract_and_non_duplicating_handoff() {
+        let registry = TelemetryRegistryHandle::new();
+        let metrics = new_test_auth_extension_metrics(&registry, "urn:otel:extension:contract");
+        assert_auth_extension_metrics(metrics, &registry, "urn:otel:extension:contract");
     }
 }

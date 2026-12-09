@@ -15,19 +15,19 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::auth::Auth;
 use super::config::{Config, DEFAULT_METADATA_ENDPOINT, DEFAULT_SCOPE, DEFAULT_SERVICE_ACCOUNT};
-use super::metrics::GcpAuthMetrics;
 use super::*;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 fn config_from_json(value: serde_json::Value) -> Result<Config, ConfigError> {
     parse_config(&value)
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<GcpAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metrics = GcpAuthMetrics::new_test(&registry);
+    let metrics = new_test_auth_extension_metrics(&registry, GCP_AUTH_URN);
     BackgroundProviderMetricsTracker::new(metrics)
 }
 
@@ -314,39 +314,14 @@ async fn empty_scopes_omits_query_param() {
     );
 }
 
-/// Scenario: Acquisition successes, failures, and token publishes are recorded on `GcpAuthMetrics`.
-/// Guarantees: Every metric counter and latency instrument updates and flushes through
-/// `MetricsReporter`.
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `GCP_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
 #[test]
-fn metrics_tracker_records_snapshots_and_reports() {
-    let mut tracker = make_tracker();
-
-    let before = tracker.terminal_snapshots();
-    assert!(before.is_empty(), "a fresh tracker has no touched buckets");
-
-    tracker.record_success(0.0085);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-
-    let after = tracker.terminal_snapshots();
-    assert_eq!(after.len(), 2, "2 outcome snapshots (success and failure)");
-    assert!(
-        after
-            .iter()
-            .all(|s| s.get_metrics().iter().any(|m| !m.is_zero())),
-        "every outcome snapshot has recorded metrics"
-    );
-
-    let (rx, mut reporter) =
-        otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
-    tracker.record_success(0.01);
-    tracker.record_failure(0.005);
-    tracker.record_publish();
-    tracker.report(&mut reporter).expect("report succeeds");
-    assert_eq!(
-        rx.try_iter().count(),
-        2,
-        "reporter received both metric snapshots"
+fn factory_registers_extension_auth_metrics() {
+    assert_factory_registers_extension_auth_metrics(
+        &GCP_AUTH_EXTENSION,
+        serde_json::json!({ "endpoint": DEFAULT_METADATA_ENDPOINT }),
+        GCP_AUTH_URN,
     );
 }
 

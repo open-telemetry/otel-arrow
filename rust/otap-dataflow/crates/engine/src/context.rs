@@ -12,7 +12,10 @@ use crate::attributes::{
     PipelineAttributeSet, config_map_to_telemetry,
 };
 pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::entity_context::{current_node_telemetry_handle, node_entity_key};
+pub use crate::entity_context::ExtensionTelemetryHandle;
+use crate::entity_context::{
+    EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
+};
 use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
@@ -1106,7 +1109,7 @@ impl ExtensionContext {
 
     /// Registers an extension entity at this scope.
     #[must_use]
-    pub fn register_extension_entity(
+    pub(crate) fn register_extension_entity(
         &self,
         extension_id: Cow<'static, str>,
         variant: crate::extension::wrapper::ExtensionVariant,
@@ -1114,6 +1117,22 @@ impl ExtensionContext {
         self.controller_context
             .telemetry_registry_handle
             .register_entity(self.extension_attribute_set(extension_id, variant))
+    }
+
+    /// Creates an owning telemetry handle for a single extension variant instance.
+    ///
+    /// Metric sets registered through this handle are associated with the
+    /// returned extension entity and automatically unregistered alongside it
+    /// when the extension shuts down, is pruned, or fails construction.
+    #[must_use]
+    pub fn extension_telemetry_handle(
+        &self,
+        extension_id: Cow<'static, str>,
+        variant: crate::extension::wrapper::ExtensionVariant,
+    ) -> ExtensionTelemetryHandle {
+        let entity_key = self.register_extension_entity(extension_id, variant);
+        let handle = EntityTelemetryHandle::new(self.metrics_registry(), entity_key);
+        ExtensionTelemetryHandle::new(variant, EntityTelemetryGuard::new(handle))
     }
 
     /// Returns a channel attribute set tied to the given extension.
@@ -1158,47 +1177,20 @@ impl ExtensionContext {
 
     /// Registers a metric set for the given entity key.
     ///
-    /// Unlike [`PipelineContext::register_metric_set_for_entity`], this does
-    /// not hook into any ambient node telemetry -- extension entities own their
-    /// own lifecycle via the per-variant `EntityTelemetryGuard`.
+    /// Used by engine-internal monitor/channel instrumentation that explicitly
+    /// manages metric-set unregistration on drop. Extensions should obtain an
+    /// [`ExtensionTelemetryHandle`] via [`Self::extension_telemetry_handle`]
+    /// so every metric set is automatically tracked and released.
     #[must_use]
-    pub fn register_metric_set_for_entity<T: MetricSetHandler + Default + Debug + Send + Sync>(
+    pub(crate) fn register_metric_set_for_entity<
+        T: MetricSetHandler + Default + Debug + Send + Sync,
+    >(
         &self,
         entity_key: EntityKey,
     ) -> MetricSet<T> {
         self.controller_context
             .telemetry_registry_handle
             .register_metric_set_for_entity::<T>(entity_key)
-    }
-
-    /// Registers a measurement metric set for the given entity key.
-    #[must_use]
-    pub fn register_measurement_metric_set_for_entity<
-        T: MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-    ) -> MeasurementMetricSet<T> {
-        self.controller_context
-            .telemetry_registry_handle
-            .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key)
-    }
-
-    /// Registers a metric set with registration and measurement attributes for the given entity key.
-    #[must_use]
-    pub fn register_registration_and_measurement_metric_set_for_entity<
-        T: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-        registration_attrs: &T::RegistrationAttributes,
-    ) -> MeasurementMetricSet<T> {
-        self.controller_context
-            .telemetry_registry_handle
-            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<T>(
-                entity_key,
-                registration_attrs,
-            )
     }
 }
 
