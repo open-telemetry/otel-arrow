@@ -511,7 +511,9 @@ async fn background_poll_loop_publishes_rotated_token_without_duplicate_emission
     let ext = TokenProviderExtension::new(
         "test-gcp-auth",
         ObservingAuth {
-            inner: Auth::new(&cfg).expect("auth builds"),
+            // Share the test runtime so `tokio::time::pause()` advances
+            // `google-cloud-auth`'s internal `TokenCache` timer deterministically.
+            inner: Auth::new_on_current_runtime(&cfg).expect("auth builds"),
             polled: polled_tx,
         },
         BackgroundProviderRefreshPolicy::periodic(TOKEN_CACHE_POLL_INTERVAL)
@@ -1266,4 +1268,111 @@ async fn credentials_errors_redact_raw_sdk_payloads() {
             "raw SDK secret leaked into error: display={display}, debug={debug}"
         );
     }
+}
+
+/// Scenario: A credential factory spawns a background refresh task via `tokio::spawn` during
+/// construction (mirroring `google-cloud-auth`'s `TokenCache::new`), and that task blocks
+/// synchronously on a subsequent refresh after the initial token fetch has succeeded.
+/// Guarantees: The spawned SDK refresh task runs off the caller's `current_thread` runtime thread,
+/// leaving concurrent pipeline tasks responsive while the refresh is blocked.
+#[tokio::test(flavor = "current_thread")]
+async fn sdk_refresh_task_blocking_io_does_not_stall_pipeline_runtime() {
+    use std::sync::Mutex;
+
+    use google_cloud_auth::credentials::{
+        CacheableResource, Credentials, CredentialsProvider, EntityTag,
+    };
+
+    #[derive(Debug)]
+    struct SpawnedRefreshCredentials {
+        abort: tokio::task::AbortHandle,
+    }
+
+    impl Drop for SpawnedRefreshCredentials {
+        fn drop(&mut self) {
+            self.abort.abort();
+        }
+    }
+
+    impl CredentialsProvider for SpawnedRefreshCredentials {
+        async fn headers(
+            &self,
+            _extensions: http::Extensions,
+        ) -> Result<CacheableResource<http::HeaderMap>, google_cloud_auth::errors::CredentialsError>
+        {
+            let mut headers = http::HeaderMap::new();
+            let _ = headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer initial-token"),
+            );
+            Ok(CacheableResource::New {
+                entity_tag: EntityTag::new(),
+                data: headers,
+            })
+        }
+
+        async fn universe_domain(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let pipeline_thread = std::thread::current().id();
+    let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+    let trigger_rx = Mutex::new(Some(trigger_rx));
+    let (refresh_thread_tx, refresh_thread_rx) = tokio::sync::oneshot::channel();
+    let refresh_thread_tx = Mutex::new(Some(refresh_thread_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(Some(release_rx));
+
+    let auth = Auth::from_credentials_factory(
+        move || {
+            let trigger_rx = trigger_rx.lock().unwrap().take().expect("single build");
+            let refresh_thread_tx = refresh_thread_tx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single build");
+            let release_rx = release_rx.lock().unwrap().take().expect("single build");
+            let abort = tokio::spawn(async move {
+                if trigger_rx.await.is_ok() {
+                    let _ = refresh_thread_tx.send(std::thread::current().id());
+                    let _ = release_rx.recv();
+                }
+            })
+            .abort_handle();
+            Ok(Credentials::from(SpawnedRefreshCredentials { abort }))
+        },
+        Duration::from_secs(5),
+    );
+    let wait = Duration::from_secs(5);
+
+    let token = tokio::time::timeout(wait, auth.fetch())
+        .await
+        .expect("initial fetch completes")
+        .expect("initial fetch succeeds");
+    assert_eq!(token.expose_token(), "initial-token");
+
+    trigger_tx.send(()).expect("trigger post-init refresh");
+    let refresh_thread = tokio::time::timeout(wait, refresh_thread_rx)
+        .await
+        .expect("refresh task starts")
+        .expect("refresh thread id sent");
+    assert_ne!(
+        refresh_thread, pipeline_thread,
+        "SDK refresh task must run on the dedicated SDK runtime thread"
+    );
+
+    let probe = tokio::spawn(async { 7usize });
+    assert_eq!(
+        tokio::time::timeout(wait, probe)
+            .await
+            .expect("pipeline runtime must stay responsive while SDK refresh task blocks")
+            .expect("join probe"),
+        7
+    );
+
+    release_tx.send(()).expect("unblock SDK refresh task");
+    tokio::time::timeout(wait, auth.shutdown_in_flight())
+        .await
+        .expect("shutdown completes cleanly");
 }

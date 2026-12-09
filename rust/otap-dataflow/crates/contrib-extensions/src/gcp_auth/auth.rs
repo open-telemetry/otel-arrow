@@ -36,6 +36,68 @@ enum CredentialState {
     ShutDown,
 }
 
+/// Owns the dedicated single-worker Tokio runtime hosting `google-cloud-auth`'s
+/// internal `TokenCache` background refresh task so synchronous file I/O during
+/// refreshes (such as file-backed WIF subject-token reads) cannot stall the
+/// pipeline thread.
+struct SdkRuntime(Option<tokio::runtime::Runtime>);
+
+impl SdkRuntime {
+    fn build() -> Result<Self, Error> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("gcp-auth-sdk")
+            .build()
+            .map(|runtime| Self(Some(runtime)))
+            .map_err(|err| Error::BuildCredentials {
+                reason: format!("failed to build GCP auth SDK runtime: {err}"),
+            })
+    }
+
+    fn handle(&self) -> Handle {
+        self.0
+            .as_ref()
+            .expect("SDK runtime remains present until drop")
+            .handle()
+            .clone()
+    }
+}
+
+impl Drop for SdkRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            // Drop may execute on the pipeline async runtime, where blocking
+            // shutdown panics, and background shutdown avoids stalling teardown
+            // if the worker is blocked in synchronous file I/O.
+            runtime.shutdown_background();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RuntimeMode {
+    Dedicated,
+    #[cfg(test)]
+    Shared(Handle),
+}
+
+struct LockedState {
+    // Declared before `sdk_runtime` so `Credentials` drops (aborting
+    // `TokenCache`'s task) before shutting down the runtime hosting it.
+    credentials: CredentialState,
+    // Reused across rebuilds after errors or timeouts so repeated retries
+    // against stalled blocking I/O cannot accumulate OS threads.
+    sdk_runtime: Option<SdkRuntime>,
+}
+
+impl LockedState {
+    fn shut_down(&mut self) {
+        self.credentials = CredentialState::ShutDown;
+        self.sdk_runtime = None;
+    }
+}
+
 /// Coordinates bounded, single-slot blocking credential construction, active
 /// fetch cancellation, and `Credentials` handle ownership across shutdown.
 struct CredentialExecution {
@@ -43,16 +105,21 @@ struct CredentialExecution {
     // to one active operation and holds the sole `Credentials` handle. Waiting
     // on this lock during shutdown guarantees any in-flight blocking build or
     // `headers()` wait has exited and dropped `Credentials` before returning.
-    state: Arc<tokio::sync::Mutex<CredentialState>>,
+    state: Arc<tokio::sync::Mutex<LockedState>>,
     credentials_factory: Arc<CredentialsFactory>,
+    runtime_mode: RuntimeMode,
     shutdown: watch::Sender<bool>,
 }
 
 impl CredentialExecution {
-    fn new(credentials_factory: Arc<CredentialsFactory>) -> Self {
+    fn new(credentials_factory: Arc<CredentialsFactory>, runtime_mode: RuntimeMode) -> Self {
         Self {
-            state: Arc::new(tokio::sync::Mutex::new(CredentialState::Uninitialized)),
+            state: Arc::new(tokio::sync::Mutex::new(LockedState {
+                credentials: CredentialState::Uninitialized,
+                sdk_runtime: None,
+            })),
             credentials_factory,
+            runtime_mode,
             shutdown: watch::channel(false).0,
         }
     }
@@ -68,6 +135,17 @@ pub struct Auth {
 impl Auth {
     /// Builds an `Auth` from the extension configuration.
     pub fn new(config: &Config) -> Result<Self, Error> {
+        Self::with_runtime_mode(config, RuntimeMode::Dedicated)
+    }
+
+    /// Builds an `Auth` whose SDK refresh task runs on the caller's current
+    /// runtime so paused-time tests can advance `TokenCache` timers. Test-only.
+    #[cfg(test)]
+    pub(crate) fn new_on_current_runtime(config: &Config) -> Result<Self, Error> {
+        Self::with_runtime_mode(config, RuntimeMode::Shared(Handle::current()))
+    }
+
+    fn with_runtime_mode(config: &Config, runtime_mode: RuntimeMode) -> Result<Self, Error> {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
 
         config
@@ -81,14 +159,15 @@ impl Auth {
         // NOTE: `google-cloud-auth` credential builders perform synchronous ADC
         // file I/O and spawn an internal `TokenCache` task via `tokio::spawn`
         // when `.build()` is called. We defer building `Credentials` until the
-        // first async `fetch_outcome()` call (offloaded onto `spawn_blocking`)
-        // so `Auth::new()` remains callable outside a Tokio runtime and never
-        // blocks the pipeline's local runtime thread.
+        // first async `fetch_outcome()` call (offloaded onto `spawn_blocking`
+        // while entering a dedicated single-worker SDK runtime) so `Auth::new()`
+        // stays callable outside a Tokio runtime and neither construction nor
+        // later refreshes can block the pipeline's local runtime thread.
         let credentials_factory: Arc<CredentialsFactory> =
             Arc::new(move || build_credentials(endpoint.as_deref(), &scopes));
         Ok(Self {
             timeout: config.timeout,
-            execution: Arc::new(CredentialExecution::new(credentials_factory)),
+            execution: Arc::new(CredentialExecution::new(credentials_factory, runtime_mode)),
         })
     }
 
@@ -100,7 +179,10 @@ impl Auth {
     {
         Self {
             timeout,
-            execution: Arc::new(CredentialExecution::new(Arc::new(credentials_factory))),
+            execution: Arc::new(CredentialExecution::new(
+                Arc::new(credentials_factory),
+                RuntimeMode::Dedicated,
+            )),
         }
     }
 
@@ -178,23 +260,24 @@ impl BackgroundProviderSource<BearerToken> for Auth {
             }
         };
 
-        if *shutdown.borrow() || matches!(*state, CredentialState::ShutDown) {
-            *state = CredentialState::ShutDown;
+        if *shutdown.borrow() || matches!(state.credentials, CredentialState::ShutDown) {
+            state.shut_down();
             return Err(shutdown_error());
         }
 
-        if matches!(*state, CredentialState::Uninitialized) {
+        if matches!(state.credentials, CredentialState::Uninitialized) {
             // Move the admission guard into `spawn_blocking` so at most one
             // blocking ADC discovery / file read runs at a time and shutdown
-            // waits for it to exit. Dropping `_cancel_on_drop` (or setting
-            // `shutdown`) tells the worker to discard any late-built
-            // `Credentials` instead of caching it.
-            let runtime = Handle::current();
+            // waits for it to exit. Enter the dedicated single-worker SDK
+            // runtime rather than `Handle::current()` so `TokenCache`'s spawned
+            // refresh task stays off the pipeline thread. Dropping
+            // `_cancel_on_drop` (or setting `shutdown`) tells the worker to
+            // discard any late-built `Credentials` instead of caching it.
+            let runtime_mode = self.execution.runtime_mode.clone();
             let factory = Arc::clone(&self.execution.credentials_factory);
             let worker_shutdown = self.execution.shutdown.subscribe();
             let (_cancel_on_drop, mut cancelled) = oneshot::channel::<()>();
             let mut build_handle = tokio::task::spawn_blocking(move || {
-                let _enter = runtime.enter();
                 let mut state = state;
                 let is_aborted =
                     |state: &CredentialState, cancelled: &mut oneshot::Receiver<()>| {
@@ -205,27 +288,38 @@ impl BackgroundProviderSource<BearerToken> for Auth {
                                 Err(oneshot::error::TryRecvError::Empty)
                             )
                     };
-                if is_aborted(&state, &mut cancelled) {
+                if is_aborted(&state.credentials, &mut cancelled) {
                     if *worker_shutdown.borrow() {
-                        *state = CredentialState::ShutDown;
+                        state.shut_down();
                     }
                     return Err(Error::TokenAcquisition {
                         message: "GCP credential construction cancelled".to_string(),
                     });
                 }
-                let credentials = (factory)()?;
-                if is_aborted(&state, &mut cancelled) {
+                let sdk_handle = match &runtime_mode {
+                    RuntimeMode::Dedicated => match &mut state.sdk_runtime {
+                        Some(runtime) => runtime.handle(),
+                        slot @ None => slot.insert(SdkRuntime::build()?).handle(),
+                    },
+                    #[cfg(test)]
+                    RuntimeMode::Shared(handle) => handle.clone(),
+                };
+                let credentials = {
+                    let _enter = sdk_handle.enter();
+                    (factory)()?
+                };
+                if is_aborted(&state.credentials, &mut cancelled) {
                     // Dropping `credentials` immediately aborts its internal
                     // `TokenCache` background task.
                     drop(credentials);
                     if *worker_shutdown.borrow() {
-                        *state = CredentialState::ShutDown;
+                        state.shut_down();
                     }
                     return Err(Error::TokenAcquisition {
                         message: "GCP credential construction cancelled".to_string(),
                     });
                 }
-                *state = CredentialState::Active(CachedCredentials {
+                state.credentials = CredentialState::Active(CachedCredentials {
                     credentials,
                     last_token: None,
                 });
@@ -271,7 +365,7 @@ impl BackgroundProviderSource<BearerToken> for Auth {
         }
 
         let step = {
-            let CredentialState::Active(cached) = &*state else {
+            let CredentialState::Active(cached) = &state.credentials else {
                 return Err(shutdown_error());
             };
             let (extensions, cached_token) = match &cached.last_token {
@@ -292,16 +386,16 @@ impl BackgroundProviderSource<BearerToken> for Auth {
 
         match step {
             HeadersStep::ShutDown => {
-                *state = CredentialState::ShutDown;
+                state.shut_down();
                 Err(shutdown_error())
             }
             HeadersStep::TimedOut => {
-                *state = CredentialState::Uninitialized;
+                state.credentials = CredentialState::Uninitialized;
                 Err(timeout_error(self.timeout))
             }
             HeadersStep::Completed(headers_res, cached_token) => {
                 if *shutdown.borrow() {
-                    *state = CredentialState::ShutDown;
+                    state.shut_down();
                     return Err(shutdown_error());
                 }
                 let outcome = match headers_res {
@@ -314,7 +408,7 @@ impl BackgroundProviderSource<BearerToken> for Auth {
                             Some(token) => {
                                 let mut ext = Extensions::new();
                                 let _ = ext.insert(entity_tag);
-                                if let CredentialState::Active(cached) = &mut *state {
+                                if let CredentialState::Active(cached) = &mut state.credentials {
                                     cached.last_token = Some((ext, token.clone()));
                                 }
                                 Ok(BackgroundFetchOutcome::Updated(token))
@@ -336,8 +430,8 @@ impl BackgroundProviderSource<BearerToken> for Auth {
                         message: format_credentials_error(&err),
                     }),
                 };
-                if outcome.is_err() && matches!(*state, CredentialState::Active(_)) {
-                    *state = CredentialState::Uninitialized;
+                if outcome.is_err() && matches!(state.credentials, CredentialState::Active(_)) {
+                    state.credentials = CredentialState::Uninitialized;
                 }
                 outcome
             }
@@ -359,7 +453,7 @@ impl BackgroundProviderSource<BearerToken> for Auth {
     async fn shutdown_in_flight(&self) {
         let _ = self.execution.shutdown.send_replace(true);
         let mut guard = self.execution.state.lock().await;
-        *guard = CredentialState::ShutDown;
+        guard.shut_down();
     }
 }
 
