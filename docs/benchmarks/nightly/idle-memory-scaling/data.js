@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796780879431,
+  "lastUpdate": 1796842049350,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -5092,6 +5092,82 @@ window.BENCHMARK_DATA = {
             "value": 38.99,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=39.4 MiB, error=1.0%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Mikel Blanchard",
+            "username": "CodeBlanch",
+            "email": "mblanchard@macrosssoftware.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "be13cc03620a028e5503f76270756108d0d4fff8",
+          "message": "[query-engine] Columnar Engine variable scalar expression (#5057)\n\nRelates to #3554\n\n# Changes\n\n* Implements the `Variable` scalar expression\n* Use variables to complete `initialize` in `engine`\n* Refactor tests and benchmarks so there is less boilerplate",
+          "timestamp": "2026-12-09T18:03:25Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/be13cc03620a028e5503f76270756108d0d4fff8"
+        },
+        "date": 1796842048278,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 14.22,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.82,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9971,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.78,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=15.0 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.17,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.9 MiB, error=4.5%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.67,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.5 MiB, error=1.1%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.4,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.7 MiB, error=3.0%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.76,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.3 MiB, error=1.7%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 39.96,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.3 MiB, error=0.9%"
           }
         ]
       }
