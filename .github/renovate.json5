@@ -187,6 +187,14 @@
       ]
     },
     {
+      // standalone WASM guest lockfiles are not updated with the SDK manifest
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["wit-bindgen"],
+      "prBodyNotes": [
+        "CI builds the WASM guest plugins with --locked. Run `cargo update -p wit-bindgen` in each rust/otap-dataflow/crates/wasm-host/plugins/* directory and commit the updated Cargo.lock files."
+      ]
+    },
+    {
       // group together all github action workflow changes
       // it is very rare to have issues with these upgrades
       // fine to take them together
