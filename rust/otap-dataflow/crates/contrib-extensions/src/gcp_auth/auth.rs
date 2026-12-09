@@ -333,7 +333,7 @@ impl BackgroundProviderSource<BearerToken> for Auth {
                         }),
                     },
                     Err(err) => Err(Error::TokenAcquisition {
-                        message: format_error_chain(&err),
+                        message: format_credentials_error(&err),
                     }),
                 };
                 if outcome.is_err() && matches!(*state, CredentialState::Active(_)) {
@@ -363,8 +363,23 @@ impl BackgroundProviderSource<BearerToken> for Auth {
     }
 }
 
-/// Formats an error along with its causal `source()` chain so underlying HTTP
-/// status codes and transport errors from `google-cloud-auth` are preserved.
+/// Returns a bounded, redacted diagnostic for a `google-cloud-auth` runtime
+/// credential error.
+///
+/// Raw SDK error messages and `source()` chains can embed full subject-token
+/// JSON documents (for example, `file_sourced` includes the parsed document
+/// when the configured field is missing), command stderr, or HTTP response
+/// bodies, so they are dropped rather than returned or logged at `WARN`.
+fn format_credentials_error(err: &google_cloud_auth::errors::CredentialsError) -> String {
+    let kind = if err.is_transient() {
+        "transient"
+    } else {
+        "permanent"
+    };
+    format!("google-cloud-auth credential request failed ({kind}; details redacted)")
+}
+
+/// Formats a credential build error along with its causal `source()` chain.
 fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut message = err.to_string();
     let mut current = err.source();

@@ -730,17 +730,17 @@ async fn invalid_token_responses_and_http_errors_are_rejected_and_recover() {
     let auth = Auth::new(&cfg).expect("auth builds");
     let err_403 = auth.fetch().await.expect_err("HTTP 403 must fail");
     auth.log_refresh_failure(&err_403);
+    let err_403_text = err_403.to_string();
     assert!(
-        err_403.to_string().contains("403")
-            && err_403.to_string().contains("failed to fetch")
-            && err_403.to_string().contains("permission denied"),
-        "expected full causal error chain for 403, got: {err_403}"
+        err_403_text.contains("permanent; details redacted")
+            && !err_403_text.contains("permission denied"),
+        "expected redacted permanent error for 403, got: {err_403_text}"
     );
 
     let json_err = auth.fetch().await.expect_err("malformed JSON must fail");
     assert!(
-        json_err.to_string().contains("failed to fetch"),
-        "expected malformed JSON acquisition error, got: {json_err}"
+        json_err.to_string().contains("permanent; details redacted"),
+        "expected redacted permanent acquisition error for malformed JSON, got: {json_err}"
     );
     for _ in 0..4 {
         let bad_err = auth
@@ -1190,4 +1190,80 @@ async fn shutdown_cancels_active_token_fetch_with_live_caller() {
     assert!(later_err.to_string().contains("shut down"));
     assert_eq!(constructions.load(Ordering::SeqCst), 1);
     assert_eq!(header_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Scenario: `google-cloud-auth` returns permanent and transient `CredentialsError` values whose
+/// messages or causal sources contain sensitive JSON payload text (matching `file_sourced` field
+/// lookup failures).
+/// Guarantees: Returned errors and values passed to `log_refresh_failure` retain only the
+/// `transient`/`permanent` classification and drop raw SDK payloads from both `Display` and
+/// `Debug` output.
+#[tokio::test]
+async fn credentials_errors_redact_raw_sdk_payloads() {
+    use google_cloud_auth::credentials::{CacheableResource, Credentials, CredentialsProvider};
+    use google_cloud_auth::errors::CredentialsError;
+
+    #[derive(Debug)]
+    struct FailingCredentials {
+        error: CredentialsError,
+    }
+
+    impl CredentialsProvider for FailingCredentials {
+        async fn headers(
+            &self,
+            _extensions: http::Extensions,
+        ) -> Result<CacheableResource<http::HeaderMap>, CredentialsError> {
+            Err(self.error.clone())
+        }
+
+        async fn universe_domain(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let cases = [
+        (
+            "permanent",
+            "secret-subject-token-123",
+            CredentialsError::new(
+                false,
+                "failed to fetch subject token",
+                CredentialsError::from_msg(
+                    false,
+                    r#"failed to read subject token field `access_token` as string, body=<{"other":"secret-subject-token-123"}>"#,
+                ),
+            ),
+        ),
+        (
+            "transient",
+            "transient-response-secret-456",
+            CredentialsError::from_msg(
+                true,
+                "upstream error, body=<transient-response-secret-456>",
+            ),
+        ),
+    ];
+
+    for (expected_kind, secret, sdk_err) in cases {
+        let auth = Auth::from_credentials_factory(
+            move || {
+                Ok(Credentials::from(FailingCredentials {
+                    error: sdk_err.clone(),
+                }))
+            },
+            Duration::from_secs(5),
+        );
+        let err = auth.fetch().await.expect_err("SDK failure must surface");
+        auth.log_refresh_failure(&err);
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            display.contains(&format!("{expected_kind}; details redacted")),
+            "expected {expected_kind} redacted diagnostic, got: {display}"
+        );
+        assert!(
+            !display.contains(secret) && !debug.contains(secret),
+            "raw SDK secret leaked into error: display={display}, debug={debug}"
+        );
+    }
 }
