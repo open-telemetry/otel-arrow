@@ -8342,6 +8342,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "flume",
  "humantime-serde",
  "libc",
  "nix 0.32.0",
