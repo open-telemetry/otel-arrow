@@ -13,9 +13,7 @@ use std::{cell::RefCell, hint::black_box};
 
 use arrow::array::{Array, BooleanArray, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{
-    AsValue, ExpressionError, NullScalarExpression, QueryLocation,
-};
+use otel_arrow_contrib_data_engine_expressions::*;
 use scalars::length_scalar_expression::{LengthError, evaluate_length};
 
 mod common;
