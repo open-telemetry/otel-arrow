@@ -1,5 +1,0 @@
-change_type: enhancement
-component: pipeline
-note: "Add Unix domain datagram socket (unix_datagram) transport support to the Syslog CEF exporter."
-issues: [4972]
-subtext: "Forwards encoded syslog messages one per datagram to a configurable Unix socket path such as /dev/log on Unix targets."
