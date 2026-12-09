@@ -151,6 +151,20 @@ impl DecodeEvent {
             Self::Unit { source, .. } | Self::StrippedBom { source, .. } => source,
         }
     }
+
+    /// Constructs a validated single-byte ASCII LF unit for fast-path framing.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) const fn ascii_lf(start: u64, end: u64) -> Self {
+        Self::Unit {
+            range: SourceRange { start, end },
+            source: SourceBytes {
+                bytes: [b'\n', 0, 0, 0],
+                len: 1,
+            },
+            value: DecodedValue::Scalar('\n'),
+            malformed: false,
+        }
+    }
 }
 
 /// Progress and at most one event produced by a decoder call.

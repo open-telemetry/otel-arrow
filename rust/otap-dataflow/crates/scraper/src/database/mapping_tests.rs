@@ -624,6 +624,95 @@ fn native_timestamp_offsets_preserve_nanosecond_instants() {
     }
 }
 
+/// Scenario: Adapter-confirmed historical event times include dates outside Chrono's calendar.
+/// Guarantees: Native provenance preserves body text and cursor progress with counted fallback; untrusted malformed text still fails.
+#[test]
+fn historical_event_time_falls_back_without_hiding_malformed_values() {
+    let output = OutputConfig {
+        timestamp_column: Some("EVENT_TS".into()),
+        ..OutputConfig::default()
+    };
+    for text in [
+        "-001-01-02T03:04:05.123456789",
+        "-012-01-02T03:04:05.123456789+05:30",
+        "-100-02-29T03:04:05.123456789-03:30",
+        "-0100-02-29T03:04:05.123456789+00:00",
+        "-4712-01-02T03:04:05.123456789+00:00",
+        "1400-02-29T03:04:05.123456789",
+        "1500-02-29T03:04:05.123456789+00:00",
+    ] {
+        let input = page(
+            vec![column("EVENT_TS", "TIMESTAMP")],
+            vec![Row {
+                values: vec![CellValue::NativeTimestampBeforeEpoch(text.into())],
+            }],
+        );
+        let candidate = input.rows[0].cursor.clone();
+        let encoded = encode(input, &output, UNLIMITED_BYTES);
+        assert_eq!(encoded.event_time_fallbacks, 1);
+        assert_eq!(encoded.candidate, candidate);
+        let logs = decode(encoded);
+        let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(record.time_unix_nano, 123);
+        assert_eq!(record.observed_time_unix_nano, 123);
+        assert!(matches!(
+            field_value(record, "EVENT_TS"),
+            any_value::Value::StringValue(value) if value == text
+        ));
+    }
+    for text in [
+        "-0001-02-30T03:04:05.123456789",
+        "-0012-01-02T03:04:05.123456789+25:00",
+        "-0123-01-02T03:04:05.123456789garbage",
+        "-0100-02-29T03:04:05.123456789",
+        "-0001-01-02T03:04:05.123456789+12::34",
+        "-0000-01-02T03:04:05.123456789+00:00",
+        "1400-02-29T03:04:05.123456789",
+        "1500-02-29T03:04:05.123456789+00:00",
+    ] {
+        for value in [
+            CellValue::Timestamp(text.into()),
+            CellValue::TimestampTz(text.into()),
+            CellValue::String(text.into()),
+        ] {
+            assert!(matches!(
+                encode_page(
+                    page(
+                        vec![column("EVENT_TS", "TIMESTAMP")],
+                        vec![Row {
+                            values: vec![value]
+                        }],
+                    ),
+                    DatabaseSystem::Oracle,
+                    "oracle-audit",
+                    &output,
+                    123,
+                    UNLIMITED_BYTES,
+                ),
+                Err(OtlpMappingError::InvalidEventTime { .. })
+            ));
+        }
+    }
+}
+
+/// Scenario: Signed ISO timestamp text is supplied without native-driver provenance.
+/// Guarantees: The shared cursor parser keeps rejecting T-zoned BC text, malformed offsets, and negative zero.
+#[test]
+fn native_event_time_fallback_does_not_widen_cursor_parsing() {
+    for text in [
+        "-0001-01-02T03:04:05.123456789+00:00",
+        "-0001-01-02T03:04:05.123456789+12::34",
+        "-0000-01-02T03:04:05.123456789+00:00",
+    ] {
+        assert!(
+            parse_utc_timestamp(text).is_err(),
+            "unexpected cursor text accepted"
+        );
+        assert!(Cursor::composite(text.into(), 0).validate().is_err());
+        assert!(ScalarValue::Timestamp(text.into()).validate().is_err());
+    }
+}
+
 /// Scenario: Oracle returns a valid timestamp outside OTLP's unsigned nanosecond range.
 /// Guarantees: The raw timestamp remains in the structured body and the record uses observation
 /// time instead of permanently poisoning composite-watermark progress.
