@@ -147,12 +147,12 @@ impl PostgreSqlAdapter {
         let credential = tokio::select! {
             biased;
             _ = operation.notify.notified() => return Err(Error::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
+            _ = tokio::time::sleep_until(deadline) => return Err(Error::Credential),
             result = self.credentials.get_credential() => result.map_err(|_| Error::Credential)?,
         };
         operation.check()?;
         if Instant::now() >= deadline {
-            return Err(Error::Timeout);
+            return Err(Error::Credential);
         }
         if credential.expires_on().is_some_and(|expiry| {
             expiry.saturating_duration_since(std::time::Instant::now())

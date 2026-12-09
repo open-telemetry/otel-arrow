@@ -102,6 +102,8 @@ It includes credential lookup, any needed connection setup, and all database
 work for the operation. It does not bound a whole polling cycle or downstream
 acknowledgement. The receiver also sets PostgreSQL's `statement_timeout` and
 `idle_in_transaction_session_timeout` to this value for each session.
+If credential lookup exhausts the deadline, the receiver reports a terminal
+credential error rather than retrying it as a database timeout.
 If a snapshot exceeds its row or byte limit before the deadline and rollback
 is confirmed during cleanup, the receiver still pauses the source rather than
 retrying the snapshot as a timeout.

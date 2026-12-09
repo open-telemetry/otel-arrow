@@ -859,6 +859,27 @@ macro_rules! postgresql_module_tests {
                     .await;
             }
 
+            /// Scenario: A cold operation's credential provider stalls past the configured query deadline.
+            /// Guarantees: The operation ends at the shared deadline with a non-retryable credential error without opening a session.
+            #[tokio::test(start_paused = true)]
+            async fn stalled_credential_lookup_is_not_a_retryable_query_timeout() {
+                use otel_arrow_dfe_scraper::database::DriverAdapter;
+
+                let mut adapter = PostgreSqlAdapter::new(
+                    super::super::tests::test_validated_with_timeout("1s"),
+                    super::super::tests::delayed_test_provider(Duration::from_secs(60)),
+                )
+                .unwrap();
+                let query = adapter.validated.common.clone();
+                _ = adapter.begin_operation().unwrap();
+                let start = Instant::now();
+                let error = adapter.validate_query(&query).await.unwrap_err();
+                assert_eq!(Instant::now() - start, Duration::from_secs(1));
+                assert_eq!(error, Error::Credential);
+                assert!(!PostgreSqlAdapter::is_retryable(&error));
+                assert!(adapter.session.is_none());
+            }
+
             /// Scenario: Validation waits for old server work, obtains credentials, then stalls on the database.
             /// Guarantees: The fence does not consume the new budget, and database work gets no fresh timer after credentials.
             #[tokio::test(start_paused = true)]
