@@ -888,9 +888,27 @@ async fn add_system_trust_anchors_if_enabled(
 pub async fn add_system_trust_anchors_to_root_cert_store(
     store: &mut RootCertStore,
 ) -> Result<(), io::Error> {
-    // Use cached system roots if available, otherwise load them.
-    // Cloning the Vec<CertificateDer> is cheap (ref-counted inner data).
-    // OnceCell ensures only one task loads the certificates, preventing race conditions.
+    let roots = load_system_certificates_der().await?;
+
+    // Best-effort: accept that some system certs might not parse.
+    let (added, ignored) = store.add_parsable_certificates(roots);
+    otel_debug!(
+        "tls.native_cert.loaded",
+        added = added,
+        ignored = ignored,
+        message = "Loaded system CA certificates"
+    );
+
+    Ok(())
+}
+
+/// Loads the same cached native certificates used by the root-store helper.
+///
+/// Use this for TLS libraries that accept DER but not an injected root store.
+/// Native loading runs on the calling runtime's blocking pool. Its allocations
+/// are platform-controlled, not bounded by the TLS file limit. Callers must
+/// validate the returned certificates and reject an empty usable trust set.
+pub async fn load_system_certificates_der() -> Result<Vec<CertificateDer<'static>>, io::Error> {
     static SYSTEM_ROOTS: OnceCell<Vec<CertificateDer<'static>>> = OnceCell::const_new();
 
     let roots = SYSTEM_ROOTS
@@ -916,16 +934,7 @@ pub async fn add_system_trust_anchors_to_root_cert_store(
         .await?
         .clone();
 
-    // Best-effort: accept that some system certs might not parse.
-    let (added, ignored) = store.add_parsable_certificates(roots);
-    otel_debug!(
-        "tls.native_cert.loaded",
-        added = added,
-        ignored = ignored,
-        message = "Loaded system CA certificates"
-    );
-
-    Ok(())
+    Ok(roots)
 }
 
 /// Creates a TLS stream from a TCP listener stream and a TLS acceptor.
@@ -3477,6 +3486,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Scenario: DER consumers and RootCertStore consumers load the cached platform trust.
+    /// Guarantees: Both public helpers expose the same native certificates and usable anchors.
+    #[tokio::test]
+    async fn native_der_matches_shared_trust_store() {
+        let native = load_system_certificates_der().await.expect("native DER");
+        let cached = load_system_certificates_der().await.expect("cached DER");
+        assert_eq!(native, cached);
+        let mut expected = RootCertStore::empty();
+        let _ = expected.add_parsable_certificates(native);
+        let mut actual = RootCertStore::empty();
+        add_system_trust_anchors_to_root_cert_store(&mut actual)
+            .await
+            .expect("native root store");
+        assert_eq!(actual.roots, expected.roots);
     }
 
     /// Scenario: read a sparse TLS file larger than the configured maximum.
