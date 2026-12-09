@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796775893621,
+  "lastUpdate": 1796777214821,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -107621,6 +107621,148 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/d4e5b99d2ad4eee7893af173af01b88be0d963f5"
         },
         "date": 1796775865575,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.95,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ma0x",
+            "username": "MaxUaLLM",
+            "email": "202429860+MaxUaLLM@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d4e5b99d2ad4eee7893af173af01b88be0d963f5",
+          "message": "chore(recordset-kql): use safe slicing in protobuf reader read_bytes (#5048)\n\n# Change summary\n\n`ProtobufReader::read_bytes` checked the length against the remaining\ninput and then sliced with `get_unchecked`. I replaced that with\n`split_at_checked`, which does the same check in safe code. Empty, valid\nand truncated fields behave as before, including how far the reader\nadvances. I also added unit tests for those three cases. The `unsafe` in\n`read_varint64` stays as is, since the issue leaves it out of scope.\n\n## Related issue\n\n* Closes #5040\n\n## Validation\n\n- `cargo test -p otel-arrow-dfe-contrib-nodes --features recordset-kql\n--lib`: 54 passed, including the 3 new `read_bytes` tests.\n- The new tests also pass against the old `unsafe` version, so behavior\nis unchanged.\n- `cargo fmt --check` and `cargo clippy --features recordset-kql --lib\n--tests -D warnings` are clean.\n\n## User-facing changes\n\nNone (internal refactor, hence `chore` in the title).\n\n<sub>Made with [GitRanks\nContribute](https://gitranks.com/contribute/pr/6b155c7931632c7c74651b96)\nand Claude Code (Opus) · Reviewed and submitted by\n@MaxUaLLM<br>Something off? [Tell us or opt out in one\nstep](https://gitranks.com/contribute/maintainers?from=6b155c7931632c7c74651b96).\nMaintainers are always in control.</sub>\n\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-08T23:29:02Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d4e5b99d2ad4eee7893af173af01b88be0d963f5"
+        },
+        "date": 1796777189602,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
