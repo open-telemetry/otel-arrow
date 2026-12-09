@@ -29,6 +29,11 @@ pub enum CellValue {
     Timestamp(String),
     /// Timestamp with source timezone.
     TimestampTz(String),
+    /// Native-driver-confirmed timestamp before the Unix epoch, preserved as text.
+    ///
+    /// Only native fields may establish this provenance. Text-only timestamps
+    /// must use `Timestamp` or `TimestampTz` and retain normal parsing errors.
+    NativeTimestampBeforeEpoch(String),
     /// Database interval text.
     Interval(String),
 }
@@ -44,6 +49,7 @@ impl CellValue {
             | Self::String(value)
             | Self::Timestamp(value)
             | Self::TimestampTz(value)
+            | Self::NativeTimestampBeforeEpoch(value)
             | Self::Interval(value) => value.capacity() as u64,
             Self::Bytes(value) => value.capacity() as u64,
         }
@@ -66,6 +72,9 @@ impl fmt::Debug for CellValue {
                 .finish(),
             Self::Timestamp(value) => redacted_text(formatter, "Timestamp", value),
             Self::TimestampTz(value) => redacted_text(formatter, "TimestampTz", value),
+            Self::NativeTimestampBeforeEpoch(value) => {
+                redacted_text(formatter, "NativeTimestampBeforeEpoch", value)
+            }
             Self::Interval(value) => redacted_text(formatter, "Interval", value),
         }
     }
