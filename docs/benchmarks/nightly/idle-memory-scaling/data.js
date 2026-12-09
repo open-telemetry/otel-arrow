@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796754951674,
+  "lastUpdate": 1796780879431,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -5016,6 +5016,82 @@ window.BENCHMARK_DATA = {
             "value": 40.42,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.8 MiB, error=0.9%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ma0x",
+            "username": "MaxUaLLM",
+            "email": "202429860+MaxUaLLM@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d4e5b99d2ad4eee7893af173af01b88be0d963f5",
+          "message": "chore(recordset-kql): use safe slicing in protobuf reader read_bytes (#5048)\n\n# Change summary\n\n`ProtobufReader::read_bytes` checked the length against the remaining\ninput and then sliced with `get_unchecked`. I replaced that with\n`split_at_checked`, which does the same check in safe code. Empty, valid\nand truncated fields behave as before, including how far the reader\nadvances. I also added unit tests for those three cases. The `unsafe` in\n`read_varint64` stays as is, since the issue leaves it out of scope.\n\n## Related issue\n\n* Closes #5040\n\n## Validation\n\n- `cargo test -p otel-arrow-dfe-contrib-nodes --features recordset-kql\n--lib`: 54 passed, including the 3 new `read_bytes` tests.\n- The new tests also pass against the old `unsafe` version, so behavior\nis unchanged.\n- `cargo fmt --check` and `cargo clippy --features recordset-kql --lib\n--tests -D warnings` are clean.\n\n## User-facing changes\n\nNone (internal refactor, hence `chore` in the title).\n\n<sub>Made with [GitRanks\nContribute](https://gitranks.com/contribute/pr/6b155c7931632c7c74651b96)\nand Claude Code (Opus) · Reviewed and submitted by\n@MaxUaLLM<br>Something off? [Tell us or opt out in one\nstep](https://gitranks.com/contribute/maintainers?from=6b155c7931632c7c74651b96).\nMaintainers are always in control.</sub>\n\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-08T23:29:02Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d4e5b99d2ad4eee7893af173af01b88be0d963f5"
+        },
+        "date": 1796780878217,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 14.37,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.78,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9971,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 15.26,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=15.2 MiB, error=0.7%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.76,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.9 MiB, error=1.1%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.06,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.5 MiB, error=2.5%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.59,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.6 MiB, error=0.2%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.81,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=26.9 MiB, error=3.4%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 38.99,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=39.4 MiB, error=1.0%"
           }
         ]
       }
