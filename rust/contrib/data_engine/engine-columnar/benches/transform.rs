@@ -11,7 +11,7 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, hint::black_box};
 
-use arrow::array::{Array, BooleanArray, StringArray, UInt64Array};
+use arrow::{array::*, datatypes::*};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::*;
 use scalars::length_scalar_expression::{LengthError, evaluate_length};
@@ -24,6 +24,235 @@ fn transform_set_value<'a>(value: &ValueOrRef<'a>, deduplicate: bool) -> ValueOr
     } else {
         value.clone()
     }
+}
+
+fn bench_key_builder(c: &mut Criterion) {
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("transform/key_builder");
+    for length in [common::SLICE_ROWS, common::ROWS] {
+        let cases = [
+            (
+                "primitive_i32",
+                DictionaryKeyArray::from(Int32Array::from(
+                    (0..length)
+                        .map(|row| (row % 256) as i32)
+                        .collect::<Vec<_>>(),
+                )),
+                256,
+            ),
+            (
+                "primitive_u64",
+                DictionaryKeyArray::from(UInt64Array::from(
+                    (0..length)
+                        .map(|row| (row % 256) as u64)
+                        .collect::<Vec<_>>(),
+                )),
+                256,
+            ),
+            (
+                "nullable_sliced_u16",
+                DictionaryKeyArray::from(
+                    UInt16Array::from(
+                        (0..=length)
+                            .map(|row| (row % 4 != 0).then_some((row % 256) as u16))
+                            .collect::<Vec<_>>(),
+                    )
+                    .slice(1, length),
+                ),
+                256,
+            ),
+            (
+                "boolean",
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::UInt16,
+                    values: BooleanArray::from(
+                        (0..length)
+                            .map(|row| (row % 4 != 0).then_some(row % 2 != 0))
+                            .collect::<Vec<_>>(),
+                    ),
+                },
+                2,
+            ),
+            (
+                "unique",
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt16, length),
+                length,
+            ),
+            (
+                "single",
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::UInt16,
+                    length,
+                    value_index: Some(1),
+                },
+                2,
+            ),
+            (
+                "null",
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::UInt16,
+                    length,
+                    value_index: None,
+                },
+                2,
+            ),
+        ];
+        group.throughput(Throughput::Elements(length as u64));
+        for (name, keys, value_count) in cases {
+            for remap in [false, true] {
+                let lookup: IndexLookup = remap.then(|| {
+                    (0..value_count)
+                        .map(|index| (index % 7 != 0).then_some(index / 2))
+                        .collect()
+                });
+                let expected = (0..length)
+                    .map(|row| {
+                        keys.get_value_index_for_key_index(row).and_then(|index| {
+                            lookup
+                                .as_ref()
+                                .map_or(Some(index), |lookup| lookup[index])
+                                .map(|index| index as u16)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    keys.clone()
+                        .into_key_builder::<UInt16Type, _>(&receiver, lookup.clone())
+                        .finish()
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    expected,
+                );
+                common::assert_diagnostics(&diagnostics, &[]);
+                group.bench_function(
+                    BenchmarkId::new(
+                        name,
+                        format!("{}_rows_{length}", if remap { "remap" } else { "identity" }),
+                    ),
+                    |b| {
+                        // Match other transform benchmarks: include input clones and output drops.
+                        b.iter(|| {
+                            black_box(
+                                black_box(keys.clone())
+                                    .into_key_builder::<UInt16Type, _>(
+                                        &receiver,
+                                        black_box(lookup.clone()),
+                                    )
+                                    .finish(),
+                            );
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
+fn bench_key_builder_overflow(c: &mut Criterion) {
+    let length = common::ROWS;
+    let cases = [
+        (
+            "primitive_rare",
+            DictionaryKeyArray::from(UInt16Array::from(
+                (0..length)
+                    .map(|row| {
+                        if row % 4096 == 0 {
+                            256
+                        } else {
+                            (row % 256) as u16
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            None,
+        ),
+        (
+            "primitive_all",
+            DictionaryKeyArray::from(UInt16Array::from(vec![256; length])),
+            None,
+        ),
+        (
+            "boolean",
+            DictionaryKeyArray::BooleanArray {
+                data_type: DictionaryKeyType::UInt16,
+                values: BooleanArray::from(
+                    (0..length)
+                        .map(|row| (row % 4 != 0).then_some(row % 2 != 0))
+                        .collect::<Vec<_>>(),
+                ),
+            },
+            Some(vec![Some(0), Some(256)]),
+        ),
+        (
+            "unique",
+            DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt16, length),
+            None,
+        ),
+        (
+            "single",
+            DictionaryKeyArray::SingleValue {
+                data_type: DictionaryKeyType::UInt16,
+                length,
+                value_index: Some(256),
+            },
+            None,
+        ),
+    ];
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let mut group = c.benchmark_group("transform/key_builder_overflow");
+    group.throughput(Throughput::Elements(length as u64));
+    for (name, keys, lookup) in cases {
+        let mut overflows = 0;
+        let expected = (0..length)
+            .map(|row| {
+                keys.get_value_index_for_key_index(row)
+                    .and_then(|index| lookup.as_ref().map_or(Some(index), |lookup| lookup[index]))
+                    .and_then(|index| {
+                        let value = u8::try_from(index).ok();
+                        overflows += usize::from(value.is_none());
+                        value
+                    })
+            })
+            .collect::<Vec<_>>();
+        for (level_name, level) in [
+            ("warn", ColumnarEngineDiagnosticLevel::Warn),
+            ("error", ColumnarEngineDiagnosticLevel::Error),
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            let receiver = receiver.bind(&expression);
+            let output = keys
+                .clone()
+                .into_key_array::<UInt8Type, _>(&receiver, lookup.clone());
+            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+            let warnings = if level == ColumnarEngineDiagnosticLevel::Warn {
+                vec![format!(
+                    "Encountered {overflows} value(s) which could not be stored due to key overflow"
+                )]
+            } else {
+                vec![]
+            };
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(BenchmarkId::new(name, level_name), |b| {
+                b.iter(|| {
+                    black_box(
+                        black_box(keys.clone())
+                            .into_key_builder::<UInt8Type, _>(&receiver, black_box(lookup.clone()))
+                            .finish(),
+                    );
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
 }
 
 fn bench_transform(c: &mut Criterion) {
@@ -563,7 +792,8 @@ mod benches {
         name = benches;
         config = Criterion::default();
         targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
-            bench_length_transform, bench_warning_filtering
+            bench_length_transform, bench_warning_filtering, bench_key_builder,
+            bench_key_builder_overflow
     );
 }
 
