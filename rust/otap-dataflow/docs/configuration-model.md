@@ -767,13 +767,13 @@ the same remainder, including across groups. An active `auto` pool must have
 at least one CPU and cannot coexist with `{ type: core_count, count: 0 }`.
 Do not declare a pool named `auto`.
 
-Live reconciliation can grow one active fixed-size pool at a time, optionally
-renaming it in the same update. Its members keep their existing CPUs: growing
-from two CPUs to three needs only **one** free CPU, regardless of the number
-of members. Shrinking, changing membership, or redistributing `auto` requires
-a restart. Stopping a member does not free its CPUs. On restart, pools select
-from the CPUs visible then. `all_cores` and the system observability worker
-can still overlap reserved CPUs.
+Live reconciliation can rename or grow one active fixed-size pool at a time
+with the same members. For example, growing `telemetry` from two CPUs to three
+needs only **one** free CPU, even if ten pipelines share the pool. Renaming
+alone does not restart healthy workers. Shrinking a pool, adding or removing
+members, or redistributing `auto` requires a restart. Stopping a member does
+not free its reservation. On restart, pools select from the CPUs visible then.
+`all_cores` and the system observability worker can still overlap reserved CPUs.
 
 `core_count` uses strict exhaustion behavior. A positive count fails if there
 are too few unreserved visible cores, and a count greater than the number of

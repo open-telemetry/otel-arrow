@@ -1183,11 +1183,32 @@ impl<
             let context_declarations_eq = record
                 .context_bindings
                 .pipeline_declarations_eq(&context_bindings, &pipeline_key);
+            let runtime_matches = || {
+                let previous = &record.resolved.policies.resources;
+                let target = &resolved_pipeline.policies.resources;
+                if let (Some(old), Some(new)) =
+                    (&previous.core_allocation.pool, &target.core_allocation.pool)
+                    && old != new
+                {
+                    // A selector rename is metadata when the worker footprint is unchanged.
+                    let mut renamed = previous.clone();
+                    renamed
+                        .core_allocation
+                        .pool
+                        .clone_from(&target.core_allocation.pool);
+                    renamed == *target
+                        && record
+                            .resolved
+                            .runtime_shape_matches_ignoring_resources(&resolved_pipeline)
+                } else {
+                    record.resolved.runtime_matches(&resolved_pipeline)
+                }
+            };
             let identical_update = current_core_set == target_core_set
                 && active_core_set == target_core_set
                 && !active_runtime_state.has_foreign_active_generations
                 && context_declarations_eq
-                && record.resolved.runtime_matches(&resolved_pipeline);
+                && runtime_matches();
             let resize_only = current_core_set != target_core_set
                 && !active_runtime_state.has_foreign_active_generations
                 && context_declarations_eq
@@ -2972,10 +2993,12 @@ impl<
                 pool_rollouts
                     .into_iter()
                     .filter(|(key, generation)| {
-                        state
-                            .logical_pipelines
-                            .get(key)
-                            .is_some_and(|p| p.placement_generation == *generation)
+                        state.logical_pipelines.get(key).is_some_and(|p| {
+                            // A rename-only no-op retains its placement generation.
+                            p.placement_generation == *generation
+                                && p.resolved.policies.resources.core_allocation.pool.as_ref()
+                                    == target_pools.members.get(key)
+                        })
                     })
                     .collect()
             };

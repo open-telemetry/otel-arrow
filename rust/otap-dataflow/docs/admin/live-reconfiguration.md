@@ -497,15 +497,15 @@ Behavior:
   committed or in-flight `core_count` cores. Explicit `core_set` pipelines may
   still overlap other explicit `core_set` pipelines as operator intent.
 - A full-config reconciliation can rename or grow one active fixed CPU pool
-  with the same members. Growth keeps its existing CPUs and requires only
-  the additional CPUs to be free. An insufficient reservation rejects the
-  request before any rollout. All affected members participate, including
-  inherited members omitted with `deleteMissing=false`.
-- If the update fails after a member has grown, the controller uses the
-  existing rollout and drain timeouts to restore that member's previous
-  placement before returning. A rollback failure is reported. The new pool
-  declaration is published only on success. Shrinking, changing membership,
-  and resizing `auto` still require a restart.
+  with the same members, including inheriting members omitted with
+  `deleteMissing=false`. Renaming alone keeps healthy workers running. Growth
+  keeps the existing CPUs and reserves only the additional CPUs. If those
+  CPUs are unavailable, the request fails before any rollout.
+- The new pool declaration is published only on success. If a member rollout
+  fails after another member commits, the controller attempts to restore the
+  old placement using the request's rollout and drain timeouts. It reports
+  rollback failures. Shrink, membership changes, and redistribution of the
+  `auto` pool still require a restart.
 - Reconciliation rejects placement changes that would require another live
   pipeline to vacate cores first. Stage those transitions manually, for example
   by resizing or deleting the conflicting pipeline before reconciling the full

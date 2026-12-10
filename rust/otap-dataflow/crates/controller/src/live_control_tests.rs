@@ -1507,32 +1507,103 @@ fn pool_config_with_size(name: &str, size: usize) -> OtelDataflowSpec {
     )
 }
 
-fn running_two_cpu_pool() -> (Arc<ControllerRuntime<()>>, ObservedStateRunner) {
-    let config = pool_config_with_size("shared", 2);
-    let runtime = test_runtime_with_factory_and_topology(
-        &config,
-        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
-        NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
-    );
-    let runner = ObservedStateRunner::start(&runtime);
-    let started = runtime
-        .reconcile_engine_config(reconcile_request(config, true))
-        .unwrap();
-    assert_eq!(
-        started.state,
-        EngineConfigReconcileState::Succeeded,
-        "{started:?}"
-    );
-    (runtime, runner)
+struct RunningCpuPools {
+    runtime: Arc<ControllerRuntime<()>>,
+    _observed: ObservedStateRunner,
+}
+
+impl RunningCpuPools {
+    fn start(config: OtelDataflowSpec) -> Self {
+        let runtime = test_runtime_with_factory_and_topology(
+            &config,
+            &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+            NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
+        );
+        let _observed = ObservedStateRunner::start(&runtime);
+        let fixture = Self { runtime, _observed };
+        let started = fixture
+            .runtime
+            .reconcile_engine_config(reconcile_request(config, true))
+            .unwrap();
+        assert_eq!(
+            started.state,
+            EngineConfigReconcileState::Succeeded,
+            "{started:?}"
+        );
+        fixture
+    }
+}
+
+impl Drop for RunningCpuPools {
+    fn drop(&mut self) {
+        let shutdown = self.runtime.request_shutdown_all(5);
+        let stopped = self.runtime.wait_for_global_shutdown_completion()
+            && self.runtime.all_instances_exited();
+        if !thread::panicking() {
+            shutdown.expect("pool test workers should accept shutdown");
+            assert!(stopped, "pool test workers should exit before the observer");
+        }
+    }
+}
+
+fn assert_pool_member(
+    runtime: &ControllerRuntime<()>,
+    key: &PipelineKey,
+    generation: u64,
+    expected: &[usize],
+) {
+    let workers = runtime.active_runtime_core_state(key, generation);
+    assert_eq!(workers.current_generation_cores, expected, "{key:?}");
+    assert!(!workers.has_foreign_active_generations, "{key:?}");
 }
 
 fn assert_pool_workers(runtime: &ControllerRuntime<()>, expected: &[usize]) {
     for (group, id) in [("g1", "p1"), ("g2", "p2")] {
-        let workers =
-            runtime.active_runtime_core_state(&PipelineKey::new(group.into(), id.into()), 0);
-        assert_eq!(workers.current_generation_cores, expected, "{group}:{id}");
-        assert!(!workers.has_foreign_active_generations);
+        assert_pool_member(
+            runtime,
+            &PipelineKey::new(group.into(), id.into()),
+            0,
+            expected,
+        );
     }
+}
+
+/// Scenario: both pipelines inherit a fixed pool that is renamed without resizing.
+/// Guarantees: the new selector commits for both members without restarting any worker,
+/// and a subsequent growth request can use the new name.
+#[test]
+fn cpu_pool_rename_keeps_workers_on_their_generation() {
+    let fixture = RunningCpuPools::start(pool_config_with_size("shared", 2));
+    let runtime = &fixture.runtime;
+    let renamed = pool_config_with_size("renamed", 2);
+    let mut partial = renamed.clone();
+    _ = partial.groups.remove("g2");
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(partial, false))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    assert_eq!(result.changes.len(), 2);
+    for member in result.changes {
+        assert_eq!(member.action, ConfigChangeAction::Noop);
+        assert!(member.rollout.unwrap().cores.is_empty());
+    }
+    assert_pool_workers(runtime, &[1, 3]);
+    assert_eq!(runtime.engine_config_snapshot(), renamed);
+
+    let grown = pool_config_with_size("renamed", 3);
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(grown, true))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    assert_pool_workers(runtime, &[1, 3, 5]);
 }
 
 /// Scenario: two running members grow from two CPUs to three with only one CPU free, with or without a rename.
@@ -1540,8 +1611,9 @@ fn assert_pool_workers(runtime: &ControllerRuntime<()>, expected: &[usize]) {
 #[test]
 fn cpu_pool_live_growth_reuses_two_cpus_and_adds_only_the_third() {
     for name in ["shared", "larger"] {
-        let (runtime, _runner) = running_two_cpu_pool();
-        assert_pool_workers(&runtime, &[1, 3]);
+        let fixture = RunningCpuPools::start(pool_config_with_size("shared", 2));
+        let runtime = &fixture.runtime;
+        assert_pool_workers(runtime, &[1, 3]);
         let target = pool_config_with_size(name, 3);
         let mut partial = target.clone();
         let _ = partial.groups.remove("g2");
@@ -1560,7 +1632,7 @@ fn cpu_pool_live_growth_reuses_two_cpus_and_adds_only_the_third() {
             assert_eq!(cores.len(), 1);
             assert_eq!(cores[0].core_id, 5);
         }
-        assert_pool_workers(&runtime, &[1, 3, 5]);
+        assert_pool_workers(runtime, &[1, 3, 5]);
         assert_eq!(runtime.engine_config_snapshot(), target);
         let repeat = runtime
             .reconcile_engine_config(reconcile_request(target, true))
@@ -1571,8 +1643,6 @@ fn cpu_pool_live_growth_reuses_two_cpus_and_adds_only_the_third() {
                 .iter()
                 .all(|c| c.action == ConfigChangeAction::Noop)
         );
-        runtime.request_shutdown_all(5).unwrap();
-        assert!(runtime.wait_for_global_shutdown_completion());
     }
 }
 
@@ -1580,7 +1650,8 @@ fn cpu_pool_live_growth_reuses_two_cpus_and_adds_only_the_third() {
 /// Guarantees: insufficient capacity never disturbs existing workers; a sibling that already grew rolls back, and a corrected request can reuse the freed CPU.
 #[test]
 fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
-    let (runtime, _runner) = running_two_cpu_pool();
+    let fixture = RunningCpuPools::start(pool_config_with_size("shared", 2));
+    let runtime = &fixture.runtime;
     let old = runtime.engine_config_snapshot();
     let mut target = pool_config_with_size("larger", 3);
     let mut conflict = target.clone();
@@ -1595,7 +1666,7 @@ fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
         matches!(err, ControlPlaneError::InvalidRequest { message } if message.contains("additional unreserved"))
     );
     assert_eq!(runtime.engine_config_snapshot(), old);
-    assert_pool_workers(&runtime, &[1, 3]);
+    assert_pool_workers(runtime, &[1, 3]);
 
     let mut failing = target.clone();
     let broken =
@@ -1620,7 +1691,7 @@ fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
                 && c.detail.as_deref().is_some_and(|d| d.contains("restored")))
     );
     assert_eq!(runtime.engine_config_snapshot(), old);
-    assert_pool_workers(&runtime, &[1, 3]);
+    assert_pool_workers(runtime, &[1, 3]);
     let updated = simple_pipeline_yaml().replacen("config: null", "config: {revision: 2}", 1);
     _ = target.groups.get_mut("g2").unwrap().pipelines.insert(
         "p2".into(),
@@ -1649,8 +1720,224 @@ fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
     );
     assert_eq!(active.current_generation_cores, [1, 3, 5]);
     assert!(!active.has_foreign_active_generations);
-    runtime.request_shutdown_all(5).unwrap();
-    assert!(runtime.wait_for_global_shutdown_completion());
+}
+
+/// Scenario: two active pools share a host and only the first pool requests more CPUs.
+/// Guarantees: growth never borrows another fixed or auto pool's CPUs; a combined change
+/// to two declarations or a membership transfer is rejected without moving either pipeline.
+#[test]
+fn cpu_pool_growth_preserves_other_pool_reservations() {
+    let config = |size: usize, sibling: &str| {
+        let definitions = if sibling == "auto" {
+            format!("{{shared: {{size: {size}}}}}")
+        } else {
+            format!("{{shared: {{size: {size}}}, {sibling}: {{size: 1}}}}")
+        };
+        let mut spec = cpu_pool_config(&definitions, "{type: core_set, pool: shared}");
+        _ = spec.groups.get_mut("g2").unwrap().pipelines.insert(
+            "p2".into(),
+            cpu_pool_override(&format!("{{type: core_set, pool: {sibling}}}")),
+        );
+        spec
+    };
+    for sibling in ["sibling", "auto"] {
+        let old = config(1, sibling);
+        let fixture = RunningCpuPools::start(old.clone());
+        let runtime = &fixture.runtime;
+        let first = PipelineKey::new("g1".into(), "p1".into());
+        let second = PipelineKey::new("g2".into(), "p2".into());
+        let target = config(2, sibling);
+        if sibling == "auto" {
+            let err = runtime
+                .reconcile_engine_config(reconcile_request(target, true))
+                .unwrap_err();
+            assert!(
+                matches!(err, ControlPlaneError::InvalidRequest { ref message } if message.contains("additional unreserved")),
+                "{err:?}"
+            );
+            assert_eq!(runtime.engine_config_snapshot(), old);
+            assert_pool_member(runtime, &first, 0, &[1]);
+            assert_pool_member(runtime, &second, 0, &[3, 5]);
+        } else {
+            let mut transfer = target.clone();
+            _ = transfer.groups.get_mut("g2").unwrap().pipelines.insert(
+                "p2".into(),
+                cpu_pool_override("{type: core_set, pool: shared}"),
+            );
+            for unsupported in [config(2, "renamed"), transfer] {
+                let err = runtime
+                    .reconcile_engine_config(reconcile_request(unsupported, true))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ControlPlaneError::UnsupportedMutation { .. }),
+                    "{err:?}"
+                );
+                assert_eq!(runtime.engine_config_snapshot(), old);
+                assert_pool_member(runtime, &first, 0, &[1]);
+                assert_pool_member(runtime, &second, 0, &[3]);
+            }
+            let result = runtime
+                .reconcile_engine_config(reconcile_request(target.clone(), true))
+                .unwrap();
+            assert_eq!(
+                result.state,
+                EngineConfigReconcileState::Succeeded,
+                "{result:?}"
+            );
+            assert_eq!(runtime.engine_config_snapshot(), target);
+            assert_pool_member(runtime, &first, 0, &[1, 5]);
+            assert_pool_member(runtime, &second, 0, &[3]);
+        }
+    }
+}
+
+/// Scenario: a rename coincides with a failing topic consumer, its waiting publisher,
+/// and an independent pool member that commits the rename without restarting.
+/// Guarantees: rollback restores only the committed rename; the skipped publisher is not
+/// reported as restored, and all three members keep serving on their original CPUs.
+#[test]
+fn cpu_pool_failed_rename_distinguishes_committed_and_skipped_noops() {
+    let config = |pool: &str, fail: bool| {
+        let mut spec = reconcile_topic_config(&format!(
+            r#"
+      a_consumer:
+        nodes:
+          src: {{type: "urn:otel:receiver:topic", config: {{topic: t1, fail_before_subscribe: {fail}}}}}
+          dst: {{type: "urn:test:exporter:example"}}
+        connections: [{{from: src, to: dst}}]
+      b_publisher:
+        nodes:
+          src: {{type: "urn:test:receiver:example"}}
+          dst: {{type: "urn:otel:exporter:topic", config: {{topic: t1}}}}
+        connections: [{{from: src, to: dst}}]
+      c_independent:
+        nodes:
+          src: {{type: "urn:test:receiver:example"}}
+          dst: {{type: "urn:test:exporter:example"}}
+        connections: [{{from: src, to: dst}}]"#
+        ));
+        spec.groups.get_mut("g1").unwrap().policies = None;
+        spec.policies = pool_config_with_size(pool, 2).policies;
+        spec
+    };
+    let old = config("shared", false);
+    let fixture = RunningCpuPools::start(old.clone());
+    let runtime = &fixture.runtime;
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(config("renamed", true), true))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Failed,
+        "{result:?}"
+    );
+    let expected = [
+        ("a_consumer", ConfigChangeAction::Replace, "failed", false),
+        ("b_publisher", ConfigChangeAction::Noop, "skipped", false),
+        ("c_independent", ConfigChangeAction::Noop, "succeeded", true),
+    ];
+    assert_eq!(result.changes.len(), expected.len());
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    for (change, (id, action, state, restored)) in result.changes.iter().zip(expected) {
+        assert_eq!(change.pipeline_id.as_ref().unwrap().as_ref(), id);
+        assert_eq!(
+            (change.action, change.state.as_str()),
+            (action, state),
+            "{id}"
+        );
+        assert_eq!(
+            change
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("restored")),
+            restored,
+            "{id}"
+        );
+        let key = PipelineKey::new("g1".into(), id.into());
+        assert_pool_member(runtime, &key, 0, &[1, 3]);
+        assert_eq!(
+            runtime.state.lock().unwrap().logical_pipelines[&key]
+                .resolved
+                .policies
+                .resources
+                .core_allocation
+                .pool
+                .as_deref(),
+            Some("shared"),
+            "{id}",
+        );
+    }
+}
+
+/// Scenario: one pool member commits a replacement on a third CPU, its sibling fails,
+/// and the first member's old receiver cannot start again during rollback.
+/// Guarantees: the controller reports the incomplete rollback and blocks reuse of the
+/// third CPU until a corrective rollout actually returns the running member to two CPUs.
+#[test]
+fn cpu_pool_failed_rollback_quarantines_extra_cpu_until_repaired() {
+    let mut old = pool_config_with_size("shared", 2);
+    let receiver = |group: &str, id: &str, urn: &str| {
+        PipelineConfig::from_yaml(
+            group.to_owned().into(),
+            id.to_owned().into(),
+            &simple_pipeline_yaml().replace("urn:test:receiver:example", urn),
+        )
+        .unwrap()
+    };
+    _ = old.groups.get_mut("g1").unwrap().pipelines.insert(
+        "p1".into(),
+        receiver("g1", "p1", "urn:test:receiver:first_generation_only"),
+    );
+    let fixture = RunningCpuPools::start(old.clone());
+    let runtime = &fixture.runtime;
+    let mut target = pool_config_with_size("larger", 3);
+    _ = target.groups.get_mut("g2").unwrap().pipelines.insert(
+        "p2".into(),
+        receiver("g2", "p2", "urn:test:receiver:failing"),
+    );
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(target, true))
+        .unwrap_err();
+    assert!(
+        matches!(err, ControlPlaneError::Internal { ref message } if message.contains("rollback did not complete")),
+        "{err:?}"
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    let pin = || {
+        runtime.prepare_rollout_plan(
+            "g1",
+            "other",
+            &ReconfigureRequest {
+                pipeline: cpu_pool_override("{type: core_set, set: [{start: 5, end: 5}]}"),
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+    };
+    assert!(
+        matches!(pin(), Err(ControlPlaneError::InvalidRequest { message }) if message.contains("CPU 5"))
+    );
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let generation = runtime
+        .pipeline_details_snapshot(&key)
+        .unwrap()
+        .unwrap()
+        .active_generation
+        .unwrap();
+    assert_pool_member(runtime, &key, generation, &[1, 3, 5]);
+
+    let repair = pool_config_with_size("shared", 2);
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(repair.clone(), true))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    assert_eq!(runtime.engine_config_snapshot(), repair);
+    assert_pool_member(runtime, &key, generation, &[1, 3]);
+    assert_eq!(pin().unwrap().target_assigned_cores, [5]);
 }
 
 /// Scenario: a pool member still has a worker on the extra CPU after its committed allocation returned to two CPUs.
@@ -9012,6 +9299,19 @@ impl exporter::Exporter<()> for DataPathExporter {
 }
 
 static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:first_generation_only",
+        create: |pipeline, node, config, settings, caps| {
+            if pipeline.deployment_generation() == 0 {
+                recovery_test_receiver_create(pipeline, node, config, settings, caps)
+            } else {
+                startup_failing_receiver_create(pipeline, node, config, settings, caps)
+            }
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
     ReceiverFactory {
         name: "urn:test:receiver:external",
         create: |_, node, config, settings, _| {
