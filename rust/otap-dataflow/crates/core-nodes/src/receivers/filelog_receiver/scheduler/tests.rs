@@ -6,6 +6,7 @@ use super::super::{
     framer::{LineBody, LineConfig, OversizeBehavior},
     multiline::{GroupingMode, MultilineConfig},
     multiline_pattern::{BoundaryPattern, PatternMode},
+    partial_state::Framing,
     source::FileLocator,
 };
 use super::*;
@@ -2658,4 +2659,89 @@ fn short_ascii_buffered_input_respects_cancel_and_flush_deadline() {
     let batch = sink.builder.retained().unwrap();
     assert_eq!(batch.record_count, 1 + (consumed - 1) / 4);
     assert_eq!(batch.progress[0].new_committed_offset, consumed as u64);
+}
+
+/// Scenario: A long UTF-8 line spans source reads beside a ready marker under a small processing budget.
+/// Guarantees: Byte charging bounds each turn, the marker runs on turn two, and completed output keeps the exact frontier guard.
+#[test]
+fn bulk_utf8_byte_budget_yields_to_ready_reader() {
+    let mut hot = "\u{6771}\u{1f600}".repeat(40000).into_bytes();
+    hot.push(b'\n');
+    let config = LineConfig {
+        max_line_bytes: hot.len(),
+        max_record_bytes: hot.len(),
+        ..line()
+    };
+    let mut s = scheduler(
+        &[&hot, b"!\n"],
+        131072,
+        12,
+        2,
+        2,
+        FramingConfig::Line(config),
+    );
+    let now = Instant::now();
+    let mut sink = Sink::default();
+    let first = tick(&mut s, &mut sink, now);
+    assert_eq!(first.steps, 12);
+    assert!(sink.frames.is_empty());
+    let partial = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+    let Framing::Line(f) = &partial.framer else {
+        panic!("line framer");
+    };
+    assert!(f.next_expected_input_offset() > 512);
+    assert!(f.next_expected_input_offset() <= 512 * first.steps as u64);
+    let second = tick(&mut s, &mut sink, now);
+    assert_eq!(second.key, Some(ReaderKey(1, 0)));
+    assert_eq!(body(&sink.frames[0]), b"!");
+    frames(&mut s, &mut sink, 2, now);
+    let output = &sink.frames[1];
+    assert_eq!(body(output), &hot[..hot.len() - 1]);
+    assert_eq!(output.frame.range().end, hot.len() as u64);
+    let window =
+        cp::CommittedFrontierWindow::new(hot.len() as u64, &hot[hot.len() - 64..]).unwrap();
+    assert_eq!(output.guard, window.guard().unwrap());
+}
+
+/// Scenario: A buffered long line remains unfinished when cancellation and an open-batch deadline arrive.
+/// Guarantees: Both stop bulk consumption; only the preceding complete line can enter checkpoint progress.
+#[test]
+fn bulk_utf8_partial_respects_cancel_and_batch_deadline() {
+    let mut input = b"ready\n".to_vec();
+    input.extend("\u{e9}\u{1f600}".repeat(10000).bytes());
+    input.push(b'\n');
+    let config = LineConfig {
+        max_line_bytes: input.len(),
+        max_record_bytes: input.len(),
+        ..line()
+    };
+    let mut s = scheduler(&[&input], 131072, 16, 1, 1, FramingConfig::Line(config));
+    let now = Instant::now();
+    let clock = Rc::new(Cell::new(now));
+    let mut sink = batcher(
+        &s,
+        Rc::clone(&clock),
+        4096,
+        super::super::config::FileMetadata::None,
+    );
+    let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(turn.reason, Reason::Progress), "{turn:?}");
+    let buffered = |s: &Scheduler<FakeIo>| {
+        let p = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        p.input.len() - p.cursor
+    };
+    let remaining = buffered(&s);
+    assert!(remaining > 0 && remaining < input.len() - 512);
+    let cancelled = s.turn(now, permission(), &mut sink, Waker::noop(), || true);
+    assert!(matches!(cancelled.reason, Reason::Cancelled));
+    assert_eq!(buffered(&s), remaining);
+    clock.set(sink.builder.next_deadline().unwrap());
+    let expired = s.turn(clock.get(), permission(), &mut sink, Waker::noop(), || {
+        false
+    });
+    assert!(matches!(expired.reason, Reason::Paused));
+    assert_eq!(buffered(&s), remaining);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1);
+    assert_eq!(batch.progress[0].new_committed_offset, 6);
 }

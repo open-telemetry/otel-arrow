@@ -13,6 +13,10 @@ use thiserror::Error;
 // See docs/framer.md, "Resource bounds".
 const INITIAL_BODY_CAPACITY: usize = 64;
 
+/// Maximum source prefix scanned by one standalone scheduling call.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const MAX_SCHEDULER_BYTES: usize = 4096;
+
 /// Treatment of a physical line exceeding the configured body bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OversizeBehavior {
@@ -155,7 +159,7 @@ pub struct LineFrame {
     pub body: LineBody,
     /// Exact body bytes for clean preserve-raw text, needed if later multiline
     /// content changes the grouped representation. Byte bodies need no shadow.
-    /// Validated standalone ASCII lines already own the exact text and omit the shadow.
+    /// Complete standalone UTF-8 lines validated in one step omit the shadow.
     /// Charge this buffer's capacity separately from the decoded body.
     pub source_body: Option<Vec<u8>>,
     /// Exact source bytes represented by the body.
@@ -181,8 +185,8 @@ pub struct LineFrame {
 #[must_use = "advance input by consumed and retain any returned frame"]
 pub struct LineStep {
     /// Fresh input bytes accepted by this call. [`LineFramer::next`] accepts at most four.
-    /// In standalone UTF-8 line mode, `scheduler_step` can accept one complete eligible
-    /// ASCII line of up to 512 bytes including LF.
+    /// In standalone UTF-8 line mode, `scheduler_step` accepts at most 4096 bytes,
+    /// stopping at LF, an incomplete/malformed unit, or the available body bound.
     pub consumed: usize,
     /// At most one frame. Stop calling to apply backpressure.
     pub frame: Option<LineFrame>,
@@ -312,36 +316,68 @@ impl LineFramer {
         })
     }
 
-    /// Standalone UTF-8 line scheduling can consume one complete eligible ASCII line.
-    /// The 512-byte bound includes LF. A 512-byte line fits; a 513-byte line uses scalar steps.
-    /// Ineligible input falls back to [`Self::next`].
+    /// Consumes a bounded valid UTF-8 prefix without crossing a physical-line boundary.
+    /// Exceptional decoder states and overflow transitions use [`Self::next`].
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn scheduler_step(&mut self, input: &[u8]) -> Result<LineStep, LineFailure> {
-        let Some((body, end)) = self.take_ascii_line(input) else {
+        let Some((body, lf, end)) = self.take_utf8_prefix(input) else {
             return self.next(self.next_expected_input_offset(), input);
         };
-        debug_assert!(self.text.is_empty() && self.raw.is_empty());
-        let consumed = body.len() + 1;
-        self.text
-            .try_reserve_exact(body.len())
-            .map_err(|_| self.failure(LineError::Allocation, consumed))?;
-        self.text.push_str(body);
-        self.body_range.end = end - 1;
-        // Validation covered the complete line. The owned text contains its exact body bytes.
-        let frame = self
-            .emit_with_shadow(end, end - 1, LineEnding::Lf, false)
-            .map_err(|error| self.failure(error, consumed))?;
+        let consumed = body.len() + usize::from(lf);
+        let standalone =
+            lf && self.frame_start == self.processed_end && matches!(self.state, State::Line);
+        if !matches!(self.state, State::Truncate) {
+            let additional = if standalone {
+                body.len()
+            } else {
+                growth(
+                    self.text.len(),
+                    self.text.capacity(),
+                    body.len(),
+                    self.limit,
+                )
+            };
+            self.text
+                .try_reserve_exact(additional)
+                .map_err(|_| self.failure(LineError::Allocation, consumed))?;
+            self.text.push_str(body);
+            // A later malformed unit or split can require exact source bytes.
+            if !standalone && self.keeps_raw() {
+                let additional =
+                    growth(self.raw.len(), self.raw.capacity(), body.len(), self.limit);
+                self.raw
+                    .try_reserve_exact(additional)
+                    .map_err(|_| self.failure(LineError::Allocation, consumed))?;
+                self.raw.extend_from_slice(body.as_bytes());
+            }
+            self.body_range.end = end - u64::from(lf);
+        }
+        self.processed_end = end;
+        let frame = if lf {
+            Some(
+                self.emit_with_shadow(
+                    end,
+                    end - 1,
+                    LineEnding::Lf,
+                    !standalone && self.keeps_raw(),
+                )
+                .map_err(|error| self.failure(error, consumed))?,
+            )
+        } else {
+            None
+        };
         Ok(LineStep {
             consumed,
             advanced: true,
-            frame: Some(frame),
+            frame,
         })
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn take_ascii_line<'a>(&mut self, input: &'a [u8]) -> Option<(&'a str, u64)> {
-        if self.frame_start != self.processed_end
-            || !matches!(self.state, State::Line)
+    fn take_utf8_prefix<'a>(&mut self, input: &'a [u8]) -> Option<(&'a str, bool, u64)> {
+        // After malformed input, scalar steps avoid rescanning overlapping LF windows.
+        // Emission resets the counter, so later clean frames can use bulk processing.
+        if self.malformed_units != 0
             || self.pending.is_some()
             || self.completing.is_some()
             || self.terminal_error.is_some()
@@ -349,17 +385,30 @@ impl LineFramer {
         {
             return None;
         }
-        // The work budget includes LF. The configured body limit excludes it.
-        const LOOKAHEAD: usize = 512;
-        let len = input.len().min(LOOKAHEAD).min(self.limit + 1);
-        let lf = memchr::memchr(b'\n', &input[..len])?;
-        let body = &input[..lf];
-        if !body.is_ascii() {
+        let available = if matches!(self.state, State::Truncate) {
+            MAX_SCHEDULER_BYTES
+        } else if self.keeps_raw() {
+            (self.limit - self.text.len()).min(self.limit - self.raw.len())
+        } else {
+            self.limit - self.text.len()
+        };
+        // Include a possible LF at equality, but never consume the overflow unit.
+        let len = input.len().min(MAX_SCHEDULER_BYTES).min(available + 1);
+        let newline = memchr::memchr(b'\n', &input[..len]);
+        let body_end = newline.unwrap_or(len.min(available));
+        let (body, lf) = match std::str::from_utf8(&input[..body_end]) {
+            Ok(body) => (body, newline.is_some()),
+            Err(error) => (
+                std::str::from_utf8(&input[..error.valid_up_to()]).ok()?,
+                false,
+            ),
+        };
+        let consumed = body.len() + usize::from(lf);
+        if consumed == 0 {
             return None;
         }
-        let text = std::str::from_utf8(body).ok()?;
-        let end = self.decoder.advance_ascii_line(self.frame_start, lf + 1)?;
-        Some((text, end))
+        let end = self.decoder.advance_utf8(self.processed_end, consumed)?;
+        Some((body, lf, end))
     }
 
     /// Processes at most one decoded unit or retained overflow unit, accepting at most four fresh bytes.
