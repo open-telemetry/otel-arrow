@@ -267,7 +267,7 @@ impl AttributesProcessor {
     ) -> Result<Self, otel_arrow_dfe_config::error::Error> {
         let plans = bind_config(&config, &pipeline_ctx)?;
 
-        let domains = parse_apply_to(config.apply_to.as_ref());
+        let domains = parse_apply_to(config.apply_to.as_ref())?;
 
         // Pre-compute domain checks
         let has_resource_domain = domains.contains(&ApplyDomain::Resource);
@@ -350,6 +350,7 @@ fn compile_config(
     config: &Config,
     bindings: SourceBindings<'_>,
 ) -> Result<[CompiledTransform; 3], ConfigError> {
+    let _ = parse_apply_to(config.apply_to.as_ref())?;
     for action in &config.actions {
         action.validate()?;
     }
@@ -397,19 +398,19 @@ impl local::Processor<OtapPdata> for AttributesProcessor {
                             error: error.to_string(),
                         })
                         .and_then(|config| {
+                            let domains = parse_apply_to(config.apply_to.as_ref())?;
                             let plans = bind_config(&config, &self.pipeline_ctx)?;
-                            Ok((config, plans))
+                            Ok((domains, plans))
                         });
                     match replacement {
-                        Ok((config, plans)) => {
+                        Ok((domains, plans)) => {
                             self.plans = plans;
-                            let domains = parse_apply_to(config.apply_to.as_ref());
                             self.has_resource_domain = domains.contains(&ApplyDomain::Resource);
                             self.has_scope_domain = domains.contains(&ApplyDomain::Scope);
                             self.has_signal_domain = domains.contains(&ApplyDomain::Signal);
                         }
                         Err(error) => {
-                            otel_arrow_dfe_telemetry::otel_warn!(
+                            otel_warn!(
                                 "attributes_processor.reconfigure_error", message = %error
                             );
                         }
@@ -541,7 +542,7 @@ enum ApplyDomain {
     Scope,
 }
 
-fn parse_apply_to(apply_to: Option<&Vec<String>>) -> HashSet<ApplyDomain> {
+fn parse_apply_to(apply_to: Option<&Vec<String>>) -> Result<HashSet<ApplyDomain>, ConfigError> {
     let mut set = HashSet::new();
     match apply_to {
         None => {
@@ -560,7 +561,9 @@ fn parse_apply_to(apply_to: Option<&Vec<String>>) -> HashSet<ApplyDomain> {
                         let _ = set.insert(ApplyDomain::Scope);
                     }
                     _ => {
-                        // Unknown entry: ignore for now; could return config error in future
+                        return Err(enrichment::invalid_config(format!(
+                            "unknown apply_to value `{item}`; expected signal, resource, or scope"
+                        )));
                     }
                 }
             }
@@ -569,7 +572,7 @@ fn parse_apply_to(apply_to: Option<&Vec<String>>) -> HashSet<ApplyDomain> {
             }
         }
     }
-    set
+    Ok(set)
 }
 
 /// Factory function to create an AttributesProcessor.

@@ -158,7 +158,11 @@ pub(super) fn context_entries(
         ContextEntrySelector {
             target,
             form: ContextEntrySelectorForm::Value,
-            take: ContextEntryTake::All,
+            take: if source.domain == Some(ContextDomain::AuthorizedIdentity) {
+                ContextEntryTake::First
+            } else {
+                ContextEntryTake::All
+            },
         }
     })
 }
@@ -177,7 +181,19 @@ impl SourceReader {
         Ok(Self {
             domain: source.domain,
             reads: context_entries(source)
-                .map(|selector| bindings.value(&selector).cloned())
+                .map(|selector| {
+                    let read = bindings.value(&selector)?;
+                    if let ContextEntryTarget::Composite { name } = &selector.target
+                        && let Some(members) = read.projection().and_then(|p| p.members())
+                        && members.len() > 1
+                    {
+                        return Err(invalid_config(format!(
+                            "context source `{name}` requires entry:member for multiple members; select `{name}:{}` or `{name}:{}`",
+                            members[0].name, members[1].name,
+                        )));
+                    }
+                    Ok(read.clone())
+                })
                 .collect::<Result<_, _>>()?,
         })
     }

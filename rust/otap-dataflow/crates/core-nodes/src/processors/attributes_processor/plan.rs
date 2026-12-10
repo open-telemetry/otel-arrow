@@ -4,9 +4,8 @@
 use super::*;
 use enrichment::{SourceReader, invalid_config};
 use otel_arrow_dfe_engine::pdata_context::{Metadata, NodeBindings};
-use otel_arrow_dfe_pdata::otap::transform::{
-    TransformStats, apply_attribute_transform, apply_attribute_transform_with_values,
-};
+use otel_arrow_dfe_pdata::otap::transform::{ResolvedAttributesTransform, TransformStats};
+use std::borrow::Cow;
 
 /// One action with an optional telemetry-signal filter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,33 +139,15 @@ pub(super) enum SourceBindings<'a> {
 pub(super) struct CompiledTransform {
     pub(super) transform: AttributesTransform,
     values: Box<[DynamicValue]>,
-    has_literals: bool,
 }
 
 pub(super) struct ResolvedTransform<'a> {
-    pub(super) transform: &'a AttributesTransform,
-    reads: &'a [DynamicValue],
-    values: SmallVec<[Option<LiteralValue>; 4]>,
-    has_literals: bool,
+    actions: ResolvedAttributesTransform<'a>,
 }
 
 impl ResolvedTransform<'_> {
     pub(super) fn is_noop(&self) -> bool {
-        !self.has_literals
-            && self.values.iter().all(Option::is_none)
-            && self.transform.rename.is_none()
-            && self.transform.delete.is_none()
-            && self.transform.hash.is_none()
-    }
-
-    fn value<'a>(&'a self, key: &str, configured: &'a LiteralValue) -> Option<&'a LiteralValue> {
-        match self
-            .reads
-            .binary_search_by(|read| read.key.as_str().cmp(key))
-        {
-            Ok(index) => self.values[index].as_ref(),
-            Err(_) => Some(configured),
-        }
+        self.actions.is_noop()
     }
 
     pub(super) fn apply(
@@ -175,18 +156,9 @@ impl ResolvedTransform<'_> {
         payload: ArrowPayloadType,
         compute_stats: bool,
     ) -> Result<Option<TransformStats>, EngineError> {
-        if self.reads.is_empty() {
-            return apply_attribute_transform(records, payload, self.transform, compute_stats)
-                .map_err(Into::into);
-        }
-        apply_attribute_transform_with_values(
-            records,
-            payload,
-            self.transform,
-            |key, configured| self.value(key, configured),
-            compute_stats,
-        )
-        .map_err(Into::into)
+        self.actions
+            .apply(records, payload, compute_stats)
+            .map_err(Into::into)
     }
 }
 
@@ -284,14 +256,12 @@ impl CompiledTransform {
         })?;
 
         let mut values = Vec::new();
-        let mut has_literals = false;
         let mut split = |sources: BTreeMap<&str, &AttributeValueConfig>|
          -> Result<BTreeMap<String, LiteralValue>, ConfigError> {
             let mut literals = BTreeMap::new();
             for (key, action) in sources {
                 let value = match (&action.value, &action.context_value) {
                     (Some(value), None) => {
-                        has_literals = true;
                         value.to_literal(action.literal_type)?
                     }
                     (None, Some(source)) if action.literal_type.is_none() => {
@@ -323,7 +293,6 @@ impl CompiledTransform {
         Ok(Self {
             transform,
             values: values.into_boxed_slice(),
-            has_literals,
         })
     }
 
@@ -332,14 +301,18 @@ impl CompiledTransform {
         metadata: &Metadata,
     ) -> Result<ResolvedTransform<'_>, EngineError> {
         Ok(ResolvedTransform {
-            transform: &self.transform,
-            reads: &self.values,
-            values: self
-                .values
-                .iter()
-                .map(|value| value.source.resolve(metadata))
-                .collect::<Result<_, _>>()?,
-            has_literals: self.has_literals,
+            actions: self.transform.try_resolve_values::<EngineError>(
+                |key, configured| match self
+                    .values
+                    .binary_search_by(|read| read.key.as_str().cmp(key))
+                {
+                    Ok(index) => self.values[index]
+                        .source
+                        .resolve(metadata)
+                        .map(|value| value.map(Cow::Owned)),
+                    Err(_) => Ok(Some(Cow::Borrowed(configured))),
+                },
+            )?,
         })
     }
 }
