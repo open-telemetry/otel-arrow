@@ -66,7 +66,14 @@ impl CompiledEndpoint {
     /// Map an already-parsed event, returning a complete log, explicit drop or error.
     ///
     /// The caller must bound encoded/decompressed input and parsing allocations.
-    /// Admission selects overrides before defaults and field-local coercion/mapping.
+    /// Processing order:
+    /// 1. Inspect the input and normalize caller-supplied headers.
+    /// 2. Select overrides from the base event name, then apply iKey policy.
+    /// 3. Inject selected-rule defaults and map fields into disposable staging.
+    /// 4. Check the emitted name and final size before returning an accepted log.
+    ///
+    /// Admission precedes defaults and remapping so they cannot change the name
+    /// used to select policy. Field validation stays with the mapping traversal.
     pub fn map_event(
         &self,
         event: &Value,

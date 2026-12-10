@@ -16,6 +16,9 @@ use std::path::Path;
 ///
 /// This performs synchronous filesystem I/O and parsing. Future runtime wiring must
 /// execute it during startup preparation, outside the async event-processing path.
+/// Receiver validation (including the route cap) precedes file access. Routes load
+/// in sorted order; each must pass path confinement, capped reading, YAML parsing,
+/// semantic compilation and the receiver/endpoint body-limit check before return.
 pub(crate) fn load_endpoints(
     config: &Config,
     config_dir: &Path,
