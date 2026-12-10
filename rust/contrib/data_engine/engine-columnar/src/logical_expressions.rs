@@ -530,12 +530,13 @@ fn convert_to_resolved(
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::{Cell, RefCell},
+        cell::Cell,
         collections::{HashMap, HashSet},
     };
 
     use crate::test_helpers::{
-        TestRecords, run_bound_diagnostic_test_with_level, run_scalar_expression_test,
+        ExecutionContextState, TestRecords, run_bound_diagnostic_test_with_level,
+        run_logical_expression_test, run_logical_expression_test_with_state,
     };
 
     use super::*;
@@ -583,8 +584,8 @@ mod tests {
         })
     }
 
-    fn assert_logical_rows(result: ResolvedScalarValue<'_, '_>, expected: &[Option<bool>]) {
-        let dictionary = result
+    fn assert_logical_rows(result: ResolvedLogicalValue, expected: &[Option<bool>]) {
+        let dictionary = ResolvedScalarValue::from(result)
             .try_into_dictionary(DictionaryKeyType::Int8, expected.len())
             .expect("expected scalar or dictionary result");
         assert_eq!(dictionary.len(), expected.len());
@@ -1168,37 +1169,35 @@ mod tests {
                     Dictionary::new_null(DictionaryKeyType::UInt8, 3),
                 ),
             ]));
-            let diagnostics = RefCell::new(vec![]);
-            let pipeline = PipelineExpression::default();
-            let context = ExecutionContext::new(
-                ColumnarEngineDiagnosticLevel::Warn,
-                &diagnostics,
-                &pipeline,
-                Some(records),
-            );
-            let result = execute_logical_expression(&context, &expression);
-            assert_logical_rows(result.into(), &[None; 3]);
-            let diagnostics = diagnostics.borrow();
-            assert_eq!(diagnostics.len(), 1);
-            assert_eq!(
-                diagnostics[0].get_diagnostic_level(),
-                ColumnarEngineDiagnosticLevel::Warn,
-            );
-            assert_eq!(
-                diagnostics[0].get_message(),
-                if left_table {
-                    "Table on left side of comparison operation is not currently supported"
-                } else {
-                    "Table on right side of comparison operation is not currently supported"
+            run_logical_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    assert_logical_rows(result, &[None; 3]);
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn,
+                    );
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        if left_table {
+                            "Table on left side of comparison operation is not currently supported"
+                        } else {
+                            "Table on right side of comparison operation is not currently supported"
+                        },
+                    );
+                    let LogicalExpression::EqualTo(comparison) = &expression else {
+                        panic!("expected equality comparison");
+                    };
+                    assert!(std::ptr::addr_eq(
+                        diagnostics[0].get_expression(),
+                        comparison as &dyn Expression,
+                    ));
                 },
             );
-            let LogicalExpression::EqualTo(comparison) = &expression else {
-                panic!("expected equality comparison");
-            };
-            assert!(std::ptr::addr_eq(
-                diagnostics[0].get_expression(),
-                comparison as &dyn Expression,
-            ));
         }
     }
 
@@ -1284,20 +1283,15 @@ mod tests {
                     (true, true) => [Some(expected), Some(true), Some(expected)],
                     _ => [Some(expected), Some(false), Some(expected)],
                 };
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
-                );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &expected);
-                assert!(
-                    diagnostics.borrow().is_empty(),
-                    "{:?}",
-                    diagnostics.borrow()
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(result, &expected);
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    },
                 );
             }
         }
@@ -1359,20 +1353,15 @@ mod tests {
                         ));
                         let records = TestRecords::new()
                             .with_values(HashMap::from([("input".into(), dictionary)]));
-                        let diagnostics = RefCell::new(vec![]);
-                        let pipeline = PipelineExpression::default();
-                        let context = ExecutionContext::new(
-                            ColumnarEngineDiagnosticLevel::Warn,
-                            &diagnostics,
-                            &pipeline,
-                            Some(records),
-                        );
-                        let result = execute_logical_expression(&context, &expression);
-                        assert_logical_rows(result.into(), &vec![Some(matches); length]);
-                        assert!(
-                            diagnostics.borrow().is_empty(),
-                            "{:?}",
-                            diagnostics.borrow()
+                        run_logical_expression_test_with_state(
+                            ExecutionContextState::new()
+                                .with_records(records)
+                                .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                            &expression,
+                            |result, diagnostics| {
+                                assert_logical_rows(result, &vec![Some(matches); length]);
+                                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                            },
                         );
                     }
                 }
@@ -1420,36 +1409,34 @@ mod tests {
                     .expect("valid right dictionary"),
                 ),
             ]));
-            let diagnostics = RefCell::new(vec![]);
-            let pipeline = PipelineExpression::default();
-            let context = ExecutionContext::new(
-                ColumnarEngineDiagnosticLevel::Warn,
-                &diagnostics,
-                &pipeline,
-                Some(records),
+            run_logical_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    assert_logical_rows(result, &[Some(false); 3]);
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn,
+                    );
+                    assert!(
+                        diagnostics[0]
+                            .get_message()
+                            .starts_with("Failed to parse Regex from pattern:"),
+                        "{:?}",
+                        diagnostics[0].get_message(),
+                    );
+                    let LogicalExpression::Matches(matches) = &expression else {
+                        panic!("expected matches expression");
+                    };
+                    assert!(std::ptr::addr_eq(
+                        diagnostics[0].get_expression(),
+                        matches as &dyn Expression,
+                    ));
+                },
             );
-            let result = execute_logical_expression(&context, &expression);
-            assert_logical_rows(result.into(), &[Some(false); 3]);
-            let diagnostics = diagnostics.borrow();
-            assert_eq!(diagnostics.len(), 1);
-            assert_eq!(
-                diagnostics[0].get_diagnostic_level(),
-                ColumnarEngineDiagnosticLevel::Warn,
-            );
-            assert!(
-                diagnostics[0]
-                    .get_message()
-                    .starts_with("Failed to parse Regex from pattern:"),
-                "{:?}",
-                diagnostics[0].get_message(),
-            );
-            let LogicalExpression::Matches(matches) = &expression else {
-                panic!("expected matches expression");
-            };
-            assert!(std::ptr::addr_eq(
-                diagnostics[0].get_expression(),
-                matches as &dyn Expression,
-            ));
         }
     }
 
@@ -1467,17 +1454,13 @@ mod tests {
             QueryLocation::new_fake(),
             logical_source_expression("flag"),
         ));
-        run_scalar_expression_test(
-            records,
-            ScalarExpression::Logical(expression.into()),
-            |result, _| {
-                let ResolvedScalarValue::Dictionary(dictionary) = &result else {
-                    panic!("expected Boolean dictionary");
-                };
-                assert_eq!(dictionary.keys().data_type(), DictionaryKeyType::UInt8);
-                assert_logical_rows(result, &[None, Some(true), Some(false)]);
-            },
-        );
+        run_logical_expression_test(records, &expression, |result, _| {
+            let ResolvedLogicalValue::Array { data_type, .. } = &result else {
+                panic!("expected Boolean array");
+            };
+            assert_eq!(*data_type, DictionaryKeyType::UInt8);
+            assert_logical_rows(result, &[None, Some(true), Some(false)]);
+        });
     }
 
     /// Scenario: Overflowing UInt64 and timestamp entries on either operand participate in several distinct and repeated comparison pairs.
@@ -1555,33 +1538,32 @@ mod tests {
                         source_expression("right"),
                     ),
                 );
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(result, &expected.map(Some));
+                        assert_eq!(diagnostics.len(), 1);
+                        assert_eq!(
+                            diagnostics[0].get_diagnostic_level(),
+                            ColumnarEngineDiagnosticLevel::Warn,
+                        );
+                        assert_eq!(
+                            diagnostics[0].get_message(),
+                            "Encountered value conversion failures while comparing dictionaries",
+                        );
+                        let LogicalExpression::GreaterThanOrEqualTo(comparison) = &expression
+                        else {
+                            panic!("expected greater-than-or-equal comparison");
+                        };
+                        assert!(std::ptr::addr_eq(
+                            diagnostics[0].get_expression(),
+                            comparison as &dyn Expression,
+                        ));
+                    },
                 );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &expected.map(Some));
-                let diagnostics = diagnostics.borrow();
-                assert_eq!(diagnostics.len(), 1);
-                assert_eq!(
-                    diagnostics[0].get_diagnostic_level(),
-                    ColumnarEngineDiagnosticLevel::Warn,
-                );
-                assert_eq!(
-                    diagnostics[0].get_message(),
-                    "Encountered value conversion failures while comparing dictionaries",
-                );
-                let LogicalExpression::GreaterThanOrEqualTo(comparison) = &expression else {
-                    panic!("expected greater-than-or-equal comparison");
-                };
-                assert!(std::ptr::addr_eq(
-                    diagnostics[0].get_expression(),
-                    comparison as &dyn Expression,
-                ));
             }
         }
     }
@@ -1615,23 +1597,18 @@ mod tests {
                     source_expression("right"),
                 ),
             );
-            let diagnostics = RefCell::new(vec![]);
-            let pipeline = PipelineExpression::default();
-            let context = ExecutionContext::new(
-                ColumnarEngineDiagnosticLevel::Warn,
-                &diagnostics,
-                &pipeline,
-                Some(records),
-            );
-            let result = execute_logical_expression(&context, &expression);
-            assert_logical_rows(
-                result.into(),
-                &[Some(false), Some(false), Some(true), Some(true)],
-            );
-            assert!(
-                diagnostics.borrow().is_empty(),
-                "{:?}",
-                diagnostics.borrow()
+            run_logical_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    assert_logical_rows(
+                        result,
+                        &[Some(false), Some(false), Some(true), Some(true)],
+                    );
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
             );
         }
     }
@@ -1684,20 +1661,15 @@ mod tests {
                         ),
                     ),
                 ]));
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
-                );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &[Some(expected); 3]);
-                assert!(
-                    diagnostics.borrow().is_empty(),
-                    "{:?}",
-                    diagnostics.borrow()
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(result, &[Some(expected); 3]);
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    },
                 );
             }
         }
@@ -1727,30 +1699,25 @@ mod tests {
                 source_expression("left"),
                 source_expression("right"),
             ));
-        let diagnostics = RefCell::new(vec![]);
-        let pipeline = PipelineExpression::default();
-        let context = ExecutionContext::new(
-            ColumnarEngineDiagnosticLevel::Warn,
-            &diagnostics,
-            &pipeline,
-            Some(records),
-        );
-        let result = execute_logical_expression(&context, &expression);
-        assert_logical_rows(
-            result.into(),
-            &[
-                Some(false),
-                Some(false),
-                Some(true),
-                Some(true),
-                Some(false),
-                Some(false),
-            ],
-        );
-        assert!(
-            diagnostics.borrow().is_empty(),
-            "{:?}",
-            diagnostics.borrow()
+        run_logical_expression_test_with_state(
+            ExecutionContextState::new()
+                .with_records(records)
+                .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+            &expression,
+            |result, diagnostics| {
+                assert_logical_rows(
+                    result,
+                    &[
+                        Some(false),
+                        Some(false),
+                        Some(true),
+                        Some(true),
+                        Some(false),
+                        Some(false),
+                    ],
+                );
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            },
         );
     }
 
@@ -1841,11 +1808,9 @@ mod tests {
                     Dictionary::new_boolean(DictionaryKeyType::Int8, right.clone()),
                 ),
             ]));
-            run_scalar_expression_test(
-                records,
-                ScalarExpression::Logical(expression.into()),
-                |result, _| assert_logical_rows(result, &expected),
-            );
+            run_logical_expression_test(records, &expression, |result, _| {
+                assert_logical_rows(result, &expected)
+            });
         }
     }
 
@@ -1878,20 +1843,15 @@ mod tests {
                         logical_boolean_literal(right),
                     ))
                 };
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(TestRecords::new()),
-                );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &[expected; 3]);
-                assert!(
-                    diagnostics.borrow().is_empty(),
-                    "{:?}",
-                    diagnostics.borrow()
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(TestRecords::new())
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(result, &[expected; 3]);
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    },
                 );
             }
         }
@@ -1919,41 +1879,39 @@ mod tests {
                 } else {
                     operand
                 };
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(TestRecords::new()),
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(TestRecords::new())
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(result, &[None; 3]);
+                        if is_null {
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        } else {
+                            assert_eq!(diagnostics.len(), 1);
+                            assert_eq!(
+                                diagnostics[0].get_diagnostic_level(),
+                                ColumnarEngineDiagnosticLevel::Warn,
+                            );
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                "Value of 'String' type returned by scalar expression could not be converted to bool",
+                            );
+                            let operand = match &expression {
+                                LogicalExpression::Not(not) => not.get_inner_expression(),
+                                operand => operand,
+                            };
+                            let LogicalExpression::Scalar(scalar) = operand else {
+                                panic!("expected scalar operand");
+                            };
+                            assert!(std::ptr::addr_eq(
+                                diagnostics[0].get_expression(),
+                                scalar as &dyn Expression,
+                            ));
+                        }
+                    },
                 );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(result.into(), &[None; 3]);
-                let diagnostics = diagnostics.borrow();
-                if is_null {
-                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-                } else {
-                    assert_eq!(diagnostics.len(), 1);
-                    assert_eq!(
-                        diagnostics[0].get_diagnostic_level(),
-                        ColumnarEngineDiagnosticLevel::Warn,
-                    );
-                    assert_eq!(
-                        diagnostics[0].get_message(),
-                        "Value of 'String' type returned by scalar expression could not be converted to bool",
-                    );
-                    let operand = match &expression {
-                        LogicalExpression::Not(not) => not.get_inner_expression(),
-                        operand => operand,
-                    };
-                    let LogicalExpression::Scalar(scalar) = operand else {
-                        panic!("expected scalar operand");
-                    };
-                    assert!(std::ptr::addr_eq(
-                        diagnostics[0].get_expression(),
-                        scalar as &dyn Expression,
-                    ));
-                }
             }
         }
     }
@@ -2000,33 +1958,31 @@ mod tests {
                         ]),
                     ),
                 )]));
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
+                run_logical_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &expression,
+                    |result, diagnostics| {
+                        assert_logical_rows(
+                            result,
+                            &[
+                                Some(dominating),
+                                (!nullable).then_some(dominating),
+                                Some(dominating),
+                            ],
+                        );
+                        if nullable {
+                            assert_eq!(diagnostics.len(), 1);
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                "Value of 'String' type returned by scalar expression could not be converted to bool",
+                            );
+                        } else {
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        }
+                    },
                 );
-                let result = execute_logical_expression(&context, &expression);
-                assert_logical_rows(
-                    result.into(),
-                    &[
-                        Some(dominating),
-                        (!nullable).then_some(dominating),
-                        Some(dominating),
-                    ],
-                );
-                let diagnostics = diagnostics.borrow();
-                if nullable {
-                    assert_eq!(diagnostics.len(), 1);
-                    assert_eq!(
-                        diagnostics[0].get_message(),
-                        "Value of 'String' type returned by scalar expression could not be converted to bool",
-                    );
-                } else {
-                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-                }
             }
         }
     }
@@ -2071,11 +2027,9 @@ mod tests {
                         "flag".into(),
                         Dictionary::new_boolean(DictionaryKeyType::Int8, values.clone()),
                     )]));
-                    run_scalar_expression_test(
-                        records,
-                        ScalarExpression::Logical(expression.into()),
-                        |result, _| assert_logical_rows(result, &expected),
-                    );
+                    run_logical_expression_test(records, &expression, |result, _| {
+                        assert_logical_rows(result, &expected)
+                    });
                 }
             }
         }
@@ -2135,36 +2089,28 @@ mod tests {
             "flag".into(),
             Dictionary::new_boolean(DictionaryKeyType::Int8, original.clone()),
         )]));
-        run_scalar_expression_test(
-            records,
-            ScalarExpression::Logical(logical_source_expression("flag").into()),
-            |result, _| {
-                let ResolvedScalarValue::Dictionary(dictionary) = result else {
-                    panic!("expected Boolean dictionary");
-                };
-                let DictionaryKeyArray::BooleanArray { data_type, values } = dictionary.keys()
-                else {
-                    panic!("expected Boolean keys");
-                };
-                assert_eq!(*data_type, DictionaryKeyType::Int8);
-                assert_eq!(
-                    values.iter().collect::<Vec<_>>(),
-                    original.iter().collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    values.values().values().as_ptr(),
-                    original.values().values().as_ptr()
-                );
-                assert_eq!(values.values().offset(), original.values().offset());
-                let actual_nulls = values.nulls().expect("nullable rows");
-                let original_nulls = original.nulls().expect("nullable rows");
-                assert_eq!(
-                    actual_nulls.inner().values().as_ptr(),
-                    original_nulls.inner().values().as_ptr(),
-                );
-                assert_eq!(actual_nulls.offset(), original_nulls.offset());
-            },
-        );
+        run_logical_expression_test(records, &logical_source_expression("flag"), |result, _| {
+            let ResolvedLogicalValue::Array { data_type, values } = result else {
+                panic!("expected Boolean array");
+            };
+            assert_eq!(data_type, DictionaryKeyType::Int8);
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                original.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                values.values().values().as_ptr(),
+                original.values().values().as_ptr()
+            );
+            assert_eq!(values.values().offset(), original.values().offset());
+            let actual_nulls = values.nulls().expect("nullable rows");
+            let original_nulls = original.nulls().expect("nullable rows");
+            assert_eq!(
+                actual_nulls.inner().values().as_ptr(),
+                original_nulls.inner().values().as_ptr(),
+            );
+            assert_eq!(actual_nulls.offset(), original_nulls.offset());
+        });
     }
 
     /// Scenario: Boolean keys address reversed Boolean, integer, string, or explicit canonical value tables.
@@ -2205,24 +2151,16 @@ mod tests {
             .expect("valid Boolean keys");
             let records =
                 TestRecords::new().with_values(HashMap::from([("flag".into(), dictionary)]));
-            run_scalar_expression_test(
+            run_logical_expression_test(
                 records,
-                ScalarExpression::Logical(logical_source_expression("flag").into()),
+                &logical_source_expression("flag"),
                 |result, _| {
-                    let ResolvedScalarValue::Dictionary(dictionary) = result else {
-                        panic!("expected Boolean dictionary");
+                    let ResolvedLogicalValue::Array { data_type, .. } = &result else {
+                        panic!("expected Boolean array");
                     };
-                    assert_eq!(dictionary.keys().data_type(), DictionaryKeyType::Int8);
+                    assert_eq!(*data_type, DictionaryKeyType::Int8);
                     let expected = [Some(first), Some(second), None, Some(first), None];
-                    assert_eq!(dictionary.len(), expected.len());
-                    let nulls = dictionary.nulls().expect("nullable rows");
-                    for (row, expected) in expected.into_iter().enumerate() {
-                        assert_eq!(
-                            dictionary.get_value(row),
-                            Ok(expected.map_or(ValueOrRef::Null, ValueOrRef::Boolean)),
-                        );
-                        assert_eq!(nulls.is_null(row), expected.is_none());
-                    }
+                    assert_logical_rows(result, &expected);
                 },
             );
         }
@@ -2293,22 +2231,15 @@ mod tests {
                         Dictionary::new(keys, values.clone()).expect("valid retained values"),
                     )]));
                     let expression = logical_source_expression("flag");
-                    let diagnostics = RefCell::new(vec![]);
-                    let pipeline = PipelineExpression::default();
-                    let context = ExecutionContext::new(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        &diagnostics,
-                        &pipeline,
-                        Some(records),
-                    );
-
-                    let result = execute_logical_expression(&context, &expression);
-
-                    assert_logical_rows(result.into(), &expected);
-                    assert!(
-                        diagnostics.borrow().is_empty(),
-                        "{:?}",
-                        diagnostics.borrow()
+                    run_logical_expression_test_with_state(
+                        ExecutionContextState::new()
+                            .with_records(records)
+                            .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                        &expression,
+                        |result, diagnostics| {
+                            assert_logical_rows(result, &expected);
+                            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                        },
                     );
                 }
             }
@@ -2381,33 +2312,33 @@ mod tests {
                                 .expect("valid logical column"),
                         )]));
                         let expression = logical_source_expression("flag");
-                        let diagnostics = RefCell::new(vec![]);
-                        let pipeline = PipelineExpression::default();
-                        let context =
-                            ExecutionContext::new(level, &diagnostics, &pipeline, Some(records));
-
-                        let result = execute_logical_expression(&context, &expression);
-
-                        assert_logical_rows(result.into(), &expected);
-                        let diagnostics = diagnostics.borrow();
-                        assert_eq!(
-                            diagnostics.len(),
-                            usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                        run_logical_expression_test_with_state(
+                            ExecutionContextState::new()
+                                .with_records(records)
+                                .with_diagnostic_level(level),
+                            &expression,
+                            |result, diagnostics| {
+                                assert_logical_rows(result, &expected);
+                                assert_eq!(
+                                    diagnostics.len(),
+                                    usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                                );
+                                for diagnostic in diagnostics {
+                                    assert_eq!(diagnostic.get_message(), message);
+                                    assert_eq!(
+                                        diagnostic.get_diagnostic_level(),
+                                        ColumnarEngineDiagnosticLevel::Warn
+                                    );
+                                    let LogicalExpression::Scalar(scalar) = &expression else {
+                                        panic!("expected scalar logical expression");
+                                    };
+                                    assert!(std::ptr::addr_eq(
+                                        diagnostic.get_expression(),
+                                        scalar as &dyn Expression,
+                                    ));
+                                }
+                            },
                         );
-                        for diagnostic in diagnostics.iter() {
-                            assert_eq!(diagnostic.get_message(), message);
-                            assert_eq!(
-                                diagnostic.get_diagnostic_level(),
-                                ColumnarEngineDiagnosticLevel::Warn
-                            );
-                            let LogicalExpression::Scalar(scalar) = &expression else {
-                                panic!("expected scalar logical expression");
-                            };
-                            assert!(std::ptr::addr_eq(
-                                diagnostic.get_expression(),
-                                scalar as &dyn Expression,
-                            ));
-                        }
                     }
                 }
             }
@@ -2428,39 +2359,37 @@ mod tests {
         .expect("valid Boolean keys");
         let records = TestRecords::new().with_values(HashMap::from([("flag".into(), dictionary)]));
         let expression = logical_source_expression("flag");
-        let diagnostics = RefCell::new(vec![]);
-        let pipeline = PipelineExpression::default();
-        let context = ExecutionContext::new(
-            ColumnarEngineDiagnosticLevel::Warn,
-            &diagnostics,
-            &pipeline,
-            Some(records),
+        run_logical_expression_test_with_state(
+            ExecutionContextState::new()
+                .with_records(records)
+                .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+            &expression,
+            |result, diagnostics| {
+                let ResolvedLogicalValue::Array { data_type, values } = result else {
+                    panic!("expected nullable Boolean array");
+                };
+                assert_eq!(data_type, DictionaryKeyType::Int8);
+                assert_eq!(
+                    values.iter().collect::<Vec<_>>(),
+                    [None, Some(true), None, None, None]
+                );
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(
+                    diagnostics[0].get_diagnostic_level(),
+                    ColumnarEngineDiagnosticLevel::Warn
+                );
+                assert_eq!(
+                    diagnostics[0].get_message(),
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                );
+                let LogicalExpression::Scalar(scalar) = &expression else {
+                    panic!("expected scalar logical expression");
+                };
+                assert!(std::ptr::addr_eq(
+                    diagnostics[0].get_expression(),
+                    scalar as &dyn Expression,
+                ));
+            },
         );
-        let result = execute_logical_expression(&context, &expression);
-        let ResolvedLogicalValue::Array { data_type, values } = result else {
-            panic!("expected nullable Boolean array");
-        };
-        assert_eq!(data_type, DictionaryKeyType::Int8);
-        assert_eq!(
-            values.iter().collect::<Vec<_>>(),
-            [None, Some(true), None, None, None]
-        );
-        let diagnostics = diagnostics.borrow();
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(
-            diagnostics[0].get_diagnostic_level(),
-            ColumnarEngineDiagnosticLevel::Warn
-        );
-        assert_eq!(
-            diagnostics[0].get_message(),
-            "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
-        );
-        let LogicalExpression::Scalar(scalar) = &expression else {
-            panic!("expected scalar logical expression");
-        };
-        assert!(std::ptr::addr_eq(
-            diagnostics[0].get_expression(),
-            scalar as &dyn Expression,
-        ));
     }
 }

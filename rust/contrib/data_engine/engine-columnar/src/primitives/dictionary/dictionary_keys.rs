@@ -9,7 +9,7 @@ use arrow::{
     datatypes::*,
 };
 
-use crate::DictionaryValueError;
+use crate::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DictionaryKeyArray {
@@ -154,6 +154,264 @@ impl DictionaryKeyArray {
                 }
             }
         }
+    }
+
+    /// Materializes remapped keys, replacing negative or unrepresentable indexes with nulls.
+    /// Overflow warnings count rejected input and output rows, excluding null or missing lookup entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the output key buffer's byte length overflows `usize`.
+    pub fn into_key_array<
+        'a,
+        KOutput: ArrowDictionaryKeyType,
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        value_index_lookup: IndexLookup,
+    ) -> PrimitiveArray<KOutput> {
+        self.into_key_builder(diagnostic_receiver, value_index_lookup)
+            .finish()
+    }
+
+    /// Uses the same checked key conversion and aggregated overflow warnings as transforms.
+    pub(crate) fn into_key_builder<
+        'a,
+        KOutput: ArrowDictionaryKeyType,
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        value_index_lookup: IndexLookup,
+    ) -> DictionaryKeyArrayBuilder<KOutput> {
+        let lookup = value_index_lookup.as_deref();
+        match self {
+            DictionaryKeyArray::KeyArray(array) => {
+                macro_rules! collect_keys {
+                    ($array:expr) => {
+                        key_array_into_key_builder(diagnostic_receiver, &$array, lookup)
+                    };
+                }
+                match array {
+                    DictionaryArrowKeyArray::UInt8(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::UInt16(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::UInt32(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::UInt64(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::Int8(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::Int16(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::Int32(array) => collect_keys!(array),
+                    DictionaryArrowKeyArray::Int64(array) => collect_keys!(array),
+                }
+            }
+            DictionaryKeyArray::BooleanArray {
+                data_type: _,
+                values,
+            } => {
+                let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(values.len());
+                let mut writer = builder.get_writer();
+                let mut key_overflows = 0;
+                let mut overflowed = [false; 2];
+                let [false_value_index, true_value_index] = [0, 1].map(|index| {
+                    remap_key_index(index, lookup).and_then(|value_index| {
+                        match DictionaryKeyArrayWriter::<'_, KOutput>::get_typed_value_index(
+                            value_index,
+                        ) {
+                            Ok(value_index) => Some(value_index),
+                            Err(_) => {
+                                overflowed[index] = true;
+                                None
+                            }
+                        }
+                    })
+                });
+
+                for (key_index, v) in values.into_iter().enumerate() {
+                    if let Some(value) = v {
+                        if value {
+                            if let Some(value_index) = true_value_index {
+                                unsafe {
+                                    writer.set_value_index_typed_unchecked(key_index, value_index)
+                                };
+                                continue;
+                            }
+                            key_overflows += usize::from(overflowed[1]);
+                        } else {
+                            if let Some(value_index) = false_value_index {
+                                unsafe {
+                                    writer.set_value_index_typed_unchecked(key_index, value_index)
+                                };
+                                continue;
+                            }
+                            key_overflows += usize::from(overflowed[0]);
+                        }
+                    }
+                    unsafe { writer.set_null_unchecked(key_index) }
+                }
+                report_key_overflows(diagnostic_receiver, key_overflows);
+                builder
+            }
+            DictionaryKeyArray::UniqueValues(array) => keys_into_key_builder(
+                diagnostic_receiver,
+                (0..array.length).map(|index| Ok(Some(index))),
+                lookup,
+            ),
+            DictionaryKeyArray::SingleValue {
+                data_type: _,
+                length,
+                value_index,
+            } => {
+                if length == 0 {
+                    return DictionaryKeyArrayBuilder::new(0);
+                }
+                if let Some(value_index) =
+                    value_index.and_then(|index| remap_key_index(index, lookup))
+                {
+                    match DictionaryKeyArrayWriter::<'_, KOutput>::get_typed_value_index(
+                        value_index,
+                    ) {
+                        Ok(value_index) => {
+                            let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(length);
+                            builder
+                                .key_buffer
+                                .typed_data_mut::<KOutput::Native>()
+                                .fill(value_index);
+                            return builder;
+                        }
+                        Err(_) => report_key_overflows(diagnostic_receiver, length),
+                    }
+                }
+                DictionaryKeyArrayBuilder::<KOutput>::new_null(length)
+            }
+        }
+    }
+}
+
+#[inline]
+fn remap_key_index(value_index: usize, lookup: Option<&[Option<usize>]>) -> Option<usize> {
+    lookup.map_or(Some(value_index), |lookup| {
+        lookup.get(value_index).copied().flatten()
+    })
+}
+
+fn key_array_into_key_builder<
+    'a,
+    KInput: ArrowDictionaryKeyType,
+    KOutput: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: &PrimitiveArray<KInput>,
+    lookup: Option<&[Option<usize>]>,
+) -> DictionaryKeyArrayBuilder<KOutput> {
+    // Unsigned identity copies fitting usize cannot overflow; signed keys need negative-index checks.
+    if lookup.is_none()
+        && KInput::DATA_TYPE == KOutput::DATA_TYPE
+        && size_of::<KInput::Native>() <= size_of::<usize>()
+        && matches!(
+            KOutput::DATA_TYPE,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        )
+    {
+        let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
+        builder
+            .key_buffer
+            .as_slice_mut()
+            .copy_from_slice(keys.values().inner().as_slice());
+        builder.null_buffer = keys.nulls().map(|nulls| {
+            let validity = nulls.inner().sliced();
+            let mut buffer = MutableBuffer::new(validity.len());
+            buffer.extend_from_slice(validity.as_slice());
+            buffer
+        });
+        return builder;
+    }
+    if keys.null_count() == 0 {
+        keys_into_key_builder(
+            diagnostic_receiver,
+            keys.values()
+                .iter()
+                .map(|value| value.to_usize().ok_or(()).map(Some)),
+            lookup,
+        )
+    } else {
+        keys_into_key_builder(
+            diagnostic_receiver,
+            keys.iter()
+                .map(|value| value.map(|value| value.to_usize().ok_or(())).transpose()),
+            lookup,
+        )
+    }
+}
+
+#[inline]
+fn keys_into_key_builder<
+    'a,
+    KOutput: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: impl ExactSizeIterator<Item = Result<Option<usize>, ()>>,
+    lookup: Option<&[Option<usize>]>,
+) -> DictionaryKeyArrayBuilder<KOutput> {
+    match lookup {
+        Some(lookup) => collect_key_indexes(
+            diagnostic_receiver,
+            keys.map(|index| {
+                index.map(|index| index.and_then(|index| lookup.get(index).copied().flatten()))
+            }),
+        ),
+        None => collect_key_indexes(diagnostic_receiver, keys),
+    }
+}
+
+#[inline]
+fn collect_key_indexes<
+    'a,
+    KOutput: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: impl ExactSizeIterator<Item = Result<Option<usize>, ()>>,
+) -> DictionaryKeyArrayBuilder<KOutput> {
+    let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
+    let mut writer = builder.get_writer();
+    let mut key_overflows = 0;
+
+    for (key_index, value_index) in keys.enumerate() {
+        let value_index = match value_index {
+            Ok(value_index) => value_index,
+            Err(()) => {
+                key_overflows += 1;
+                None
+            }
+        };
+        if let Some(value_index) = value_index {
+            if unsafe {
+                writer
+                    .set_value_index_unchecked(key_index, value_index)
+                    .is_ok()
+            } {
+                continue;
+            }
+            key_overflows += 1;
+        }
+        unsafe { writer.set_null_unchecked(key_index) };
+    }
+    report_key_overflows(diagnostic_receiver, key_overflows);
+    builder
+}
+
+pub(crate) fn report_key_overflows<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    key_overflows: usize,
+) {
+    if key_overflows > 0 {
+        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+            format!(
+                "Encountered {key_overflows} value(s) which could not be stored due to key overflow"
+            )
+        });
     }
 }
 
@@ -368,15 +626,24 @@ pub(crate) struct DictionaryKeyArrayBuilder<K: ArrowDictionaryKeyType> {
 
 impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
     pub fn new(key_length: usize) -> DictionaryKeyArrayBuilder<K> {
+        let key_byte_length = size_of::<K::Native>()
+            .checked_mul(key_length)
+            .expect("dictionary key buffer size overflow");
         let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
 
         Self {
             key_length,
             key_bit_length,
-            key_buffer: MutableBuffer::from_len_zeroed(size_of::<K::Native>() * key_length),
+            key_buffer: MutableBuffer::from_len_zeroed(key_byte_length),
             null_buffer: None,
             marker: Default::default(),
         }
+    }
+
+    pub fn new_null(key_length: usize) -> DictionaryKeyArrayBuilder<K> {
+        let mut builder = Self::new(key_length);
+        builder.null_buffer = Some(MutableBuffer::from_len_zeroed(builder.key_bit_length));
+        builder
     }
 
     pub fn get_writer(&mut self) -> DictionaryKeyArrayWriter<'_, K> {
@@ -407,6 +674,7 @@ pub(crate) struct DictionaryKeyArrayWriter<'a, K: ArrowDictionaryKeyType> {
 }
 
 impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayWriter<'_, K> {
+    #[inline]
     pub fn get_typed_value_index(value_index: usize) -> Result<K::Native, DictionaryValueError> {
         <K as ArrowPrimitiveType>::Native::from_usize(value_index).ok_or(
             DictionaryValueError::KeyOverflow {
@@ -421,6 +689,7 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayWriter<'_, K> {
     /// # Safety
     ///
     /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    #[inline]
     pub unsafe fn set_value_index_unchecked(
         &mut self,
         key_index: usize,
@@ -482,6 +751,369 @@ pub(crate) unsafe fn ensure_null_buffer_and_push_null(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
+
+    /// Scenario: Every primitive input width supplies sliced nullable keys with identity or short, nullable remapping tables.
+    /// Guarantees: Materialization preserves row order and nulls, and missing or removed mappings become null without overflow warnings.
+    #[test]
+    fn key_builder_preserves_primitive_remaps_and_sliced_nulls() {
+        fn check<K: ArrowDictionaryKeyType>()
+        where
+            DictionaryKeyArray: From<PrimitiveArray<K>>,
+        {
+            run_bound_diagnostic_test(
+                |receiver| {
+                    let input = PrimitiveArray::<K>::from_iter(
+                        [Some(99), Some(3), None, Some(0), Some(1), Some(4)].map(|value| {
+                            value.map(|value| K::Native::from_usize(value).expect("fits"))
+                        }),
+                    )
+                    .slice(1, 5);
+                    for (lookup, expected) in [
+                        (None, vec![Some(3), None, Some(0), Some(1), Some(4)]),
+                        (
+                            Some(vec![Some(7), None, Some(8), Some(9)]),
+                            vec![Some(9), None, Some(7), None, None],
+                        ),
+                        (Some(vec![]), vec![None; 5]),
+                    ] {
+                        let output = DictionaryKeyArray::from(input.clone())
+                            .into_key_array::<UInt16Type, _>(receiver, lookup);
+                        assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                    }
+                },
+                |diagnostics| assert!(diagnostics.is_empty()),
+            );
+        }
+        check::<Int8Type>();
+        check::<Int16Type>();
+        check::<Int32Type>();
+        check::<Int64Type>();
+        check::<UInt8Type>();
+        check::<UInt16Type>();
+        check::<UInt32Type>();
+        check::<UInt64Type>();
+    }
+
+    /// Scenario: Narrow output types receive invalid signed keys and repeated overflows through primitive, Boolean, unique, and scalar keys.
+    /// Guarantees: Boundary indexes survive, only overflowing rows become null, and one expression-bound warning counts affected rows even for cached indexes.
+    #[test]
+    fn key_builder_reports_overflows_for_each_referenced_row() {
+        fn check<K: ArrowDictionaryKeyType>(max: usize) {
+            let overflow = max + 1;
+            let cases = [
+                (
+                    DictionaryKeyArray::from(UInt64Array::from(vec![
+                        Some(max as u64),
+                        Some(overflow as u64),
+                        None,
+                        Some(overflow as u64),
+                    ])),
+                    None,
+                    vec![Some(max), None, None, None],
+                    2,
+                ),
+                (
+                    DictionaryKeyArray::from(Int8Array::from(vec![
+                        Some(0),
+                        Some(1),
+                        Some(1),
+                        None,
+                        Some(2),
+                        Some(-1),
+                        Some(99),
+                    ])),
+                    Some(vec![Some(max), Some(overflow), None]),
+                    vec![Some(max), None, None, None, None, None, None],
+                    3,
+                ),
+                (
+                    DictionaryKeyArray::BooleanArray {
+                        data_type: DictionaryKeyType::Int8,
+                        values: BooleanArray::from(vec![Some(false), Some(true), None, Some(true)]),
+                    },
+                    Some(vec![Some(max), Some(overflow)]),
+                    vec![Some(max), None, None, None],
+                    2,
+                ),
+                (
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 6),
+                    Some(vec![Some(max), Some(overflow), None]),
+                    vec![Some(max), None, None, None, None, None],
+                    1,
+                ),
+                (
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int8,
+                        length: 3,
+                        value_index: Some(1),
+                    },
+                    Some(vec![Some(max), Some(overflow)]),
+                    vec![None; 3],
+                    3,
+                ),
+            ];
+            for (keys, lookup, expected, overflows) in cases {
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let output = keys
+                                .clone()
+                                .into_key_array::<K, _>(receiver, lookup.clone());
+                            assert_eq!(
+                                output
+                                    .iter()
+                                    .map(|value| value.map(|value| value.as_usize()))
+                                    .collect::<Vec<_>>(),
+                                expected,
+                            );
+                        },
+                        |diagnostics| {
+                            let enabled = level == ColumnarEngineDiagnosticLevel::Warn;
+                            assert_eq!(diagnostics.len(), usize::from(enabled));
+                            if enabled {
+                                assert_eq!(
+                                    diagnostics[0].get_diagnostic_level(),
+                                    ColumnarEngineDiagnosticLevel::Warn
+                                );
+                                assert_eq!(
+                                    diagnostics[0].get_message(),
+                                    format!(
+                                        "Encountered {overflows} value(s) which could not be stored due to key overflow"
+                                    ),
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        check::<Int8Type>(i8::MAX as usize);
+        check::<UInt8Type>(u8::MAX as usize);
+        check::<Int16Type>(i16::MAX as usize);
+        check::<UInt16Type>(u16::MAX as usize);
+        if usize::BITS > 32 {
+            check::<Int32Type>(i32::MAX as usize);
+            check::<UInt32Type>(u32::MAX as usize);
+            check::<Int64Type>(i64::MAX as usize);
+        }
+    }
+
+    /// Scenario: Sliced signed keys of every width contain repeated negatives, with and without nulls or enabled warnings.
+    /// Guarantees: Negative keys become null even for UInt64 output, valid keys survive, and one warning counts only rejected non-null rows.
+    #[test]
+    fn key_builder_rejects_negative_input_keys() {
+        fn check<K: ArrowDictionaryKeyType>()
+        where
+            K::Native: From<i8>,
+            DictionaryKeyArray: From<PrimitiveArray<K>>,
+        {
+            for nullable in [false, true] {
+                let mut values = vec![Some(-1_i8), Some(-1), Some(0), Some(1), Some(-1)];
+                let mut expected = vec![None, Some(0), Some(1), None];
+                if nullable {
+                    values.push(None);
+                    expected.push(None);
+                }
+                let input = PrimitiveArray::<K>::from_iter(
+                    values.into_iter().map(|value| value.map(K::Native::from)),
+                );
+                let input = input.slice(1, input.len() - 1);
+                for level in [
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    ColumnarEngineDiagnosticLevel::Error,
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let output = DictionaryKeyArray::from(input.clone())
+                                .into_key_array::<UInt64Type, _>(receiver, None);
+                            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                        },
+                        |diagnostics| {
+                            let enabled = level == ColumnarEngineDiagnosticLevel::Warn;
+                            assert_eq!(diagnostics.len(), usize::from(enabled));
+                            if enabled {
+                                assert_eq!(
+                                    diagnostics[0].get_message(),
+                                    "Encountered 2 value(s) which could not be stored due to key overflow",
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        check::<Int8Type>();
+        check::<Int16Type>();
+        check::<Int32Type>();
+        check::<Int64Type>();
+    }
+
+    /// Scenario: UInt64 keys exceed a 32-bit index range, with and without nulls or remapping.
+    /// Guarantees: Keys fitting usize retain existing behavior, while oversized input indexes become null and warn even on the unsigned identity path.
+    #[test]
+    fn key_builder_checks_input_index_capacity() {
+        for nullable in [false, true] {
+            let mut input = vec![Some(u64::MAX), Some(0), Some(u64::MAX)];
+            if nullable {
+                input.push(None);
+            }
+            for lookup in [None, Some(vec![Some(7)])] {
+                let fits = usize::try_from(u64::MAX).is_ok();
+                let mut expected = if lookup.is_some() {
+                    vec![None, Some(7), None]
+                } else {
+                    vec![fits.then_some(u64::MAX), Some(0), fits.then_some(u64::MAX)]
+                };
+                if nullable {
+                    expected.push(None);
+                }
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let output = DictionaryKeyArray::from(UInt64Array::from(input.clone()))
+                            .into_key_array::<UInt64Type, _>(receiver, lookup);
+                        assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                    },
+                    |diagnostics| {
+                        assert_eq!(diagnostics.len(), usize::from(!fits));
+                        if !fits {
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                "Encountered 2 value(s) which could not be stored due to key overflow",
+                            );
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Scenario: Implicit indexes cross a narrow output boundary without a lookup table.
+    /// Guarantees: Materialization writes the largest representable key and nulls every later overflowing row instead of leaving valid zero keys.
+    #[test]
+    fn key_builder_checks_implicit_index_capacity() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let keys = DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt16, 258);
+                let output = keys.into_key_array::<UInt8Type, _>(receiver, None);
+                assert_eq!(
+                    output.iter().collect::<Vec<_>>(),
+                    (0..258)
+                        .map(|index| u8::try_from(index).ok())
+                        .collect::<Vec<_>>(),
+                );
+            },
+            |diagnostics| {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(
+                    diagnostics[0].get_message(),
+                    "Encountered 2 value(s) which could not be stored due to key overflow",
+                );
+            },
+        );
+    }
+
+    /// Scenario: Implicit unique keys would overflow the UInt64 output buffer's byte length.
+    /// Guarantees: Materialization panics before allocation or unchecked writes, even without overflow checks enabled.
+    #[test]
+    #[should_panic(expected = "dictionary key buffer size overflow")]
+    fn key_builder_rejects_overflowing_unique_allocation() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let length = usize::MAX / size_of::<u64>() + 1;
+                let keys = DictionaryKeyArray::new_unique_values(DictionaryKeyType::UInt64, length);
+                keys.into_key_array::<UInt64Type, _>(receiver, None);
+            },
+            |_| {},
+        );
+    }
+
+    /// Scenario: A null-only scalar would overflow the UInt64 output buffer's byte length.
+    /// Guarantees: The null builder rejects oversized allocations before allocating either keys or validity.
+    #[test]
+    #[should_panic(expected = "dictionary key buffer size overflow")]
+    fn key_builder_rejects_overflowing_null_allocation() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let keys = DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::UInt64,
+                    length: usize::MAX / size_of::<u64>() + 1,
+                    value_index: None,
+                };
+                keys.into_key_array::<UInt64Type, _>(receiver, None);
+            },
+            |_| {},
+        );
+    }
+
+    /// Scenario: Synthetic keys are empty, scalar, null, or reference only the valid half of a Boolean lookup containing an overflow.
+    /// Guarantees: Empty and unused mappings never warn, and valid synthetic keys preserve their exact length, values, and nulls.
+    #[test]
+    fn key_builder_preserves_synthetic_keys_and_ignores_unused_overflows() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let boolean = |values| DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(values),
+                };
+                let scalar = |length, value_index| DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int8,
+                    length,
+                    value_index,
+                };
+                let cases = [
+                    (
+                        boolean(vec![Some(false), Some(true), None]),
+                        None,
+                        vec![Some(0), Some(1), None],
+                    ),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 3),
+                        None,
+                        vec![Some(0), Some(1), Some(2)],
+                    ),
+                    (scalar(3, Some(1)), None, vec![Some(1); 3]),
+                    (scalar(3, Some(1)), Some(vec![Some(9)]), vec![None; 3]),
+                    (scalar(3, None), Some(vec![Some(256)]), vec![None; 3]),
+                    (scalar(0, Some(1)), Some(vec![Some(0), Some(256)]), vec![]),
+                    (boolean(vec![]), Some(vec![Some(256), Some(256)]), vec![]),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 0),
+                        Some(vec![Some(256)]),
+                        vec![],
+                    ),
+                    (
+                        DictionaryKeyArray::from(UInt8Array::from(Vec::<u8>::new())),
+                        Some(vec![Some(256)]),
+                        vec![],
+                    ),
+                    (
+                        boolean(vec![Some(false), None, Some(false)]),
+                        Some(vec![Some(7), Some(256)]),
+                        vec![Some(7), None, Some(7)],
+                    ),
+                    (
+                        boolean(vec![Some(true), Some(false)]),
+                        Some(vec![Some(7)]),
+                        vec![None, Some(7)],
+                    ),
+                ];
+                for (keys, lookup, expected) in cases {
+                    let output = keys.into_key_array::<UInt8Type, _>(receiver, lookup);
+                    assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                }
+                let output =
+                    scalar(1, Some(usize::MAX)).into_key_array::<UInt64Type, _>(receiver, None);
+                assert_eq!(output.value(0), usize::MAX as u64);
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
 
     /// Scenario: Implicit keys are constructed below, at, and above each signed and unsigned key capacity.
     /// Guarantees: Construction preserves sufficient types, widens at the first unrepresentable index, and handles empty or huge lengths without buffers.
