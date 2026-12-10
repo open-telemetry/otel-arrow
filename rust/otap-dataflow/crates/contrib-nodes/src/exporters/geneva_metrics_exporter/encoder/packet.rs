@@ -48,6 +48,10 @@ pub(crate) async fn partition_bounded(
         counts.push(count);
         remaining = &remaining[count..];
     }
+    if counts.len() == 1 {
+        // Avoid moving every metric when they all fit one packet.
+        return Ok(vec![packet]);
+    }
     let mut metrics = packet.metrics.into_iter();
     Ok(counts
         .into_iter()
@@ -754,6 +758,26 @@ mod tests {
                 (length, value)
             })
             .collect()
+    }
+
+    /// Scenario: Every metric in a packet fits within one publication.
+    /// Guarantees: Partitioning returns the packet's own metrics allocation instead of moving every metric into a new one.
+    #[tokio::test]
+    async fn single_partition_keeps_metrics_allocation() {
+        let packet = Packet {
+            current_time_bucket: DEFAULT_TIME_BUCKET,
+            metrics: vec![standard_metric(unsigned_values(1, 1), SUM | COUNT); 4],
+        };
+        let allocation = packet.metrics.as_ptr();
+        let packets = partition_bounded(packet, usize::MAX)
+            .await
+            .expect("packet should partition");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(
+            packets[0].metrics.as_ptr(),
+            allocation,
+            "a single partition must not re-collect its metrics"
+        );
     }
 
     /// Scenario: A packet's full wire size is exactly at or just beyond its publication limit.

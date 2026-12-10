@@ -122,7 +122,7 @@ struct PointContext {
 struct MapPointResult {
     metric: Option<Metric>,
     overflow: Option<CardinalityOverflow>,
-    /// Input bucket bytes scanned while mapping, charged even if the point is rejected or compacted.
+    /// Input bytes scanned while mapping, charged even if the point is rejected or compacted.
     input_bytes: usize,
 }
 
@@ -143,8 +143,8 @@ impl MapPointResult {
         }
     }
 
-    fn with_input_bytes(mut self, input_bytes: usize) -> Self {
-        self.input_bytes = input_bytes;
+    fn add_input_bytes(mut self, input_bytes: usize) -> Self {
+        self.input_bytes = self.input_bytes.saturating_add(input_bytes);
         self
     }
 }
@@ -294,7 +294,7 @@ where
                 let metric_type =
                     sum_metric_type(sum.is_monotonic(), sum.aggregation_temporality());
                 let Some(metric_type) = metric_type else {
-                    outcome.rejected_data_points += sum.data_points().count();
+                    reject_points(outcome, budget, sum.data_points()).await;
                     continue;
                 };
                 for point in sum.data_points() {
@@ -332,11 +332,23 @@ where
                     outcome.rejected_data_points += 1;
                     continue;
                 };
-                outcome.rejected_data_points += summary.data_points().count();
+                reject_points(outcome, budget, summary.data_points()).await;
             }
         }
     }
     Ok(())
+}
+
+/// Counts unsupported points one at a time so a large rejected metric still yields.
+async fn reject_points(
+    outcome: &mut MappingOutcome,
+    budget: &mut CooperativeBudget,
+    points: impl IntoIterator,
+) {
+    for _ in points {
+        budget.consume(1, 0).await;
+        outcome.rejected_data_points += 1;
+    }
 }
 
 fn map_number_point<P>(
@@ -429,7 +441,7 @@ where
     }
     let histogram = match explicit_histogram(point) {
         ExplicitHistogram::Invalid => {
-            return Ok(MapPointResult::rejected(None).with_input_bytes(input_bytes));
+            return Ok(MapPointResult::rejected(None).add_input_bytes(input_bytes));
         }
         ExplicitHistogram::Empty => None,
         ExplicitHistogram::Buckets(histogram) => Some(histogram),
@@ -455,7 +467,7 @@ where
             histogram,
         }),
     )
-    .map(|result| result.with_input_bytes(input_bytes))
+    .map(|result| result.add_input_bytes(input_bytes))
 }
 
 fn map_exponential_histogram_point<P>(
@@ -483,7 +495,7 @@ where
             }
         }
     }
-    let rejected = || Ok(MapPointResult::rejected(None).with_input_bytes(input_bytes));
+    let rejected = || Ok(MapPointResult::rejected(None).add_input_bytes(input_bytes));
     let sum = point.sum().unwrap_or(0.0);
     let min = point.min();
     let max = point.max();
@@ -538,7 +550,7 @@ where
             )),
         }),
     )
-    .map(|result| result.with_input_bytes(input_bytes))
+    .map(|result| result.add_input_bytes(input_bytes))
 }
 
 /// Resolves the point's namespace/dimension context, exemplars, and Geneva time bucket, then
@@ -560,9 +572,10 @@ where
     E: ExemplarView,
 {
     let valid_name = valid_metric_name(name);
-    let (context, overflow) = point_context(attributes, scope, valid_name.then_some(name))?;
+    let (context, overflow, attribute_bytes) =
+        point_context(attributes, scope, valid_name.then_some(name))?;
     let Some(context) = context else {
-        return Ok(MapPointResult::rejected(overflow));
+        return Ok(MapPointResult::rejected(overflow).add_input_bytes(attribute_bytes));
     };
     let exemplars = map_point_exemplars(
         scope.config,
@@ -572,7 +585,7 @@ where
         scope.memory,
     )?;
     let Some(time_bucket) = unix_nanos_to_dotnet_seconds_ceil(time_unix_nano) else {
-        return Ok(MapPointResult::rejected(overflow));
+        return Ok(MapPointResult::rejected(overflow).add_input_bytes(attribute_bytes));
     };
     scope.memory.charge_items::<Metric>(1)?;
     scope.memory.charge(name.len())?;
@@ -587,11 +600,12 @@ where
             exemplars,
         },
         overflow,
-    ))
+    )
+    .add_input_bytes(attribute_bytes))
 }
 
-/// Charges the point's scanned bucket input plus the retained metric's string and bucket bytes,
-/// which validation scans again, so rejected and compacted points still advance the yield budget.
+/// Charges the point's scanned input plus the retained metric's string and bucket bytes, which
+/// validation scans again, so rejected and compacted points still advance the yield budget.
 async fn record_mapped_metric(
     outcome: &mut MappingOutcome,
     budget: &mut CooperativeBudget,
@@ -709,7 +723,7 @@ mod tests {
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
         ExponentialHistogram, Gauge, Histogram, Metric as OtlpMetric, MetricsData, ResourceMetrics,
-        Sum, exponential_histogram_data_point,
+        Sum, Summary, SummaryDataPoint, exponential_histogram_data_point,
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
     use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
@@ -2216,6 +2230,69 @@ mod tests {
                 assert_eq!(mapped.rejected_data_points, points - retained);
                 assert_yields_for_many(points, polls, "mapping", "on scanned bucket bytes");
             }
+        }
+    }
+
+    /// Scenario: A batch holds 1 or 256 points of an unsupported summary or non-monotonic delta sum.
+    /// Guarantees: Unsupported points are rejected one budget item at a time, so a large
+    /// unsupported metric yields instead of being counted in a single poll.
+    #[tokio::test]
+    async fn cooperative_mapping_yields_on_unsupported_points() {
+        for points in [1, 256] {
+            let summary = metric::Data::Summary(Summary {
+                data_points: vec![
+                    SummaryDataPoint {
+                        time_unix_nano: TEST_TIME_NANOS,
+                        ..Default::default()
+                    };
+                    points
+                ],
+            });
+            let delta_up_down = metric::Data::Sum(Sum {
+                data_points: vec![gauge_point(Vec::new()); points],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+                is_monotonic: false,
+            });
+            for data in [summary, delta_up_down] {
+                let request = request(
+                    Vec::new(),
+                    scope_with_metrics(vec![otlp_metric("unsupported", data)]),
+                );
+                let (mapped, polls) =
+                    count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
+
+                let mapped = mapped.expect("unsupported points should be rejected individually");
+                assert!(mapped.packet.metrics.is_empty());
+                assert_eq!(mapped.rejected_data_points, points);
+                assert_yields_for_many(points, polls, "mapping", "on rejected points");
+            }
+        }
+    }
+
+    /// Scenario: A gauge holds 1 or 3 points, each with one 200 KiB attribute value that exceeds
+    /// the dimension value limit.
+    /// Guarantees: Scanned attribute bytes advance the cooperative byte quantum even though the
+    /// point is rejected, so mapping yields well before the item quantum.
+    #[tokio::test]
+    async fn cooperative_mapping_yields_on_rejected_attribute_input() {
+        let attributes = vec![string_attribute("dimension", &"v".repeat(200 * 1024))];
+        for points in [1, 3] {
+            let request = request(
+                Vec::new(),
+                scope_with_metrics(vec![otlp_metric(
+                    "temperature",
+                    metric::Data::Gauge(Gauge {
+                        data_points: vec![gauge_point(attributes.clone()); points],
+                    }),
+                )]),
+            );
+            let (mapped, polls) =
+                count_polls(map_request(&request, &config(), TEST_TIME_NANOS)).await;
+
+            let mapped = mapped.expect("oversized dimensions should reject only the point");
+            assert!(mapped.packet.metrics.is_empty());
+            assert_eq!(mapped.rejected_data_points, points);
+            assert_yields_for_many(points, polls, "mapping", "on rejected attribute bytes");
         }
     }
 }

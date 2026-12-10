@@ -7,7 +7,6 @@ use super::publishing::{
     MetricsPublisher, PrepareError, PublicationPreparation, PublishError, prepare_publication,
 };
 use async_trait::async_trait;
-use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -296,18 +295,15 @@ impl GenevaMetricsExporter {
         // start loop can handle other work, shutdown, and the input deadline.
         // TODO: Chunk the remaining synchronous steps if they stall the pipeline:
         // OTLP normalization, OTAP transport ID decoding (needs a cooperative
-        // `decode_transport_optimized_ids` in pdata), and dropping encoded metrics.
+        // `decode_transport_optimized_ids` in pdata), OTAP view index building
+        // (`OtapMetricsView::try_from` in pdata), and dropping encoded metrics.
         let deadline = tokio::time::Instant::now() + self.publisher.timeout();
         let payload = data.payload_ref().clone();
         let config = Rc::clone(&self.mapping_config);
-        let mut preparation = InFlightWork::new(data, attempt, deadline, async move {
+        // Leave the first poll to the start loop, so it checks the inbox before every chunk.
+        WorkState::Preparing(InFlightWork::new(data, attempt, deadline, async move {
             prepare_publication(&payload, &config).await
-        });
-        // Small inputs finish without a start-loop round trip.
-        match preparation.future.as_mut().now_or_never() {
-            Some(result) => self.preparation_completion(preparation, result, effect_handler),
-            None => WorkState::Preparing(preparation),
-        }
+        }))
     }
 
     fn preparation_completion(
@@ -413,15 +409,10 @@ impl GenevaMetricsExporter {
             return self.refuse_not_ready(attempt, data, effect_handler);
         }
 
-        let mut encoding = InFlightWork::new(data, attempt, deadline, async move {
+        WorkState::Encoding(InFlightWork::new(data, attempt, deadline, async move {
             let bytes = encoder::encode(&packet).await?;
             Ok(EncodedPacket { bytes, remaining })
-        });
-        // Small packets send without a start-loop round trip.
-        match encoding.future.as_mut().now_or_never() {
-            Some(result) => self.encoding_completion(encoding, result, effect_handler),
-            None => WorkState::Encoding(encoding),
-        }
+        }))
     }
 
     fn encoding_completion(
@@ -511,6 +502,25 @@ impl GenevaMetricsExporter {
                     NackMsg::new_permanent(reason, data)
                 };
                 WorkState::Notifying(Self::nack_completion(effect_handler, nack))
+            }
+        }
+    }
+
+    /// Advances work past its completed step.
+    fn work_completion(
+        &mut self,
+        completed: CompletedWork,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        match completed {
+            CompletedWork::Preparation(preparation, result) => {
+                self.preparation_completion(preparation, result, effect_handler)
+            }
+            CompletedWork::Encoding(encoding, result) => {
+                self.encoding_completion(encoding, result, effect_handler)
+            }
+            CompletedWork::Publication(completed) => {
+                self.publication_completion(completed, effect_handler)
             }
         }
     }
@@ -626,20 +636,15 @@ impl GenevaMetricsExporter {
                 WorkState::Publishing(publication) => publication,
             };
             let publication_deadline = deadline.min(publication.deadline);
-            let result = if tokio::time::Instant::now() < publication_deadline {
-                Some(
-                    tokio::time::timeout_at(
-                        publication_deadline,
-                        self.with_auth_refresh(publication.request.as_mut()),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
+            // `timeout_at` polls first, so a request that already finished keeps its result.
+            let result = tokio::time::timeout_at(
+                publication_deadline,
+                self.with_auth_refresh(publication.request.as_mut()),
+            )
+            .await;
             let result = match result {
-                Some(Ok(result)) => result,
-                None | Some(Err(_)) => {
+                Ok(result) => result,
+                Err(_) => {
                     let nack = NackMsg::new(
                         "Geneva metrics exporter shutdown deadline exhausted during publication",
                         publication.data,
@@ -701,24 +706,16 @@ impl Exporter<OtapPdata> for GenevaMetricsExporter {
                     continue;
                 }
 
+                // Check the inbox before every poll of work, even right after a step completes.
+                // Pdata is only admitted while idle or draining.
+                msg = msg_chan.recv_when(accepting_pdata || shutdown_drain_deadline.is_some()) => msg?,
+
                 result = work.wait(&mut self.metrics) => {
                     if let Some(completed) = result? {
-                        work = match completed {
-                            CompletedWork::Preparation(preparation, result) => {
-                                self.preparation_completion(preparation, result, &effect_handler)
-                            }
-                            CompletedWork::Encoding(encoding, result) => {
-                                self.encoding_completion(encoding, result, &effect_handler)
-                            }
-                            CompletedWork::Publication(completed) => {
-                                self.publication_completion(completed, &effect_handler)
-                            }
-                        };
+                        work = self.work_completion(completed, &effect_handler);
                     }
                     continue;
                 }
-
-                msg = msg_chan.recv_when(accepting_pdata || shutdown_drain_deadline.is_some()) => msg?,
             };
 
             match msg {
@@ -815,6 +812,8 @@ mod tests {
     use otel_arrow_dfe_telemetry::metrics::{MetricSetSnapshot, MetricValue};
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use std::cell::{Cell, RefCell};
+    use std::pin::pin;
+    use std::task::Poll;
     use std::time::{Duration, Instant};
     use wiremock::matchers::{header, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -981,6 +980,42 @@ mod tests {
         completion.await.expect("completion should be delivered");
     }
 
+    /// Runs preparation and encoding to completion, as the start loop does.
+    async fn settle(
+        exporter: &mut GenevaMetricsExporter,
+        mut work: WorkState,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        while matches!(work, WorkState::Preparing(_) | WorkState::Encoding(_)) {
+            let completed = work
+                .wait(&mut exporter.metrics)
+                .await
+                .expect("preparation and encoding should not fail the exporter")
+                .expect("preparation and encoding should complete with a result");
+            work = exporter.work_completion(completed, effect_handler);
+        }
+        work
+    }
+
+    /// Starts publishing `data`, running preparation and encoding to completion.
+    async fn start_settled_publication(
+        exporter: &mut GenevaMetricsExporter,
+        data: OtapPdata,
+        effect_handler: &EffectHandler<OtapPdata>,
+    ) -> WorkState {
+        let work = exporter.start_publication(data, effect_handler);
+        settle(exporter, work, effect_handler).await
+    }
+
+    /// Polls work once, as one start loop iteration does.
+    async fn poll_once(
+        exporter: &mut GenevaMetricsExporter,
+        work: &mut WorkState,
+    ) -> Poll<Option<CompletedWork>> {
+        let wait = pin!(work.wait(&mut exporter.metrics));
+        futures::poll!(wait).map(|result| result.expect("work should not fail the exporter"))
+    }
+
     fn message_channel(
         capacity: usize,
     ) -> (
@@ -1114,12 +1149,13 @@ mod tests {
         Box::pin(std::future::pending())
     }
 
-    /// Starts the first packet of one input split into two packets.
+    /// Starts one input split into two packets, up to publishing the first.
     async fn start_two_packet_publication(
         exporter: &mut GenevaMetricsExporter,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> WorkState {
-        start_split_publication(exporter, effect_handler, metrics_pdata(1), 2).await
+        let work = start_split_publication(exporter, effect_handler, metrics_pdata(1), 2).await;
+        settle(exporter, work, effect_handler).await
     }
 
     /// Starts the first of `count` packets, each prepared from `data`.
@@ -1316,12 +1352,12 @@ mod tests {
                     .expect("shutdown should use cached credentials for both packets");
             } else {
                 while !matches!(work, WorkState::Idle) {
-                    if let Some(CompletedWork::Publication(completed)) = work
+                    if let Some(completed) = work
                         .wait(&mut exporter.metrics)
                         .await
                         .expect("publication should complete")
                     {
-                        work = exporter.publication_completion(completed, &effect_handler);
+                        work = exporter.work_completion(completed, &effect_handler);
                     }
                 }
             }
@@ -1760,27 +1796,31 @@ mod tests {
         (exporter, requests, controller)
     }
 
-    /// Starts preparing a large input, which yields before completing.
-    fn start_large_preparation(
+    /// Starts preparing a large input and checks that it yields before completing.
+    async fn start_large_preparation(
         exporter: &mut GenevaMetricsExporter,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> WorkState {
-        let work = exporter.start_publication(large_input(), effect_handler);
+        let mut work = exporter.start_publication(large_input(), effect_handler);
         assert!(
-            matches!(work, WorkState::Preparing(_)),
+            poll_once(exporter, &mut work).await.is_pending(),
             "a large input should prepare cooperatively"
         );
         work
     }
 
-    /// Starts encoding a large packet, which yields before completing.
+    /// Starts encoding a large packet and checks that it yields before completing.
     async fn start_large_encoding(
         exporter: &mut GenevaMetricsExporter,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> WorkState {
-        let work = start_split_publication(exporter, effect_handler, large_input(), 1).await;
+        let mut work = start_split_publication(exporter, effect_handler, large_input(), 1).await;
         assert!(
             matches!(work, WorkState::Encoding(_)),
+            "a packet should start encoding with usable auth"
+        );
+        assert!(
+            poll_once(exporter, &mut work).await.is_pending(),
             "a large packet should encode cooperatively"
         );
         work
@@ -1790,6 +1830,114 @@ mod tests {
     fn invalidate_auth(exporter: &mut GenevaMetricsExporter) {
         let (_, _, generation) = exporter.auth.header().expect("source token generation");
         exporter.auth.invalidate(generation);
+    }
+
+    /// Scenario: A small input starts publishing, as the start loop does when it receives pdata.
+    /// Guarantees: Starting neither prepares nor encodes, leaving each first poll to the start
+    /// loop, and small preparation and encoding each complete on that poll.
+    #[tokio::test]
+    async fn start_leaves_first_poll_to_start_loop() {
+        let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
+        let (effect_handler, _completions) = completion_harness();
+
+        let mut work = exporter.start_publication(metrics_pdata(1), &effect_handler);
+        assert!(
+            matches!(work, WorkState::Preparing(_)),
+            "starting must not prepare the input"
+        );
+        let Poll::Ready(Some(completed)) = poll_once(&mut exporter, &mut work).await else {
+            panic!("a small input should prepare on its first poll");
+        };
+        let mut work = exporter.work_completion(completed, &effect_handler);
+        assert!(
+            matches!(work, WorkState::Encoding(_)),
+            "starting a packet must not encode it"
+        );
+        let Poll::Ready(Some(completed)) = poll_once(&mut exporter, &mut work).await else {
+            panic!("a small packet should encode on its first poll");
+        };
+        assert!(matches!(
+            exporter.work_completion(completed, &effect_handler),
+            WorkState::Publishing(_)
+        ));
+    }
+
+    /// Scenario: An expired shutdown arrives as a packet finishes publishing, for a one-packet
+    /// and a two-packet input.
+    /// Guarantees: The finished packet's result is kept: a one-packet input is ACKed, and a
+    /// split input is retryably NACKed before its next packet starts.
+    #[tokio::test(start_paused = true)]
+    async fn expired_shutdown_keeps_finished_publication() {
+        for split in [false, true] {
+            let (provider, _controller) = TestTokenProvider::new(Some("ready-token"));
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let release_rx = Cell::new(Some(release_rx));
+            let (exporter, mut requests) = scripted_exporter(
+                Duration::from_secs(10),
+                provider,
+                move || match release_rx.take() {
+                    Some(release) => Box::pin(async move {
+                        release.await.expect("test should release the first packet");
+                        Ok(())
+                    }),
+                    None => stalled_request(),
+                },
+            );
+            let (effect_handler, mut completions) = completion_harness();
+            let (control_tx, pdata_tx, msg_chan) = message_channel(1);
+            let request = if split {
+                oversized_request()
+            } else {
+                single_point_request()
+            };
+
+            let driver = async {
+                pdata_tx
+                    .send_async(subscribe(otlp_pdata(request), 1))
+                    .await
+                    .expect("input should be queued");
+                requests
+                    .next()
+                    .await
+                    .expect("first packet should start publishing");
+                // Neither call yields, so the exporter sees both on the same poll. Paused
+                // time freezes the engine clock, so expire against tokio's clock.
+                send_shutdown(&control_tx, tokio::time::Instant::now().into_std()).await;
+                release_tx
+                    .send(())
+                    .expect("first packet should still be publishing");
+                if split {
+                    let nack = expect_nack(&mut completions).await;
+                    assert!(!nack.permanent, "shutdown expiry should allow retry");
+                    assert!(
+                        nack.reason
+                            .contains("shutdown deadline exhausted while preparing or encoding"),
+                        "shutdown must stop the split input before its next packet: {}",
+                        nack.reason
+                    );
+                } else {
+                    expect_ack(&mut completions).await;
+                }
+            };
+            let (terminal, ()) = run_exporter(
+                exporter,
+                msg_chan,
+                effect_handler,
+                Duration::from_secs(60),
+                driver,
+            )
+            .await;
+            assert_metric(
+                terminal.metrics(),
+                if split { "failure" } else { "success" },
+                "messages",
+                1,
+            );
+            assert!(
+                requests.next().await.is_none(),
+                "no packet may start after shutdown arrives"
+            );
+        }
     }
 
     /// Scenario: An already-expired shutdown arrives while a large packet is being encoded.
@@ -1882,7 +2030,7 @@ mod tests {
                     .await;
             let (effect_handler, mut completions) = completion_harness();
             let work = if preparing {
-                start_large_preparation(&mut exporter, &effect_handler)
+                start_large_preparation(&mut exporter, &effect_handler).await
             } else {
                 start_large_encoding(&mut exporter, &effect_handler).await
             };
@@ -1920,7 +2068,7 @@ mod tests {
                 ready_scripted_exporter(Duration::from_secs(10), stalled_request).await;
             let (effect_handler, mut completions) = completion_harness();
             let work = if preparing {
-                start_large_preparation(&mut exporter, &effect_handler)
+                start_large_preparation(&mut exporter, &effect_handler).await
             } else {
                 start_large_encoding(&mut exporter, &effect_handler).await
             };
@@ -1959,9 +2107,9 @@ mod tests {
             otlp_pdata(gauge_request(vec![gauge_point(Vec::new(), 1); 10_000])),
             1,
         );
-        let work = exporter.start_publication(input, &effect_handler);
+        let mut work = exporter.start_publication(input, &effect_handler);
         assert!(
-            matches!(work, WorkState::Preparing(_)),
+            poll_once(&mut exporter, &mut work).await.is_pending(),
             "a large input should prepare cooperatively"
         );
         invalidate_auth(&mut exporter);
@@ -2089,7 +2237,7 @@ mod tests {
             let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
             let (effect_handler, mut completions) = completion_harness();
             let WorkState::Publishing(mut publication) =
-                exporter.start_publication(metrics_pdata(1), &effect_handler)
+                start_settled_publication(&mut exporter, metrics_pdata(1), &effect_handler).await
             else {
                 panic!("publication should start");
             };
@@ -2180,13 +2328,14 @@ mod tests {
             } else {
                 2
             };
-            let mut work = start_split_publication(
+            let work = start_split_publication(
                 &mut exporter,
                 &effect_handler,
                 metrics_pdata(1),
                 packet_count,
             )
             .await;
+            let mut work = settle(&mut exporter, work, &effect_handler).await;
             for _ in 0..2 {
                 let WorkState::Publishing(mut publication) = work else {
                     panic!("each packet must be published before input completion");
@@ -2200,7 +2349,8 @@ mod tests {
                         .await
                         .expect("HTTP publication should finish");
                 let completed = publication.complete(result, &mut exporter.metrics);
-                work = exporter.publication_completion(completed, &effect_handler);
+                let next = exporter.publication_completion(completed, &effect_handler);
+                work = settle(&mut exporter, next, &effect_handler).await;
             }
             let WorkState::Notifying(completion) = work else {
                 panic!("success or failure must resolve to one input completion");
@@ -2266,7 +2416,7 @@ mod tests {
             1,
         );
         let WorkState::Notifying(completion) =
-            exporter.start_publication(malformed, &effect_handler)
+            start_settled_publication(&mut exporter, malformed, &effect_handler).await
         else {
             panic!("invalid input must not start an HTTP request");
         };
@@ -2342,7 +2492,8 @@ mod tests {
             .enumerate()
         {
             let WorkState::Notifying(completion) =
-                exporter.start_publication(subscribe(data, index), &effect_handler)
+                start_settled_publication(&mut exporter, subscribe(data, index), &effect_handler)
+                    .await
             else {
                 panic!("an over-budget input must not start a publication");
             };
