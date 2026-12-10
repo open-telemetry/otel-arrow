@@ -2485,6 +2485,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     assert_eq!(sink.builder.retained().unwrap().record_count, 1);
     let applied = sink.builder.retained().unwrap().progress.clone();
     assert_eq!(applied[0].new_committed_offset, 11);
+    assert_eq!(
+        applied[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(11, &source[..11]).unwrap()
+    );
     let reads = s.io.reads;
     let provisional = s.readers[0].as_ref().unwrap().window.end;
     s.io.files[0].bytes.clear();
@@ -2502,6 +2506,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     let records = sink.builder.retained().unwrap();
     assert_eq!(records.progress[0].expected_committed_offset, 11);
     assert_eq!(records.progress[0].new_committed_offset, 140);
+    assert_eq!(
+        records.progress[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(140, &source[76..140]).unwrap()
+    );
     assert_eq!(
         records.provenance[0].body_range,
         super::super::decoder::SourceRange {

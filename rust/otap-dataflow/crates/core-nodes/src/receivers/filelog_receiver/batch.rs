@@ -592,21 +592,16 @@ impl BatchBuilder {
         {
             return self.fail(BatchError::Progress);
         }
-        let guards = match self
-            .frontiers
-            .iter()
-            .map(cp::CommittedFrontierWindow::guard)
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(guards) => guards,
-            Err(_) => return self.fail(BatchError::Progress),
-        };
-        #[cfg(test)]
-        {
-            self.guard_computations += guards.len();
-        }
-        for (progress, guard) in self.progress.iter_mut().zip(guards) {
-            progress.new_committed_frontier_guard = guard;
+        for index in 0..self.frontiers.len() {
+            let guard = match self.frontiers[index].guard() {
+                Ok(guard) => guard,
+                Err(_) => return self.fail(BatchError::Progress),
+            };
+            self.progress[index].new_committed_frontier_guard = guard;
+            #[cfg(test)]
+            {
+                self.guard_computations += 1;
+            }
         }
         let result = self.finish_records();
         let records = match result {
