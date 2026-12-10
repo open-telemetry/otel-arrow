@@ -31,7 +31,7 @@ mod tests {
     fn test_execute_now_temporal_scalar_expression() {
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Temporal(TemporalScalarExpression::Now(NowScalarExpression::new(
+            &ScalarExpression::Temporal(TemporalScalarExpression::Now(NowScalarExpression::new(
                 QueryLocation::new_fake(),
             ))),
             |r, _| match r {
