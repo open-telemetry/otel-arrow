@@ -11,7 +11,7 @@ component: pipeline
 note: "ETW receiver: GUID fields in event payloads are now emitted as standard GUID strings, such as fb66daf4-b995-48fe-b7da-1a7d724a3036."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: []
+issues: [5090]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
