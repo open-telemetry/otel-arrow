@@ -1862,7 +1862,8 @@ The scheduler preflights every bound it can know before reading:
 - a full record-count or expired first-record deadline seals the open batch
   before another source turn;
 - a file not yet represented in an open batch with 4,096 distinct deltas does
-  not read or resume buffered framing until that batch seals and resolves; and
+  not read or resume buffered framing until that batch seals, window capacity
+  permits a new open batch, and unresolved constraints clear; and
 - a known minimum projected record that cannot fit the remaining byte budget
   causes sealing before the read.
 
