@@ -95,6 +95,15 @@ impl ValueRead {
         &self.selector
     }
 
+    /// Returns the compiled composite projection, if this read selects one.
+    #[must_use]
+    pub fn projection(&self) -> Option<&ContextProjection> {
+        match &self.backend {
+            ValueReadBackend::Composite { projection, .. } => Some(projection),
+            _ => None,
+        }
+    }
+
     /// Applies a compiled stored-name lookup or composite projection without allocating.
     ///
     /// Missing values return `None`. An identity claim read retains the claim's

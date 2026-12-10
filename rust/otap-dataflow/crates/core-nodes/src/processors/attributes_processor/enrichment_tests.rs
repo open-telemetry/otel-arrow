@@ -13,7 +13,10 @@ use otel_arrow_dfe_engine::context::ControllerContext;
 use otel_arrow_dfe_engine::control::{
     CallData, NodeControlMsg, PipelineCompletionMsg, pipeline_completion_msg_channel,
 };
-use otel_arrow_dfe_engine::pdata_context::ContextMaterializationPlan;
+use otel_arrow_dfe_engine::pdata_context::{Arrival, ArrivalHeaders, ContextMaterializationPlan};
+use otel_arrow_dfe_engine::testing::context::{
+    ContextFixture, headers_metadata, materialized_member,
+};
 use otel_arrow_dfe_engine::testing::{node::test_node, processor::TestRuntime};
 use otel_arrow_dfe_otap::pdata::Context;
 use otel_arrow_dfe_pdata::OtlpProtoBytes;
@@ -24,7 +27,10 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
     },
     common::v1::{AnyValue, InstrumentationScope, KeyValue},
     logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
-    metrics::v1::{Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric::Data},
+    metrics::v1::{
+        Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Metric,
+        NumberDataPoint, ResourceMetrics, ScopeMetrics, metric::Data,
+    },
     resource::v1::Resource,
     trace::v1::{ResourceSpans, ScopeSpans, Span},
 };
@@ -145,17 +151,24 @@ fn bind_source(source: Value, entries: Value) -> (SourceReader, ContextMateriali
 }
 
 fn header_context(headers: &[(&str, ValueKind, &[u8])]) -> Context {
-    let mut context = Context::default();
     let mut captured = TransportHeaders::new();
-    for (name, kind, value) in headers {
-        captured.push(TransportHeader::new(
+    for (index, (name, kind, value)) in headers.iter().enumerate() {
+        // Distinct wire names allow text and binary captures to share a stored alias.
+        captured.push(TransportHeader::captured(
             ContextEntryName::try_from(*name).unwrap(),
+            &format!("header-{index}"),
+            true,
             *kind,
             value.to_vec(),
         ));
     }
-    context.set_transport_headers(captured);
-    context
+    Context::default().with_metadata(headers_metadata(&captured))
+}
+
+fn materialize_context(context: Context, plan: &ContextMaterializationPlan) -> Context {
+    let mut metadata = context.metadata().clone();
+    metadata.materialize_context(plan);
+    context.with_metadata(metadata)
 }
 
 fn pipeline_plan(config: &Value, entries: Value) -> ContextMaterializationPlan {
@@ -397,6 +410,11 @@ fn rejects_invalid_enrichment_configuration() {
     for literal in [json!(true), json!(42), json!(1.5), json!("text")] {
         validate_config(&json!({"actions":[{"action":"insert","key":"x","value":literal}]}))
             .unwrap();
+    }
+    for apply_to in [json!(["resources"]), json!(["resource", "unknown"])] {
+        let config = json!({"apply_to":apply_to,"actions":[{"action":"delete","key":"x"}]});
+        assert!(validate_config(&config).is_err());
+        assert!(AttributesProcessor::from_config(pipeline_context(), &config).is_err());
     }
 }
 
@@ -794,7 +812,7 @@ fn headers_and_composites_share_unusable_content_fallback() {
                     captured.push(("last", ValueKind::Text, b"  fallback.test  "));
                 }
                 let mut context = header_context(&captured);
-                context.materialize_context(&plan);
+                context = materialize_context(context, &plan);
                 assert_eq!(
                     source.resolve(context.metadata()).unwrap(),
                     has_fallback.then(|| LiteralValue::Str("  fallback.test  ".into()))
@@ -859,7 +877,7 @@ fn stored_header_text_otlp_otap_parity() {
                     ]
                 });
                 let mut context = header_context(&[("host", ValueKind::Text, text.as_bytes())]);
-                context.materialize_context(&pipeline_plan(&config, entries.clone()));
+                context = materialize_context(context, &pipeline_plan(&config, entries.clone()));
                 let original_context = context.clone();
                 run_with_entries(
                     config,
@@ -1034,9 +1052,9 @@ fn mixed_values_resolve_into_one_transform_without_stale_sources() {
         {"action":"upsert","key":"dynamic_upsert","context_value":{"domain":"transport_header","named":["host"]}},
         {"action":"update","key":"insert_existing","value":false},
         {"action":"update","key":"update_existing","context_value":{"domain":"transport_header","named":["host"]}},
-        {"action":"rename","source_key":"absent","destination_key":"renamed"},
-        {"action":"delete","key":"delete_absent"},
-        {"action":"hash","key":"hash_absent"}
+        {"action":"rename","source_key":"rename_existing","destination_key":"renamed"},
+        {"action":"delete","key":"delete_existing"},
+        {"action":"hash","key":"hash_existing"}
     ]});
     let config: Config = serde_json::from_value(config_value.clone()).unwrap();
     let plans = bind_config(&config, &declared_pipeline_context(&config_value)).unwrap();
@@ -1046,12 +1064,25 @@ fn mixed_values_resolve_into_one_transform_without_stale_sources() {
             None => Context::default(),
         };
         let transform = plans[0].resolve(context.metadata()).unwrap();
-        assert!(transform.transform.rename.is_some());
-        assert!(transform.transform.delete.is_some());
-        assert!(transform.transform.hash.is_some());
-        let mut records = fixture(SignalType::Logs, &[0])
-            .try_into_otap(&CodecService::new().unwrap())
-            .unwrap();
+        let OtlpProtoBytes::ExportLogsRequest(bytes) = fixture(SignalType::Logs, &[0])
+            .try_into_with_default()
+            .unwrap()
+        else {
+            panic!("expected logs");
+        };
+        let mut request = ExportLogsServiceRequest::decode(bytes).unwrap();
+        request.resource_logs[0].scope_logs[0].log_records[0]
+            .attributes
+            .extend([
+                KeyValue::new("rename_existing", AnyValue::new_string("kept")),
+                KeyValue::new("delete_existing", AnyValue::new_string("removed")),
+                KeyValue::new("hash_existing", AnyValue::new_string("abc")),
+            ]);
+        let mut records = OtapPayload::from(OtlpProtoBytes::ExportLogsRequest(
+            request.encode_to_vec().into(),
+        ))
+        .try_into_otap(&CodecService::new().unwrap())
+        .unwrap();
         let stats = transform
             .apply(&mut records, ArrowPayloadType::LogAttrs, true)
             .unwrap()
@@ -1060,7 +1091,22 @@ fn mixed_values_resolve_into_one_transform_without_stale_sources() {
         assert_eq!(stats.inserted_entries, expected_count);
         assert_eq!(stats.upserted_entries, expected_count);
         assert_eq!(stats.updated_entries, expected_count);
+        assert_eq!(stats.renamed_entries, 1);
+        assert_eq!(stats.deleted_entries, 1);
+        assert_eq!(stats.hashed_entries, 1);
         let attributes = &domains(records.into())[2];
+        assert_eq!(value(attributes, "rename_existing"), None);
+        assert_eq!(
+            value(attributes, "renamed"),
+            Some(&AnyValue::new_string("kept"))
+        );
+        assert_eq!(value(attributes, "delete_existing"), None);
+        assert_eq!(
+            value(attributes, "hash_existing"),
+            Some(&AnyValue::new_string(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            ))
+        );
         assert_eq!(
             value(attributes, "static_new"),
             Some(&AnyValue::new_bool(true))
@@ -1083,7 +1129,7 @@ fn mixed_values_resolve_into_one_transform_without_stale_sources() {
 }
 
 /// Scenario: Multiple messages resolve against one immutable plan before any result is applied.
-/// Guarantees: Results share the compiled transform and retain independent values when applied out of order.
+/// Guarantees: Results preserve configured literals and retain independent values when applied out of order.
 #[test]
 fn resolved_messages_borrow_one_plan_and_remain_independent() {
     let config_value = json!({"actions":[
@@ -1105,7 +1151,6 @@ fn resolved_messages_borrow_one_plan_and_remain_independent() {
         (&missing, None),
         (&first, Some("first.test")),
     ] {
-        assert!(std::ptr::eq(resolved.transform, &plans[0].transform));
         let mut records = fixture(SignalType::Logs, &[0])
             .try_into_otap(&CodecService::new().unwrap())
             .unwrap();
@@ -1140,7 +1185,7 @@ fn checked_context_attribute_range() {
             json!({"received":[{"type":"constant","name":"value","value":integer.to_string()}]}),
         );
         let mut context = Context::default();
-        context.materialize_context(&plan);
+        context = materialize_context(context, &plan);
         assert_eq!(
             source.resolve(context.metadata()).unwrap(),
             Some(LiteralValue::Str(integer.to_string()))
@@ -1191,7 +1236,7 @@ fn typed_context_actions_otlp_otap_parity() {
                     ]
                 });
                 let mut context = Context::default();
-                context.materialize_context(&pipeline_plan(&config, entries.clone()));
+                context = materialize_context(context, &pipeline_plan(&config, entries.clone()));
                 let original_context = context.clone();
                 let expected = expected.clone();
                 run_with_entries(
@@ -1254,7 +1299,7 @@ fn dynamic_actions_otlp_otap_signal_domain_parity() {
                     ]
                 });
                 let mut context = header_context(&[("host", ValueKind::Text, b"new.example:443")]);
-                context.materialize_context(&pipeline_plan(&config, entries.clone()));
+                context = materialize_context(context, &pipeline_plan(&config, entries.clone()));
                 run_with_entries(
                     config,
                     entries,
@@ -1418,6 +1463,113 @@ fn configuration_update_preserves_last_valid_plan() {
     );
 }
 
+/// Scenario: A resource deletion is followed by a live update with a misspelled apply_to domain.
+/// Guarantees: The invalid update retains both the previous action and resource-only targeting, without deleting signal attributes.
+#[test]
+fn invalid_apply_to_update_preserves_plan_and_domains() {
+    run(
+        json!({"apply_to":["resource"],"actions":[{"action":"delete","key":"upsert_existing"}]}),
+        vec![
+            Message::Control(NodeControlMsg::Config {
+                config: json!({"apply_to":["resources"],"actions":[{"action":"delete","key":"insert_existing"}]}),
+            }),
+            Message::PData(OtapPdata::new_default(fixture(SignalType::Logs, &[0]))),
+        ],
+        |mut output| {
+            let attributes = domains(output.remove(0).payload());
+            assert_eq!(value(&attributes[0], "upsert_existing"), None);
+            assert_eq!(
+                value(&attributes[0], "insert_existing"),
+                Some(&AnyValue::new_string("old"))
+            );
+            for unchanged in &attributes[1..] {
+                assert_eq!(
+                    value(unchanged, "upsert_existing"),
+                    Some(&AnyValue::new_string("old"))
+                );
+                assert_eq!(
+                    value(unchanged, "insert_existing"),
+                    Some(&AnyValue::new_string("old"))
+                );
+            }
+        },
+    );
+}
+
+/// Scenario: Exponential histogram points and exemplars arrive as OTLP or native OTAP.
+/// Guarantees: Signal-scoped context and literal actions enrich both point attributes and exemplar filtered_attributes identically.
+#[test]
+fn exponential_histogram_points_and_exemplars_are_enriched() {
+    for native in [false, true] {
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "latency".into(),
+                        data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                            data_points: vec![ExponentialHistogramDataPoint {
+                                attributes: attrs(),
+                                count: 1,
+                                exemplars: vec![Exemplar {
+                                    filtered_attributes: attrs(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut payload: OtapPayload =
+            OtlpProtoBytes::ExportMetricsRequest(request.encode_to_vec().into()).into();
+        if native {
+            payload = payload
+                .try_into_otap(&CodecService::new().unwrap())
+                .unwrap()
+                .into();
+        }
+        run(
+            json!({"apply_to":["signal"],"actions":[
+                {"action":"insert","key":"tenant.id","context_value":{"named":["tenant"]},"signals":["metrics"]},
+                {"action":"upsert","key":"upsert_existing","value":"literal","signals":["metrics"]}
+            ]}),
+            vec![Message::PData(OtapPdata::new(
+                header_context(&[("tenant", ValueKind::Text, b"tenant-a")]),
+                payload,
+            ))],
+            |mut output| {
+                let OtlpProtoBytes::ExportMetricsRequest(bytes) =
+                    output.remove(0).payload().try_into_with_default().unwrap()
+                else {
+                    panic!("expected metrics");
+                };
+                let request = ExportMetricsServiceRequest::decode(bytes).unwrap();
+                let Some(Data::ExponentialHistogram(histogram)) =
+                    &request.resource_metrics[0].scope_metrics[0].metrics[0].data
+                else {
+                    panic!("expected exponential histogram");
+                };
+                let point = &histogram.data_points[0];
+                for attributes in [&point.attributes, &point.exemplars[0].filtered_attributes] {
+                    assert_eq!(
+                        value(attributes, "tenant.id"),
+                        Some(&AnyValue::new_string("tenant-a"))
+                    );
+                    assert_eq!(
+                        value(attributes, "upsert_existing"),
+                        Some(&AnyValue::new_string("literal"))
+                    );
+                }
+            },
+        );
+    }
+}
+
 /// Scenario: A live update attempts to configure authority normalization in the attribute processor.
 /// Guarantees: Removed transform options are rejected and the installed raw-text projection remains active.
 #[test]
@@ -1470,7 +1622,7 @@ fn removed_source_transform_updates_are_rejected() {
 }
 
 /// Scenario: Compiled context reads encounter absent composites, undeclared members, and nonscalar values.
-/// Guarantees: Missing data remains a no-op, undeclared members fail binding, and nonscalar or ambiguous values produce explicit errors.
+/// Guarantees: Missing data is a no-op, undeclared or ambiguous projections fail binding, and request-specific nonscalar values produce explicit errors.
 #[test]
 fn context_lookup_shape_validation() {
     let scalar = json!({
@@ -1491,7 +1643,7 @@ fn context_lookup_shape_validation() {
             "{reference}"
         );
         let mut context = Context::default();
-        context.materialize_context(&plan);
+        context = materialize_context(context, &plan);
         assert_eq!(
             source.resolve(context.metadata()).unwrap(),
             expected.map(|text| LiteralValue::Str(text.into())),
@@ -1504,17 +1656,18 @@ fn context_lookup_shape_validation() {
         {"type":"constant","name":"first","value":"first.example"},
         {"type":"constant","name":"last","value":"last.example"}
     ]});
-    let (whole, plan) = bind_source(json!({"domain":null,"named":["request"]}), multi.clone());
-    let mut context = Context::default();
-    context.materialize_context(&plan);
+    let config = json!({"actions":[{"action":"insert","key":"x","context_value":{"domain":null,"named":["request"]}}]});
+    let error =
+        AttributesProcessor::from_config(entries_pipeline_context(&config, multi.clone()), &config)
+            .err()
+            .expect("ambiguous composite must fail binding")
+            .to_string();
     assert!(
-        whole
-            .resolve(context.metadata())
-            .unwrap_err()
-            .to_string()
-            .contains("entry:member")
+        error.contains("request:first") && error.contains("request:last"),
+        "{error}"
     );
-    let (member, _) = bind_source(json!({"domain":null,"named":["request:last"]}), multi);
+    let (member, plan) = bind_source(json!({"domain":null,"named":["request:last"]}), multi);
+    let context = materialize_context(Context::default(), &plan);
     assert_eq!(
         member.resolve(context.metadata()).unwrap(),
         Some(LiteralValue::Str("last.example".into()))
@@ -1527,7 +1680,7 @@ fn context_lookup_shape_validation() {
         ("host", ValueKind::Text, b"first.example"),
         ("host", ValueKind::Text, b"last.example"),
     ]);
-    context.materialize_context(&plan);
+    context = materialize_context(context, &plan);
     assert!(
         source
             .resolve(context.metadata())
@@ -1540,7 +1693,7 @@ fn context_lookup_shape_validation() {
         (ValueKind::Text, b"\xff".as_slice()),
     ] {
         let mut context = header_context(&[("host", kind, bytes)]);
-        context.materialize_context(&plan);
+        context = materialize_context(context, &plan);
         assert_eq!(source.resolve(context.metadata()).unwrap(), None);
     }
 }
@@ -1549,26 +1702,31 @@ fn context_lookup_shape_validation() {
 /// Guarantees: Resolution records one failed compute sample and permanently Nacks the original payload and context.
 #[test]
 fn context_shape_error_permanently_nacks_original_message() {
+    use otel_arrow_dfe_engine::capability::auth::AuthorizedIdentity;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
     let rt = TestRuntime::new();
     let mut config = NodeUserConfig::new_processor_config(ATTRIBUTES_PROCESSOR_URN);
-    config.config = json!({"actions":[{"action":"insert","key":"received","context_value":{"domain":null,"named":["received"]}}]});
-    let entries = json!({"received":[
-        {"type":"constant","name":"first","value":"one"},
-        {"type":"constant","name":"second","value":"two"}
-    ]});
-    let plan = pipeline_plan(&config.config, entries.clone());
+    config.config = json!({"actions":[{"action":"insert","key":"received","context_value":{"domain":"authorized_identity","named":["groups"]}}]});
+    let pipeline_ctx = declared_pipeline_context(&config.config);
     let processor = create_attributes_processor(
-        entries_pipeline_context(&config.config, entries),
+        pipeline_ctx,
         test_node("range-nack"),
         Arc::new(config),
         rt.config(),
     )
     .unwrap();
-    let mut context = Context::default();
-    context.materialize_context(&plan);
+    let policy = serde_json::from_value(json!([{"claim":"groups","store_as":"groups"}])).unwrap();
+    let context_fixture = ContextFixture::builder()
+        .authorized_identity(&policy)
+        .compile_standalone();
+    let identity = AuthorizedIdentity::new().with_claim_values("groups", ["one", "two"]);
+    let context = Context::default().with_metadata(context_fixture.form(Arrival {
+        headers: ArrivalHeaders::Pairs(&[]),
+        identity: Some(&identity),
+        peer: None,
+    }));
     let original_context = context.clone();
     let input = OtapPdata::new(context, fixture(SignalType::Logs, &[0])).test_subscribe_to(
         Interests::NACKS | Interests::RETURN_DATA,
@@ -1587,7 +1745,7 @@ fn context_shape_error_permanently_nacks_original_message() {
                 panic!("expected Nack");
             };
             assert!(nack.permanent);
-            assert!(nack.reason.contains("entry:member"));
+            assert!(nack.reason.contains("scalar"));
             assert_eq!(
                 nack.refused.payload_ref().encoded_bytes().unwrap(),
                 &original
@@ -1890,23 +2048,10 @@ fn named_selector_declares_and_materializes_required_composites() {
         .context_materialization_plan(&pipeline)
         .unwrap();
     let mut context = Context::default();
-    context.materialize_context(plan);
-    let materialized = context.materialized_context().unwrap();
-    assert!(
-        materialized
-            .entry(&ContextEntryName::try_from("request").unwrap())
-            .is_some()
-    );
-    assert!(
-        materialized
-            .entry(&ContextEntryName::try_from("absent").unwrap())
-            .is_none()
-    );
-    assert!(
-        materialized
-            .entry(&ContextEntryName::try_from("unselected").unwrap())
-            .is_none()
-    );
+    context = materialize_context(context, plan);
+    assert!(materialized_member(context.metadata(), "request", "number").is_some());
+    assert!(materialized_member(context.metadata(), "absent", "missing").is_none());
+    assert!(materialized_member(context.metadata(), "unselected", "value").is_none());
     let selected: AttributeSourceConfig = serde_json::from_value(source.clone()).unwrap();
     let selected = SourceReader::bind(
         &selected,
@@ -1954,8 +2099,14 @@ fn authorized_identity_selector_reads_only_captured_scalar_claims() {
         {"claim":"groups","store_as":"groups"}
     ]))
     .unwrap();
-    let mut metadata = otel_arrow_dfe_engine::pdata_context::Metadata::default();
-    metadata.capture_authorized_identity(&policy, &identity);
+    let context_fixture = ContextFixture::builder()
+        .authorized_identity(&policy)
+        .compile_standalone();
+    let metadata = context_fixture.form(Arrival {
+        headers: ArrivalHeaders::Pairs(&[]),
+        identity: Some(&identity),
+        peer: None,
+    });
     let input = OtapPdata::new_default(fixture(SignalType::Logs, &[0])).with_metadata(metadata);
     let (context, payload) = input.into_parts();
     for (names, expected) in [
@@ -2005,6 +2156,9 @@ fn authorized_identity_skips_blank_scalar_candidates() {
         {"claim":"sub","store_as":"sub"}, {"claim":"fallback","store_as":"fallback"}
     ]))
     .unwrap();
+    let context_fixture = ContextFixture::builder()
+        .authorized_identity(&policy)
+        .compile_standalone();
     let (source, _) = bind_source(
         json!({"domain":"authorized_identity","named":["sub","fallback"]}),
         json!({}),
@@ -2015,8 +2169,11 @@ fn authorized_identity_skips_blank_scalar_candidates() {
             if has_fallback {
                 identity = identity.with_claim_str("fallback", "  tenant-a  ");
             }
-            let mut metadata = otel_arrow_dfe_engine::pdata_context::Metadata::default();
-            metadata.capture_authorized_identity(&policy, &identity);
+            let metadata = context_fixture.form(Arrival {
+                headers: ArrivalHeaders::Pairs(&[]),
+                identity: Some(&identity),
+                peer: None,
+            });
             let input =
                 OtapPdata::new_default(fixture(SignalType::Logs, &[0])).with_metadata(metadata);
             let (context, _) = input.into_parts();
@@ -2029,7 +2186,7 @@ fn authorized_identity_skips_blank_scalar_candidates() {
 }
 
 /// Scenario: every source domain declares its reads and a live update requests a new primitive.
-/// Guarantees: declarations preserve header/identity name matching, retain all values for fallback and cardinality checks, and reject unbound updates.
+/// Guarantees: Identity reads select First without changing claim cardinality, other domains select All, and unbound updates are rejected.
 #[test]
 fn selector_declarations_and_live_update_binding_validation() {
     use otel_arrow_dfe_engine::pdata_context::{
@@ -2069,7 +2226,14 @@ fn selector_declarations_and_live_update_binding_validation() {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].target, expected);
         assert_eq!(entries[0].form, ContextEntrySelectorForm::Value);
-        assert_eq!(entries[0].take, ContextEntryTake::All);
+        assert_eq!(
+            entries[0].take,
+            if domain == Some("authorized_identity") {
+                ContextEntryTake::First
+            } else {
+                ContextEntryTake::All
+            }
+        );
     }
     let config = |name| json!({"actions":[{"action":"insert","key":"selected","context_value":{"domain":"transport_header","named":[name]}}]});
     assert!(AttributesProcessor::from_config(pipeline_context(), &config("host")).is_err());
@@ -2149,7 +2313,7 @@ fn context_declarations_follow_effective_value_actions() {
         let plan = pipeline_plan(&partial, entries.clone());
         for signal in [SignalType::Logs, SignalType::Metrics, SignalType::Traces] {
             let mut context = Context::default();
-            context.materialize_context(&plan);
+            context = materialize_context(context, &plan);
             run_with_entries(
                 partial.clone(),
                 entries.clone(),

@@ -20,11 +20,7 @@ groups:
               apply_to: [resource]
               actions:
                 - action: insert
-                  key: server.address
-                  context_value:
-                    named: [x-forwarded-host, x-azure-originalhost, host]
-                - action: insert
-                  key: http.host
+                  key: ingress.raw_host
                   context_value:
                     named: [x-forwarded-host, x-azure-originalhost, host]
           debug:

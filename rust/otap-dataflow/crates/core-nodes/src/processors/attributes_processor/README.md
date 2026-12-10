@@ -69,7 +69,8 @@ config:
       salt: "tenant-specific-salt"
 ```
 
-Supported `apply_to` values are `signal`, `resource`, and `scope`.
+Supported `apply_to` values are `signal`, `resource`, and `scope`. Unknown values
+are configuration errors at startup and during live updates.
 
 Supported actions:
 
@@ -135,8 +136,10 @@ A `context_value` requires a nonempty ordered `named` list. The `domain`
 defaults to `transport_header` for stored header names. Set it to
 `authorized_identity` for captured verified identity claims, or explicitly
 set `domain: null` for materialized composite names or qualified `entry:member`
-references. A bare composite name requires exactly one member. Primitive
-selectors do not accept qualified references.
+references. A bare composite name requires exactly one member; multi-member
+composites are rejected when binding the configuration. Select a qualified
+member such as `received:first` or `received:second` instead. Primitive selectors
+do not accept qualified references.
 
 Referenced composites and members must exist in the pipeline's context policy.
 Unknown composites or members are configuration errors. The engine materializes
@@ -151,9 +154,16 @@ text is projected unchanged as a string attribute, including numeric-looking
 text. For every domain, missing, binary, invalid UTF-8, empty, or whitespace-only
 values fall through to later `named` candidates in configured order. An
 unavailable source causes no attribute mutation. Usable text is not trimmed.
-Identity claims and composite members must be scalar. Multi-valued members
-and ambiguous multi-member composites permanently Nack the message instead of
-falling through. Literal empty strings remain supported.
+Identity claims and composite members must be scalar. Multi-valued claims or
+members permanently Nack the message instead of falling through, even for a
+one-item list. Literal empty strings remain supported.
+
+Use `upsert` to let a usable verified identity claim overwrite a sender-supplied
+attribute; `insert` preserves an existing value regardless of its provenance.
+Even with `upsert`, a missing or blank claim leaves incoming attributes unchanged.
+If routing or attribution requires verified provenance, require a usable claim
+at ingress or delete the incoming key in an earlier processor. With that earlier
+deletion, the attribute remains absent when no usable claim resolves.
 
 Only headers captured by receiver policy are accessible. Selection follows
 configured source-name order, not request arrival order. For each name, the
@@ -233,12 +243,12 @@ config:
     # Context value: read the first usable captured header.
     # Omitted domain defaults to transport_header; do not also set value.
     - action: insert
-      key: server.address
+      key: ingress.raw_host
       context_value:
         named: [x-forwarded-host, x-azure-originalhost, host]
 
     # Context value: read a captured verified identity claim.
-    - action: insert
+    - action: upsert
       key: auth.user.id
       context_value:
         domain: authorized_identity
@@ -299,11 +309,7 @@ config:
   apply_to: [resource]
   actions:
     - action: insert
-      key: server.address
-      context_value:
-        named: [x-forwarded-host, x-azure-originalhost, host]
-    - action: insert
-      key: http.host
+      key: ingress.raw_host
       context_value:
         named: [x-forwarded-host, x-azure-originalhost, host]
     - action: insert
@@ -314,8 +320,11 @@ config:
       signals: [logs]
 ```
 
-Headers are projected verbatim, including ports and comma-separated lists.
-This processor does not parse hosts or select elements within a header value.
+Headers are projected verbatim into the custom `ingress.raw_host` attribute,
+including ports and comma-separated lists. This processor does not parse hosts
+or select elements within a header value. For example, `api.example:8443` is not
+a valid `server.address` value; that convention requires `api.example` with a
+separate `server.port` of `8443`.
 Define `request_sequence` in `policies.context.entries` and configure capture
 for any primitive inputs it uses. The engine includes this selected composite
 in the receiver's materialization plan. The action has no effect when that
