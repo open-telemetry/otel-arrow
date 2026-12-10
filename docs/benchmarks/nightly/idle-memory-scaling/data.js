@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796872016212,
+  "lastUpdate": 1796928304053,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -5244,6 +5244,82 @@ window.BENCHMARK_DATA = {
             "value": 40.64,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.6 MiB, error=0.0%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Yuxiang Jiang",
+            "username": "1yuxiangJ",
+            "email": "y7760794@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "6d9c7d04792554ff7926b3ec7fc2d399a3961c31",
+          "message": "perf(otap-dataflow): remove mimalloc debug feature (#5079)\n\n# Change summary\n\nRemove the `debug` feature from the `mimalloc` workspace dependency in\n`rust/otap-dataflow/Cargo.toml` so production builds using `mimalloc` do\nnot incur debug overhead.\n\n## Related issue\n\n* Closes #5076\n\n## Validation\n\n* Verified no other `Cargo.toml` or source file in the repository relies\non `mimalloc`'s `debug` feature (`src/main.rs` only wires\n`mimalloc::MiMalloc` as the global allocator).\n* Ran `python3 ./tools/sanitycheck.py` and `cargo metadata --locked\n--no-deps --manifest-path rust/otap-dataflow/Cargo.toml`.\n\n## User-facing changes\n\nAdded a changelog entry at\n`rust/otap-dataflow/.chloggen/remove-mimalloc-debug-feature.yaml` noting\nthe removal of the `debug` feature from `mimalloc`.\n\n---------\n\nSigned-off-by: Yuxiang Jiang <286394628+1yuxiangJ@users.noreply.github.com>\nCo-authored-by: Yuxiang Jiang <286394628+1yuxiangJ@users.noreply.github.com>\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-09T23:21:59Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/6d9c7d04792554ff7926b3ec7fc2d399a3961c31"
+        },
+        "date": 1796928302805,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.81,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.84,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9993,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.39,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.7 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.54,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.5 MiB, error=0.3%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.64,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=2.7%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.37,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=0.8%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.11,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.3 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.76,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.7 MiB, error=0.2%"
           }
         ]
       }
