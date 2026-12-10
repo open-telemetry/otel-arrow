@@ -3076,9 +3076,9 @@ unchanged.
 The default `drain_timeout: 10s` is shorter than the maximum default retry
 horizon. Drain interruption does not wait out the remaining retry schedule; if
 the retained window cannot reach its terminal policy within the drain budget,
-any contiguous Acked prefix at the head still commits while drain times out
-with remaining uncommitted progress unchanged (including any already-Acked tail
-batches behind an unresolved earlier batch).
+any contiguous authorized prefix at the head still commits while drain times out
+with remaining uncommitted progress unchanged (including any already-authorized
+tail batches behind an unresolved earlier batch).
 
 Typed local outcomes that occur before an accepted publication, including
 `NoRoute`, do not fabricate a downstream Nack or Ack. The failed send consumes
@@ -3973,8 +3973,15 @@ On `DrainIngress` while downstream remains live:
    is already satisfied.
 6. Seal and flush a nonempty open batch when window capacity permits.
 7. Await terminal completion and apply Ack/Nack policy for all retained batches
-   in window order (committing any contiguous Acked head prefix; a Nack during
-   drain suppresses retries and leaves remaining batches uncommitted).
+   in window order, committing any contiguous authorized head prefix (Acked or
+   explicitly loss-authorized under `drop_and_continue`). During drain, a Nack
+   suppresses scheduling retry backoff. If that Nack exhausts
+   `retry.max_attempts` on an already-in-flight attempt, including when
+   `retry.max_attempts` is `1`, `on_retry_exhaustion` still applies: `fail`
+   terminates without advancing uncommitted progress, `drop_and_continue`
+   authorizes that slot for ordered commit, and `pause` retains the slot
+   without scheduling periodic retries. Any slot that stays unauthorized leaves
+   itself and all later batches uncommitted.
 8. If a carry-over exists, seed the next batch from its retained representation
    without rereading once a window slot frees, emit it, and await its terminal
    Ack/Nack policy.
