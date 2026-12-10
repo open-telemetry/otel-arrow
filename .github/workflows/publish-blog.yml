@@ -1,0 +1,80 @@
+name: Publish blog
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - blog/**
+      - tools/blog/**
+      - .github/workflows/publish-blog.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'open-telemetry/otel-arrow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    concurrency:
+      group: publish-blog
+      cancel-in-progress: false
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Check out posts and layouts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: source
+          sparse-checkout: |
+            blog
+            tools/blog
+          persist-credentials: false
+
+      - name: Render blog
+        working-directory: source
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --output hugo.tar.gz \
+            https://github.com/gohugoio/hugo/releases/download/v0.171.1/hugo_0.171.1_linux-amd64.tar.gz
+          echo 'fafdf1a78bb49fcf477407e11cb5a4e746cb819aeb870e80253b9e3a6be3537f  hugo.tar.gz' | sha256sum --check
+          tar -xzf hugo.tar.gz hugo
+          cd "$GITHUB_WORKSPACE/source"
+          "$RUNNER_TEMP/hugo" --config tools/blog/hugo.toml --noBuildLock --panicOnWarning
+
+      - name: Check out the Pages branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: benchmarks
+          path: site
+          sparse-checkout: docs/blog
+          persist-credentials: false
+
+      - name: Publish the blog subtree
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p docs/blog
+          rsync -a --delete ../source/dist/blog/ docs/blog/
+          git add -- docs/blog
+          if ! git diff --cached --quiet; then
+            gh auth setup-git --hostname github.com
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Publish blog"
+            # Benchmarks and other publishers also write to this branch.
+            for attempt in 1 2 3; do
+              git pull --rebase origin benchmarks
+              if git push origin HEAD:refs/heads/benchmarks; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+            done
+          fi
+          # A push with GITHUB_TOKEN does not trigger a branch-based Pages build.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent

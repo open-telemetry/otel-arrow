@@ -18,22 +18,25 @@ use crate::pipeline::filter::compare::compare;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CompareFunc {
     operator: Operator,
+    case_sensitive: bool,
     signature: Signature,
 }
 
 impl CompareFunc {
-    pub fn new(operator: Operator) -> Self {
+    pub fn new(operator: Operator, case_sensitive: bool) -> Self {
         Self {
             operator,
+            case_sensitive,
             signature: Signature::any(2, Volatility::Immutable),
         }
     }
 
     /// return an [`Expr`] that invokes this function on the given args
-    pub fn new_expr(left: Expr, operator: Operator, right: Expr) -> Expr {
+    pub fn new_expr(left: Expr, operator: Operator, right: Expr, case_sensitive: bool) -> Expr {
         Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(ScalarUDF::new_from_shared_impl(Arc::new(CompareFunc::new(
                 operator,
+                case_sensitive,
             )))),
             vec![left, right],
         ))
@@ -61,8 +64,13 @@ impl ScalarUDFImpl for CompareFunc {
             );
         }
 
-        let result = compare(&args.args[0], self.operator, &args.args[1])
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let result = compare(
+            &args.args[0],
+            self.operator,
+            &args.args[1],
+            self.case_sensitive,
+        )
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
 
         Ok(ColumnarValue::Array(Arc::new(result)))
     }
