@@ -444,8 +444,8 @@ or data loss:
 | --- | --- |
 | `diagnostic_kind` | `first_failure`, `summary`, or `recovery` |
 | `episode_seconds` | Time since the initial observed failure |
-| `interval_seconds` | Time since the previous report |
-| `successful_attempts`, `failed_attempts` | Counts since the previous report |
+| `interval_seconds` | Time since the previous selected report |
+| `successful_attempts`, `failed_attempts` | Counts since last selected report |
 | `suppressed_diagnostics` | Failures not individually logged in that interval |
 | `total_successful_attempts`, `total_failed_attempts` | Episode counts |
 | `total_suppressed_diagnostics` | Suppressed failures for the episode |
@@ -457,11 +457,14 @@ retry decision. Component documentation must define whether those fields
 describe the selected failure or the whole interval.
 
 The first report includes its triggering failure. Later reports include the
-current observation and exclude observations already covered by earlier
-reports. Error fields are evaluated only when a warning is selected and enabled.
-The first warning's encoded body and attributes are retained without formatting
-the record into a string. Later warnings do not replace this start snapshot.
-Success-triggered summaries reuse it; recovery is a separate INFO statement.
+current observation and exclude observations already covered by earlier reports.
+Error fields are evaluated only when a warning is selected and enabled. When
+that first warning is emitted, its encoded body and attributes are retained
+without formatting the record into a string; later warnings do not replace this
+start snapshot. Success-triggered summaries keep the current callsite and
+context, replaying those saved error fields if captured or emitting only the
+current callsite and counts if the initial warning was filtered out. Recovery is
+a separate INFO statement.
 
 The recovery attribute `episode.start_event` contains `event_name`, `scope`,
 `body`, `attributes`, and `dropped_attributes_count`.

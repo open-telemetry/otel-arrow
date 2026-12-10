@@ -5,16 +5,19 @@
 
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
-use otel_arrow_dfe_pdata::otlp::common::ProtoBuffer;
+use otel_arrow_dfe_pdata::otlp::common::{BoundedBuf, ProtoBuffer};
+use otel_arrow_dfe_pdata::proto::consts::{field_num::common::*, field_num::logs::*, wire_types};
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
     common::v1::{AnyValue, KeyValue, any_value::Value},
     logs::v1::LogRecord as ProtoRecord,
 };
+use otel_arrow_dfe_telemetry::common_attributes::SignalRegistrationAttributes;
 use otel_arrow_dfe_telemetry::diagnostics::{
     DiagnosticErrorKind, EpisodeSampler, IntervalSampler, SignalSet,
 };
 use otel_arrow_dfe_telemetry::event::{ObservedEvent, ObservedEventReporter};
 use otel_arrow_dfe_telemetry::log_filter::{RuntimeLogFilter, RuntimeLogFilterHandle};
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use otel_arrow_dfe_telemetry::self_tracing::encoder::DirectFieldVisitor;
 use otel_arrow_dfe_telemetry::self_tracing::{LogContext, LogRecord};
 use otel_arrow_dfe_telemetry::tracing_init::{ProviderSetup, TracingSetup};
@@ -398,4 +401,281 @@ fn nested_snapshot_is_bounded_and_reports_truncation() {
     visitor.record_log_record("episode.start_event", &saved);
     assert_eq!(visitor.dropped_count(), 1);
     let _ = ProtoRecord::decode(buf.as_ref()).expect("valid depth-limited record");
+}
+
+/// Scenario: WARN logging is disabled at episode start, then enabled before a success-triggered summary.
+/// Guarantees: Summary still emits with interval counts since the last selected report and without inventing a sample.
+#[test]
+fn filtered_start_allows_later_summary_without_invented_sample() {
+    let (setup, handle, rx) = setup("off");
+    let mut state = EpisodeSampler::new(setup.log_emitter());
+    let start = Instant::now();
+    let formats = Cell::new(0);
+    setup.with_subscriber(|| {
+        observe(
+            &mut state,
+            Err(DiagnosticErrorKind::Transport),
+            start,
+            start,
+            "hidden_start",
+            &formats,
+        );
+        observe(
+            &mut state,
+            Err(DiagnosticErrorKind::Transport),
+            start + Duration::from_secs(40),
+            start + Duration::from_secs(40),
+            "suppressed_mid",
+            &formats,
+        );
+        assert!(rx.is_empty());
+        handle.apply(Some(&LogLevel::try_from("warn".to_owned()).unwrap()));
+        // Reuse an in-flight start timestamp <= last_failure so this success produces
+        // a summary instead of clearing the episode as a recovery.
+        observe(
+            &mut state,
+            Ok(()),
+            start + Duration::from_secs(40),
+            start + Duration::from_secs(60),
+            "",
+            &formats,
+        );
+    });
+    assert_eq!(formats.get(), 1);
+    let (_, summary) = receive(&rx);
+    assert!(rx.is_empty());
+    assert_eq!(
+        attr(&summary.attributes, "diagnostic_kind"),
+        &Value::StringValue("summary".into())
+    );
+    assert_eq!(
+        attr(&summary.attributes, "failed_attempts"),
+        &Value::IntValue(1)
+    );
+    assert_eq!(
+        attr(&summary.attributes, "suppressed_diagnostics"),
+        &Value::IntValue(1)
+    );
+    assert_eq!(
+        attr(&summary.attributes, "successful_attempts"),
+        &Value::IntValue(1)
+    );
+    assert_eq!(
+        attr(&summary.attributes, "total_failed_attempts"),
+        &Value::IntValue(2)
+    );
+    assert_eq!(
+        attr(&summary.attributes, "total_successful_attempts"),
+        &Value::IntValue(1)
+    );
+    assert_eq!(
+        attr(&summary.attributes, "retryable"),
+        &Value::BoolValue(true)
+    );
+    assert_eq!(summary.body, Some(AnyValue::new_string("")));
+    assert!(
+        !summary
+            .attributes
+            .iter()
+            .any(|kv| kv.key == "episode.start_event")
+    );
+}
+
+/// Scenario: First failure emits at one callsite/context, and a due summary emits on success at another.
+/// Guarantees: Replayed summary uses the current callsite and entity context while keeping the saved error attributes.
+#[test]
+fn replayed_summary_keeps_current_callsite_and_context() {
+    thread_local! {
+        static ACTIVE_ENTITY: Cell<Option<EntityKey>> = const { Cell::new(None) };
+    }
+    fn current_context() -> LogContext {
+        ACTIVE_ENTITY.with(|cell| cell.get().into_iter().collect())
+    }
+
+    let registry = TelemetryRegistryHandle::new();
+    let entity_a = registry.register_entity(SignalRegistrationAttributes {
+        signal: SignalType::Logs,
+    });
+    let entity_b = registry.register_entity(SignalRegistrationAttributes {
+        signal: SignalType::Traces,
+    });
+
+    let level = LogLevel::try_from("warn".to_owned()).unwrap();
+    let (filter, _) = RuntimeLogFilter::new_configured(&level);
+    let (tx, rx) = flume::bounded(16);
+    let setup = TracingSetup::new(
+        ProviderSetup::InternalAsync {
+            reporter: ObservedEventReporter::new(Default::default(), tx),
+        },
+        level,
+        current_context,
+    )
+    .with_log_filter(filter);
+
+    let mut state = EpisodeSampler::new(setup.log_emitter());
+    let start = Instant::now();
+    setup.with_subscriber(|| {
+        ACTIVE_ENTITY.with(|c| c.set(Some(entity_a)));
+        let mut first = state.observe(Err(DiagnosticErrorKind::Transport), start, start);
+        otel_warn!(
+            logger: first,
+            "test.start_callsite",
+            message = "initial_body",
+            error = "initial_failure",
+            retryable = true
+        );
+
+        let mut suppressed = state.observe(
+            Err(DiagnosticErrorKind::Transport),
+            start + Duration::from_secs(10),
+            start + Duration::from_secs(10),
+        );
+        otel_warn!(
+            logger: suppressed,
+            "test.suppressed_callsite",
+            error = "suppressed_failure"
+        );
+
+        ACTIVE_ENTITY.with(|c| c.set(Some(entity_b)));
+        let mut summary = state.observe(Ok(()), start, start + Duration::from_secs(60));
+        otel_warn!(
+            logger: summary,
+            "test.summary_callsite",
+            message = "caller_message_is_replaced"
+        );
+    });
+    ACTIVE_ENTITY.with(|c| c.set(None));
+
+    let (first_record, _) = receive(&rx);
+    let (summary_record, summary_decoded) = receive(&rx);
+    assert!(rx.is_empty());
+
+    assert_eq!(first_record.callsite().name(), "test.start_callsite");
+    assert_eq!(summary_record.callsite().name(), "test.summary_callsite");
+    assert_eq!(summary_record.context.as_slice(), &[entity_b]);
+    assert_eq!(
+        summary_decoded.body,
+        Some(AnyValue::new_string("initial_body"))
+    );
+    assert_eq!(
+        attr(&summary_decoded.attributes, "error"),
+        &Value::StringValue("initial_failure".into())
+    );
+    assert_eq!(
+        attr(&summary_decoded.attributes, "retryable"),
+        &Value::BoolValue(true)
+    );
+    assert_eq!(
+        attr(&summary_decoded.attributes, "diagnostic_kind"),
+        &Value::StringValue("summary".into())
+    );
+}
+
+/// Scenario: Caller supplies saved LogRecord bytes whose AnyValue and KeyValue tags advertise truncated or non-UTF8 payloads.
+/// Guarantees: Nested snapshot encoding never panics, preserves valid sibling entries, and reports truncation once.
+#[test]
+fn malformed_saved_record_drops_corrupt_entries_without_panicking() {
+    let (setup, _, rx) = setup("warn");
+    let mut state = IntervalSampler::new(setup.log_emitter());
+    setup.with_subscriber(|| {
+        otel_warn!(logger: state.failure(Instant::now(), DiagnosticErrorKind::Other),
+            "test.saved", message = "seed");
+    });
+    let (mut saved, _) = receive(&rx);
+
+    fn encode_truncated_any_value(tag: u64, wire_type: u64, trailing: &[u8]) -> Vec<u8> {
+        let mut buf = ProtoBuffer::with_capacity(32);
+        let _ = buf.encode_field_tag(tag, wire_type);
+        let _ = buf.try_extend_slice(trailing);
+        buf.into_bytes().to_vec()
+    }
+
+    fn append_kv_raw(raw: &mut ProtoBuffer, key: &str, any_value_bytes: &[u8]) {
+        let _ = raw.encode_len_delimited(LOG_RECORD_ATTRIBUTES, |buf| {
+            buf.encode_string(KEY_VALUE_KEY, key)?;
+            buf.encode_len_delimited(KEY_VALUE_VALUE, |buf| buf.try_extend_slice(any_value_bytes))
+        });
+    }
+
+    let truncated_str =
+        encode_truncated_any_value(ANY_VALUE_STRING_VALUE, wire_types::LEN, &[10, b'a']);
+    let truncated_bool = encode_truncated_any_value(ANY_VALUE_BOOL_VALUE, wire_types::VARINT, &[]);
+    let truncated_int =
+        encode_truncated_any_value(ANY_VALUE_INT_VALUE, wire_types::VARINT, &[0x80]);
+    let truncated_double =
+        encode_truncated_any_value(ANY_VALUE_DOUBLE_VALUE, wire_types::FIXED64, &[1, 2]);
+    let truncated_array =
+        encode_truncated_any_value(ANY_VALUE_ARRAY_VALUE, wire_types::LEN, &[10, 0]);
+    let truncated_kvlist =
+        encode_truncated_any_value(ANY_VALUE_KVLIST_VALUE, wire_types::LEN, &[10, 0]);
+    let truncated_bytes =
+        encode_truncated_any_value(ANY_VALUE_BYTES_VALUE, wire_types::LEN, &[10, 0]);
+    let non_utf8_str =
+        encode_truncated_any_value(ANY_VALUE_STRING_VALUE, wire_types::LEN, &[2, 0xff, 0xfe]);
+
+    let mut raw_record = ProtoBuffer::with_capacity(512);
+    // Truncated body payload.
+    let _ = raw_record
+        .encode_len_delimited(LOG_RECORD_BODY, |buf| buf.try_extend_slice(&truncated_str));
+    // One valid sibling entry to verify outer recovery continues cleanly.
+    let mut ok_val = ProtoBuffer::with_capacity(16);
+    let _ = ok_val.encode_string(ANY_VALUE_STRING_VALUE, "yes");
+    append_kv_raw(&mut raw_record, "ok", ok_val.as_ref());
+    // Every truncated AnyValue variant + non-UTF8 string.
+    append_kv_raw(&mut raw_record, "bad_str", &truncated_str);
+    append_kv_raw(&mut raw_record, "bad_bool", &truncated_bool);
+    append_kv_raw(&mut raw_record, "bad_int", &truncated_int);
+    append_kv_raw(&mut raw_record, "bad_double", &truncated_double);
+    append_kv_raw(&mut raw_record, "bad_array", &truncated_array);
+    append_kv_raw(&mut raw_record, "bad_kvlist", &truncated_kvlist);
+    append_kv_raw(&mut raw_record, "bad_bytes", &truncated_bytes);
+    append_kv_raw(&mut raw_record, "bad_utf8", &non_utf8_str);
+    // Truncated KeyValue.value payload (RawKeyValue::value() -> None).
+    let _ = raw_record.encode_len_delimited(LOG_RECORD_ATTRIBUTES, |buf| {
+        buf.encode_string(KEY_VALUE_KEY, "bad_kv_value")?;
+        buf.encode_field_tag(KEY_VALUE_VALUE, wire_types::LEN)?;
+        buf.encode_varint(10)?;
+        buf.try_extend_slice(&[0])
+    });
+    // Array with valid prefix element followed by a truncated element.
+    let mut array_with_corrupt_elem = ProtoBuffer::with_capacity(64);
+    let _ = array_with_corrupt_elem.encode_len_delimited(ANY_VALUE_ARRAY_VALUE, |buf| {
+        buf.encode_len_delimited(ARRAY_VALUE_VALUES, |buf| {
+            buf.encode_string(ANY_VALUE_STRING_VALUE, "keep")
+        })?;
+        buf.encode_len_delimited(ARRAY_VALUE_VALUES, |buf| {
+            buf.try_extend_slice(&truncated_bool)
+        })
+    });
+    append_kv_raw(
+        &mut raw_record,
+        "partial_arr",
+        array_with_corrupt_elem.as_ref(),
+    );
+
+    saved.body_attrs_bytes = raw_record.into_bytes();
+
+    let mut out = ProtoBuffer::with_capacity_and_limit(16384, 16384);
+    let dropped = {
+        let mut visitor = DirectFieldVisitor::new(&mut out);
+        visitor.record_log_record("episode.start_event", &saved);
+        visitor.dropped_count()
+    };
+    assert_eq!(dropped, 1);
+
+    let decoded = ProtoRecord::decode(out.as_ref()).expect("valid output record");
+    let Value::KvlistValue(outer) = attr(&decoded.attributes, "episode.start_event") else {
+        panic!("expected episode.start_event map");
+    };
+    let Value::KvlistValue(inner_attrs) = attr(&outer.values, "attributes") else {
+        panic!("expected inner attributes map");
+    };
+    assert_eq!(
+        attr(&inner_attrs.values, "ok"),
+        &Value::StringValue("yes".into())
+    );
+    let Value::ArrayValue(arr) = attr(&inner_attrs.values, "partial_arr") else {
+        panic!("expected preserved array prefix");
+    };
+    assert_eq!(arr.values, vec![AnyValue::new_string("keep")]);
 }

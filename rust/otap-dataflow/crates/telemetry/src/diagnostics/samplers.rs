@@ -55,8 +55,10 @@ impl<E: AttributeEnum> SignalSet<IntervalSampler<E>> {
 /// Delivery episodes with independently filtered WARN and INFO records.
 ///
 /// Call `observe` before either logging macro, including when INFO is disabled.
-/// Only the episode's first failure event is retained if emitted. Recovery
-/// releases it even when INFO is disabled.
+/// Only the episode's first failure event is retained if WARN is enabled then;
+/// later summaries keep their current callsite and context, replaying the saved
+/// failure fields when available or omitting them if WARN was disabled at
+/// start. Recovery releases any saved event even when INFO is disabled.
 #[derive(Debug)]
 pub struct EpisodeSampler<E> {
     tracker: DiagnosticTracker<E>,
@@ -154,9 +156,11 @@ impl<E: AttributeEnum> DiagnosticEmission<'_, E> {
 
     /// Encodes one selected diagnostic. Exposed separately for sink-free benchmarks.
     ///
-    /// The first half of the budget holds ordinary fields; the remainder holds
-    /// counters and the optional nested sample. The saved prefix shares this
-    /// allocation, and end records traverse it through borrowed pdata views.
+    /// The first half of the budget holds ordinary fields (or replayed start
+    /// fields on success-triggered summaries when available, still using the
+    /// current callsite and context); the remainder holds counters and the
+    /// optional nested sample. The saved prefix shares this allocation, and end
+    /// records traverse it through borrowed pdata views.
     pub fn encode(&mut self, event: &Event<'_>, context: LogContext) -> LogRecord {
         self.encode_with(event, context, |visitor, saved| {
             visitor.record_log_record("episode.start_event", saved);
@@ -235,12 +239,8 @@ impl<E: AttributeEnum> DiagnosticEmission<'_, E> {
                 context: context.clone(),
             });
         }
-        let (callsite_id, context) = match &self.sample {
-            Sample::Replay(Some(saved)) => (saved.callsite_id.clone(), saved.context.clone()),
-            _ => (event.metadata().callsite(), context),
-        };
         LogRecord {
-            callsite_id,
+            callsite_id: event.metadata().callsite(),
             body_attrs_bytes: bytes,
             dropped_attributes_count: dropped.min(u32::from(u16::MAX)) as u16,
             context,
@@ -250,7 +250,7 @@ impl<E: AttributeEnum> DiagnosticEmission<'_, E> {
 
 impl<E: AttributeEnum> Sampler for DiagnosticEmission<'_, E> {
     fn should_sample(&mut self, _metadata: &Metadata<'_>) -> bool {
-        self.report.is_some() && !matches!(self.sample, Sample::Replay(None))
+        self.report.is_some()
     }
 }
 

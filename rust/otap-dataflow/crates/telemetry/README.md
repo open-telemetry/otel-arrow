@@ -196,9 +196,11 @@ Both helpers evaluate the supplied signal once and include the `signal` attribut
 automatically. Do not repeat it among the event fields. The lower-level
 `failure`/`observe` methods still accept explicit timestamps for controlled clocks.
 
-`EpisodeSampler` retains the first warning for a map-valued snapshot in the
-recovery record. `IntervalSampler` only emits periodic warnings and retains no
-record. Both append counters through the engine's structured sink. See the
+`EpisodeSampler` retains the first warning's fields when emitted, attaching
+them as a map-valued snapshot in the recovery record (summaries keep their
+own callsite and context, replaying those fields if available).
+`IntervalSampler` only emits periodic warnings and retains no record. Both
+append counters through the engine's structured sink. See the
 [episode policy](../../docs/telemetry/events-guide.md#repeated-operation-failures).
 
 The general hook still supports temporary adapters; the

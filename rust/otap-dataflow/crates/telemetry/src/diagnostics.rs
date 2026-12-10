@@ -151,9 +151,9 @@ pub struct DiagnosticReport<E> {
     pub kind: ReportKind,
     /// Time since the initial observed failure, not measured service downtime.
     pub episode_duration: Duration,
-    /// Time covered by `interval`.
+    /// Time covered by `interval` since the previous selected report.
     pub interval_duration: Duration,
-    /// Counts since the previous report, including this observation.
+    /// Counts since the previous selected report (even if filtered out), including this observation.
     pub interval: Counts<E>,
     /// Counts since the episode began, including this observation.
     pub total: Counts<E>,

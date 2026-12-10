@@ -176,28 +176,30 @@ mod bounded {
         encode(buf)
     }
 
-    /// Encodes any value as a length-delimited `tag`.
+    /// Encodes any value at `depth` as a length-delimited `tag`.
     pub fn value_encoder<B: BoundedBuf>(
         buf: &mut B,
         tag: u64,
+        depth: usize,
         value: &mut impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
     ) -> TruncateResult {
         buf.encode_len_delimited(tag, |buf| {
-            let mut encoder = ValueEncoder::new(buf);
+            let mut encoder = ValueEncoder::with_depth(buf, depth);
             value(&mut encoder)
         })
     }
 
-    /// Encodes a `KeyValue` as a length-delimited `tag`.
+    /// Encodes a `KeyValue` at `depth` as a length-delimited `tag`.
     pub fn key_value_encoder<B: BoundedBuf>(
         buf: &mut B,
         tag: u64,
         key: &str,
+        depth: usize,
         value: &mut impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
     ) -> TruncateResult {
-        buf.encode_len_delimited(tag, |buf| {
-            buf.encode_string(KEY_VALUE_KEY, key)?;
-            value_encoder(buf, KEY_VALUE_VALUE, value)
+        any_keyvalue(buf, tag, key, |buf| {
+            let mut encoder = ValueEncoder::with_depth(buf, depth);
+            value(&mut encoder)
         })
     }
 
@@ -447,178 +449,89 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
     /// nested truncation counts this top-level attribute once, like a truncated
     /// string. The saved record's own dropped count is included inside the map.
     pub fn record_log_record(&mut self, key: &str, record: &LogRecord) {
-        let budget = self.buf.remaining().div_ceil(2);
-        let mut truncation = Truncation::None;
-        let result = self.buf.try_atomic(|buf| {
-            buf.with_max_remaining(budget, |buf| {
-                buf.encode_len_delimited(LOG_RECORD_ATTRIBUTES, |buf| {
-                    buf.encode_string(KEY_VALUE_KEY, key)?;
-                    buf.encode_len_delimited(KEY_VALUE_VALUE, |buf| {
-                        buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
-                            let view = RawLogRecord::new(&record.body_attrs_bytes);
-                            truncation.combine(Self::map_entry(buf, b"event_name", |buf| {
-                                bounded::string_truncating(
-                                    buf,
-                                    ANY_VALUE_STRING_VALUE,
-                                    record.callsite().name(),
-                                )
-                            }));
-                            truncation.combine(Self::map_entry(buf, b"scope", |buf| {
-                                bounded::string_truncating(
-                                    buf,
-                                    ANY_VALUE_STRING_VALUE,
-                                    record.callsite().target(),
-                                )
-                            }));
-                            if let Some(body) = view.body() {
-                                truncation.combine(Self::map_entry(buf, b"body", |buf| {
-                                    Self::encode_value_view(buf, &body, 0)
-                                }));
-                            }
-                            truncation.combine(Self::map_entry(buf, b"attributes", |buf| {
-                                Self::encode_kvlist(buf, view.attributes(), 0)
-                            }));
-                            truncation.combine(Self::map_entry(
-                                buf,
-                                b"dropped_attributes_count",
-                                |buf| {
-                                    bounded::primtiive_field(
-                                        buf,
-                                        ANY_VALUE_INT_VALUE,
-                                        wire_types::VARINT,
-                                        |buf| {
-                                            buf.encode_varint(u64::from(
-                                                record.dropped_attributes_count,
-                                            ))
-                                        },
-                                    )
-                                    .map(Truncation::from)
-                                },
-                            ));
-                            Ok::<_, EncodeFailure>(())
-                        })
-                    })
-                })
+        self.write_attribute(key, |buf| {
+            let mut value = ValueEncoder::new(buf);
+            value.map(|map| {
+                let mut truncation = Truncation::None;
+                let view = RawLogRecord::new(&record.body_attrs_bytes);
+                truncation.combine(
+                    map.entry_bounded("event_name", |v| v.encode_str(record.callsite().name())),
+                );
+                truncation.combine(
+                    map.entry_bounded("scope", |v| v.encode_str(record.callsite().target())),
+                );
+                if let Some(body) = view.body() {
+                    truncation
+                        .combine(map.entry_bounded("body", |v| Self::encode_value_view(v, &body)));
+                }
+                truncation.combine(
+                    map.entry_bounded("attributes", |v| Self::encode_kvlist(v, view.attributes())),
+                );
+                truncation.combine(map.entry_bounded("dropped_attributes_count", |v| {
+                    v.encode_i64(i64::from(record.dropped_attributes_count))
+                }));
+                Ok(truncation)
             })
         });
-        if result.is_err() || truncation == Truncation::Some {
-            self.dropped_count = self.dropped_count.saturating_add(1);
-        }
-    }
-
-    /// Writes one whole map entry, rolling it back if even its framing cannot fit.
-    fn map_entry(
-        buf: &mut B,
-        key: &[u8],
-        value: impl FnOnce(&mut B) -> TruncateResult,
-    ) -> Truncation {
-        let budget = buf.remaining().div_ceil(2);
-        let mut truncation = Truncation::None;
-        let result = buf.try_atomic(|buf| {
-            buf.with_max_remaining(budget, |buf| {
-                buf.encode_len_delimited(KEY_VALUE_LIST_VALUES, |buf| {
-                    buf.encode_bytes(KEY_VALUE_KEY, key)?;
-                    buf.encode_len_delimited(KEY_VALUE_VALUE, |buf| {
-                        truncation = value(buf)?;
-                        Ok::<_, EncodeFailure>(())
-                    })
-                })
-            })
-        });
-        if result.is_err() {
-            Truncation::Some
-        } else {
-            truncation
-        }
     }
 
     /// Encodes borrowed key-value entries into an OTLP `kvlist_value`.
     fn encode_kvlist<A: AttributeView>(
-        buf: &mut B,
+        value: &mut ValueEncoder<'_, B>,
         attrs: impl IntoIterator<Item = A>,
-        depth: usize,
     ) -> TruncateResult {
-        let mut truncation = Truncation::None;
-        buf.encode_len_delimited(ANY_VALUE_KVLIST_VALUE, |buf| {
+        value.map(|map| {
+            let mut truncation = Truncation::None;
             for attr in attrs {
-                truncation.combine(Self::map_entry(buf, attr.key(), |buf| match attr.value() {
-                    Some(value) => Self::encode_value_view(buf, &value, depth),
-                    None => Ok(Truncation::None),
+                let Ok(key) = std::str::from_utf8(attr.key()) else {
+                    truncation = Truncation::Some;
+                    continue;
+                };
+                truncation.combine(map.entry_bounded(key, |v| {
+                    let val = attr.value().ok_or(EncodeFailure::Dropped)?;
+                    Self::encode_value_view(v, &val)
                 }));
             }
-            Ok::<_, EncodeFailure>(())
-        })?;
-        Ok(truncation)
+            Ok(truncation)
+        })
     }
 
     /// Converts borrowed values directly to bounded protobuf without a value tree.
     fn encode_value_view<'a, V: AnyValueView<'a>>(
-        buf: &mut B,
+        val: &mut ValueEncoder<'_, B>,
         value: &V,
-        depth: usize,
     ) -> TruncateResult {
-        if depth == 16 {
-            return Err(EncodeFailure::Dropped);
-        }
         match value.value_type() {
-            ValueType::Empty => Ok(Truncation::None),
+            ValueType::Empty => val.encode_empty(),
             ValueType::String => {
-                let text = std::str::from_utf8(value.as_string().expect("string view"))
-                    .map_err(|_| EncodeFailure::Dropped)?;
-                bounded::string_truncating(buf, ANY_VALUE_STRING_VALUE, text)
+                let bytes = value.as_string().ok_or(EncodeFailure::Dropped)?;
+                let text = std::str::from_utf8(bytes).map_err(|_| EncodeFailure::Dropped)?;
+                val.encode_str(text)
             }
-            ValueType::Bool => {
-                bounded::primtiive_field(buf, ANY_VALUE_BOOL_VALUE, wire_types::VARINT, |buf| {
-                    buf.encode_varint(u64::from(value.as_bool().expect("bool view")))
-                })
-                .map(Truncation::from)
-            }
-            ValueType::Int64 => {
-                bounded::primtiive_field(buf, ANY_VALUE_INT_VALUE, wire_types::VARINT, |buf| {
-                    buf.encode_varint(value.as_int64().expect("integer view") as u64)
-                })
-                .map(Truncation::from)
-            }
-            ValueType::Double => {
-                bounded::primtiive_field(buf, ANY_VALUE_DOUBLE_VALUE, wire_types::FIXED64, |buf| {
-                    buf.try_extend_slice(&value.as_double().expect("double view").to_le_bytes())
-                })
-                .map(Truncation::from)
-            }
-            ValueType::Bytes => {
-                buf.encode_bytes(ANY_VALUE_BYTES_VALUE, value.as_bytes().expect("bytes view"))?;
-                Ok(Truncation::None)
-            }
+            ValueType::Bool => val.encode_bool(value.as_bool().ok_or(EncodeFailure::Dropped)?),
+            ValueType::Int64 => val.encode_i64(value.as_int64().ok_or(EncodeFailure::Dropped)?),
+            ValueType::Double => val.encode_f64(value.as_double().ok_or(EncodeFailure::Dropped)?),
+            ValueType::Bytes => val.encode_bytes(value.as_bytes().ok_or(EncodeFailure::Dropped)?),
             ValueType::Array => {
-                let mut truncation = Truncation::None;
-                buf.encode_len_delimited(ANY_VALUE_ARRAY_VALUE, |buf| {
-                    for child in value.as_array().expect("array view") {
-                        let budget = buf.remaining().div_ceil(2);
-                        let mut item_truncation = Truncation::None;
-                        let result = buf.try_atomic(|buf| {
-                            buf.with_max_remaining(budget, |buf| {
-                                buf.encode_len_delimited(ARRAY_VALUE_VALUES, |buf| {
-                                    item_truncation =
-                                        Self::encode_value_view(buf, &child, depth + 1)?;
-                                    Ok::<_, EncodeFailure>(())
-                                })
-                            })
-                        });
-                        match result {
-                            Ok(()) => truncation.combine(item_truncation),
-                            Err(_) => {
+                let items = value.as_array().ok_or(EncodeFailure::Dropped)?;
+                val.array(|arr| {
+                    let mut truncation = Truncation::None;
+                    for child in items {
+                        match arr.element_bounded(|v| Self::encode_value_view(v, &child)) {
+                            Some(item_trunc) => truncation.combine(item_trunc),
+                            None => {
                                 // Keep a prefix rather than changing array element positions.
                                 truncation = Truncation::Some;
                                 break;
                             }
                         }
                     }
-                    Ok::<_, EncodeFailure>(())
-                })?;
-                Ok(truncation)
+                    Ok(truncation)
+                })
             }
             ValueType::KeyValueList => {
-                Self::encode_kvlist(buf, value.as_kvlist().expect("map view"), depth + 1)
+                let attrs = value.as_kvlist().ok_or(EncodeFailure::Dropped)?;
+                Self::encode_kvlist(val, attrs)
             }
         }
     }
@@ -714,9 +627,13 @@ impl<B: BoundedBuf> std::fmt::Write for BoundedBufFmt<'_, B> {
     }
 }
 
+/// Maximum nested AnyValue container levels allowed in encoded values.
+const MAX_VALUE_DEPTH: usize = 16;
+
 /// Encodes one AnyValue into a bounded buffer, used for nested encoding.
 struct ValueEncoder<'a, B: BoundedBuf> {
     buf: &'a mut B,
+    depth: usize,
 
     /// ensures at most one value is written.
     #[cfg(debug_assertions)]
@@ -725,8 +642,13 @@ struct ValueEncoder<'a, B: BoundedBuf> {
 
 impl<'a, B: BoundedBuf> ValueEncoder<'a, B> {
     fn new(buf: &'a mut B) -> Self {
+        Self::with_depth(buf, 0)
+    }
+
+    fn with_depth(buf: &'a mut B, depth: usize) -> Self {
         Self {
             buf,
+            depth,
             #[cfg(debug_assertions)]
             single: false,
         }
@@ -744,45 +666,63 @@ impl<'a, B: BoundedBuf> ValueEncoder<'a, B> {
         f(self.buf)
     }
 
-    /// Encocdes a length-delimited container; `body` reports lost content.
+    /// Encodes a length-delimited container; `body` reports lost content.
     fn nested(
         &mut self,
         field: u64,
         body: impl FnOnce(&mut NestedEncoder<'_, B>) -> TruncateResult,
     ) -> TruncateResult {
+        if self.depth >= MAX_VALUE_DEPTH {
+            return Err(EncodeFailure::Dropped);
+        }
+        let next_depth = self.depth + 1;
         self.once(|buf| {
             buf.encode_len_delimited(field, |buf| {
-                let mut encoder = NestedEncoder::new(buf);
+                let mut encoder = NestedEncoder::with_depth(buf, next_depth);
                 body(&mut encoder)
             })
         })
+    }
+
+    fn encode_empty(&mut self) -> TruncateResult {
+        self.once(|_| Ok(Truncation::None))
     }
 
     fn encode_str(&mut self, value: &str) -> TruncateResult {
         self.once(|buf| bounded::string_truncating(buf, ANY_VALUE_STRING_VALUE, value))
     }
 
-    fn encode_i64(&mut self, value: i64) -> EncodeResult {
+    fn encode_bytes(&mut self, value: &[u8]) -> TruncateResult {
+        self.once(|buf| {
+            buf.encode_bytes(ANY_VALUE_BYTES_VALUE, value)?;
+            Ok(Truncation::None)
+        })
+    }
+
+    fn encode_i64(&mut self, value: i64) -> TruncateResult {
         self.once(|buf| {
             bounded::primtiive_field(buf, ANY_VALUE_INT_VALUE, wire_types::VARINT, |buf| {
                 buf.encode_varint(value as u64)
-            })
+            })?;
+            Ok(Truncation::None)
         })
     }
 
-    fn encode_f64(&mut self, value: f64) -> EncodeResult {
+    fn encode_f64(&mut self, value: f64) -> TruncateResult {
         self.once(|buf| {
             bounded::primtiive_field(buf, ANY_VALUE_DOUBLE_VALUE, wire_types::FIXED64, |buf| {
                 buf.try_extend_slice(&value.to_le_bytes())
-            })
+            })?;
+            Ok(Truncation::None)
         })
     }
 
-    fn encode_bool(&mut self, value: bool) -> EncodeResult {
+    fn encode_bool(&mut self, value: bool) -> TruncateResult {
         self.once(|buf| {
             bounded::primtiive_field(buf, ANY_VALUE_BOOL_VALUE, wire_types::VARINT, |buf| {
                 buf.encode_varint(u64::from(value))
-            })
+            })?;
+            Ok(Truncation::None)
         })
     }
 
@@ -804,11 +744,12 @@ impl<'a, B: BoundedBuf> ValueEncoder<'a, B> {
 /// Encodes the members of a nested map or array.
 struct NestedEncoder<'a, B: BoundedBuf> {
     buf: &'a mut B,
+    depth: usize,
 }
 
 impl<'a, B: BoundedBuf> NestedEncoder<'a, B> {
-    fn new(buf: &'a mut B) -> Self {
-        Self { buf }
+    fn with_depth(buf: &'a mut B, depth: usize) -> Self {
+        Self { buf, depth }
     }
 
     fn entry(
@@ -816,14 +757,57 @@ impl<'a, B: BoundedBuf> NestedEncoder<'a, B> {
         key: &str,
         mut f: impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
     ) -> TruncateResult {
-        bounded::key_value_encoder(self.buf, KEY_VALUE_LIST_VALUES, key, &mut f)
+        bounded::key_value_encoder(self.buf, KEY_VALUE_LIST_VALUES, key, self.depth, &mut f)
     }
 
     fn element(
         &mut self,
         mut f: impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
     ) -> TruncateResult {
-        bounded::value_encoder(self.buf, ARRAY_VALUE_VALUES, &mut f)
+        bounded::value_encoder(self.buf, ARRAY_VALUE_VALUES, self.depth, &mut f)
+    }
+
+    /// Encodes one member atomically inside half the remaining buffer budget.
+    fn bounded_member(
+        &mut self,
+        encode: impl FnOnce(&mut B, usize) -> TruncateResult,
+    ) -> Result<Truncation, ()> {
+        let budget = self.buf.remaining().div_ceil(2);
+        let depth = self.depth;
+        let mut truncation = Truncation::None;
+        self.buf
+            .try_atomic(|buf| {
+                buf.with_max_remaining(budget, |buf| {
+                    truncation = encode(buf, depth)?;
+                    Ok::<_, EncodeFailure>(())
+                })
+            })
+            .map(|()| truncation)
+            .map_err(|_| ())
+    }
+
+    /// Encodes one map entry atomically in half remaining space, rolling back on drop/error.
+    fn entry_bounded(
+        &mut self,
+        key: &str,
+        mut f: impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
+    ) -> Truncation {
+        self.bounded_member(|buf, depth| {
+            bounded::key_value_encoder(buf, KEY_VALUE_LIST_VALUES, key, depth, &mut f)
+        })
+        .unwrap_or(Truncation::Some)
+    }
+
+    /// Encodes one array element atomically in half remaining space.
+    /// Returns `None` if rolled back so callers can preserve prefix indices.
+    fn element_bounded(
+        &mut self,
+        mut f: impl FnMut(&mut ValueEncoder<'_, B>) -> TruncateResult,
+    ) -> Option<Truncation> {
+        self.bounded_member(|buf, depth| {
+            bounded::value_encoder(buf, ARRAY_VALUE_VALUES, depth, &mut f)
+        })
+        .ok()
     }
 }
 
@@ -914,10 +898,6 @@ pub(crate) fn encode_config_resource_field(
     Ok(buf.into_bytes())
 }
 
-fn no_trunc(_: ()) -> Truncation {
-    Truncation::None
-}
-
 /// Encodes one configured resource or scope attribute value.
 fn encode_config_value<B: BoundedBuf>(
     w: &mut ValueEncoder<'_, B>,
@@ -925,18 +905,18 @@ fn encode_config_value<B: BoundedBuf>(
 ) -> TruncateResult {
     match value {
         ConfigAttributeValue::String(v) => w.encode_str(v),
-        ConfigAttributeValue::Bool(v) => w.encode_bool(*v).map(no_trunc),
-        ConfigAttributeValue::I64(v) => w.encode_i64(*v).map(no_trunc),
-        ConfigAttributeValue::F64(v) => w.encode_f64(*v).map(no_trunc),
+        ConfigAttributeValue::Bool(v) => w.encode_bool(*v),
+        ConfigAttributeValue::I64(v) => w.encode_i64(*v),
+        ConfigAttributeValue::F64(v) => w.encode_f64(*v),
         ConfigAttributeValue::Array(values) => w.array(|a| match values {
             ConfigAttributeValueArray::Bool(vs) => {
-                encode_array_elements(a, vs, |w, v| w.encode_bool(*v).map(no_trunc))
+                encode_array_elements(a, vs, |w, v| w.encode_bool(*v))
             }
             ConfigAttributeValueArray::I64(vs) => {
-                encode_array_elements(a, vs, |w, v| w.encode_i64(*v).map(no_trunc))
+                encode_array_elements(a, vs, |w, v| w.encode_i64(*v))
             }
             ConfigAttributeValueArray::F64(vs) => {
-                encode_array_elements(a, vs, |w, v| w.encode_f64(*v).map(no_trunc))
+                encode_array_elements(a, vs, |w, v| w.encode_f64(*v))
             }
             ConfigAttributeValueArray::String(vs) => {
                 encode_array_elements(a, vs, |w, v| w.encode_str(v))
@@ -969,7 +949,7 @@ fn encode_scope_or_resource_attribute(
     // TODO(4453): Revisit resource/scope truncation handling at the owning layer.
     // For now, preserve the existing all-or-nothing attribute policy.
     buf.try_atomic(
-        |buf| match bounded::key_value_encoder(buf, field, key, &mut f)? {
+        |buf| match bounded::key_value_encoder(buf, field, key, 0, &mut f)? {
             Truncation::None => Ok(()),
             Truncation::Some => Err(EncodeFailure::Dropped),
         },
@@ -1059,10 +1039,10 @@ fn encode_attribute_value<B: BoundedBuf>(
 ) -> TruncateResult {
     match value {
         AttributeValue::String(v) => buf.encode_str(v),
-        AttributeValue::Boolean(v) => buf.encode_bool(*v).map(no_trunc),
-        AttributeValue::Int(v) => buf.encode_i64(*v).map(no_trunc),
-        AttributeValue::UInt(v) => buf.encode_i64(*v as i64).map(no_trunc),
-        AttributeValue::Double(v) => buf.encode_f64(*v).map(no_trunc),
+        AttributeValue::Boolean(v) => buf.encode_bool(*v),
+        AttributeValue::Int(v) => buf.encode_i64(*v),
+        AttributeValue::UInt(v) => buf.encode_i64(*v as i64),
+        AttributeValue::Double(v) => buf.encode_f64(*v),
         AttributeValue::Map(m) => buf.map(|buf| {
             for (k, v) in m {
                 if Truncation::Some == buf.entry(k, |w| encode_attribute_value(w, v))? {
@@ -1643,7 +1623,7 @@ mod tests {
             Ok(Truncation::None)
         };
 
-        let _ = bounded::value_encoder(&mut buf, LOG_RECORD_BODY, &mut write);
+        let _ = bounded::value_encoder(&mut buf, LOG_RECORD_BODY, 0, &mut write);
     }
 
     /// Scenario: four large string attributes compete for a 256-byte buffer.

@@ -352,7 +352,7 @@ impl StyledBufWriter<'_> {
                     let _ = self.write_all(b", ");
                 }
                 first = false;
-                let _ = self.write_all(attr.key());
+                self.write_escaped_text(attr.key());
                 let _ = self.write_all(b"=");
                 match attr.value() {
                     Some(v) => self.write_any_value(&v),
@@ -365,12 +365,46 @@ impl StyledBufWriter<'_> {
         }
     }
 
+    /// Write untrusted text while escaping control characters so console output
+    /// stays single-line and free of terminal control sequences.
+    fn write_escaped_text(&mut self, bytes: &[u8]) {
+        if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+            let _ = self.write_all(bytes);
+            return;
+        }
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if self.is_full() {
+                    return;
+                }
+                if c.is_control() {
+                    for escaped in c.escape_debug() {
+                        if self.is_full() {
+                            return;
+                        }
+                        let mut buf = [0u8; 4];
+                        let _ = self.write_all(escaped.encode_utf8(&mut buf).as_bytes());
+                    }
+                } else {
+                    let mut buf = [0u8; 4];
+                    let _ = self.write_all(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            for &b in chunk.invalid() {
+                if self.is_full() {
+                    return;
+                }
+                let _ = write!(self, "\\x{b:02x}");
+            }
+        }
+    }
+
     /// Write an AnyValue to buffer (strings unquoted).
     fn write_any_value<'b>(&mut self, value: &impl AnyValueView<'b>) {
         match value.value_type() {
             ValueType::String => {
                 if let Some(s) = value.as_string() {
-                    let _ = self.write_all(s);
+                    self.write_escaped_text(s);
                 }
             }
             ValueType::Int64 => {
@@ -423,7 +457,7 @@ impl StyledBufWriter<'_> {
                             let _ = self.write_all(b", ");
                         }
                         first = false;
-                        let _ = self.write_all(kv.key());
+                        self.write_escaped_text(kv.key());
                         if let Some(val) = kv.value() {
                             let _ = self.write_all(b"=");
                             self.write_any_value(&val);
@@ -473,7 +507,7 @@ impl StyledBufWriter<'_> {
             },
         };
         self.write_styled(code, |w| {
-            let _ = w.write_all(text);
+            w.write_escaped_text(text);
         });
         let _ = self.write_all(b" ");
     }
@@ -977,6 +1011,50 @@ mod tests {
         ] {
             assert_eq!(ConsoleWriter::target_stream(&level), StreamId::Stderr);
         }
+    }
+
+    /// Scenario: Log body, attributes, keys, and nested map/array strings contain newlines and terminal escapes.
+    /// Guarantees: Console formatting keeps output single-line and escapes control characters across nested values.
+    #[test]
+    fn console_formatter_escapes_control_chars_in_nested_values() {
+        let proto_record = ProtoLogRecord {
+            body: Some(AnyValue::new_string(
+                "line1\nINFO fake\x1b[31mred\r\"quoted\"",
+            )),
+            attributes: vec![
+                KeyValue::new("k\ne", AnyValue::new_string("v\x1b[0m")),
+                KeyValue::new(
+                    "episode.start_event",
+                    AnyValue::new_kvlist(vec![
+                        KeyValue::new("body", AnyValue::new_string("nested\nbody\x1b[32m")),
+                        KeyValue::new(
+                            "nested\rkey",
+                            AnyValue::new_array(vec![AnyValue::new_string("item\t1\n2")]),
+                        ),
+                    ]),
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let record = LogRecord {
+            callsite_id: tracing::callsite::Identifier(&TEST_CALLSITE),
+            body_attrs_bytes: Bytes::from(proto_record.encode_to_vec()),
+            dropped_attributes_count: 0,
+            context: LogContext::new(),
+        };
+
+        let output = format_log_record_to_string(None, &record);
+        assert!(output.ends_with('\n'));
+        let line = &output[..output.len() - 1];
+        assert!(
+            !line.chars().any(char::is_control),
+            "unexpected control char in console line: {line:?}"
+        );
+        assert!(line.contains(r#"line1\nINFO fake\u{1b}[31mred\r"quoted""#));
+        assert!(line.contains(r#"k\ne=v\u{1b}[0m"#));
+        assert!(line.contains(r#"body=nested\nbody\u{1b}[32m"#));
+        assert!(line.contains(r#"nested\rkey=[item\t1\n2]"#));
     }
 
     static TEST_CALLSITE: TestCallsite = TestCallsite;
