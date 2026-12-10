@@ -1,7 +1,7 @@
 ---
 Proposal Name: delta-ingest-placement
 Start Date: 2026-12-07
-RFC PR: Pending
+RFC PR: https://github.com/open-telemetry/otel-arrow/pull/5088
 Tracking Issue: Pending
 ---
 
