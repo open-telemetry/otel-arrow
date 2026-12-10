@@ -150,12 +150,14 @@ impl<
             rollout.state = RolloutLifecycleState::Running;
         });
 
-        let result = match plan.action {
-            RolloutAction::Create => self.run_create_rollout(&plan),
-            RolloutAction::NoOp => Ok(()),
-            RolloutAction::Replace => self.run_replace_rollout(&plan),
-            RolloutAction::Resize => self.run_resize_rollout(&plan),
-        };
+        let result = self
+            .drain_residual_instances(&plan)
+            .and_then(|()| match plan.action {
+                RolloutAction::Create => self.run_create_rollout(&plan),
+                RolloutAction::NoOp => Ok(()),
+                RolloutAction::Replace => self.run_replace_rollout(&plan),
+                RolloutAction::Resize => self.run_resize_rollout(&plan),
+            });
 
         match result {
             Ok(()) => {
@@ -179,6 +181,56 @@ impl<
         }
 
         self.finish_rollout(&plan.pipeline_key, &plan.rollout.rollout_id);
+    }
+
+    fn drain_residual_instances(
+        &self,
+        plan: &CandidateRolloutPlan,
+    ) -> Result<(), RolloutExecutionError> {
+        if plan.residual_instances.is_empty() {
+            return Ok(());
+        }
+        let results = self.cleanup_instances(
+            &plan.residual_instances,
+            plan.drain_timeout_secs,
+            "uncommitted worker cleanup",
+        );
+        let mut by_core = BTreeMap::<_, Vec<_>>::new();
+        for (key, result) in plan.residual_instances.iter().zip(results) {
+            let errors = by_core.entry(key.core_id).or_default();
+            if let Err(error) = result {
+                errors.push(format!(
+                    "could not retire core {} generation {}: {error}",
+                    key.core_id, key.deployment_generation
+                ));
+            }
+        }
+        let mut errors = Vec::new();
+        for (core, failures) in by_core {
+            let (state, detail) = if failures.is_empty() {
+                if !plan.current_serving_generations.contains_key(&core) {
+                    self.observed_state_store
+                        .clear_pipeline_serving_generation(plan.pipeline_key.clone(), core);
+                }
+                ("retired", None)
+            } else {
+                let detail = failures.join("; ");
+                errors.push(detail.clone());
+                ("failed", Some(detail))
+            };
+            self.update_rollout_core_state(
+                &plan.pipeline_key,
+                &plan.rollout.rollout_id,
+                core,
+                state,
+                detail,
+            );
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(RolloutExecutionError::Failed(errors.join("; ")))
+        }
     }
 
     /// Drives one pipeline shutdown operation to completion or failure.

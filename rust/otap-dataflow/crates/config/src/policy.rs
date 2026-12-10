@@ -946,8 +946,12 @@ pub struct ResourcesPolicy {
     /// CPU core allocation strategy for this pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_allocation: Option<CoreAllocation>,
-    /// Fixed-size shared CPU sets declared at the root policy scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Fixed-size shared CPU sets declared under unique names at the root policy scope.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_cpu_pools"
+    )]
     pub cpu_pools: Option<BTreeMap<String, CpuPool>>,
     /// Optional process-wide memory limiter configuration.
     ///
@@ -970,6 +974,44 @@ pub struct ResourcesPolicy {
 pub struct CpuPool {
     /// Exact number of process-visible CPUs to reserve.
     pub size: std::num::NonZeroUsize,
+}
+
+fn deserialize_cpu_pools<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, CpuPool>>, D::Error> {
+    struct CpuPoolsVisitor;
+
+    impl<'de> de::Visitor<'de> for CpuPoolsVisitor {
+        type Value = Option<BTreeMap<String, CpuPool>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct CPU pool names")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut pools = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if pools.contains_key(&name) {
+                    return Err(de::Error::custom(format!("duplicate CPU pool `{name}`")));
+                }
+                _ = pools.insert(name, map.next_value()?);
+            }
+            Ok(Some(pools))
+        }
+    }
+
+    deserializer.deserialize_option(CpuPoolsVisitor)
 }
 
 /// Built-in CPU pool containing the unreserved remainder.

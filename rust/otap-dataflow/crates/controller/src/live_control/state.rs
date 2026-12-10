@@ -416,6 +416,8 @@ impl ShutdownRecord {
 
 /// Controller-owned record for one deployed runtime instance.
 pub(super) struct RuntimeInstanceRecord {
+    /// Placement claim at launch, updated when a resize commits a retained worker.
+    pub(super) core_allocation_strategy: CoreAllocationStrategy,
     // The controller drops this sender once shutdown is requested so the
     // pipeline control loop can observe channel closure after node tasks exit.
     pub(super) control_sender: Option<Arc<dyn PipelineAdminSender>>,
@@ -488,6 +490,8 @@ pub(super) struct RuntimeRecoveryState {
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
     pub(super) resolved: ResolvedPipelineConfig,
+    /// The rollout that installed this deployment, including metadata-only commits.
+    pub(super) committed_rollout_id: Option<String>,
     /// Compiled context bindings for this deployment generation.
     pub(super) context_bindings: Arc<CompiledContextBindings>,
     /// Generation established when this logical deployment was created or replaced.
@@ -508,6 +512,7 @@ impl LogicalPipelineDeployment {
     ) -> Self {
         Self {
             resolved,
+            committed_rollout_id: None,
             context_bindings,
             baseline_generation,
             placement,
@@ -667,7 +672,7 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) action: RolloutAction,
     /// Runtime config revision used to build this plan.
     pub(super) base_config_revision: u64,
-    /// Publish changed pool selectors with their catalog, not one member at a time.
+    /// Publish a pool update's member declarations together with the catalog.
     pub(super) defer_pool_declaration: bool,
     /// Current committed deployment, absent for create rollouts.
     pub(super) current_deployment: Option<LogicalPipelineDeployment>,
@@ -679,6 +684,8 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) target_assigned_cores: Vec<usize>,
     /// Active serving generation observed for each core before the rollout.
     pub(super) current_serving_generations: HashMap<usize, u64>,
+    /// Active workers outside the previous deployment, or duplicates of its serving workers.
+    pub(super) residual_instances: Vec<DeployedPipelineKey>,
     /// Cores present in both current and target assignments.
     pub(super) common_assigned_cores: Vec<usize>,
     /// Cores present only in the target assignment.
@@ -716,6 +723,10 @@ pub(super) struct ActiveRuntimeCoreState {
     pub(super) current_generation_cores: Vec<usize>,
     /// Whether another active generation exists for the same logical pipeline.
     pub(super) has_foreign_active_generations: bool,
+    /// Whether a non-baseline worker is not the selected result of a successful recovery.
+    pub(super) has_unpromoted_generation: bool,
+    /// Additional live generations on cores that already have a selected worker.
+    pub(super) duplicates: Vec<DeployedPipelineKey>,
     /// Selected active serving generation for each core.
     pub(super) serving_generations: HashMap<usize, u64>,
 }

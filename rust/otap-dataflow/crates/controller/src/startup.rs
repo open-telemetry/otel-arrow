@@ -314,6 +314,7 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
         }
     }
     let mut configuration = engine_cfg.resolve();
+    configuration.validate_cpu_pool_allocations()?;
     for resolved in &mut configuration.pipelines {
         validate_pipeline_components(
             &resolved.pipeline_group_id,

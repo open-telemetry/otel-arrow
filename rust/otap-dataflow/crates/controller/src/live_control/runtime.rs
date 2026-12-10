@@ -221,6 +221,13 @@ impl<
 
         Ok(LaunchedPipelineThread {
             pipeline_key,
+            core_allocation_strategy: deployment
+                .resolved
+                .policies
+                .resources
+                .core_allocation
+                .strategy
+                .clone(),
             control_sender,
             context_bindings,
             startup_ready,
@@ -271,6 +278,7 @@ impl<
             _ = state.runtime_instances.insert(
                 launched.pipeline_key.clone(),
                 RuntimeInstanceRecord {
+                    core_allocation_strategy: launched.core_allocation_strategy,
                     control_sender,
                     context_bindings: launched.context_bindings,
                     startup_ready: launched.startup_ready,

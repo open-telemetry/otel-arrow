@@ -5,10 +5,11 @@
 
 use crate::engine::{
     ContextPolicyLayer, ENGINE_CONFIG_VERSION_V1, INTERNAL_TELEMETRY_RECEIVER_URN,
-    OtelDataflowSpec, SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
+    OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineRole,
+    SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
 };
 use crate::error::Error;
-use crate::policy::{AUTO_CPU_POOL, Policies};
+use crate::policy::{AUTO_CPU_POOL, CoreAllocationStrategy, Policies};
 
 /// Validates that context entries declared at the innermost scope (such as at pipeline or group
 /// level) do not shadow entries already declared at a broader scope (such as group or engine).
@@ -303,6 +304,34 @@ impl OtelDataflowSpec {
     }
 }
 
+impl ResolvedOtelDataflowSpec {
+    /// Checks for competing claims to the unreserved CPUs after startup overrides and policy inheritance.
+    pub fn validate_cpu_pool_allocations(&self) -> Result<(), Error> {
+        let mut regular = self
+            .pipelines
+            .iter()
+            .filter(|pipeline| pipeline.role == ResolvedPipelineRole::Regular);
+        if let Some(auto) = regular.clone().find(|pipeline| {
+            pipeline.policies.resources.core_allocation.pool.as_deref() == Some(AUTO_CPU_POOL)
+        }) && let Some(exclusive) = regular.find(|pipeline| {
+            let allocation = &pipeline.policies.resources.core_allocation;
+            allocation.strategy == CoreAllocationStrategy::CoreCount
+                && allocation.count.unwrap_or(0) == 0
+        }) {
+            return Err(Error::InvalidUserConfig {
+                error: format!(
+                    "pipeline {}/{}: core_count requesting all unreserved cores conflicts with CPU pool `auto` selected by pipeline {}/{}",
+                    exclusive.pipeline_group_id,
+                    exclusive.pipeline_id,
+                    auto.pipeline_group_id,
+                    auto.pipeline_id,
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Returns whether an opaque internal telemetry receiver config selects logs.
 ///
 /// The config crate intentionally does not depend on the core-nodes crate's
@@ -323,6 +352,34 @@ fn internal_receiver_logs_enabled(config: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod cpu_pool_tests {
     use super::OtelDataflowSpec;
+
+    /// Scenario: two YAML declarations give the same CPU pool different sizes.
+    /// Guarantees: loading the engine configuration reports the repeated name instead of using the last size.
+    #[test]
+    fn cpu_pool_duplicate_name_rejected_in_yaml() {
+        let error = OtelDataflowSpec::from_yaml(
+            "version: otel_dataflow/v1\npolicies:\n  resources:\n    cpu_pools:\n      workers: {size: 1}\n      workers: {size: 2}\n",
+        )
+        .expect_err("duplicate CPU pool was accepted");
+        assert!(
+            error.to_string().contains("duplicate CPU pool `workers`"),
+            "{error}"
+        );
+    }
+
+    /// Scenario: two JSON object members declare the same CPU pool with different sizes.
+    /// Guarantees: loading the engine configuration reports the repeated name before a map can overwrite it.
+    #[test]
+    fn cpu_pool_duplicate_name_rejected_in_json() {
+        let error = OtelDataflowSpec::from_json(
+            r#"{"version":"otel_dataflow/v1","policies":{"resources":{"cpu_pools":{"workers":{"size":1},"workers":{"size":2}}}}}"#,
+        )
+        .expect_err("duplicate CPU pool was accepted");
+        assert!(
+            error.to_string().contains("duplicate CPU pool `workers`"),
+            "{error}"
+        );
+    }
 
     /// Scenario: a declaration uses a reserved name, a non-positive/non-integral size, or a nested scope.
     /// Guarantees: even unused or empty declarations cannot bypass the root-only pool contract.

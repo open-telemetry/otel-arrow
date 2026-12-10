@@ -156,6 +156,8 @@ struct ControllerControlPlane<PData: 'static + Clone + Send + Sync + std::fmt::D
 pub(super) struct LaunchedPipelineThread<PData> {
     /// Concrete deployed instance key for the launched runtime thread.
     pub(super) pipeline_key: DeployedPipelineKey,
+    /// Core allocation used by this launch, independent of the last committed placement.
+    pub(super) core_allocation_strategy: CoreAllocationStrategy,
     /// Admin sender used by live control to send shutdown to the instance.
     pub(super) control_sender: Arc<dyn PipelineAdminSender>,
     /// Compiled context bindings used by this runtime instance.
