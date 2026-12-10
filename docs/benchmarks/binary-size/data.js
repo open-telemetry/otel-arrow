@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796941530036,
+  "lastUpdate": 1796942779316,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -108913,6 +108913,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/2e3167074a27e6309929beb48a5c5cc32e41e362"
         },
         "date": 1796941504132,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.95,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e57dfd86f39fa41b1aedd89a38538ee0c9b961a5",
+          "message": "docs(filelog): adopt bounded multi-in-flight batches in Phase 1 specs (#5056)\n\nFollow-up to\n[open-telemetry/otel-arrow#5025](https://github.com/open-telemetry/otel-arrow/pull/5025)\n(see [#5025\ncomment](https://github.com/open-telemetry/otel-arrow/pull/5025#issuecomment-7489193460)\nand epic\n[#2844](https://github.com/open-telemetry/otel-arrow/issues/2844)) to\nupdate the normative Phase 1 architecture, behavioral, and conformance\nspecifications for bounded multi-in-flight batch pipelining\n(`batch.max_in_flight`, default `1`, range `1..=64`), kept separate from\n#5025 so the implementation PR stays focused.\n\nSummary of updates across the three Phase 1 spec documents:\n-\n[filelog-receiver.md](https://github.com/open-telemetry/otel-arrow/blob/d97c2ac79/rust/otap-dataflow/docs/filelog-receiver.md):\nmoves bounded receiver-wide multi-in-flight batches\n(`batch.max_in_flight`, default `1`) from Phase 2 into Phase 1, updates\nD13 and the delivery/ordering/recovery guarantees, and narrows Phase 2\nquestion 5 to whether per-file or per-shard failure isolation is\njustified.\n-\n[filelog-receiver-phase1-spec.md](https://github.com/open-telemetry/otel-arrow/blob/d97c2ac79/rust/otap-dataflow/docs/filelog-receiver-phase1-spec.md):\nadds `batch.max_in_flight` to the schema, table, and validation rules\n(36-37), specifies window-order contiguous checkpointing, immediate\nArrow payload and provenance release on Ack, cross-batch progress\ncontinuity, carry-over promotion, Nack intake gating and window-order\nretry priority, retry delivery reordering, restart/drain-timeout replay\nof already-Acked tail batches, and Task 23\n`retry_exhausted`/`DeliveryPaused` coalescing across multiple slots.\n-\n[filelog-receiver-phase1-conformance.md](https://github.com/open-telemetry/otel-arrow/blob/d97c2ac79/rust/otap-dataflow/docs/filelog-receiver-phase1-conformance.md):\nupdates the batch-state resource model to `batch_and_carry_over_bytes =\nbatch.max_bytes * batch.max_in_flight + maximum_record_bytes`, aligns\n`retry_exhausted`/`delivery_paused`/`carry_over_records`/`read_paused_time`\nmetric semantics, adds configuration/batch/Ack/Nack/drain validation\ncases, and adds normative Example 44.\n\n<details>\n<summary>Verification</summary>\n\n- `python3 tools/sanitycheck.py`: pass\n- Verified zero non-ASCII bytes and zero trailing whitespace in modified\nlines\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-10T21:50:22Z",
+          "tree_id": "3bad48f5f2332bd30273d13fde48fa98c3922cb4",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/e57dfd86f39fa41b1aedd89a38538ee0c9b961a5"
+        },
+        "date": 1796942756989,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
