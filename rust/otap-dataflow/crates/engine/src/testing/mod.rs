@@ -313,11 +313,21 @@ pub fn take_test_extension_readiness_probe(
 /// Panics if an extension still running after the gate fails to shut down cleanly.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn test_extension_readiness(
-    wrapper: crate::extension::ExtensionWrapper,
+    mut wrapper: crate::extension::ExtensionWrapper,
     runtime: &LocalRuntime,
     ext_ctx: &ExtensionContext,
 ) -> Result<(), crate::error::Error> {
-    let entity_key = ext_ctx.register_extension_entity(wrapper.name(), wrapper.variant());
+    let entity_key = match wrapper.entity_key() {
+        Some(key) => key,
+        None => {
+            let (_, guard) = ext_ctx
+                .extension_telemetry_handle(wrapper.name(), wrapper.variant())
+                .into_guard();
+            let key = guard.handle().entity_key();
+            wrapper = wrapper.with_entity_telemetry_guard(guard);
+            key
+        }
+    };
     let (tx, _rx) = flume::bounded(8);
     let mut lifecycle = crate::extension_lifecycle::ExtensionLifecycle::spawn(
         vec![(wrapper, entity_key)],

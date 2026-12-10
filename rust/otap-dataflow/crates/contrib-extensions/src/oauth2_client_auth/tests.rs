@@ -12,7 +12,6 @@ use futures::StreamExt;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_engine::shared::capability::auth::bearer_token_provider::BearerTokenProvider as SharedBearerTokenProvider;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
 use otel_arrow_dfe_test_tls_certs::{ExtendedKeyUsage, generate_ca};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -25,10 +24,10 @@ use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
 use super::auth::Auth;
 use super::config::{Config, GrantType, SignatureAlgorithm};
-use super::metrics::OAuth2ClientAuthMetrics;
 use super::*;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 // -- Helpers ---------------------------------------------------
@@ -46,10 +45,10 @@ fn valid_config_json(token_url: &str) -> serde_json::Value {
     })
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<OAuth2ClientAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metric_set = registry.register_metric_set::<OAuth2ClientAuthMetrics>(EmptyAttributes());
-    BackgroundProviderMetricsTracker::new(metric_set)
+    let metrics = new_test_auth_extension_metrics(&registry, OAUTH2_CLIENT_AUTH_URN);
+    BackgroundProviderMetricsTracker::new(metrics)
 }
 
 fn make_extension(token_url: &str) -> OAuth2ClientAuthExtension {
@@ -896,34 +895,14 @@ async fn client_secret_file_rotation_takes_effect() {
 
 // -- Metrics tracker tests -------------------------------------
 
-// Scenario: The metric tracker records a success, a failure, and a publish, then reports.
-// Guarantees: Snapshots move from all-zero to all-non-zero and reporting flushes to the channel.
+// -- Factory metrics registration tests -------------------------
+
 #[test]
-fn metrics_tracker_records_snapshots_and_reports() {
-    let mut tracker = make_tracker();
-
-    let before = tracker.snapshot();
-    assert!(
-        before.get_metrics().iter().all(|m| m.is_zero()),
-        "a new tracker starts at zero"
-    );
-
-    tracker.record_success(12.5);
-    tracker.record_failure();
-    tracker.record_publish();
-
-    let after = tracker.snapshot();
-    assert!(
-        after.get_metrics().iter().all(|m| !m.is_zero()),
-        "every metric is non-zero after recording"
-    );
-
-    let (rx, mut reporter) =
-        otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
-    tracker.report(&mut reporter).expect("report succeeds");
-    assert!(
-        rx.try_recv().is_ok(),
-        "reporter received the metric snapshot"
+fn factory_registers_extension_auth_metrics() {
+    assert_factory_registers_extension_auth_metrics(
+        &OAUTH2_CLIENT_AUTH_EXTENSION,
+        valid_config_json("https://idp.example.com/token"),
+        OAUTH2_CLIENT_AUTH_URN,
     );
 }
 

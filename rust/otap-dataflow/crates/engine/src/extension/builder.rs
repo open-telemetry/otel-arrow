@@ -67,9 +67,11 @@
 //! compile-time error.
 
 use super::readiness::{ReadinessProbe, ReadinessSignaller};
+use super::wrapper::ExtensionVariant;
 use super::{ExtensionBundle, ExtensionLifecycle, ExtensionWrapper};
 use crate::capability::factory::{LocalInstanceFactory, SharedInstanceFactory};
 use crate::config::ExtensionConfig;
+use crate::entity_context::{EntityTelemetryGuard, ExtensionTelemetryHandle};
 use crate::error::Error;
 use crate::local::extension as local_ext;
 use crate::local::message::{LocalReceiver, LocalSender};
@@ -667,6 +669,36 @@ impl BackgroundCompleteStage {
     }
 }
 
+macro_rules! impl_with_telemetry {
+    ($($stage:ty),+ $(,)?) => {
+        $(
+            impl $stage {
+                /// Attach an owning [`ExtensionTelemetryHandle`] built for the
+                /// matching extension variant so the engine releases its tracked
+                /// metric sets and entity on shutdown or unconsumed pruning.
+                #[must_use]
+                pub fn with_telemetry(mut self, telemetry: ExtensionTelemetryHandle) -> Self {
+                    self.parent.set_telemetry(telemetry);
+                    self
+                }
+            }
+        )+
+    };
+}
+
+impl_with_telemetry!(
+    ActiveSharedStage,
+    ActiveLocalStage,
+    ActiveCompleteStage,
+    BackgroundCompleteStage,
+    PassiveClonedSharedStage,
+    PassiveClonedLocalStage,
+    PassiveClonedCompleteStage,
+    PassiveConstructedSharedStage,
+    PassiveConstructedLocalStage,
+    PassiveConstructedCompleteStage,
+);
+
 // -- Builder ------------------------------------------------------------------
 
 /// Builder for [`ExtensionBundle`].
@@ -685,6 +717,9 @@ pub struct ExtensionBundleBuilder {
     local_probe: Option<ReadinessProbe>,
     shared_signaller: Option<ReadinessSignaller>,
     local_signaller: Option<ReadinessSignaller>,
+    shared_telemetry: Option<EntityTelemetryGuard>,
+    local_telemetry: Option<EntityTelemetryGuard>,
+    telemetry_error: Option<String>,
 }
 
 impl ExtensionBundleBuilder {
@@ -705,6 +740,26 @@ impl ExtensionBundleBuilder {
             local_probe: None,
             shared_signaller: None,
             local_signaller: None,
+            shared_telemetry: None,
+            local_telemetry: None,
+            telemetry_error: None,
+        }
+    }
+
+    fn set_telemetry(&mut self, telemetry: ExtensionTelemetryHandle) {
+        let (variant, guard) = telemetry.into_guard();
+        let slot = match variant {
+            ExtensionVariant::Shared => &mut self.shared_telemetry,
+            ExtensionVariant::Local => &mut self.local_telemetry,
+        };
+        if slot.is_some() && self.telemetry_error.is_none() {
+            self.telemetry_error = Some(format!(
+                "extension '{}': duplicate {} telemetry handle attached",
+                self.name.as_ref(),
+                variant.as_str(),
+            ));
+        } else {
+            *slot = Some(guard);
         }
     }
 
@@ -893,7 +948,31 @@ impl ExtensionBundleBuilder {
             local_probe,
             shared_signaller,
             local_signaller,
+            shared_telemetry,
+            local_telemetry,
+            telemetry_error,
         } = self;
+
+        if let Some(message) = telemetry_error {
+            return Err(Error::InternalError { message });
+        }
+
+        if shared_telemetry.is_some() && shared_decomposed.is_none() {
+            return Err(Error::InternalError {
+                message: format!(
+                    "extension '{}': shared telemetry handle attached without a shared variant",
+                    name.as_ref(),
+                ),
+            });
+        }
+        if local_telemetry.is_some() && local_decomposed.is_none() {
+            return Err(Error::InternalError {
+                message: format!(
+                    "extension '{}': local telemetry handle attached without a local variant",
+                    name.as_ref(),
+                ),
+            });
+        }
 
         if let Some(probe) = local_probe.as_ref().or(shared_probe.as_ref())
             && probe.timeout().is_zero()
@@ -939,7 +1018,7 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: None,
+                telemetry: local_telemetry,
                 lifecycle,
                 instance_factory: l.instance_factory,
             }
@@ -966,7 +1045,7 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: None,
+                telemetry: shared_telemetry,
                 lifecycle,
                 instance_factory: s.instance_factory,
             }

@@ -25,7 +25,6 @@ use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension as Shar
 use otel_arrow_dfe_engine::shared::message::SharedReceiver;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -34,14 +33,14 @@ use tokio::task::JoinHandle;
 use super::auth::FlatFileSaslAuth;
 use super::config::Config;
 use super::error::Error;
-use super::metrics::FlatFileSaslAuthMetrics;
 use super::{
     DEFAULT_SASL_CREDENTIAL_REFRESH_INTERVAL, FLAT_FILE_SASL_AUTH_EXTENSION,
     FLAT_FILE_SASL_AUTH_URN, FlatFileSaslAuthExtension, create, parse_config, validate_config,
 };
 use crate::common::background_refresh::{
-    BackgroundProviderExtension, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
-    BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
+    BackgroundProviderRefreshPolicy, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 const TEST_USERNAME: &str = "configured-sasl-user";
@@ -81,10 +80,10 @@ fn assert_pair(credential: &SaslCredential, username: &str, password: &str) {
     assert!(credential.expires_on().is_none());
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<FlatFileSaslAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metric_set = registry.register_metric_set::<FlatFileSaslAuthMetrics>(EmptyAttributes());
-    BackgroundProviderMetricsTracker::new(metric_set)
+    let metrics = new_test_auth_extension_metrics(&registry, FLAT_FILE_SASL_AUTH_URN);
+    BackgroundProviderMetricsTracker::new(metrics)
 }
 
 fn make_extension(config: Config) -> FlatFileSaslAuthExtension {
@@ -166,9 +165,8 @@ impl RunningExtension {
             .expect("extension task joins")
             .expect("extension exits cleanly");
         assert_eq!(terminal.deadline(), deadline);
-        assert_eq!(
-            terminal.metrics().len(),
-            1,
+        assert!(
+            !terminal.metrics().is_empty(),
             "final auth metrics are returned"
         );
         terminal
@@ -444,6 +442,19 @@ fn factory_honors_startup_timeout_override() {
     assert_eq!(
         readiness_probe.as_ref().expect("readiness probe").timeout(),
         Duration::from_secs(45)
+    );
+}
+
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `FLAT_FILE_SASL_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+#[test]
+fn factory_registers_extension_auth_metrics() {
+    let directory = test_directory();
+    let path = directory.path().join("not-created");
+    assert_factory_registers_extension_auth_metrics(
+        &FLAT_FILE_SASL_AUTH_EXTENSION,
+        config_json(&path),
+        FLAT_FILE_SASL_AUTH_URN,
     );
 }
 
@@ -848,7 +859,7 @@ impl BackgroundProviderSource<SaslCredential> for ObservedSource {
 
 type ObservedExtension = BackgroundProviderExtension<
     ObservedSource,
-    FlatFileSaslAuthMetrics,
+    AuthExtensionMetrics,
     SaslCredential,
     SaslCredentialProvider,
 >;

@@ -2528,3 +2528,187 @@ fn shared_active_start_without_opt_in_eh_signal_ready_is_silent_noop() {
         let _ = h.await.unwrap().unwrap();
     });
 }
+
+#[otel_arrow_dfe_telemetry_macros::attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+struct LifecycleTestRegistrationAttributes {
+    #[attribute_key = "extension.type"]
+    extension_type: std::borrow::Cow<'static, str>,
+}
+
+#[otel_arrow_dfe_telemetry_macros::metric_set(
+    name = "test.extension.lifecycle_auth",
+    registration_attributes = LifecycleTestRegistrationAttributes,
+    measurement_attributes = otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes
+)]
+#[derive(Debug, Default, Clone)]
+struct LifecycleTestAuthMetrics {
+    #[metric(unit = "{acquisition}")]
+    acquisitions: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
+}
+
+#[derive(Clone)]
+struct LifecycleTestAuthExt {
+    metrics: Arc<
+        std::sync::Mutex<
+            otel_arrow_dfe_telemetry::metrics::MeasurementMetricSet<LifecycleTestAuthMetrics>,
+        >,
+    >,
+}
+
+#[async_trait]
+impl SharedExtension for LifecycleTestAuthExt {
+    async fn start(
+        self: Box<Self>,
+        mut ctrl: shared_ext::ControlChannel,
+        _effect_handler: EffectHandler,
+    ) -> Result<TerminalState, Error> {
+        {
+            let mut guard = self.metrics.lock().expect("metrics lock");
+            guard
+                .with(
+                    otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes {
+                        outcome: otel_arrow_dfe_telemetry::common_attributes::Outcome::Success,
+                    },
+                )
+                .acquisitions
+                .inc();
+        }
+        while let Ok(msg) = ctrl.recv().await {
+            if let ExtensionControlMsg::Shutdown { deadline, .. } = msg {
+                let snapshots = self
+                    .metrics
+                    .lock()
+                    .expect("metrics lock")
+                    .terminal_snapshots();
+                return Ok(TerminalState::new(deadline, snapshots));
+            }
+        }
+        Ok(TerminalState::default())
+    }
+}
+
+/// Scenario: an extension registers registration+measurement metrics through
+/// `ExtensionTelemetryHandle`, runs under `ExtensionLifecycle`, retires with
+/// terminal handoff, and is recreated on the same registry with unregister grace
+/// disabled.
+/// Guarantees: `wire_telemetry` reuses the handle's entity without minting a
+/// duplicate, terminal snapshots are delivered before cleanup, and both entity
+/// and metric-set registration counts return to baseline between instances.
+#[test]
+fn extension_telemetry_handle_releases_metric_sets_and_entity_across_retire_and_recreate() {
+    use crate::extension::wrapper::ExtensionVariant;
+    use crate::extension_lifecycle::{ExtensionLifecycle, LifecycleEvent};
+    use crate::extension_monitor::ExtensionMetricsMonitor;
+    use crate::terminal_state::TerminalMetricsDeadline;
+
+    let rt = crate::testing::setup_test_runtime();
+    rt.block_on(async {
+        // `test_extension_ctx()` creates `TelemetryRegistryHandle::new()`, which
+        // sets unregister grace to `Duration::ZERO`.
+        let (ext_ctx, registry) = crate::testing::test_extension_ctx();
+        let baseline_entities = registry.entity_count();
+        let baseline_metrics = registry.metric_set_count();
+
+        for cycle in 0..2 {
+            let (n, u, c) = ext_config("recreate_auth");
+            let telemetry =
+                ext_ctx.extension_telemetry_handle(n.clone(), ExtensionVariant::Shared);
+            let expected_entity_key = telemetry.entity_key();
+            let reg_attrs = LifecycleTestRegistrationAttributes {
+                extension_type: std::borrow::Cow::Borrowed("urn:otel:extension:recreate_auth"),
+            };
+            let metrics = telemetry
+                .register_registration_and_measurement_metric_set::<LifecycleTestAuthMetrics>(
+                    &reg_attrs,
+                );
+            let ext = LifecycleTestAuthExt {
+                metrics: Arc::new(std::sync::Mutex::new(metrics)),
+            };
+            let mut bundle = ExtensionWrapper::builder(n.clone(), u, &c)
+                .active()
+                .shared(ext)
+                .with_telemetry(telemetry)
+                .build()
+                .expect("bundle builds with owning telemetry");
+
+            let mut cm = ChannelMetricsRegistry::default();
+            let keys = bundle.wire_telemetry(n, &ext_ctx, &mut cm, false);
+            assert_eq!(
+                keys.shared,
+                Some(expected_entity_key),
+                "cycle {cycle}: wire_telemetry must reuse the handle's entity instead of minting another"
+            );
+            assert_eq!(
+                registry.entity_count(),
+                baseline_entities + 2,
+                "cycle {cycle}: handle extension entity + control channel entity registered"
+            );
+            assert_eq!(
+                registry.metric_set_count(),
+                baseline_metrics + 1,
+                "cycle {cycle}: extension metric set registered cleanly"
+            );
+
+            let wrapper = bundle.take_shared().expect("shared wrapper present");
+            let (snapshot_tx, snapshot_rx) = flume::bounded(8);
+            let mut lifecycle = ExtensionLifecycle::spawn(
+                vec![(wrapper, expected_entity_key)],
+                &rt,
+                MetricsReporter::new(snapshot_tx),
+                TerminalMetricsDeadline::default(),
+                &ext_ctx,
+                ExtensionMetricsMonitor::disabled(ext_ctx.clone()),
+            );
+
+            lifecycle
+                .wait_all_spawned()
+                .await
+                .expect("extension spawned cleanly");
+            lifecycle.initiate_shutdown(Some("retire extension"));
+            while !lifecycle.is_empty() {
+                match lifecycle.next_event().await {
+                    LifecycleEvent::Completion(res) => res
+                        .expect("extension task joins")
+                        .expect("extension shuts down cleanly"),
+                    LifecycleEvent::MonitorTick(_) => {
+                        unreachable!("monitor disabled in this test")
+                    }
+                }
+            }
+            drop(lifecycle);
+
+            let terminal_snapshots: Vec<_> = snapshot_rx.try_iter().collect();
+            assert_eq!(
+                terminal_snapshots.len(),
+                1,
+                "cycle {cycle}: terminal handoff must deliver recorded snapshot before cleanup"
+            );
+            assert_eq!(
+                registry.metric_set_count(),
+                baseline_metrics,
+                "cycle {cycle}: tracked metric set must be unregistered after terminal handoff"
+            );
+            assert_eq!(
+                registry.entity_count(),
+                baseline_entities,
+                "cycle {cycle}: extension entity must be unregistered after terminal handoff"
+            );
+        }
+
+        // Also verify dropping an unconsumed `ExtensionTelemetryHandle` (e.g.
+        // on factory validation failure after registering metrics) releases everything.
+        let aborted =
+            ext_ctx.extension_telemetry_handle("aborted_auth".into(), ExtensionVariant::Shared);
+        let reg_attrs = LifecycleTestRegistrationAttributes {
+            extension_type: std::borrow::Cow::Borrowed("urn:otel:extension:aborted_auth"),
+        };
+        let _aborted_metrics = aborted
+            .register_registration_and_measurement_metric_set::<LifecycleTestAuthMetrics>(&reg_attrs);
+        assert_eq!(registry.metric_set_count(), baseline_metrics + 1);
+        assert_eq!(registry.entity_count(), baseline_entities + 1);
+        drop(aborted);
+        assert_eq!(registry.metric_set_count(), baseline_metrics);
+        assert_eq!(registry.entity_count(), baseline_entities);
+    });
+}

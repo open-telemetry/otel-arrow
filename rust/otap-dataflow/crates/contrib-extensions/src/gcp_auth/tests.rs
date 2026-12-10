@@ -9,27 +9,26 @@ use futures::StreamExt;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_engine::shared::capability::auth::bearer_token_provider::BearerTokenProvider as SharedBearerTokenProvider;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
 use tokio::sync::watch;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::auth::Auth;
 use super::config::{Config, DEFAULT_METADATA_ENDPOINT, DEFAULT_SCOPE, DEFAULT_SERVICE_ACCOUNT};
-use super::metrics::GcpAuthMetrics;
 use super::*;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
 
 fn config_from_json(value: serde_json::Value) -> Result<Config, ConfigError> {
     parse_config(&value)
 }
 
-fn make_tracker() -> BackgroundProviderMetricsTracker<GcpAuthMetrics> {
+fn make_tracker() -> BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     let registry = TelemetryRegistryHandle::new();
-    let metric_set = registry.register_metric_set::<GcpAuthMetrics>(EmptyAttributes());
-    BackgroundProviderMetricsTracker::new(metric_set)
+    let metrics = new_test_auth_extension_metrics(&registry, GCP_AUTH_URN);
+    BackgroundProviderMetricsTracker::new(metrics)
 }
 
 fn make_extension(endpoint: &str) -> GcpAuthExtension {
@@ -315,35 +314,14 @@ async fn empty_scopes_omits_query_param() {
     );
 }
 
-/// Scenario: Acquisition successes, failures, and token publishes are recorded on `GcpAuthMetrics`.
-/// Guarantees: Every metric counter and latency instrument updates and flushes through
-/// `MetricsReporter`.
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `GCP_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
 #[test]
-fn metrics_tracker_records_snapshots_and_reports() {
-    let mut tracker = make_tracker();
-
-    let before = tracker.snapshot();
-    assert!(
-        before.get_metrics().iter().all(|m| m.is_zero()),
-        "a new tracker starts at zero"
-    );
-
-    tracker.record_success(8.5);
-    tracker.record_failure();
-    tracker.record_publish();
-
-    let after = tracker.snapshot();
-    assert!(
-        after.get_metrics().iter().all(|m| !m.is_zero()),
-        "every metric is non-zero after recording"
-    );
-
-    let (rx, mut reporter) =
-        otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
-    tracker.report(&mut reporter).expect("report succeeds");
-    assert!(
-        rx.try_recv().is_ok(),
-        "reporter received the metric snapshot"
+fn factory_registers_extension_auth_metrics() {
+    assert_factory_registers_extension_auth_metrics(
+        &GCP_AUTH_EXTENSION,
+        serde_json::json!({ "endpoint": DEFAULT_METADATA_ENDPOINT }),
+        GCP_AUTH_URN,
     );
 }
 

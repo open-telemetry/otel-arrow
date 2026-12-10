@@ -16,7 +16,6 @@ mod auth;
 pub mod config;
 pub mod error;
 mod jwt_crypto;
-mod metrics;
 
 #[cfg(test)]
 mod tests;
@@ -40,15 +39,15 @@ use tokio::sync::watch;
 
 use self::auth::Auth;
 use self::config::Config;
-use self::metrics::OAuth2ClientAuthMetrics;
 use crate::common::background_refresh::{
-    BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    register_auth_extension_metrics,
 };
 use crate::common::token_refresh::{NON_EXPIRING_TOKEN_REFRESH_INTERVAL, TokenProviderExtension};
 
 /// The OAuth 2.0 Client Auth extension: the shared bearer-token refresher
 /// driven by an OAuth 2.0 token endpoint.
-pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, OAuth2ClientAuthMetrics>;
+pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 
 /// URN under which this extension is registered.
 pub const OAUTH2_CLIENT_AUTH_URN: &str = "urn:otel:extension:oauth2_client_auth";
@@ -84,10 +83,10 @@ fn create(
         error: format!("failed to initialize OAuth2 client: {e}"),
     })?;
 
-    // Register a dedicated entity + metric set for this extension instance.
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metric_set = ext_ctx.register_metric_set_for_entity::<OAuth2ClientAuthMetrics>(entity_key);
-    let tracker = BackgroundProviderMetricsTracker::new(metric_set);
+    // Register a dedicated owning handle + metric set for this extension instance.
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metrics = register_auth_extension_metrics(&telemetry, OAUTH2_CLIENT_AUTH_URN);
+    let tracker = BackgroundProviderMetricsTracker::new(metrics);
 
     // Empty token cache; the background refresh loop publishes the first token.
     let (tx, _rx) = watch::channel(None);
@@ -111,6 +110,7 @@ fn create(
         .active()
         .with_readiness_probe_timeout_override(config.startup_timeout)
         .shared::<OAuth2ClientAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

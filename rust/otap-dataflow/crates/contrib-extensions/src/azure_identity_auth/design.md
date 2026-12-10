@@ -240,7 +240,7 @@ The cache, refresh loop, and capability implementation are not specific to
 Azure, so they live in the shared `crate::common::token_refresh` module and can be reused by other active bearer-token extensions (see [`oauth2_client_auth`](../oauth2_client_auth/design.md)). This extension is a type alias over that generic machinery:
 
 ```rust
-pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AzureIdentityAuthMetrics>;
+pub type AzureIdentityAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 ```
 
 ```rust
@@ -277,9 +277,10 @@ Only two things are Azure-specific:
   `azure_identity` credential for the configured scope, and
   `log_refresh_failure()` emits the `azure_identity_auth.token_refresh_failed`
   event.
-- `AzureIdentityAuthMetrics` (metric set `extension.azure_identity_auth`)
-  implements `token_refresh::TokenProviderMetrics`, exposing its counters and
-  latency histogram to the generic tracker.
+- `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
+  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  exposing its dimensioned acquisition counter (`outcome`) and duration
+  histogram to the generic tracker.
 
 The `expiry_buffer` is fixed at `TOKEN_EXPIRY_BUFFER_SECS` (299 s) for this
 extension; it is not user-configurable.
@@ -451,12 +452,10 @@ statically configured request headers and performs no token refresh.
 Metrics are recorded in both the background refresh loop and the slow-path
 `get_token()` branch, and flushed via `ExtensionControlMsg::CollectTelemetry`.
 
-| Metric (set: `extension.azure_identity_auth`) | Type        | Description                                              |
-|-----------------------------------------------|-------------|----------------------------------------------------------|
-| `auth_successes`                              | Counter     | Successful credential acquisitions.                      |
-| `auth_failures`                               | Counter     | Failed credential acquisitions.                          |
-| `auth_token_publish`                          | Counter     | Tokens published to consumers via the watch channel.     |
-| `auth_success_latency`                        | Mmsc (ms)   | Latency of successful acquisitions (min/max/sum/count).  |
+| Metric | Set | Type | Description |
+| --- | --- | --- | --- |
+| `acquisitions` | `extension.auth` | Counter | Credential acquisitions partitioned by outcome. |
+| `duration` | `extension.auth` | Mmsc (s) | Acquisition duration in seconds partitioned by outcome (min/max/sum/count). |
 
 ## Lifecycle
 
@@ -611,7 +610,7 @@ End-to-end scenario (local development):
 - A pipeline declares the extension with `method: development` and binds it to
   the Azure Monitor exporter via `capabilities: { bearer_token_provider: ... }`.
 - Verify the exporter only begins exporting once the extension publishes a
-  token, and that `auth_successes` / `auth_token_publish` increment.
+  token, and that `acquisitions` (with `outcome: success`) increments.
 
 Additional scenario coverage:
 
@@ -629,9 +628,9 @@ Additional scenario coverage:
   refreshes before expiry and the fast path keeps hitting the cache (no
   per-call credential round-trip in steady state).
 - **Slow-path coalescing.** Concurrent `get_token()` calls on a cold cache
-  result in a single credential call (one `auth_successes` increment), not a
+  result in a single credential call (one `acquisitions` with `outcome: success` increment), not a
   stampede.
-- **Refresh failure / retry.** A failing credential increments `auth_failures`,
+- **Refresh failure / retry.** A failing credential increments `acquisitions` with `outcome: failure`,
   the loop reschedules with bounded exponential backoff plus jitter, and a
   subsequent success recovers without restarting the extension.
 - **Shutdown ordering.** The exporter drains before the extension receives

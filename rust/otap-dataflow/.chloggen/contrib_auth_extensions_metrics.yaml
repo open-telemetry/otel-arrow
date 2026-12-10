@@ -1,0 +1,9 @@
+change_type: breaking
+component: observability
+note: "Migrate background auth extensions to dimensional outcome attributes"
+issues: [3530]
+subtext: |
+  Migration: Use `extension.auth` (`acquisitions`, `duration` in `s`) by
+  `extension.type` and `outcome`, and drop `publishes` (use `outcome="success"`).
+  `/api/v1/telemetry/metrics/aggregate` sums all outcomes; query
+  `/api/v1/telemetry/metrics?format=prometheus` for `outcome="failure"`.

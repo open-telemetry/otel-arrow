@@ -963,6 +963,10 @@ attributes:
   type: string
   stability: development
   brief: Extension unique identifier within its host scope.
+- key: extension.type
+  type: string
+  stability: development
+  brief: Registered extension type URN (for example, `urn:otel:extension:gcp_auth`).
 - key: extension.variant
   type: string
   stability: development
