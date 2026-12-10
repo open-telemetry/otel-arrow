@@ -66,10 +66,16 @@ fn record(file: u128, start: u64, body: &str) -> Record {
             discarded_source_bytes: 0,
             malformed_units: 0,
         }),
-        guard: cp::CommittedFrontierGuard::compute(end, &vec![0; end.min(64) as usize]).unwrap(),
+        frontier: cp::CommittedFrontierWindow::new(end, &vec![0; end.min(64) as usize]).unwrap(),
         observed_time_unix_nano: 123,
         metadata: Rc::new(FileMetadataAttributes::default()),
     }
+}
+
+fn reset_frontier_to_frame_end(record: &mut Record) {
+    let end = record.frame.range().end;
+    record.frontier =
+        cp::CommittedFrontierWindow::new(end, &vec![0; end.min(64) as usize]).unwrap();
 }
 
 fn decode(batch: &Batch) -> ExportLogsServiceRequest {
@@ -98,10 +104,12 @@ fn projection_and_internal_progress_are_independent() {
     binary.observed_time_unix_nano = 456;
     assert_eq!(builder.offer(binary, now).unwrap(), Flow::Continue);
     let last = record(1, 4, "");
-    let guard = last.guard;
+    let guard = last.frontier.guard().unwrap();
     let _ = builder.offer(last, now).unwrap();
+    assert_eq!(builder.guard_computations, 0);
     assert!(builder.unresolved(first_id, 7));
     builder.seal().unwrap();
+    assert_eq!(builder.guard_computations, 2);
     let batch = builder.retained().unwrap();
     assert_eq!(batch.progress.len(), 2);
     assert_eq!(batch.provenance.len(), 3);
@@ -402,6 +410,7 @@ fn fragment_projection_and_resume_follow_owned_frames() {
         next_fragment_index: 1,
     });
     f.ending = LineEnding::Split;
+    reset_frontier_to_frame_end(&mut first);
     let _ = builder.offer(first, now).unwrap();
     assert!(matches!(
         builder.progress[0].new_framing_resume,
@@ -531,6 +540,7 @@ fn multiline_known_end_rejects_early_clean_resume() {
         discarded_source_bytes: 0,
         malformed_units: 2,
     });
+    reset_frontier_to_frame_end(&mut first);
     let _ = builder.offer(first, now).unwrap();
     assert_eq!(builder.provenance[0].malformed_units, 2);
     assert!(builder.provenance[0].pattern_not_matched);

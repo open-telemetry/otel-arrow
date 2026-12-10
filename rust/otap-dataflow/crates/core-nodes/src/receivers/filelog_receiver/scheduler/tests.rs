@@ -571,7 +571,7 @@ fn multiline_lookahead_yield_replays_only_later_work() {
     assert_eq!(body(first), b"H1\nbody");
     assert_eq!(first.frame.range().end, 8);
     assert_eq!(
-        first.guard,
+        first.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(8, b"H1\nbody\n").unwrap()
     );
     assert!(sink.frames.iter().any(|f| f.key == ReaderKey(1, 0)));
@@ -1219,7 +1219,7 @@ fn nonzero_start_and_short_reads_preserve_both_frontiers() {
     assert_eq!(output.frame.range().start, 100);
     assert_eq!(output.frame.range().end, 151);
     assert_eq!(
-        output.guard,
+        output.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(151, &source[87..151]).unwrap()
     );
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 100);
@@ -1556,7 +1556,7 @@ fn committed_reader_seed_and_applied_evidence_integrate_with_scheduler() {
                 expected_committed_offset: 0,
                 expected_file_epoch: epoch,
                 new_committed_offset: 7,
-                new_committed_frontier_guard: sink.frames[0].guard,
+                new_committed_frontier_guard: sink.frames[0].frontier.guard().unwrap(),
                 new_framing_resume: cp::FramingResume::Clean,
                 new_last_seen_time_unix_nano: 1,
                 finalize: false,
