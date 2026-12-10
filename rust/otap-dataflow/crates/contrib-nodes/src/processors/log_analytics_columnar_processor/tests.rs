@@ -384,6 +384,59 @@ async fn rejects_collisions_after_dot_normalization() {
     ));
 }
 
+/// Scenario: Geneva attribute keys that aren't valid Log Analytics column names, a map value and no event time.
+/// Guarantees: Keys are renamed rather than rejected (invalid characters become `_`; reserved, `_`-prefixed and
+/// record-field names are wrapped as `geneva__<name>__`), the map is written as JSON text, and the observed time
+/// stands in for the missing event time.
+#[tokio::test]
+async fn renames_geneva_columns_for_log_analytics() {
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::KeyValueList;
+    let mut schema = Columns::default();
+    let mut rec = record(vec![
+        attr("Tenant-Id", Some(Value::IntValue(1))),
+        attr("TenantId", Some(Value::StringValue("tenant".into()))),
+        attr("_internal", Some(Value::BoolValue(true))),
+        attr("body", Some(Value::StringValue("lowercase".into()))),
+        attr(
+            "Payload",
+            Some(Value::KvlistValue(KeyValueList {
+                values: vec![attr("a", Some(Value::IntValue(1)))],
+            })),
+        ),
+    ]);
+    rec.time_unix_nano = 0;
+    let (rows, skipped) = projection::project(&logs(vec![rec]), &schema)
+        .await
+        .unwrap();
+    assert_eq!(skipped, 0);
+    schema.learn(&rows[0]);
+    let batch = schema.batch(&rows).unwrap();
+    let names: Vec<_> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    for expected in [
+        "Tenant_Id",
+        "geneva__TenantId__",
+        "geneva___internal__",
+        "geneva__body__",
+        "Payload",
+        "service_name",
+    ] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    let payload = batch.column_by_name("Payload").unwrap().as_string::<i32>();
+    assert_eq!(payload.value(0), r#"{"a":1}"#);
+    let time = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(time.value(0), 987_654);
+}
+
 /// Scenario: Compressible groups stay below the encoded target until a late column appears.
 /// Guarantees: Groups keep their original deadline and owners, and schema rollover preserves all rows.
 #[test]
@@ -775,8 +828,8 @@ fn invalid_input_and_oversize_are_not_schema_skips() {
             ctx.process(input(vec![record(vec![])], false, 1))
                 .await
                 .unwrap();
-            let mut invalid = record(vec![]);
-            invalid.time_unix_nano = 0;
+            // A missing timestamp now falls back to the observed time, so use a name too long for a column.
+            let invalid = record(vec![attr(&"k".repeat(300), Some(Value::IntValue(1)))]);
             ctx.process(input(
                 vec![
                     record(vec![attr("newcol", Some(Value::IntValue(1)))]),
@@ -790,7 +843,7 @@ fn invalid_input_and_oversize_are_not_schema_skips() {
             let PipelineCompletionMsg::DeliverNack { nack } = rx.try_recv().unwrap() else {
                 panic!("expected invalid input Nack")
             };
-            assert!(nack.permanent && nack.reason.contains("timestamp"));
+            assert!(nack.permanent && nack.reason.contains("column name"));
             let text = Alphanumeric.sample_string(&mut StdRng::seed_from_u64(42), 2 << 20);
             ctx.process(input(
                 vec![record(vec![attr("large", Some(Value::StringValue(text)))])],

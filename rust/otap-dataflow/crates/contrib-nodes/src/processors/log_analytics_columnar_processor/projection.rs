@@ -20,14 +20,89 @@ const MAX_NAME_BYTES: usize = 256;
 pub(super) const MAX_INPUT_BYTES: usize = 8 << 20;
 pub(super) const MAX_INPUT_ROWS: usize = 8192;
 
+/// Log Analytics reserved column names, compared case-insensitively.
+const RESERVED: &[&str] = &[
+    "id",
+    "billedsize",
+    "isbillable",
+    "invalidtimegenerated",
+    "tenantid",
+    "title",
+    "type",
+    "uniqueid",
+    "kind",
+    "time",
+    "partition",
+];
+
+/// Columns the processor fills from the log record itself.
+const INTRINSIC: &[&str] = &[TIME, "Body", "SeverityText", "SeverityNumber"];
+
+/// Map an attribute key to a valid Log Analytics column name (LCP demo renaming rules).
+///
+/// Characters other than ASCII letters, digits and `_` become `_` (`Tenant.id` -> `Tenant_id`). A name that would
+/// still be unusable (reserved by Log Analytics, starting with `_`, or matching a column the processor fills from the
+/// record) is wrapped as `geneva__<name>__` (`TenantId` -> `geneva__TenantId__`), so the original name can be
+/// recovered by stripping the prefix and suffix.
 fn column_name(attribute: &str) -> String {
-    attribute.replace('.', "_")
+    let name: String = attribute
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let unusable = name.starts_with('_')
+        || RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&name))
+        || INTRINSIC.iter().any(|i| i.eq_ignore_ascii_case(&name));
+    if unusable {
+        format!("geneva__{name}__")
+    } else {
+        name
+    }
 }
 
-fn folded_column_name(attribute: &str) -> String {
-    let mut name = column_name(attribute);
-    name.make_ascii_lowercase();
-    name
+fn folded_column_name(column: &str) -> String {
+    column.to_ascii_lowercase()
+}
+
+/// Serialize a non-scalar value as JSON text (Log Analytics `dynamic` columns are JSON strings).
+fn json_value<'a, V: AnyValueView<'a>>(value: &V) -> Result<serde_json::Value, &'static str> {
+    Ok(match value.value_type() {
+        ValueType::Empty => serde_json::Value::Null,
+        ValueType::String => serde_json::Value::String(
+            std::str::from_utf8(value.as_string().ok_or("invalid string")?)
+                .map_err(|_| "invalid UTF-8 string")?
+                .into(),
+        ),
+        ValueType::Bool => value.as_bool().ok_or("invalid boolean")?.into(),
+        ValueType::Int64 => value.as_int64().ok_or("invalid integer")?.into(),
+        ValueType::Double => value.as_double().ok_or("invalid double")?.into(),
+        ValueType::Bytes => serde_json::Value::String(
+            value
+                .as_bytes()
+                .ok_or("invalid bytes")?
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ),
+        ValueType::Array => serde_json::Value::Array(
+            value
+                .as_array()
+                .ok_or("invalid array")?
+                .map(|item| json_value(&item))
+                .collect::<Result<_, _>>()?,
+        ),
+        ValueType::KeyValueList => {
+            let mut map = serde_json::Map::new();
+            for kv in value.as_kvlist().ok_or("invalid map")? {
+                let key = std::str::from_utf8(kv.key()).map_err(|_| "invalid map key")?;
+                let item = match kv.value() {
+                    Some(item) => json_value(&item)?,
+                    None => serde_json::Value::Null,
+                };
+                _ = map.insert(key.into(), item);
+            }
+            serde_json::Value::Object(map)
+        }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -71,7 +146,10 @@ impl Cell {
             ValueType::Bool => Self::Boolean(v.as_bool().ok_or("invalid boolean")?),
             ValueType::Int64 => Self::Long(v.as_int64().ok_or("invalid integer")?),
             ValueType::Double => Self::Real(v.as_double().ok_or("invalid double")?),
-            _ => return Err("unsupported column value: expected a scalar"),
+            ValueType::Array | ValueType::KeyValueList | ValueType::Bytes => {
+                let text = json_value(v)?.to_string();
+                Self::text(text.as_bytes(), budget)?
+            }
         })
     }
 
@@ -89,6 +167,8 @@ impl Cell {
 pub(super) struct Row {
     micros: i64,
     cells: BTreeMap<String, (u8, Cell)>,
+    /// Column -> the attribute key it was renamed from, so two different keys can't silently share a column.
+    origins: BTreeMap<String, String>,
     pub(super) size: usize,
 }
 
@@ -146,15 +226,18 @@ impl Row {
             if raw.is_empty() || raw.len() > MAX_NAME_BYTES {
                 return Err("invalid column name length");
             }
-            let name = std::str::from_utf8(raw).map_err(|_| "invalid column name")?;
-            if matches!(name, TIME | "Body" | "SeverityText" | "SeverityNumber") {
-                continue; // Only intrinsic record fields supply these columns.
+            let key = std::str::from_utf8(raw).map_err(|_| "invalid column name")?;
+            if matches!(key, "Body" | "SeverityText" | "SeverityNumber") {
+                continue; // Copies of the record fields (e.g. mdsd's body column); the record supplies these.
             }
-            if ["Body", "SeverityText", "SeverityNumber"]
-                .iter()
-                .any(|key| key.eq_ignore_ascii_case(name))
-            {
-                return Err("attribute collides with an intrinsic log field");
+            // Rename here, before the collision and schema checks, so they see the name that is written.
+            let column = column_name(key);
+            if column.len() > MAX_NAME_BYTES {
+                return Err("invalid column name length");
+            }
+            let name = column.as_str();
+            if self.origins.get(name).is_some_and(|origin| origin != key) {
+                return Err("column name collision after normalization");
             }
             if let Some((source, _)) = self.cells.get(name) {
                 if *source == layer {
@@ -168,13 +251,14 @@ impl Row {
             let value = attr.value();
             let cell = Cell::from_value(value.as_ref(), remaining.saturating_sub(self.size))?;
             self.insert(name, layer, cell, remaining)?;
+            _ = self.origins.insert(column.clone(), key.into());
         }
         Ok(())
     }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Columns(BTreeMap<String, (String, Kind)>);
+pub(super) struct Columns(BTreeMap<String, (String, Kind, String)>);
 
 impl Columns {
     pub(super) fn would_extend(&self, row: &Row) -> bool {
@@ -213,11 +297,15 @@ impl Columns {
                 return Err("invalid or reserved column name");
             }
             let known = self.0.get(&folded);
-            if !names.insert(folded) || known.is_some_and(|(old, _)| old != name) {
+            // Record fields such as Body have no attribute key; they are stored with an empty origin.
+            let origin = row.origins.get(name).map_or("", String::as_str);
+            if !names.insert(folded)
+                || known.is_some_and(|(old, _, old_origin)| old != name || old_origin != origin)
+            {
                 return Err("column name collision after normalization");
             }
             if let Some(kind) = cell.kind() {
-                if let Some((_, old)) = known {
+                if let Some((_, old, _)) = known {
                     compatible &= *old == kind;
                 } else {
                     added += 1;
@@ -236,7 +324,10 @@ impl Columns {
                 _ = self
                     .0
                     .entry(folded_column_name(name))
-                    .or_insert_with(|| (name.clone(), kind));
+                    .or_insert_with(|| {
+                        let origin = row.origins.get(name).cloned().unwrap_or_default();
+                        (name.clone(), kind, origin)
+                    });
             }
         }
     }
@@ -250,7 +341,7 @@ impl Columns {
             DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())),
             false,
         )];
-        for (name, kind) in self.0.values() {
+        for (name, kind, _) in self.0.values() {
             let cells = rows.iter().map(|r| r.cells.get(name).map(|(_, v)| v));
             let array: ArrayRef = match kind {
                 Kind::String => Arc::new(StringArray::from_iter(cells.map(|v| match v {
@@ -271,7 +362,7 @@ impl Columns {
                 }))),
             };
             fields.push(Field::new(
-                column_name(name),
+                name.clone(),
                 array.data_type().clone(),
                 true,
             ));
@@ -303,14 +394,21 @@ pub(super) async fn project(
                 if processed > 0 && processed.is_multiple_of(128) {
                     tokio::task::yield_now().await;
                 }
+                // Many OTLP SDKs set only the observed time.
                 let nanos = record
                     .time_unix_nano()
                     .filter(|t| *t != 0)
-                    .ok_or("missing event timestamp")?;
+                    .or_else(|| record.observed_time_unix_nano().filter(|t| *t != 0))
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos() as u64)
+                    });
                 let mut row = Row {
                     micros: (nanos / 1000) as i64,
                     size: 64,
                     cells: BTreeMap::new(),
+                    origins: BTreeMap::new(),
                 };
                 row.add_record_fields(&record, remaining)?;
                 row.add_layer(record.attributes(), 0, remaining)?;
