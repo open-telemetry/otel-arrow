@@ -56,6 +56,29 @@ Loading and compilation are synchronous preparation operations. Future receiver
 wiring must keep them outside the async event-processing path; the route and
 file-size caps do not make filesystem I/O non-blocking.
 
+The orchestration entry points are deliberately separated by lifecycle stage:
+
+1. `startup::load_endpoints` validates the receiver (including the route cap)
+   before file access, then loads routes in sorted order. Each route must pass
+   path confinement, capped reading, YAML parsing, semantic compilation and the
+   receiver/endpoint body-limit check. Only the complete route set is returned.
+2. `CompiledEndpoint::compile` prepares one endpoint: it flattens base rules,
+   merges and validates overrides, compiles iKey policy, resolves environment
+   attributes and normalizes protocol settings. Field-path matching helpers
+   remain in the compiler module; filesystem operations do not.
+3. `CompiledEndpoint::map_event` inspects the parsed input and normalizes
+   headers, selects overrides from the base event name, then applies iKey
+   policy. It injects selected-rule defaults, maps fields into per-event
+   staging, and checks the emitted name and final size before acceptance.
+   `Mapper` and the value helpers implement that field traversal; they do not
+   load configuration or perform I/O.
+
+The [mapping tests](mapping_tests.rs) exercise these stages independently:
+`endpoint_file_loading_is_confined_bounded_and_atomic` covers route loading,
+`all_shipped_endpoints_compile` compiles all three shipped endpoint examples,
+and `overrides_are_deterministic_and_merge_flattened_paths` covers exact/glob
+selection, inherited metadata and disabled inheritance.
+
 The [event mapper](event_mapping.rs) produces a typed intermediate log, not an
 Arrow record batch. It implements validation/coercion, required defaults,
 event-name transforms, iKey verdicts and remapping, severity, timestamps, trace
