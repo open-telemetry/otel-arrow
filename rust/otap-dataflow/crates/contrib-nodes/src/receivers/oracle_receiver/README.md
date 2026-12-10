@@ -839,9 +839,9 @@ cargo run --no-default-features --features crypto-ring,oracle -- \
 ```
 
 The runtime rejects multi-core placement for this unpartitioned receiver.
-The `crypto-ring` build feature selects the engine's TLS provider; it does not
-by itself configure Oracle transport encryption. No bundled database or Docker
-Compose environment is provided.
+Build feature options related to crypto ([more details](../../../../../docs/crypto.md))
+selects the engine's TLS provider; they do not by themselves configure Oracle transport
+encryption. No bundled database or Docker Compose environment is provided.
 
 ### Development Load Generation
 

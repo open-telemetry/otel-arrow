@@ -258,10 +258,10 @@ an unreadable, malformed, or empty bundle fails connection setup without falling
 back to system roots. Omitting `include_system_ca_certs_pool` preserves platform trust
 plus any configured CA bundle.
 
-Build with one of the workspace `crypto-*` features (for example
-`postgresql,crypto-ring`). Connection setup, including trust loading, DNS,
-TCP, TLS, and login, has a fixed 10-second deadline. Cancellation requests
-use the same TLS policy and server identity as the active session.
+Build with one of the workspace
+[`crypto-*` features](../../../../../docs/crypto.md). Connection setup, including trust
+loading, DNS, TCP, TLS, and login, has a fixed 10-second deadline. Cancellation
+requests use the same TLS policy and server identity as the active session.
 
 For an isolated development database that does not support TLS, opt out
 explicitly:
