@@ -1871,7 +1871,7 @@ fn cpu_pool_failed_rename_distinguishes_committed_and_skipped_noops() {
 
 /// Scenario: one pool member commits a replacement on a third CPU, its sibling fails,
 /// and the first member's old receiver cannot start again during rollback.
-/// Guarantees: the controller reports the incomplete rollback and blocks reuse of the
+/// Guarantees: the controller identifies the unrestored member and blocks reuse of the
 /// third CPU until a corrective rollout actually returns the running member to two CPUs.
 #[test]
 fn cpu_pool_failed_rollback_quarantines_extra_cpu_until_repaired() {
@@ -1899,7 +1899,8 @@ fn cpu_pool_failed_rollback_quarantines_extra_cpu_until_repaired() {
         .reconcile_engine_config(reconcile_request(target, true))
         .unwrap_err();
     assert!(
-        matches!(err, ControlPlaneError::Internal { ref message } if message.contains("rollback did not complete")),
+        matches!(err, ControlPlaneError::Internal { ref message }
+            if message.contains("rollback did not complete") && message.contains("g1:p1:")),
         "{err:?}"
     );
     assert_eq!(runtime.engine_config_snapshot(), old);

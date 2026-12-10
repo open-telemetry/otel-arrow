@@ -320,7 +320,7 @@ impl<
         occupied
     }
 
-    /// Resolves placement using reservations for controller-selected `core_count` allocations.
+    /// Reuses a member's pool placement or selects cores respecting pool reservations.
     pub(super) fn pipeline_placement_for_resolved_with_reserved(
         &self,
         resolved_pipeline: &ResolvedPipelineConfig,
@@ -400,9 +400,8 @@ impl<
     }
 
     fn core_allocation_reserves_exclusive_cores(strategy: &CoreAllocationStrategy) -> bool {
-        // Explicit core_set allocations reserve cores for later controller-chosen
-        // core_count placement, while all_cores remains shared. This mirrors startup
-        // preflight: core_count avoids both explicit core_set and prior core_count cores.
+        // core_count avoids both explicit and pooled core_set placements.
+        // all_cores remains shared.
         matches!(
             strategy,
             CoreAllocationStrategy::CoreCount | CoreAllocationStrategy::CoreSet
@@ -466,7 +465,7 @@ impl<
         pipeline_key: &PipelineKey,
         rollout: &RolloutRecord,
     ) -> Vec<usize> {
-        // Live insertion preserves the startup overlap matrix:
+        // Pool reservations were checked during placement. For individual rollouts:
         // - core_count candidates conflict with committed/in-flight core_count and core_set.
         // - core_set candidates conflict only with committed/in-flight core_count, preserving
         //   explicit core_set-to-core_set overlap as operator intent.
@@ -3026,9 +3025,11 @@ impl<
                     Ok(changes) => {
                         for change in changes {
                             if change.state != "succeeded" {
-                                rollback_errors.push(change.detail.unwrap_or_else(|| {
-                                    format!("could not restore {}", key.as_string())
-                                }));
+                                rollback_errors.push(format!(
+                                    "{}: {}",
+                                    key.as_string(),
+                                    change.detail.unwrap_or(change.state)
+                                ));
                             } else if let Ok(status) = &mut result
                                 && let Some(original) = status.changes.iter_mut().find(|c| {
                                     c.pipeline_group_id.as_ref() == Some(key.pipeline_group_id())
@@ -3036,19 +3037,19 @@ impl<
                                 })
                             {
                                 original.detail = Some(
-                                    "Previous placement restored after CPU pool replacement failed"
+                                    "Previous placement restored after CPU pool update failed"
                                         .to_owned(),
                                 );
                             }
                         }
                     }
-                    Err(err) => rollback_errors.push(format!("{key:?}: {err:?}")),
+                    Err(err) => rollback_errors.push(format!("{}: {err:?}", key.as_string())),
                 }
             }
             if !rollback_errors.is_empty() {
                 return Err(ControlPlaneError::Internal {
                     message: format!(
-                        "CPU pool replacement failed and rollback did not complete: {}",
+                        "CPU pool update failed and rollback did not complete: {}",
                         rollback_errors.join("; ")
                     ),
                 });

@@ -736,7 +736,7 @@ core_allocation:
       end: 5
 ```
 
-- `all_cores`: requires neither `count` nor `set`. Uses every process-visible
+- `all_cores`: accepts no `count`, `set`, or `pool`. Uses every process-visible
   core and does not reserve cores from other pipelines.
 - `core_count`: requires `count` in YAML. Selects the requested number of
   unreserved process-visible cores and reserves them against other `core_count`
@@ -759,18 +759,21 @@ policies:
 The nearest allocation wins. Only pools selected by regular pipelines reserve
 CPUs. Startup honors explicit ranges first, then selects each active fixed-size
 pool once in pool-name order using the `core_count` placement strategy. Distinct
-pools are disjoint; if the exact size cannot fit, startup fails.
+pools are disjoint. A fixed pool's `size` must be a positive integer; if its
+exact size cannot fit, startup fails before launching pipeline workers.
 
 Use `{ type: core_set, pool: auto }` to share all CPUs left after explicit
 sets, fixed pools, and positive `core_count` requests. All `auto` members use
 the same remainder, including across groups. An active `auto` pool must have
 at least one CPU and cannot coexist with `{ type: core_count, count: 0 }`.
-Do not declare a pool named `auto`.
+Do not declare a pool named `auto`. Its selection is fixed for the run: CPUs
+freed by an unrelated live update do not automatically join it.
 
 Live reconciliation can rename or grow one active fixed-size pool at a time
 with the same members. For example, growing `telemetry` from two CPUs to three
 needs only **one** free CPU, even if ten pipelines share the pool. Renaming
-alone does not restart healthy workers. Shrinking a pool, adding or removing
+alone does not restart healthy workers. Use a separate reconciliation for each
+pool you want to grow or rename. Shrinking a pool, adding or removing
 members, or redistributing `auto` requires a restart. Stopping a member does
 not free its reservation. On restart, pools select from the CPUs visible then.
 `all_cores` and the system observability worker can still overlap reserved CPUs.
@@ -792,13 +795,10 @@ that can satisfy the complete request. If no one node can do so, it selects by
 ascending visible core ID across nodes. When NUMA topology is unavailable,
 ascending visible core ID provides the deterministic fallback.
 
-The controller plans explicit `core_set` allocations before `core_count`
-allocations at startup, then validates the complete regular-pipeline placement
-before launching any worker. Live updates account for committed and accepted
-in-flight placements and exclude the pipeline being replaced from its own
-reservation calculation. Resource policies are rejected on the system
-observability pipeline. Its worker runs on one core that is not reserved and
-may overlap any regular-pipeline allocation.
+Live updates account for committed and accepted in-flight placements. An
+explicit `core_set` cannot claim a CPU reserved by a pool. Resource policies
+are rejected on the system observability pipeline. Its worker does not make
+a reservation and may overlap any regular-pipeline allocation.
 
 Runtime recovery notes:
 

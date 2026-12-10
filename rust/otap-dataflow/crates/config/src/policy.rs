@@ -1077,7 +1077,8 @@ pub struct CoreAllocation {
     pub strategy: CoreAllocationStrategy,
 
     /// Number of cores to use (only valid when strategy is "core_count").
-    /// If 0, uses all unreserved visible cores. `core_count` placement is
+    /// If 0, uses all unreserved visible cores and cannot coexist with an
+    /// active `auto` pool. `core_count` placement is
     /// controller-selected and exclusive across pipelines using `core_count` or
     /// `core_set`; it fails when enough unreserved visible cores are not
     /// available.
@@ -1101,9 +1102,9 @@ pub enum CoreAllocationStrategy {
     #[default]
     AllCores,
     /// Use a controller-selected number of CPU cores exclusively.
-    /// If the requested number exceeds available cores, configuration validation fails.
+    /// Placement fails if the requested number exceeds the unreserved visible cores.
     CoreCount,
-    /// Defines an explicit set of CPU cores for pipeline execution.
+    /// Run one worker on each CPU in explicit ranges or in a shared pool.
     CoreSet,
 }
 

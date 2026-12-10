@@ -2447,7 +2447,7 @@ impl<
         })
     }
 
-    /// Selects which CPU cores to use based on the given allocation.
+    /// Returns process-visible CPUs in ID order, intersecting with topology when known.
     fn process_visible_core_ids(
         available_core_ids: &[CoreId],
         topology: &NumaTopology,
@@ -2478,6 +2478,7 @@ impl<
         )
     }
 
+    /// Selects an individual allocation. Pool selectors use the shared placement snapshot.
     fn select_cores_for_allocation_with_placement(
         mut available_core_ids: Vec<CoreId>,
         core_allocation: &CoreAllocation,
@@ -2651,7 +2652,7 @@ impl<
                 }
                 None => Err(Error::InvalidCoreAllocation {
                     alloc: core_allocation.clone(),
-                    message: "'set' is required when strategy is 'core_set'".to_owned(),
+                    message: "an explicit core_set allocation requires 'set' ranges".to_owned(),
                     available: available_core_ids.iter().map(|core| core.id).collect(),
                 }),
             },

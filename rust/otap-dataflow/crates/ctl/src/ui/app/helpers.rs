@@ -38,7 +38,7 @@ impl AppState {
                 } else {
                     Some(PipelineScaleSupport::Unsupported {
                         reason:
-                            "Scaling in the TUI is disabled for core_count=0 because that means all available cores."
+                            "Scaling in the TUI is disabled for core_count=0 because it requests all unreserved cores."
                                 .to_string(),
                     })
                 }
@@ -50,6 +50,17 @@ impl AppState {
                 reason:
                     "Scaling in the TUI is disabled for all_cores allocations. Use a full reconfigure instead."
                         .to_string(),
+            }),
+            Some(CoreAllocation {
+                strategy: CoreAllocationStrategy::CoreSet,
+                pool: Some(name),
+                ..
+            }) => Some(PipelineScaleSupport::Unsupported {
+                reason: if name == otel_arrow_dfe_config::policy::AUTO_CPU_POOL {
+                    "The auto pool shares the unreserved cores selected at startup. Restart to redistribute them.".to_string()
+                } else {
+                    format!("Grow CPU pool `{name}` through full-engine reconciliation, not by scaling a single member. Shrinking the pool requires a restart.")
+                },
             }),
             Some(CoreAllocation {
                 strategy: CoreAllocationStrategy::CoreSet,
