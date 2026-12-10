@@ -12430,3 +12430,134 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
 }
+
+/// Scenario: after a rollout releases a pipeline, both deferred recoveries
+/// promote their replacements at almost the same time, because the two
+/// workers poll for readiness on the same cadence. Core 1 releases recovery
+/// ownership first, but core 0 publishes its serving generation and prunes
+/// before core 1 publishes. This is the interleaving behind #4411; it was
+/// observed without any injected delay in instrumented runs of
+/// `runtime_error_during_rollout_handoff_is_deferred_until_finish`.
+/// Guarantees: core 0's prune keeps core 1's ready replacement, so once both
+/// generations are published, status reports both cores running.
+#[test]
+fn concurrent_recovery_promotion_keeps_unpublished_sibling_replacement() {
+    let config = engine_config_with_pipeline(
+        r#"
+        policies:
+          resources:
+            core_allocation:
+              type: core_count
+              count: 2
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#,
+    );
+    let runtime = test_runtime(&config);
+    let _runner = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
+
+    // Generation 0 failed on both cores. Replacements 1 (core 0) and 2
+    // (core 1) are active and ready, each still owned by its recovery worker.
+    let replacements = [(0, 1, 11), (1, 2, 12)];
+    let mut _replacement_rxs = Vec::new();
+    for (core_id, generation, _) in replacements {
+        let failed = deployed_key("g1", "p1", core_id, 0);
+        report_ready(&runtime, failed.clone());
+        runtime
+            .engine_event_reporter
+            .report(EngineEvent::pipeline_runtime_error(
+                failed,
+                "Pipeline encountered a runtime error.",
+                RuntimeInstanceError::runtime("boom".to_owned()).error_summary(),
+            ));
+        _replacement_rxs.push(register_runtime_instance(
+            &runtime,
+            "g1",
+            "p1",
+            core_id,
+            generation,
+            RuntimeInstanceLifecycle::Active,
+        ));
+        report_ready(&runtime, deployed_key("g1", "p1", core_id, generation));
+    }
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context_bindings = Arc::clone(&state.latest_context_bindings);
+        for (core_id, generation, worker_id) in replacements {
+            let _ = state.runtime_recoveries.insert(
+                (pipeline_key.clone(), core_id),
+                RuntimeRecoveryState {
+                    serving_generation: 0,
+                    context_bindings: Arc::clone(&context_bindings),
+                    restart_count: 1,
+                    ready_since: None,
+                    worker_id: Some(worker_id),
+                    candidate_generation: Some(generation),
+                    cancel_requested: false,
+                },
+            );
+        }
+        let _ = state.generation_counters.insert(pipeline_key.clone(), 3);
+    }
+    let _ = wait_for_observed_status(&runtime, &pipeline_key, |status| {
+        replacements.iter().all(|(core_id, generation, _)| {
+            status
+                .instance_status(*core_id, *generation)
+                .is_some_and(|instance| instance.phase() == PipelinePhase::Running)
+        })
+    });
+
+    // Each step below is the corresponding step of `run_runtime_recovery`:
+    // promotion releases worker ownership under the controller lock, then the
+    // worker publishes its serving generation and prunes.
+    let promote = |core_id: usize, generation: u64| {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recovery = state
+            .runtime_recoveries
+            .get_mut(&(pipeline_key.clone(), core_id))
+            .expect("recovery should be tracked");
+        recovery.serving_generation = generation;
+        recovery.ready_since = Some(Instant::now());
+        recovery.worker_id = None;
+        recovery.candidate_generation = None;
+    };
+    let publish_and_prune = |core_id: usize, generation: u64| {
+        runtime
+            .observed_state_store
+            .set_pipeline_serving_generation(pipeline_key.clone(), core_id, generation);
+        runtime.prune_pipeline_runtime_and_history(&pipeline_key);
+    };
+    promote(1, 2);
+    promote(0, 1);
+    publish_and_prune(0, 1);
+    publish_and_prune(1, 2);
+
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&pipeline_key)
+        .expect("observed status should exist");
+    let report = describe_pipeline_recovery_state(&runtime, &pipeline_key);
+    assert!(
+        status.instance_status(1, 2).is_some(),
+        "core 1's ready replacement was discarded before its generation was published\n{report}"
+    );
+    assert_eq!(status.total_cores(), 2, "{report}");
+    assert_eq!(status.running_cores(), 2, "{report}");
+    assert!(status.readiness(), "{report}");
+}
