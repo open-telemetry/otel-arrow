@@ -65,6 +65,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension;
+use otel_arrow_dfe_engine::WakeupError;
 use otel_arrow_dfe_engine::pdata_context::{MergeBinding, MergeInput, Metadata};
 use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, Interests, LocalWakeupRequirements,
@@ -1626,18 +1627,27 @@ impl SignalBuffer {
         timeout: Duration,
         effect: &mut local::EffectHandler<OtapPdata>,
     ) -> Result<(), EngineError> {
-        effect
-            .set_wakeup(self.slot, now + timeout)
-            .map(|_| {
+        match effect.set_wakeup(self.slot, now + timeout) {
+            Ok(_) => {
                 self.arrival = Some(now);
                 self.wakeup_armed = true;
-            })
-            .map_err(|_| EngineError::ProcessorError {
+                Ok(())
+            }
+            // The inbox has latched Shutdown and is draining, so no timer can
+            // be armed. The input stays buffered and flush_shutdown sends it
+            // when Shutdown is delivered.
+            Err(WakeupError::ShuttingDown) => {
+                self.arrival = Some(now);
+                self.wakeup_armed = false;
+                Ok(())
+            }
+            Err(_) => Err(EngineError::ProcessorError {
                 processor: effect.processor_id(),
                 kind: ProcessorErrorKind::Other,
                 error: "could not set wakeup".into(),
                 source_detail: "".into(),
-            })
+            }),
+        }
     }
 }
 
@@ -1676,6 +1686,7 @@ mod tests {
     };
     use otel_arrow_dfe_engine::message::Message;
     use otel_arrow_dfe_engine::node::Node;
+    use otel_arrow_dfe_engine::testing::context::{peer as peer_of, peer_metadata};
     use otel_arrow_dfe_engine::testing::liveness::next_completion;
     use otel_arrow_dfe_engine::testing::processor::TestRuntime;
     use otel_arrow_dfe_engine::testing::test_node;
@@ -4662,7 +4673,7 @@ mod tests {
     }
 
     /// Scenario: every input merged into one output batch carries the same
-    /// `peer_addr`. Guarantee: the flushed batch's `peer_addr` equals that
+    /// `peer_addr`. Guarantees: the flushed batch's `peer_addr` equals that
     /// common address (single-peer batches keep working as if no merge
     /// happened).
     #[test]
@@ -4685,7 +4696,8 @@ mod tests {
                 for _ in 0..2 {
                     let rec =
                         encode_logs_otap_batch(&datagen.generate_logs()).expect("encode logs");
-                    let pdata = OtapPdata::new_default(rec.into()).with_peer_addr(peer);
+                    let pdata =
+                        OtapPdata::new_default(rec.into()).with_metadata(peer_metadata(peer));
                     ctx.process(Message::PData(pdata))
                         .await
                         .expect("process input");
@@ -4695,7 +4707,7 @@ mod tests {
                 assert!(!outputs.is_empty(), "size flush should produce a batch");
                 for out in outputs {
                     assert_eq!(
-                        out.peer_addr(),
+                        peer_of(out.metadata()),
                         Some(peer),
                         "single-peer batch must preserve peer_addr"
                     );
@@ -4705,7 +4717,7 @@ mod tests {
     }
 
     /// Scenario: inputs merged into one output batch came from distinct
-    /// peers. Guarantee: the flushed batch's `peer_addr` is `None` (no
+    /// peers. Guarantees: the flushed batch's `peer_addr` is `None` (no
     /// silent misattribution to one arbitrary contributor).
     #[test]
     fn test_flush_peer_addr_dropped_when_mixed_peers() {
@@ -4727,7 +4739,8 @@ mod tests {
                 for peer in [peer_a, peer_b] {
                     let rec =
                         encode_logs_otap_batch(&datagen.generate_logs()).expect("encode logs");
-                    let pdata = OtapPdata::new_default(rec.into()).with_peer_addr(peer);
+                    let pdata =
+                        OtapPdata::new_default(rec.into()).with_metadata(peer_metadata(peer));
                     ctx.process(Message::PData(pdata))
                         .await
                         .expect("process input");
@@ -4737,7 +4750,7 @@ mod tests {
                 assert!(!outputs.is_empty(), "size flush should produce a batch");
                 for out in outputs {
                     assert_eq!(
-                        out.peer_addr(),
+                        peer_of(out.metadata()),
                         None,
                         "mixed-peer batch must not be attributed to one peer"
                     );
@@ -4747,7 +4760,7 @@ mod tests {
     }
 
     /// Scenario: at least one input has no peer_addr (e.g. came from a
-    /// sourceless receiver). Guarantee: the flushed batch's `peer_addr`
+    /// sourceless receiver). Guarantees: the flushed batch's `peer_addr`
     /// is `None`.
     #[test]
     fn test_flush_peer_addr_dropped_when_any_input_peerless() {
@@ -4768,7 +4781,7 @@ mod tests {
                 // First input has a peer, second does not.
                 let rec1 = encode_logs_otap_batch(&datagen.generate_logs()).expect("encode logs");
                 ctx.process(Message::PData(
-                    OtapPdata::new_default(rec1.into()).with_peer_addr(peer),
+                    OtapPdata::new_default(rec1.into()).with_metadata(peer_metadata(peer)),
                 ))
                 .await
                 .expect("process input");
@@ -4782,7 +4795,7 @@ mod tests {
                 assert!(!outputs.is_empty(), "size flush should produce a batch");
                 for out in outputs {
                     assert_eq!(
-                        out.peer_addr(),
+                        peer_of(out.metadata()),
                         None,
                         "any peerless contributor must drop peer_addr on the merged batch"
                     );
@@ -4820,7 +4833,7 @@ mod tests {
     /// triggers a 5-item size flush whose contents come from the retained
     /// portion (peer A) + the new input (peer A).
     ///
-    /// Guarantee: the second flush's batch carries `peer_addr = A` -- the
+    /// Guarantees: the second flush's batch carries `peer_addr = A` -- the
     /// retained portion correctly remembered its single contributor's peer.
     #[test]
     fn test_take_remaining_preserves_peer_addr_single_input() {
@@ -4841,7 +4854,7 @@ mod tests {
                 // tail is retained because 3 < min_size=4.
                 let big = encode_logs_otap_batch(&logs_with_n_records(0, 8)).expect("encode logs");
                 ctx.process(Message::PData(
-                    OtapPdata::new_default(big.into()).with_peer_addr(peer),
+                    OtapPdata::new_default(big.into()).with_metadata(peer_metadata(peer)),
                 ))
                 .await
                 .expect("process big input");
@@ -4849,7 +4862,7 @@ mod tests {
                 let first = ctx.drain_pdata().await;
                 assert_eq!(first.len(), 1, "first flush should emit one batch");
                 assert_eq!(
-                    first[0].peer_addr(),
+                    peer_of(first[0].metadata()),
                     Some(peer),
                     "single-peer first batch must preserve peer_addr"
                 );
@@ -4858,7 +4871,7 @@ mod tests {
                 let extra =
                     encode_logs_otap_batch(&logs_with_n_records(1, 2)).expect("encode logs");
                 ctx.process(Message::PData(
-                    OtapPdata::new_default(extra.into()).with_peer_addr(peer),
+                    OtapPdata::new_default(extra.into()).with_metadata(peer_metadata(peer)),
                 ))
                 .await
                 .expect("process follow-up input");
@@ -4866,7 +4879,7 @@ mod tests {
                 let second = ctx.drain_pdata().await;
                 assert_eq!(second.len(), 1, "second flush should emit one batch");
                 assert_eq!(
-                    second[0].peer_addr(),
+                    peer_of(second[0].metadata()),
                     Some(peer),
                     "single-input retained partial must preserve peer_addr on the next merge"
                 );
@@ -4883,7 +4896,7 @@ mod tests {
     /// a follow-up 2-item input from peer A triggers a second size flush of
     /// the retained item plus both new inputs.
     ///
-    /// Guarantee: the second flush's batch carries `peer_addr = A`, even
+    /// Guarantees: the second flush's batch carries `peer_addr = A`, even
     /// though it merges the retained portion with more than one input --
     /// because all contributors agreed.
     #[test]
@@ -4905,7 +4918,7 @@ mod tests {
                     let rec = encode_logs_otap_batch(&logs_with_n_records(idx, count))
                         .expect("encode logs");
                     ctx.process(Message::PData(
-                        OtapPdata::new_default(rec.into()).with_peer_addr(peer),
+                        OtapPdata::new_default(rec.into()).with_metadata(peer_metadata(peer)),
                     ))
                     .await
                     .expect("process input");
@@ -4913,12 +4926,12 @@ mod tests {
 
                 let first = ctx.drain_pdata().await;
                 assert_eq!(first.len(), 1, "first flush should emit one batch");
-                assert_eq!(first[0].peer_addr(), Some(peer));
+                assert_eq!(peer_of(first[0].metadata()), Some(peer));
 
                 let extra =
                     encode_logs_otap_batch(&logs_with_n_records(3, 2)).expect("encode logs");
                 ctx.process(Message::PData(
-                    OtapPdata::new_default(extra.into()).with_peer_addr(peer),
+                    OtapPdata::new_default(extra.into()).with_metadata(peer_metadata(peer)),
                 ))
                 .await
                 .expect("process follow-up input");
@@ -4926,7 +4939,7 @@ mod tests {
                 let second = ctx.drain_pdata().await;
                 assert_eq!(second.len(), 1, "second flush should emit one batch");
                 assert_eq!(
-                    second[0].peer_addr(),
+                    peer_of(second[0].metadata()),
                     Some(peer),
                     "multi-input retained partial with one shared peer must preserve it"
                 );
@@ -4943,7 +4956,7 @@ mod tests {
     /// follow-up 2-item input from peer A triggers a second size flush that
     /// merges the retained item (A), the peer B input, and the new input (A).
     ///
-    /// Guarantee: the second flush's batch carries `peer_addr = None` --
+    /// Guarantees: the second flush's batch carries `peer_addr = None` --
     /// the retained portion merged with a different peer is not
     /// misattributed to one arbitrary contributor.
     #[test]
@@ -4967,7 +4980,7 @@ mod tests {
                     let rec = encode_logs_otap_batch(&logs_with_n_records(idx, count))
                         .expect("encode logs");
                     ctx.process(Message::PData(
-                        OtapPdata::new_default(rec.into()).with_peer_addr(peer),
+                        OtapPdata::new_default(rec.into()).with_metadata(peer_metadata(peer)),
                     ))
                     .await
                     .expect("process input");
@@ -4978,7 +4991,7 @@ mod tests {
                 let extra =
                     encode_logs_otap_batch(&logs_with_n_records(3, 2)).expect("encode logs");
                 ctx.process(Message::PData(
-                    OtapPdata::new_default(extra.into()).with_peer_addr(peer_a),
+                    OtapPdata::new_default(extra.into()).with_metadata(peer_metadata(peer_a)),
                 ))
                 .await
                 .expect("process follow-up input");
@@ -4986,7 +4999,7 @@ mod tests {
                 let second = ctx.drain_pdata().await;
                 assert_eq!(second.len(), 1, "second flush should emit one batch");
                 assert_eq!(
-                    second[0].peer_addr(),
+                    peer_of(second[0].metadata()),
                     None,
                     "retained partial spanning distinct peers must not be attributed to one"
                 );
@@ -5267,6 +5280,123 @@ mod tests {
             ResidualFormat::EncodedOtlp,
             AckPolicy::Nack("downstream failed"),
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Inputs delivered while the inbox drains after a Shutdown with a future
+    // deadline. The local scheduler has latched shutdown, so set_wakeup
+    // returns ShuttingDown, which set_arrival used to turn into a node error.
+    // ---------------------------------------------------------------------
+
+    /// Delivers `NodeControlMsg::Shutdown` with a future deadline.
+    async fn shutdown_now(
+        ctx: &mut otel_arrow_dfe_engine::testing::processor::TestContext<OtapPdata>,
+    ) {
+        ctx.process(Message::Control(NodeControlMsg::Shutdown {
+            deadline: Instant::now() + Duration::from_secs(1),
+            reason: "test shutdown".into(),
+        }))
+        .await
+        .expect("process shutdown");
+    }
+
+    /// Scenario: the local scheduler has latched shutdown when a subscribed
+    /// input below min_size arrives at an empty buffer, so the batch timer
+    /// cannot be armed.
+    /// Guarantees: process() accepts the input instead of failing the node,
+    /// the input stays buffered, the Shutdown flush sends it, and a downstream
+    /// Ack of that output Acks the input exactly once. The test harness
+    /// delivers that Ack after Shutdown; the engine currently does not, because
+    /// the inbox has closed the control channel by then (#4926).
+    #[test]
+    fn test_input_during_shutdown_drain_is_buffered_until_shutdown() {
+        let fmt = ResidualFormat::Otap;
+        let (_registry, _reporter, phase) = setup_test_runtime(residual_config(fmt, 4));
+        phase
+            .run_test(move |mut ctx| async move {
+                let (tx, mut rx) = pipeline_completion_msg_channel(16);
+                ctx.set_pipeline_completion_sender(tx);
+                let mut done = Completions::new(1);
+
+                ctx.begin_local_shutdown(Instant::now());
+                ctx.process(Message::PData(residual_pdata(fmt, &residual_logs(0, 3), 0)))
+                    .await
+                    .expect("an input during the drain must not fail the node");
+                assert!(
+                    ctx.drain_pdata().await.is_empty(),
+                    "an undersized input stays buffered during the drain"
+                );
+
+                shutdown_now(&mut ctx).await;
+                let outs = ctx.drain_pdata().await;
+                assert_eq!(outs.len(), 1, "Shutdown flushes the buffered input");
+                for out in outs {
+                    respond(&mut ctx, out, &AckPolicy::Ack).await;
+                }
+                done.drain(&mut rx);
+                assert_eq!(done.acks, vec![1], "input Acked exactly once");
+                assert_eq!(done.nacks, vec![0]);
+            })
+            .validate(|_| async {});
+    }
+
+    /// Shared core for the drain-tail tests: during the drain, one input of
+    /// 6 units with min_size = max_size = 4 units triggers a size flush that
+    /// sends 4 units and retains the 2-unit remainder as a tail.
+    fn check_drain_tail_is_flushed_on_shutdown(fmt: ResidualFormat) {
+        let (_registry, _reporter, phase) = setup_test_runtime(residual_config(fmt, 4));
+        phase
+            .run_test(move |mut ctx| async move {
+                let (tx, mut rx) = pipeline_completion_msg_channel(16);
+                ctx.set_pipeline_completion_sender(tx);
+                let mut done = Completions::new(1);
+
+                ctx.begin_local_shutdown(Instant::now());
+                ctx.process(Message::PData(residual_pdata(fmt, &residual_logs(0, 6), 0)))
+                    .await
+                    .expect("a size flush that retains a tail must not fail the node");
+                let outs = ctx.drain_pdata().await;
+                assert_eq!(outs.len(), 1, "size flush sends 4 units and retains 2");
+                for out in outs {
+                    respond(&mut ctx, out, &AckPolicy::Ack).await;
+                }
+                done.drain(&mut rx);
+                assert_eq!(done.acks, vec![0], "input waits for its retained tail");
+
+                shutdown_now(&mut ctx).await;
+                let outs = ctx.drain_pdata().await;
+                assert_eq!(outs.len(), 1, "Shutdown flushes the retained tail");
+                for out in outs {
+                    respond(&mut ctx, out, &AckPolicy::Ack).await;
+                }
+                done.drain(&mut rx);
+                assert_eq!(done.acks, vec![1], "input Acked exactly once");
+                assert_eq!(done.nacks, vec![0]);
+            })
+            .validate(|_| async {});
+    }
+
+    /// Scenario: during the shutdown drain, one OTAP input larger than
+    /// max_size is split and its undersized remainder is retained as a tail.
+    /// Guarantees: the flush still sends its full output instead of failing
+    /// the node, the tail is sent on Shutdown, and downstream Acks of both
+    /// outputs Ack the input exactly once. The test harness delivers the
+    /// tail's Ack after Shutdown; the engine currently does not, because the
+    /// inbox has closed the control channel by then (#4926).
+    #[test]
+    fn test_otap_tail_retained_during_shutdown_drain_is_flushed_on_shutdown() {
+        check_drain_tail_is_flushed_on_shutdown(ResidualFormat::Otap);
+    }
+
+    /// Scenario: as above, with OTLP bytes batched natively.
+    /// Guarantees: the flush still sends its full output instead of failing
+    /// the node, the tail is sent on Shutdown, and downstream Acks of both
+    /// outputs Ack the input exactly once. The test harness delivers the
+    /// tail's Ack after Shutdown; the engine currently does not, because the
+    /// inbox has closed the control channel by then (#4926).
+    #[test]
+    fn test_otlp_tail_retained_during_shutdown_drain_is_flushed_on_shutdown() {
+        check_drain_tail_is_flushed_on_shutdown(ResidualFormat::Otlp);
     }
 
     // ---------------------------------------------------------------------

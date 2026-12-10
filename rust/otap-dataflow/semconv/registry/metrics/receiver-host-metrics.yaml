@@ -1,0 +1,87 @@
+file_format: definition/2
+metrics:
+- name: receiver.host_metrics.batches.sent
+  brief: Number of batches sent downstream.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
+- name: receiver.host_metrics.families.scraped
+  brief: Number of due metric families processed.
+  instrument: counter
+  unit: '{family}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
+- name: receiver.host_metrics.scrape.lag.ns
+  brief: Delay between scheduled and actual scrape start.
+  instrument: histogram
+  unit: ns
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
+- name: receiver.host_metrics.scrapes.skipped
+  brief: Number of scheduled scrape ticks skipped because the worker was busy.
+  instrument: counter
+  unit: '{scrape}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"
+- name: receiver.host_metrics.scrapes.started
+  brief: Number of scrape ticks started.
+  instrument: counter
+  unit: '{scrape}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.host_metrics
+      availability: feature = "host-metrics"

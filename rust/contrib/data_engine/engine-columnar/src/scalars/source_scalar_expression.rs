@@ -34,7 +34,7 @@ pub fn execute_source_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap};
+    use std::collections::HashMap;
 
     use arrow::{array::UInt8Array, datatypes::DataType};
 
@@ -85,44 +85,37 @@ mod tests {
                         ScalarExpression::Static(selector.clone()),
                     ]),
                 );
-                let diagnostics = RefCell::new(vec![]);
-                let pipeline = PipelineExpression::default();
-                let context = ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
-                );
-
-                let result = execute_source_scalar_expression(&context, &expression);
-
-                let ResolvedScalarValue::Dictionary(actual) = result else {
-                    panic!("expected dictionary, got {result:?}");
-                };
-                assert_eq!(row_count, actual.len());
-                for (row, value) in expected.iter().enumerate() {
-                    assert_eq!(
-                        Ok(value),
-                        actual.get_value(row).as_ref(),
-                        "{key_type:?} selector at row {row}, remap={remap}",
-                    );
-                }
-                let expected_type = if row_count > capacity {
-                    wider_type.clone()
-                } else {
-                    key_type.clone()
-                };
-                assert_eq!(expected_type, actual.keys().data_type());
-                if !remap {
-                    assert_eq!(
-                        &DictionaryKeyArray::new_unique_values(expected_type, row_count),
-                        actual.keys(),
-                    );
-                }
-                assert!(
-                    diagnostics.borrow().is_empty(),
-                    "{:?}",
-                    diagnostics.borrow(),
+                run_scalar_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &ScalarExpression::Source(expression),
+                    |result, diagnostics| {
+                        let ResolvedScalarValue::Dictionary(actual) = result else {
+                            panic!("expected dictionary, got {result:?}");
+                        };
+                        assert_eq!(row_count, actual.len());
+                        for (row, value) in expected.iter().enumerate() {
+                            assert_eq!(
+                                Ok(value),
+                                actual.get_value(row).as_ref(),
+                                "{key_type:?} selector at row {row}, remap={remap}",
+                            );
+                        }
+                        let expected_type = if row_count > capacity {
+                            wider_type.clone()
+                        } else {
+                            key_type.clone()
+                        };
+                        assert_eq!(expected_type, actual.keys().data_type());
+                        if !remap {
+                            assert_eq!(
+                                &DictionaryKeyArray::new_unique_values(expected_type, row_count),
+                                actual.keys(),
+                            );
+                        }
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    },
                 );
             }
         }
@@ -171,34 +164,29 @@ mod tests {
     /// Guarantees: The result is null and one warning identifies the unavailable source expression.
     #[test]
     fn test_select_from_missing_source() {
-        let diagnostics = RefCell::new(vec![]);
-        let pipeline = PipelineExpression::default();
         let expression =
             SourceScalarExpression::new(QueryLocation::new_fake(), ValueAccessor::new());
-        let context = ExecutionContext::<TestRecords>::new(
-            ColumnarEngineDiagnosticLevel::Warn,
-            &diagnostics,
-            &pipeline,
-            None,
-        );
 
-        let result = execute_source_scalar_expression(&context, &expression);
-
-        assert!(matches!(
-            result,
-            ResolvedScalarValue::Single(ValueOrRef::Null)
-        ));
-        let diagnostics = diagnostics.borrow();
-        assert_eq!(1, diagnostics.len());
-        assert_eq!(
-            ColumnarEngineDiagnosticLevel::Warn,
-            diagnostics[0].get_diagnostic_level(),
+        run_scalar_expression_test_with_state(
+            ExecutionContextState::new().with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+            &ScalarExpression::Source(expression),
+            |result, diagnostics| {
+                assert!(matches!(
+                    result,
+                    ResolvedScalarValue::Single(ValueOrRef::Null)
+                ));
+                assert_eq!(1, diagnostics.len());
+                assert_eq!(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    diagnostics[0].get_diagnostic_level(),
+                );
+                assert_eq!("Source could not be found", diagnostics[0].get_message());
+                assert_eq!(
+                    "SourceScalarExpression",
+                    diagnostics[0].get_expression().get_name()
+                );
+            },
         );
-        assert_eq!("Source could not be found", diagnostics[0].get_message());
-        assert!(std::ptr::addr_eq(
-            diagnostics[0].get_expression(),
-            &expression as &dyn Expression,
-        ));
     }
 
     /// Scenario: Row-dependent source column names use every supported dictionary key type.
@@ -283,8 +271,8 @@ mod tests {
                         ),
                     ),
                 ])),
-                expression,
-                |result| match result {
+                &expression,
+                |result, _| match result {
                     ResolvedScalarValue::Dictionary(actual) => {
                         assert_eq!(key_type, actual.keys().data_type());
                         let rows: Vec<_> = (0..actual.len())
@@ -386,33 +374,26 @@ mod tests {
                 ("column".into(), selector),
                 ("right".into(), column.clone()),
             ]));
-            let diagnostics = RefCell::new(vec![]);
-            let pipeline = PipelineExpression::default();
-            let context = ExecutionContext::new(
-                ColumnarEngineDiagnosticLevel::Warn,
-                &diagnostics,
-                &pipeline,
-                Some(records),
-            );
-
-            let result = execute_source_scalar_expression(&context, &expression);
-
-            let ResolvedScalarValue::Dictionary(actual) = result else {
-                panic!("expected dictionary, got {result:?}");
-            };
-            assert_eq!(row_count, actual.len());
-            for row in 0..row_count {
-                assert_eq!(
-                    column.get_value(row).expect("valid source value"),
-                    actual.get_value(row).expect("valid selected value"),
-                    "{selector_type:?} selector at row {row}",
-                );
-            }
-            assert_eq!(expected_type, actual.keys().data_type());
-            assert!(
-                diagnostics.borrow().is_empty(),
-                "{:?}",
-                diagnostics.borrow()
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &ScalarExpression::Source(expression),
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(row_count, actual.len());
+                    for row in 0..row_count {
+                        assert_eq!(
+                            column.get_value(row).expect("valid source value"),
+                            actual.get_value(row).expect("valid selected value"),
+                            "{selector_type:?} selector at row {row}",
+                        );
+                    }
+                    assert_eq!(expected_type, actual.keys().data_type());
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
             );
         }
     }
@@ -473,8 +454,8 @@ mod tests {
                 ("values".into(), values),
                 ("index".into(), indexes),
             ])),
-            expression,
-            |result| {
+            &expression,
+            |result, _| {
                 let ResolvedScalarValue::Dictionary(actual) = result else {
                     panic!("expected dictionary, got {result:?}");
                 };
@@ -528,8 +509,8 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_valid_key),
-            |r| match r {
+            &ScalarExpression::Source(select_valid_key),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(values_dictionary, actual)
                 }
@@ -549,8 +530,8 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Source(select_invalid_key),
-            |r| {
+            &ScalarExpression::Source(select_invalid_key),
+            |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Single(ValueOrRef::Null)));
             },
         );
@@ -560,8 +541,8 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Source(select_root),
-            |r| {
+            &ScalarExpression::Source(select_root),
+            |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Table(_)));
             },
         );
@@ -583,8 +564,8 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_key),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_key),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
                         build_dictionary(
@@ -615,14 +596,146 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_key_invalid),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_key_invalid),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(Dictionary::new_null(DictionaryKeyType::UInt16, 6), actual);
                 }
                 _ => panic!("test failure"),
             },
         );
+    }
+
+    /// Scenario: Scalar map keys and array indexes select valid rows from dictionaries retaining unused integers.
+    /// Guarantees: Selection preserves the selected values without warning about unreferenced incompatible inputs.
+    #[test]
+    fn test_select_scalar_ignores_unreferenced_values() {
+        for (selector, value) in [
+            (
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    "selected",
+                )),
+                ValueOrRef::Map([("selected".into(), ValueOrRef::Integer(7))].into()),
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    0,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+            ),
+        ] {
+            let records = TestRecords::new().with_values(HashMap::from([(
+                "values".into(),
+                build_dictionary(vec![Some(0), Some(0)], vec![value, ValueOrRef::Integer(42)]),
+            )]));
+            let expression = ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), "values"),
+                    )),
+                    ScalarExpression::Static(selector),
+                ]),
+            ));
+
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(actual.len(), 2);
+                    for row in 0..2 {
+                        assert_eq!(
+                            actual.get_value(row).expect("valid row"),
+                            ValueOrRef::Integer(7)
+                        );
+                    }
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
+            );
+        }
+    }
+
+    /// Scenario: Scalar selectors encounter non-map/non-array values or out-of-range positive and negative indexes.
+    /// Guarantees: Compact failures preserve null results, exact diagnostic text, and once-per-stored-value warning counts.
+    #[test]
+    fn test_select_scalar_preserves_failure_messages() {
+        for (selector, value, message) in [
+            (
+                StaticScalarExpression::String(StringScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    "selected",
+                )),
+                ValueOrRef::Integer(42),
+                "Could not search for map key 'selected' specified in accessor expression because current node is a 'Integer' value",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    0,
+                )),
+                ValueOrRef::Integer(42),
+                "Could not search for array index '0' specified in accessor expression because current node is a 'Integer' value",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    5,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+                "Array index '5' specified in accessor expression is invalid",
+            ),
+            (
+                StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    -3,
+                )),
+                ValueOrRef::Array([ValueOrRef::Integer(7)].into()),
+                "Array index '-2' specified in accessor expression is invalid",
+            ),
+        ] {
+            let records = TestRecords::new().with_values(HashMap::from([(
+                "values".into(),
+                build_dictionary(vec![Some(0), Some(0)], vec![value, ValueOrRef::Integer(0)]),
+            )]));
+            let expression = ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), "values"),
+                    )),
+                    ScalarExpression::Static(selector),
+                ]),
+            ));
+
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(actual.len(), 2);
+                    for row in 0..actual.len() {
+                        assert_eq!(actual.get_value(row).expect("valid row"), ValueOrRef::Null);
+                    }
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn
+                    );
+                    assert_eq!(diagnostics[0].get_message(), message);
+                },
+            );
+        }
     }
 
     /// Scenario: Scalar indexes select array elements from mixed-type source rows.
@@ -658,8 +771,8 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_index),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
                         build_dictionary(
@@ -690,8 +803,8 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index_negative),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_index_negative),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
                         build_dictionary(
@@ -722,8 +835,8 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index_invalid),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_index_invalid),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(Dictionary::new_null(DictionaryKeyType::UInt16, 4), actual);
                 }
@@ -826,8 +939,8 @@ mod tests {
                 ("values".into(), values_dictionary.clone()),
                 ("keys".into(), keys_dictionary.clone()),
             ])),
-            ScalarExpression::Source(select_sub_key),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_key),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
                         build_dictionary(
@@ -877,8 +990,8 @@ mod tests {
                 ("values".into(), values_dictionary.clone()),
                 ("indicies".into(), indicies_dictionary.clone()),
             ])),
-            ScalarExpression::Source(select_sub_element),
-            |r| match r {
+            &ScalarExpression::Source(select_sub_element),
+            |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
                         build_dictionary(

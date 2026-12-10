@@ -219,7 +219,7 @@ impl OtelDataflowSpec {
                         .flat_map(|context| context.entries.iter())
                         .map(|(name, definition)| {
                             let mut definition = definition.clone();
-                            definition.0.sort_unstable();
+                            definition.normalize();
                             (name.clone(), definition)
                         })
                         .collect(),

@@ -1,0 +1,155 @@
+file_format: definition/2
+metrics:
+- name: receiver.microsoft_json.compressed.requests
+  brief: Number of HTTP requests received with an encoded body.
+  instrument: counter
+  unit: '{request}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.config.endpoints.failed
+  brief: Number of endpoint configuration files that failed startup loading.
+  instrument: counter
+  unit: '{error}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.config.endpoints.loaded
+  brief: Number of endpoint configuration files loaded at startup.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.cors.preflight.requests
+  brief: Number of CORS preflight (`OPTIONS`) requests handled.
+  instrument: counter
+  unit: '{request}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.events.oversized
+  brief: Number of events rejected for exceeding the endpoint event-size limit.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.ikey.ignored
+  brief: Number of events silently dropped by the iKey filter.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.ikey.rejected
+  brief: Number of events rejected by the iKey filter.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.ikey.unauthorized
+  brief: Number of events rejected because their origin is not allowed.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"
+- name: receiver.microsoft_json.received.logs.invalid
+  brief: Number of JSON events that failed parsing or endpoint validation.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.microsoft_json
+      availability: feature = "microsoft-json"

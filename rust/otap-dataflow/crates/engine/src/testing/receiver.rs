@@ -20,10 +20,6 @@ use crate::receiver::ReceiverWrapper;
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::testing::{CtrlMsgCounters, setup_test_runtime};
 use otel_arrow_dfe_channel::error::RecvError;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::transport_policy::HeaderCapturePolicy;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use serde_json::Value;
 use std::fmt::Debug;
@@ -233,6 +229,33 @@ impl<PData: Clone + Debug + 'static> TestRuntime<PData> {
             metrics_reporter: self.metrics_reporter,
         }
     }
+
+    /// Sets an arriving receiver, supplying a default arrival binding only for an unbound fixture.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_arrival_receiver(self, receiver: ReceiverWrapper<PData>) -> TestPhase<PData> {
+        self.set_receiver(receiver.with_default_arrival())
+    }
+}
+
+/// Supplies a default arrival binding for a hand-built handler without node bindings.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_arrival_binding<PData>(
+    mut handler: crate::shared::receiver::EffectHandler<PData>,
+) -> crate::shared::receiver::EffectHandler<PData> {
+    handler.install_default_arrival();
+    handler
+}
+
+/// Installs compiled bindings on a hand-built receiver wrapper, as the
+/// pipeline build does.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_node_bindings<PData>(
+    receiver: ReceiverWrapper<PData>,
+    bindings: std::sync::Arc<crate::pdata_context::NodeBindings>,
+) -> ReceiverWrapper<PData> {
+    receiver.with_node_bindings(Some(bindings))
 }
 
 impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
@@ -242,27 +265,6 @@ impl<PData: Clone + Debug + 'static> Default for TestRuntime<PData> {
 }
 
 impl<PData: Debug + 'static> TestPhase<PData> {
-    /// Sets a capture policy on the receiver wrapper for transport header testing.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn with_capture_policy(mut self, policy: Option<HeaderCapturePolicy>) -> Self {
-        self.receiver = self
-            .receiver
-            .with_capture_policy(policy.map(|policy| policy.compile(|_| true)));
-        self
-    }
-
-    /// Sets an authorized identity policy on the receiver wrapper for testing.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn with_authorized_identity_policy(
-        mut self,
-        policy: Option<AuthorizedIdentityPolicy>,
-    ) -> Self {
-        self.receiver = self.receiver.with_authorized_identity_policy(policy);
-        self
-    }
-
     /// Starts the test scenario by executing the provided function with the test context.
     pub fn run_test<F, Fut>(mut self, f: F) -> ValidationPhase<PData>
     where
@@ -439,5 +441,62 @@ impl<PData> ValidationPhase<PData> {
         self.rt
             .block_on(validation_handle)
             .expect("Validation task failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::receiver as local;
+    use crate::pdata_context::{Arrival, ArrivalHeaders, ContextError};
+    use crate::terminal_state::TerminalState;
+    use crate::testing::test_node;
+    use otel_arrow_dfe_config::node::NodeUserConfig;
+
+    struct CheckArrival(bool);
+
+    #[async_trait::async_trait(?Send)]
+    impl local::Receiver<()> for CheckArrival {
+        async fn start(
+            self: Box<Self>,
+            _: local::ControlChannel<()>,
+            handler: local::EffectHandler<()>,
+        ) -> Result<TerminalState, Error> {
+            let result = handler.form_context(Arrival {
+                headers: ArrivalHeaders::Pairs(&[]),
+                identity: None,
+                peer: None,
+            });
+            assert_eq!(
+                result.map(|_| ()),
+                if self.0 {
+                    Ok(())
+                } else {
+                    Err(ContextError::MissingArrivalBinding)
+                }
+            );
+            Ok(TerminalState::default())
+        }
+    }
+
+    /// Scenario: The same hand-built receiver is installed with and without the arrival opt-in.
+    /// Guarantees: Only the opted-in handler can form arrival context.
+    #[test]
+    fn unbound_receiver_requires_opt_in_to_form_arrival_context() {
+        for arrival in [false, true] {
+            let runtime = TestRuntime::new();
+            let wrapper = ReceiverWrapper::local(
+                CheckArrival(arrival),
+                test_node("receiver"),
+                NodeUserConfig::new_receiver_config("test").into(),
+                runtime.config(),
+            );
+            let phase = if arrival {
+                runtime.set_arrival_receiver(wrapper)
+            } else {
+                runtime.set_receiver(wrapper)
+            };
+            phase.run_test(|_| async {}).run_validation(|_| async {});
+        }
     }
 }

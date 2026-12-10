@@ -36,6 +36,8 @@ use tokio::runtime::LocalRuntime;
 
 pub mod capability;
 #[cfg(any(test, feature = "test-utils"))]
+pub mod context;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod dst;
 pub mod exporter;
 pub mod liveness;
@@ -44,6 +46,68 @@ pub mod processor;
 pub mod receiver;
 
 pub use node::{test_node, test_nodes};
+
+/// Creates instrumented shared MPMC endpoints and a terminal metrics snapshot reader.
+///
+/// Uses the production endpoint instrumentation with a test-local telemetry registry.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn instrumented_shared_mpmc<T: crate::Unwindable>(
+    capacity: usize,
+) -> (
+    crate::shared::message::SharedSender<T>,
+    crate::shared::message::SharedReceiver<T>,
+    impl Fn() -> Vec<otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot>,
+) {
+    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
+    use crate::channel_metrics::{
+        ChannelMetricsRegistry, ChannelReceiverMetricSets, ChannelSenderMetricSets,
+        PdataChannelReceiverMetricSets, PdataChannelSenderMetricSets, SharedChannelQueueDepth,
+    };
+    use crate::shared::message::{SharedReceiver, SharedSender};
+
+    let (ctx, _registry) = test_pipeline_ctx();
+    let entity = ctx.register_node_channel_entity(
+        "test_shared".into(),
+        "output".into(),
+        ChannelKind::Pdata,
+        ChannelMode::Shared,
+        ChannelType::Mpmc,
+        ChannelImplementation::Flume,
+    );
+    let sender_metrics = ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets {
+        messages: ctx.register_measurement_metric_set_for_entity(entity),
+        failures: ctx.register_measurement_metric_set_for_entity(entity),
+    });
+    let receiver_metrics = ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
+        messages: ctx.register_measurement_metric_set_for_entity(entity),
+        state: ctx.register_metric_set_for_entity(entity),
+    });
+    let mut metrics = ChannelMetricsRegistry::default();
+    let depth = SharedChannelQueueDepth::default();
+    let (sender, receiver) = flume::bounded(capacity);
+    let sender = SharedSender::mpmc_with_metrics(
+        sender,
+        &mut metrics,
+        sender_metrics,
+        depth.clone(),
+        Some(T::signal),
+    );
+    let receiver = SharedReceiver::mpmc_with_metrics(
+        receiver,
+        &mut metrics,
+        receiver_metrics,
+        capacity as u64,
+        depth,
+        Some(T::signal),
+    );
+    let handles = metrics.into_handles();
+    (sender, receiver, move || {
+        handles
+            .iter()
+            .flat_map(|handle| handle.terminal_snapshots())
+            .collect()
+    })
+}
 
 /// Creates fresh pipeline runtime services for one logical test pipeline.
 ///
@@ -117,12 +181,31 @@ pub fn install_test_context_bindings<PData: 'static + Clone + std::fmt::Debug>(
     factory: &crate::PipelineFactory<PData>,
     pipeline: PipelineConfig,
 ) -> Result<(), crate::error::Error> {
+    install_bindings_with_context_policy(pipeline_ctx, factory, pipeline, None)
+}
+
+/// Like [`install_test_context_bindings`], but resolves the pipeline with
+/// `context` as its context policy, as the engine resolver does for the
+/// pipeline-level `policies.context`.
+pub(crate) fn install_bindings_with_context_policy<PData: 'static + Clone + std::fmt::Debug>(
+    pipeline_ctx: &mut PipelineContext,
+    factory: &crate::PipelineFactory<PData>,
+    pipeline: PipelineConfig,
+    context: Option<otel_arrow_dfe_config::context::policy::ContextPolicy>,
+) -> Result<(), crate::error::Error> {
+    let mut policies = Policies::resolve(pipeline.policies());
+    if let Some(mut context) = context {
+        for definition in context.entries.values_mut() {
+            definition.normalize();
+        }
+        policies.context = context;
+    }
     let resolved = ResolvedOtelDataflowSpec {
         engine: Default::default(),
         pipelines: vec![ResolvedPipelineConfig {
             pipeline_group_id: pipeline_ctx.pipeline_group_id(),
             pipeline_id: pipeline_ctx.pipeline_id(),
-            policies: Policies::resolve(pipeline.policies()),
+            policies,
             codecs: otel_arrow_dfe_config::codecs::CodecsConfig::resolve(pipeline.codecs()),
             pipeline,
             topic_scope: otel_arrow_dfe_config::topic::TopicScope::GLOBAL,

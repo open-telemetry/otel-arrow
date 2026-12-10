@@ -7149,6 +7149,7 @@ connections:
 #[test]
 fn delete_preserves_installed_context_runtime_requirements() {
     use otel_arrow_dfe_engine::pdata_context::{Arrival, ArrivalHeaders};
+    use otel_arrow_dfe_engine::testing::context::captured_headers;
 
     let config = OtelDataflowSpec::from_yaml(
         r#"
@@ -7239,11 +7240,8 @@ groups:
                 peer: None,
             })
             .expect("arrival forms");
-        let header = metadata
-            .transport_headers()
-            .expect("captured headers")
-            .get(0)
-            .expect("captured tenant");
+        let headers = captured_headers(&metadata).expect("captured headers");
+        let header = headers.get(0).expect("captured tenant");
         assert_eq!(header.value.original_name, original_name);
     }
 }
@@ -7644,6 +7642,51 @@ fn reconcile_engine_config_preserves_generation_for_context_declaration_changes(
         );
         assert_eq!(state.generation_counters[&pipeline_key], 1);
     }
+}
+
+/// Scenario: an operator sets a target directive and later clears it on a running engine.
+/// Guarantees: only the log level changes and reset restores the original fallback filter.
+#[test]
+fn set_log_level_updates_only_the_live_filter_and_resets_to_fallback() {
+    let config = empty_pipeline_group_config();
+    let (runtime, handle, _) = test_runtime_with_log_filter(&config, &TEST_PIPELINE_FACTORY);
+    let fallback = handle.effective_level();
+    let level =
+        LogLevel::try_from("info,otel.receiver.otlp=debug".to_owned()).expect("valid filter");
+    let controller = runtime.control_plane();
+
+    let effective = controller
+        .set_log_level(Some(level.clone()))
+        .expect("set level");
+    assert_eq!(effective, level);
+    assert_eq!(handle.effective_level(), level);
+    let mut expected = config.clone();
+    expected.engine.telemetry.logs.level = Some(level);
+    assert_eq!(runtime.engine_config_snapshot(), expected);
+
+    let effective = controller.set_log_level(None).expect("reset level");
+    assert_eq!(effective, fallback);
+    assert_eq!(handle.effective_level(), fallback);
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
+/// Scenario: an operator changes the log level while an incompatible engine operation is active.
+/// Guarantees: a conflict preserves both the committed config and the effective filter.
+#[test]
+fn set_log_level_rejects_conflicting_engine_operation() {
+    let config = empty_engine_config();
+    let (runtime, handle, _) = test_runtime_with_log_filter(&config, &TEST_PIPELINE_FACTORY);
+    let before = handle.effective_level();
+    let _guard = runtime
+        .begin_named_engine_operation("test-reconcile".into())
+        .expect("reserve engine");
+    let result = runtime.control_plane().set_log_level(Some(
+        LogLevel::try_from("debug".to_owned()).expect("valid level"),
+    ));
+
+    assert!(matches!(result, Err(ControlPlaneError::RolloutConflict)));
+    assert_eq!(handle.effective_level(), before);
+    assert_eq!(runtime.engine_config_snapshot(), config);
 }
 
 /// Scenario: successful full-config reconciliation changes the configured log level.

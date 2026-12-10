@@ -23,7 +23,7 @@ use otel_arrow_dfe_engine::{
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_scraper::database::{
     CellValue, ColumnMetadata, CompiledQuery, Cursor, DatabaseSystem, DriverAdapter,
-    DriverCancellation, ScalarValue,
+    DriverCancellation, QueryCompletion, ScalarValue,
 };
 use serde_json::{Value, json};
 use std::{
@@ -74,6 +74,41 @@ fn column(kind: NativeType, scale: u8, nullable: bool) -> ColumnPlan {
         scale,
         max_length: 8,
     }
+}
+
+/// Scenario: A SQL Server snapshot requests an event-time alias in described metadata.
+/// Guarantees: Nullable datetime2 and datetimeoffset aliases are accepted; text, date-only, and missing columns are rejected.
+#[test]
+fn snapshot_event_time_column_requires_native_sql_server_metadata() {
+    let mut raw = raw_config(true, 4096);
+    raw["query"]["statement"] = json!("SELECT CREATED_AT AS PRIVATE_TS FROM dbo.events");
+    raw["query"]["event_time_column"] = json!("private_ts");
+    let config: SqlServerReceiverConfig = serde_json::from_value(raw).expect("snapshot config");
+    let query = config.query();
+    for (kind, source_type, accepted) in [
+        (NativeType::DateTime2, "datetime2(7)", true),
+        (NativeType::DateTimeOffset, "datetimeoffset(7)", true),
+        (NativeType::Text, "nvarchar(100)", false),
+        (NativeType::Date, "date", false),
+    ] {
+        let mut metadata = column(kind, 0, true);
+        metadata.metadata.name = "PRIVATE_TS".into();
+        metadata.metadata.source_type = source_type.into();
+        let result = ResultPlan::new(vec![metadata], query, config.statement());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::Metadata)));
+        }
+    }
+    assert!(matches!(
+        ResultPlan::new(
+            vec![column(NativeType::DateTime2, 0, true)],
+            query,
+            config.statement(),
+        ),
+        Err(Error::Metadata)
+    ));
 }
 
 /// Scenario: Decimal values span all 38 digits, including a fractional decimal(38,38).
@@ -163,6 +198,116 @@ fn cursor_bindings_preserve_native_range_and_precision() {
         bind_scalar(&column(NativeType::DateTime2, 6, false), &value),
         Err(Error::Cursor)
     );
+}
+
+/// Scenario: Stock Tiberius rows contain signed integer endpoints or a nullable scalar key.
+/// Guarantees: Every admitted width rebinds exactly, while SQL NULL never advances the cursor.
+#[test]
+fn scalar_integer_native_roundtrip_preserves_both_endpoints() {
+    let config = config(false);
+    for (kind, native, endpoints) in [
+        (
+            NativeType::SmallInt,
+            ColumnType::Int2,
+            [
+                ColumnData::I16(Some(i16::MIN)),
+                ColumnData::I16(Some(i16::MAX)),
+            ],
+        ),
+        (
+            NativeType::Int,
+            ColumnType::Int4,
+            [
+                ColumnData::I32(Some(i32::MIN)),
+                ColumnData::I32(Some(i32::MAX)),
+            ],
+        ),
+        (
+            NativeType::BigInt,
+            ColumnType::Int8,
+            [
+                ColumnData::I64(Some(i64::MIN)),
+                ColumnData::I64(Some(i64::MAX)),
+            ],
+        ),
+    ] {
+        let metadata = column(kind, 0, true);
+        let plan =
+            ResultPlan::new(vec![metadata.clone()], config.query(), config.statement()).unwrap();
+        for endpoint in endpoints {
+            let row = tiberius::Row::builder()
+                .column("ID", native, endpoint.clone())
+                .build();
+            let row = plan.row(row).unwrap();
+            let Cursor::Scalar(value) = &row.cursor else {
+                panic!("scalar integer");
+            };
+            assert_eq!(bind_scalar(&metadata, value).unwrap(), endpoint);
+            assert!(
+                plan.request(config.statement(), config.query(), &row.cursor)
+                    .is_ok()
+            );
+        }
+        let null = match kind {
+            NativeType::SmallInt => ColumnData::I16(None),
+            NativeType::Int => ColumnData::I32(None),
+            _ => ColumnData::I64(None),
+        };
+        let row = tiberius::Row::builder().column("ID", native, null).build();
+        assert_eq!(plan.row(row).unwrap_err(), Error::Cursor);
+    }
+}
+
+/// Scenario: Stock datetime2 rows retain a 100ns tick at the first and last supported dates.
+/// Guarantees: Durable scalar checkpoints rebind identical native values; nullable temporal keys fail closed.
+#[test]
+fn scalar_timestamp_native_roundtrip_preserves_boundary_ticks() {
+    use otel_arrow_dfe_scraper::{CheckpointStore, SourceLease};
+
+    let mut raw = raw_config(false, 4096);
+    raw["watermark"]["initial"] = json!({"type":"timestamp","value":"0001-01-01T00:00:00Z"});
+    let config: SqlServerReceiverConfig = serde_json::from_value(raw).unwrap();
+    let metadata = column(NativeType::DateTime2, 7, true);
+    let plan = ResultPlan::new(vec![metadata.clone()], config.query(), config.statement()).unwrap();
+    for (days, ticks, expected) in [
+        (0, 1, "0001-01-01T00:00:00.0000001Z"),
+        (3_652_058, 863_999_999_999, "9999-12-31T23:59:59.9999999Z"),
+    ] {
+        let native = ColumnData::DateTime2(Some(time::DateTime2::new(
+            time::Date::new(days),
+            time::Time::new(ticks, 7),
+        )));
+        let row = tiberius::Row::builder()
+            .column("ID", ColumnType::Datetime2, native.clone())
+            .build();
+        let cursor = plan.row(row).unwrap().cursor;
+        assert_eq!(cursor, ScalarValue::Timestamp(expected.into()).into());
+        let directory = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(
+            directory.path(),
+            "group",
+            "pipeline",
+            "sql",
+            config.source_id(),
+            config.config_fingerprint().into(),
+        );
+        let _lease = SourceLease::acquire(store.lease_key()).unwrap();
+        let (committed, _) = store.write(0, &cursor).unwrap();
+        let restored = store.read().unwrap().unwrap();
+        assert_eq!(restored, committed);
+        let Cursor::Scalar(value) = &restored.cursor else {
+            panic!("scalar timestamp");
+        };
+        assert_eq!(bind_scalar(&metadata, value).unwrap(), native);
+        assert!(
+            plan.request(config.statement(), config.query(), &restored.cursor)
+                .is_ok()
+        );
+    }
+    let row = tiberius::Row::builder()
+        .column("ID", ColumnType::Datetime2, ColumnData::DateTime2(None))
+        .build();
+    assert_eq!(plan.row(row).unwrap_err(), Error::Cursor);
 }
 
 /// Scenario: Wire temporal values carry invalid scales, out-of-day times, or invalid offsets.
@@ -1015,6 +1160,7 @@ async fn stock_driver_reads_a_validated_page() {
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[1].cursor, Cursor::Scalar(ScalarValue::Int64(2)));
+    assert_eq!(page.completion, QueryCompletion::Complete);
     adapter.shutdown().await.unwrap();
 }
 
@@ -1214,6 +1360,7 @@ async fn stock_driver_probes_and_defers_valid_successors() {
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[1].cursor, ScalarValue::Int64(2).into());
+    assert_eq!(page.completion, QueryCompletion::Incomplete);
     _ = adapter.begin_operation().unwrap();
     let next = adapter
         .execute(&query, &page.rows[1].cursor, &|| {})
@@ -1221,31 +1368,35 @@ async fn stock_driver_probes_and_defers_valid_successors() {
         .unwrap();
     assert_eq!(next.rows.len(), 1);
     assert_eq!(next.rows[0].cursor, ScalarValue::Int64(3).into());
+    assert_eq!(next.completion, QueryCompletion::Complete);
     adapter.shutdown().await.unwrap();
 }
 
-/// Scenario: A snapshot fits entirely within the row budget.
-/// Guarantees: Real Tiberius rows carry Snapshot cursors rather than invented incremental keys.
+/// Scenario: A snapshot is empty, below its row bound, or exactly fills the row budget.
+/// Guarantees: Only exhausted responses are complete, with Snapshot cursors rather than invented keys.
 #[tokio::test]
 async fn stock_driver_reads_snapshot_rows() {
-    let (mut adapter, query) = adapter(
-        true,
-        vec![
-            metadata_response(),
-            metadata_response(),
-            rows_response(&[1, 1]),
-        ],
-    );
-    _ = adapter.begin_operation().unwrap();
-    _ = adapter.validate_query(&query).await.unwrap();
-    _ = adapter.begin_operation().unwrap();
-    let page = adapter
-        .execute(&query, &Cursor::Snapshot, &|| {})
-        .await
-        .unwrap();
-    assert_eq!(page.rows.len(), 2);
-    assert!(page.rows.iter().all(|row| row.cursor == Cursor::Snapshot));
-    adapter.shutdown().await.unwrap();
+    for ids in [vec![], vec![1], vec![1, 1]] {
+        let (mut adapter, query) = adapter(
+            true,
+            vec![
+                metadata_response(),
+                metadata_response(),
+                rows_response(&ids),
+            ],
+        );
+        _ = adapter.begin_operation().unwrap();
+        _ = adapter.validate_query(&query).await.unwrap();
+        _ = adapter.begin_operation().unwrap();
+        let page = adapter
+            .execute(&query, &Cursor::Snapshot, &|| {})
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), ids.len());
+        assert!(page.rows.iter().all(|row| row.cursor == Cursor::Snapshot));
+        assert_eq!(page.completion, QueryCompletion::Complete);
+        adapter.shutdown().await.unwrap();
+    }
 }
 
 /// Scenario: The snapshot overflow probe returns one row more than the limit.
@@ -2257,6 +2408,7 @@ async fn byte_limited_prefix_reuses_acknowledged_connection() {
         .await
         .unwrap();
     assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.completion, QueryCompletion::Incomplete);
     _ = adapter.begin_operation().unwrap();
     stale.cancel().await.unwrap();
     let next = adapter
@@ -2264,6 +2416,7 @@ async fn byte_limited_prefix_reuses_acknowledged_connection() {
         .await
         .unwrap();
     assert_eq!(next.rows[0].cursor, Cursor::Scalar(ScalarValue::Int64(2)));
+    assert_eq!(next.completion, QueryCompletion::Complete);
     assert_eq!(calls.connections.load(Ordering::Relaxed), 1);
     assert_eq!(calls.requests.load(Ordering::Relaxed), 8);
     adapter.shutdown().await.unwrap();

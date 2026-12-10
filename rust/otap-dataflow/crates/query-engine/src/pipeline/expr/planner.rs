@@ -1139,7 +1139,7 @@ impl<'a> ExprPlanner<'a> {
     fn plan_comparison(
         &self,
         left_expr: &ScalarExpression,
-        mut operator: Operator,
+        operator: Operator,
         right_expr: &ScalarExpression,
         case_sensitive: bool,
         functions: &[PipelineFunction],
@@ -1169,7 +1169,7 @@ impl<'a> ExprPlanner<'a> {
 
             // one side is null, the other is a value expression
             let value_expr = if left_is_null { right_expr } else { left_expr };
-            if let Some(null_compare) = self.plan_null_comparison(value_expr)? {
+            if let Some(null_compare) = self.plan_null_comparison(value_expr, functions)? {
                 return Ok(null_compare);
             }
         }
@@ -1177,6 +1177,9 @@ impl<'a> ExprPlanner<'a> {
         let mut left = self.plan_scalar(left_expr, functions)?;
         let mut right = self.plan_scalar(right_expr, functions)?;
         let either_side_literal = is_literal_eval(&left) || is_literal_eval(&right);
+
+        // handle case-insensitive equality
+        let is_case_insensitive_equals = !case_sensitive && operator == Operator::Eq;
 
         // Try fused attribute comparison optimization: when one side is an attribute
         // access and the other is a typed literal, skip the expensive key-filter +
@@ -1196,15 +1199,6 @@ impl<'a> ExprPlanner<'a> {
         // resolve the sub-field based on the other side's type
         resolve_body_field_in_planned_ops(&mut left, &mut right);
 
-        // handle case-insensitive equality
-        // TODO once the changes from https://github.com/apache/arrow-rs/pull/9871 are released
-        // we can use the `eq_ascii_ignore_case` kernel here instead of having to escape like this
-        if !case_sensitive && operator == Operator::Eq {
-            operator = Operator::ILikeMatch;
-            escape_like_literals(&mut left);
-            escape_like_literals(&mut right);
-        }
-
         // apply type coercion (ignore result type -- comparisons always produce bool)
         if let (Some(le), Some(re), Some(lt), Some(rt)) =
             extract_coercion_parts(&mut left, &mut right)
@@ -1221,14 +1215,18 @@ impl<'a> ExprPlanner<'a> {
             resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
         }
         let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
-        if !either_side_literal {
-            // if we're here, it means both sides of the comparison are not literals. For
-            // these cases, we want to use a special comparison evaluation which handles:
+        if !either_side_literal || is_case_insensitive_equals {
+            // When both sides of the comparison are not literals, we want to use a special
+            // comparison evaluation which handles:
             // - when each side resolves to a different type (the normal DF binary expr evaluation
             //   produces an error for this case)
-            // - when both sides are null we treat want to treat this as equal whereas datafusion
-            //   will produce a `null` which may get coerced into false by ScopedExpr.
-            expr = self.compare_using_udf(operator, expr);
+            // - when both sides are null we want to treat this as equal whereas datafusion will
+            //   produce a `null` which may get coerced into false by ScopedExpr.
+            //
+            // This special function also handles the case-insensitive string equality check, which
+            // is why it is also used for that purpose regardless of whether either side is a
+            // literal.
+            expr = self.compare_using_udf(operator, expr, case_sensitive);
         }
 
         Ok(expr)
@@ -1236,8 +1234,13 @@ impl<'a> ExprPlanner<'a> {
 
     /// Switches from using datafusion's BinaryExpr for comparison to a custom scalar UDF wrapping
     /// [`compare`](crate::pipeline::filter::compare::compare)
-    fn compare_using_udf(&self, op: Operator, expr: ScopedExpr) -> ScopedExpr {
-        fn transform_leaf(eval: LeafEval) -> LeafEval {
+    fn compare_using_udf(
+        &self,
+        op: Operator,
+        expr: ScopedExpr,
+        case_sensitive: bool,
+    ) -> ScopedExpr {
+        fn transform_leaf(eval: LeafEval, case_sensitive: bool) -> LeafEval {
             match eval {
                 LeafEval::DatafusionExpr {
                     logical_expr: Expr::BinaryExpr(binary_expr),
@@ -1252,6 +1255,7 @@ impl<'a> ExprPlanner<'a> {
                         *binary_expr.left,
                         binary_expr.op,
                         *binary_expr.right,
+                        case_sensitive,
                     ),
                     physical_expr,
                     projection,
@@ -1271,14 +1275,14 @@ impl<'a> ExprPlanner<'a> {
         match expr {
             ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
                 scope,
-                eval: transform_leaf(eval),
+                eval: transform_leaf(eval, case_sensitive),
             },
             ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
                 children,
                 default_null_children: true,
                 align_children_to_record: op == Operator::Eq,
                 short_circuit: None,
-                eval: transform_leaf(eval),
+                eval: transform_leaf(eval, case_sensitive),
             },
             other => other,
         }
@@ -1290,7 +1294,13 @@ impl<'a> ExprPlanner<'a> {
     /// For struct columns: produces `col(struct).field(name).is_null()`
     /// For attributes: produces `BitmapNot` of a simple key-existence check e.g. if the
     /// attribute key doesn't exist, it "is null"
-    fn plan_null_comparison(&self, value_expr: &ScalarExpression) -> Result<Option<ScopedExpr>> {
+    /// For batch-eval scalars (e.g. metadata access functions): broadcasts the scalar to the
+    /// record length then produces `is_null()` over the resulting column
+    fn plan_null_comparison(
+        &self,
+        value_expr: &ScalarExpression,
+        functions: &[PipelineFunction],
+    ) -> Result<Option<ScopedExpr>> {
         // try to resolve the expression as a column accessor
         if let ScalarExpression::Source(source_expr) = value_expr {
             let value_accessor = source_expr.get_value_accessor();
@@ -1354,6 +1364,36 @@ impl<'a> ExprPlanner<'a> {
                     }
                 };
             }
+        }
+
+        // When the value expression cannot be evaluated directly as a DataFusion expression (for
+        // example a batch-eval scalar such as a metadata access function), evaluate it as a using
+        // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
+        let value = self.plan_scalar(value_expr, functions)?;
+        if !value.expr.is_df_eval_expr() {
+            return match value
+                .expr
+                .effective_value_scope(&self.record_type)?
+                .as_ref()
+            {
+                DataScope::Attribute(attrs_id, key, path) => {
+                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
+                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
+                        eval: LeafEval::new_df_expr_with_key_case(
+                            lit(true),
+                            false,
+                            self.attr_key_case_sensitive,
+                        )?,
+                    }))))
+                }
+                _ => Ok(Some(ScopedExpr::JoinAndEval {
+                    children: vec![value.expr],
+                    default_null_children: true,
+                    align_children_to_record: true,
+                    short_circuit: None,
+                    eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
+                })),
+            };
         }
 
         Ok(None)
@@ -1494,7 +1534,10 @@ impl<'a> ExprPlanner<'a> {
         }
 
         let possible_scope = try_combine_scopes(&haystack, &needle);
-        if let Some(scope) = possible_scope {
+        if let Some(scope) = possible_scope
+            && haystack.expr.is_df_eval_expr()
+            && needle.expr.is_df_eval_expr()
+        {
             // note: currently the InvalidPipelineError shouldn't happen, as the check to combine
             // scopes checks if the expr is a DF Eval, which is the same condition that determines
             // whether into_df_eval_expr will return Some. The error here is just being cautious
@@ -1503,7 +1546,7 @@ impl<'a> ExprPlanner<'a> {
                     .expr
                     .into_df_eval_expr()
                     .ok_or_else(|| Error::InvalidPipelineError {
-                        cause: "invalid input to match".into(),
+                        cause: "invalid input to contains".into(),
                         query_location: None,
                     })?;
             let needle_expr =
@@ -1511,7 +1554,7 @@ impl<'a> ExprPlanner<'a> {
                     .expr
                     .into_df_eval_expr()
                     .ok_or_else(|| Error::InvalidPipelineError {
-                        cause: "invalid input to match".into(),
+                        cause: "invalid input to contains".into(),
                         query_location: None,
                     })?;
 
@@ -1615,6 +1658,22 @@ impl<'a> ExprPlanner<'a> {
             return Ok(fused);
         }
 
+        // When the haystack cannot be evaluated directly as a DataFusion expression (for example a
+        // batch-eval scalar such as a metadata access function), eval the inner expression to get
+        // the columnar value then apply regex match to this single column
+        if !haystack.expr.is_df_eval_expr() {
+            return Ok(ScopedExpr::JoinAndEval {
+                children: vec![haystack.expr],
+                default_null_children: false,
+                align_children_to_record: false,
+                short_circuit: None,
+                eval: LeafEval::new_df_expr(
+                    regex_match_expr(pattern, col(arg_column_name(0))),
+                    true,
+                )?,
+            });
+        }
+
         // for body column, resolve to body.str for regex matching
         let has_body_field = is_body_planned_op(&haystack);
         if has_body_field {
@@ -1626,6 +1685,7 @@ impl<'a> ExprPlanner<'a> {
         if self.record_type.is_attribute() && is_attr_value_column(&haystack) {
             rewrite_attr_value_column(&mut haystack, consts::ATTRIBUTE_STR);
         }
+
         let scope = haystack
             .expr
             .eval_scope()
@@ -1636,7 +1696,7 @@ impl<'a> ExprPlanner<'a> {
                 .expr
                 .into_df_eval_expr()
                 .ok_or_else(|| Error::InvalidPipelineError {
-                    cause: "invalid input to contains".into(),
+                    cause: "invalid input to match".into(),
                     query_location: None,
                 })?;
 

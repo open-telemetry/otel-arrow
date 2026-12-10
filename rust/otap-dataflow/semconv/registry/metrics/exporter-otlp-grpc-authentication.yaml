@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: exporter.otlp_grpc.authentication.ready
+  brief: Whether authenticated progress is currently possible (0=false, 1=true).
+  instrument: updowncounter
+  unit: '{1}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: exporter.otlp_grpc.authentication
+      recording: additive
+      availability: feature = "otlp"
