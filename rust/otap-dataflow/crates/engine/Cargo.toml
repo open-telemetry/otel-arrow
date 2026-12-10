@@ -16,6 +16,7 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+bench = []
 testing = []
 jemalloc = ["dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys"]
 jemalloc-testing = ["jemalloc"]
@@ -63,6 +64,7 @@ tikv-jemalloc-ctl = { workspace = true, optional = true }
 tikv-jemalloc-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
+otel-arrow-dfe-pdata-codec = { workspace = true, features = ["testing"] }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

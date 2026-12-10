@@ -1,14 +1,68 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+mod bindings;
+pub use bindings::BindingBatch;
+
 use super::batch::{Batch, deliver};
 use super::probe::{ProbeContext, ProbeScratch};
 use super::roots::{ExclusionRoot, resolve_exclusion, resolve_include_root};
 use super::walk::Walker;
 use super::*;
+#[cfg(feature = "experimental-filelog")]
+use crate::receivers::filelog_receiver::source::{FileAccessError, PinnedSource, SourceFile};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
+
+const OPEN_ROOT: &str = "openat2(/) with RESOLVE_NO_SYMLINKS";
+const READ_PINNED_PATH: &str = "readlinkat(/proc/self/fd/<fd>)";
+
+/// Receiver-local cache shared by startup and subsequent scans.
+#[derive(Default)]
+pub(crate) struct VerificationProbe(Option<Result<(), (&'static str, i32)>>);
+
+impl VerificationProbe {
+    #[cfg(test)]
+    pub(crate) fn inject_capability_result(&mut self, result: Result<(), i32>) {
+        self.0 = Some(result.map_err(|errno| (OPEN_ROOT, errno)));
+    }
+
+    pub(crate) fn check(&mut self) -> Result<(), VerificationError> {
+        self.check_with_pinned_path(|root| {
+            probe::pinned_path(root, &mut [0; libc::PATH_MAX as usize]).map(|_| ())
+        })
+    }
+
+    pub(in crate::receivers::filelog_receiver) fn check_with_pinned_path(
+        &mut self,
+        lookup: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Result<(), VerificationError> {
+        let result = match self.0.take() {
+            Some(cached) => cached.map_err(|(op, errno)| {
+                VerificationError::classify(op, std::io::Error::from_raw_os_error(errno))
+            }),
+            None => openat2(
+                CWD,
+                c"/",
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(|e| VerificationError::classify(OPEN_ROOT, e.into()))
+            .and_then(|fd| {
+                lookup(&fd.into()).map_err(|e| VerificationError::classify(READ_PINNED_PATH, e))
+            }),
+        };
+        self.0 = match &result {
+            Ok(()) => Some(Ok(())),
+            Err(VerificationError::Unsupported(op, e) | VerificationError::Denied(op, e)) => {
+                e.raw_os_error().map(|errno| Err((*op, errno)))
+            }
+            Err(_) => None,
+        };
+        result
+    }
+}
 
 /// Linux scanner with bounded reusable scratch and root baselines.
 ///
@@ -21,23 +75,32 @@ pub struct Scanner<P> {
     matcher: P,
     include_baselines: Vec<Option<FileLocator>>,
     exclusions: Vec<ExclusionRoot>,
-    capability: Option<Result<(), i32>>,
+    capability: VerificationProbe,
     scratch: ProbeScratch,
     target: Vec<u8>,
     directory_buffer: Vec<MaybeUninit<u8>>,
     walker: Walker,
     batch: Batch,
+    binding_roots: Vec<PathBuf>,
+    binding_parent: PathBuf,
 }
 
 impl<P: MatchPolicy> Scanner<P> {
     /// Checks all explicit bounds before allocating scratch.
-    pub fn new(mut config: ScanConfig, matcher: P) -> Result<Self, InvalidScanConfig> {
+    pub fn new(config: ScanConfig, matcher: P) -> Result<Self, InvalidScanConfig> {
+        Self::with_probe(config, matcher, VerificationProbe::default())
+    }
+
+    pub(crate) fn with_probe(
+        mut config: ScanConfig,
+        matcher: P,
+        capability: VerificationProbe,
+    ) -> Result<Self, InvalidScanConfig> {
         let limits = config.limits;
         if !(1..=1024).contains(&limits.depth)
-            || !(1..=65536).contains(&limits.path_bytes)
+            || !valid_evidence_limits(limits.path_bytes, limits.fingerprint_bytes)
             || !(1..=1024).contains(&limits.roots)
             || !(1..=1024).contains(&limits.batch)
-            || !(16..=65535).contains(&limits.fingerprint_bytes)
             || limits.work_units == 0
             || config.include_roots.is_empty()
             || config.include_roots.len() > limits.roots
@@ -50,14 +113,7 @@ impl<P: MatchPolicy> Scanner<P> {
                 .include_roots
                 .iter()
                 .chain(&config.exclusion_roots)
-                .any(|root| {
-                    !root.is_absolute()
-                        || root
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                        || root.as_os_str().as_bytes().len() >= limits.path_bytes
-                        || root.as_os_str().as_bytes().contains(&0)
-                })
+                .any(|root| !native_path::valid_absolute_path(root, limits.path_bytes))
         {
             return Err(InvalidScanConfig);
         }
@@ -69,7 +125,12 @@ impl<P: MatchPolicy> Scanner<P> {
             normalized.extend(root.components());
             *root = normalized;
         }
+        let binding_roots = (0..config.include_roots.len())
+            .map(|_| PathBuf::new())
+            .collect();
         Ok(Self {
+            binding_roots,
+            binding_parent: PathBuf::with_capacity(limits.path_bytes),
             include_baselines: vec![None; config.include_roots.len()],
             exclusions: config
                 .exclusion_roots
@@ -84,7 +145,7 @@ impl<P: MatchPolicy> Scanner<P> {
                     missing_suffix: PathBuf::new(),
                 })
                 .collect(),
-            capability: None,
+            capability,
             scratch: ProbeScratch::new(limits),
             target: vec![0; limits.path_bytes],
             directory_buffer: vec![MaybeUninit::uninit(); 8192],
@@ -97,7 +158,70 @@ impl<P: MatchPolicy> Scanner<P> {
 
     #[cfg(test)]
     pub(super) fn inject_capability_result(&mut self, result: Result<(), i32>) {
-        self.capability = Some(result);
+        self.capability.inject_capability_result(result);
+    }
+
+    /// Checks the required kernel operation independently of the configured roots.
+    pub fn check_verification(&mut self) -> Result<(), VerificationError> {
+        self.capability.check()
+    }
+
+    fn refresh_exclusions(
+        &mut self,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), (usize, ScanReason, std::io::Error)> {
+        for (index, root) in self.config.exclusion_roots.iter().enumerate() {
+            resolve_exclusion(
+                root,
+                &mut self.target,
+                &mut self.scratch.native,
+                &mut self.exclusions[index],
+                cancelled,
+            )
+            .map_err(|(reason, error)| (index, reason, error))?;
+        }
+        Ok(())
+    }
+
+    /// Open under the admission or scheduler caller's existing transient reservation.
+    /// Refresh mappings before pinning; keep the approved leaf pinned through read-open.
+    #[cfg(feature = "experimental-filelog")]
+    pub(crate) fn open_reserved(
+        &mut self,
+        lexical: &Path,
+        pin: impl FnOnce() -> Result<PinnedSource, FileAccessError>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<SourceFile, FileAccessError> {
+        let policy_error = |error: std::io::Error| {
+            if error.raw_os_error() == Some(libc::ECANCELED) {
+                FileAccessError::Cancelled
+            } else {
+                FileAccessError::PolicyUnavailable(error)
+            }
+        };
+        if cancelled() {
+            return Err(FileAccessError::Cancelled);
+        }
+        self.refresh_exclusions(&mut cancelled)
+            .map_err(|(_, _, e)| policy_error(e))?;
+        if !self.matcher.includes(lexical) || self.matcher.excludes(lexical) {
+            return Err(FileAccessError::Excluded);
+        }
+        let pin = pin()?;
+        let (allowed, _) = probe::policy(
+            &pin,
+            &self.matcher,
+            &self.exclusions,
+            self.config.checkpoint_namespace,
+            &mut self.target,
+            &mut self.scratch.native,
+            &mut cancelled,
+        )
+        .map_err(policy_error)?;
+        if !allowed {
+            return Err(FileAccessError::Excluded);
+        }
+        pin.into_source(cancelled)
     }
 
     /// Accounts for scanner-owned storage, including spare capacity.
@@ -108,6 +232,13 @@ impl<P: MatchPolicy> Scanner<P> {
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
+            + self.binding_roots.capacity() * size_of::<PathBuf>()
+            + self
+                .binding_roots
+                .iter()
+                .map(|path| path.capacity())
+                .sum::<usize>()
+            + self.binding_parent.capacity()
             + self.include_baselines.capacity() * size_of::<Option<FileLocator>>()
             + self.exclusions.capacity() * size_of::<ExclusionRoot>()
             + self
@@ -136,8 +267,11 @@ impl<P: MatchPolicy> Scanner<P> {
     /// Returning false from `consume` cancels the pass. Consumers must bound any
     /// copying and check cancellation while blocked. No directory or source
     /// descriptor is held during delivery. Filesystem errors are not retried;
-    /// probe-budget contention gets one scheduler yield/retry. Environmental
-    /// backoff and scheduling belong to the worker.
+    /// registered reader contention waits for fair permit handoff with a 10 ms
+    /// cancellation-check timeout. Handoff expiry ends the pass as incomplete
+    /// after delivering collected observations. Unregistered pressure skips only
+    /// the busy candidate, without waiting.
+    /// Environmental backoff and scheduling belong to the worker.
     pub fn scan(
         &mut self,
         generation: u64,
@@ -177,31 +311,13 @@ impl<P: MatchPolicy> Scanner<P> {
             completion.cancelled = true;
             return completion;
         }
-        let capability = self.capability.unwrap_or_else(|| {
-            openat2(
-                CWD,
-                c"/",
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .map(drop)
-            .map_err(|e| e.raw_os_error())
-        });
-        self.capability = match capability {
-            Ok(()) | Err(libc::ENOSYS | libc::EINVAL | libc::EPERM) => Some(capability),
-            Err(_) => None,
-        };
-        if let Err(errno) = capability {
-            self.batch.emit(
-                Path::new("/"),
-                if matches!(errno, libc::EMFILE | libc::ENFILE) {
-                    ScanReason::DescriptorExhausted
-                } else {
-                    ScanReason::VerificationUnavailable
-                },
-                Some(errno),
-            );
+        if let Err(error) = self.check_verification() {
+            let reason = match error {
+                VerificationError::Descriptors(..) => ScanReason::DescriptorExhausted,
+                _ => ScanReason::VerificationUnavailable,
+            };
+            self.batch
+                .emit(Path::new("/"), reason, error.source_error().raw_os_error());
             let _ = deliver(&mut self.batch, &mut completion, &mut consume);
             return completion;
         }
@@ -240,7 +356,7 @@ impl<P: MatchPolicy> Scanner<P> {
             budget,
             policy_available,
         };
-        for index in 0..self.config.include_roots.len() {
+        'roots: for index in 0..self.config.include_roots.len() {
             if work_left == 0 {
                 self.batch
                     .emit(&self.config.include_roots[index], ScanReason::Limit, None);
@@ -292,7 +408,7 @@ impl<P: MatchPolicy> Scanner<P> {
                     completion.cancelled = true;
                     break;
                 }
-                self.walker.step(
+                let progress = self.walker.step(
                     &context,
                     &mut self.batch,
                     &mut self.scratch,
@@ -301,8 +417,10 @@ impl<P: MatchPolicy> Scanner<P> {
                     &mut request,
                     &mut cancelled,
                 );
-                if !deliver(&mut self.batch, &mut completion, &mut consume) {
-                    break;
+                // Deliver positive observations and the ProbeBusy evidence before
+                // ending this pass. Do not pay another handoff wait in later roots.
+                if !deliver(&mut self.batch, &mut completion, &mut consume) || progress.is_break() {
+                    break 'roots;
                 }
             }
             if !completion.cancelled && !deliver(&mut self.batch, &mut completion, &mut consume) {

@@ -7,7 +7,7 @@ use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor};
 use crate::error::{Error, Result};
 use crate::otap::OtapArrowRecords;
 use crate::otlp::BoundedBuf;
-use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays, encode_key_value};
+use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays, encode_attribute};
 use crate::otlp::common::{
     BatchSorter, ChildIndexIter, ResourceArrays, ScopeArrays, SortedBatchCursor,
     proto_encode_instrumentation_scope, proto_encode_resource,
@@ -251,7 +251,7 @@ impl TracesProtoBytesEncoder {
 
         loop {
             result_buf.encode_len_delimited(RESOURCE_SPANS_SCOPE_SPANS, |result_buf| {
-                self.encode_scope_spans(traces_data_arrays, result_buf)
+                self.encode_scope_spans(traces_data_arrays, resource_id, result_buf)
             })?;
 
             // break when we've reached the end of the root record batch
@@ -285,6 +285,7 @@ impl TracesProtoBytesEncoder {
     fn encode_scope_spans(
         &mut self,
         traces_data_arrays: &TracesDataArrays<'_>,
+        resource_id: Option<u16>,
         result_buf: &mut ProtoBuffer,
     ) -> Result<()> {
         let index = match self.root_cursor.curr_index() {
@@ -321,12 +322,17 @@ impl TracesProtoBytesEncoder {
             // Safety: we've just checked above that cursor isn't finished
             let next_index = self.root_cursor.curr_index().expect("cursor not finished");
 
-            // check if we've found a new scope ID. If so, break
+            // check if we've found a new resource or scope ID (the Go exporter reuses a scope ID
+            // across adjacent resources). If so, break
             let next_scope_id = traces_data_arrays
                 .scope_arrays
                 .id
                 .and_then(|arr| arr.value_at(next_index));
-            if scope_id != next_scope_id {
+            let next_resource_id = traces_data_arrays
+                .resource_arrays
+                .id
+                .and_then(|arr| arr.value_at(next_index));
+            if (resource_id, scope_id) != (next_resource_id, next_scope_id) {
                 break;
             }
         }
@@ -419,9 +425,7 @@ impl TracesProtoBytesEncoder {
             let attrs_index_iter =
                 ChildIndexIter::new(id, &span_attrs.parent_id, &mut self.spans_attrs_cursor);
             for attr_index in attrs_index_iter {
-                result_buf.encode_len_delimited(SPAN_ATTRIBUTES, |result_buf| {
-                    encode_key_value(span_attrs, attr_index, result_buf)
-                })?;
+                encode_attribute(SPAN_ATTRIBUTES, span_attrs, attr_index, result_buf)?;
             }
         }
 

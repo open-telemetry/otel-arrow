@@ -45,6 +45,7 @@ use crate::error::Error;
 use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
 use core_affinity::CoreId;
 use otel_arrow_dfe_admin::ControlPlane;
+use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_config::engine::{
     OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineConfig, ResolvedPipelineRole,
     SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
@@ -70,9 +71,6 @@ use otel_arrow_dfe_engine::PipelineFactory;
 use otel_arrow_dfe_engine::ReceivedAtNode;
 use otel_arrow_dfe_engine::Unwindable;
 use otel_arrow_dfe_engine::context::{ControllerContext, PipelineContext};
-use otel_arrow_dfe_engine::context_declaration::{
-    CompiledContextBindings, ContextRuntimeRequirements,
-};
 use otel_arrow_dfe_engine::control::{
     PipelineAdminSender, PipelineCompletionMsgReceiver, PipelineCompletionMsgSender,
     RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender, pipeline_completion_msg_channel,
@@ -87,6 +85,7 @@ use otel_arrow_dfe_engine::memory_limiter::{
     EffectiveMemoryLimiter, MemoryLimiterTick, MemoryPressureBehaviorConfig, MemoryPressureChanged,
     MemoryPressureLevel,
 };
+use otel_arrow_dfe_engine::pdata_context::{CompiledContextBindings, ContextRuntimeRequirements};
 use otel_arrow_dfe_engine::processor::FlowMetricHook;
 use otel_arrow_dfe_engine::topic::{
     InMemoryBackend, PipelineTopicBinding, TopicBroker, TopicOptions, TopicPublishOutcomeConfig,
@@ -540,11 +539,62 @@ impl<
         }
     }
 
-    /// Validates that every configured node resolves to a registered component and that the
-    /// static component-specific configuration validates.
+    /// Validate component configuration and direct topic delivery contracts without starting the engine.
     pub fn validate_engine_components(&self, engine_cfg: &OtelDataflowSpec) -> Result<(), String> {
-        startup::validate_engine_components(engine_cfg, self.pipeline_factory)
+        let resolved =
+            startup::resolve_and_validate_engine_components(engine_cfg, self.pipeline_factory)
+                .map_err(|error| error.to_string())?;
+        self.validate_direct_topic_routes(engine_cfg, &resolved)
             .map_err(|error| error.to_string())
+    }
+
+    fn validate_direct_topic_routes(
+        &self,
+        config: &OtelDataflowSpec,
+        resolved: &ResolvedOtelDataflowSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (global, groups) = Self::build_declared_topic_name_maps(config)?;
+        let (modes, _) = Self::infer_topic_modes(config, &global, &groups)?;
+        for pipeline in &resolved.pipelines {
+            let mut exporters = pipeline
+                .pipeline
+                .node_iter()
+                .filter(|(_, node)| node.r#type.as_str() == "urn:otel:exporter:topic")
+                .peekable();
+            if exporters.peek().is_none() {
+                continue;
+            }
+            let requirements = self
+                .pipeline_factory
+                .resolve_connection_wiring_contracts(&pipeline.pipeline)?;
+            for (name, node) in exporters {
+                let Some(required) = requirements.get(name) else {
+                    continue;
+                };
+                let topic = Self::parse_topic_name_from_node_config(node)
+                    .ok_or_else(|| format!("invalid topic in exporter `{name}`"))?;
+                let group = &pipeline.pipeline_group_id;
+                let declared =
+                    Self::resolve_declared_topic_name(group, &topic, &global, &groups)
+                        .ok_or_else(|| format!("unknown topic `{topic}` in exporter `{name}`"))?;
+                let spec = config
+                    .resolve_topic_spec(group, &topic)
+                    .expect("resolved declared topic has a specification");
+                let selected = Self::apply_topic_impl_selection_policy(
+                    modes[&declared],
+                    spec.impl_selection
+                        .unwrap_or(config.engine.topics.impl_selection),
+                );
+                Self::validate_topic_runtime_support(&declared, &spec, selected)?;
+                required.validate_topic(
+                    name,
+                    &topic,
+                    spec.policies.ack_propagation.mode,
+                    selected == InferredTopicMode::BalancedOnly,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Starts the controller with the given engine configurations.
@@ -1469,7 +1519,11 @@ impl<
             .transpose()?;
 
         let num_pipeline_groups = engine_config.groups.len();
-        let resolved_config = engine_config.resolve();
+        let resolved_config =
+            startup::resolve_and_validate_engine_components(&engine_config, self.pipeline_factory)
+                .map_err(|source| Error::PipelineRuntimeError {
+                    source: Box::new(std::io::Error::other(source.to_string())),
+                })?;
         let context = self
             .pipeline_factory
             .compile_initial_context(&resolved_config)
@@ -1489,7 +1543,9 @@ impl<
         // Create the shared telemetry registry first - it is used by both the
         // observed state store and the internal telemetry system, and by the
         // controller context below.
-        let telemetry_registry = TelemetryRegistryHandle::new();
+        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(
+            engine.telemetry.metric_unregister_grace_period,
+        );
         let controller_ctx = ControllerContext::new(telemetry_registry.clone());
         let controller_ctx = match state_directory {
             Some(root) => controller_ctx.with_state_directory(root),
@@ -1512,19 +1568,12 @@ impl<
             &options.build_info,
         );
 
-        // Snapshot the resolved resource map (config + auto-detected) for the admin
-        // endpoint's target_info, mirroring the native ITS OTLP resource.
-        let admin_resource = engine.telemetry.resource.clone();
-
         // Initialize metrics system and observed event store.
         // ToDo A hierarchical metrics system will be implemented to better support hardware with multiple NUMA nodes.
         let telemetry_config = &engine.telemetry;
         let telemetry_reporting_interval = engine.telemetry.reporting_interval;
-        otel_info!(
-            "controller.start",
-            num_pipeline_groups = num_pipeline_groups,
-            num_pipelines = num_pipelines
-        );
+        let metrics_sampling_interval = engine.telemetry.metrics_sampling_interval;
+        let process_metrics_enabled = engine.telemetry.process_metrics;
 
         // Create the shared telemetry registry first - it will be used by both
         // the observed state store and the internal telemetry system.
@@ -1771,6 +1820,14 @@ impl<
         // successful startup. This ensures the channel receiver is being consumed
         // before we start sending logs.
         telemetry_system.init_global_subscriber();
+        // Log only once the global subscriber exists; earlier events from this
+        // thread are dropped on a fresh process start.
+        otel_info!(
+            "controller.start",
+            num_pipeline_groups = num_pipeline_groups,
+            num_pipelines = num_pipelines,
+            http_admin_enabled = admin_settings.enabled
+        );
         Self::emit_topic_mode_reports(&runtime.declared_topics().inferred_mode_reports);
 
         // Start the observed state store background task
@@ -1797,6 +1854,7 @@ impl<
                 engine_reporter,
                 engine_metrics_memory_pressure_state,
                 console_baseline,
+                process_metrics_enabled,
             );
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
@@ -1804,10 +1862,7 @@ impl<
             move |cancellation_token| async move {
                 use tokio::time::{MissedTickBehavior, interval};
 
-                // TODO: Make this interval configurable via engine config.
-                const ENGINE_METRICS_INTERVAL: Duration = Duration::from_secs(5);
-
-                let mut ticker = interval(ENGINE_METRICS_INTERVAL);
+                let mut ticker = interval(metrics_sampling_interval);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
                 loop {
@@ -1971,22 +2026,29 @@ impl<
 
         let signal_control_plane = Arc::clone(&control_plane);
         let admin_control_plane = Arc::clone(&control_plane);
-        let admin_server_handle = spawn_thread_local_task(
-            "http-admin",
-            admin_tracing_setup,
-            move |cancellation_token| {
-                otel_arrow_dfe_admin::run(
-                    admin_settings,
-                    obs_state_handle,
-                    admin_control_plane,
-                    telemetry_registry,
-                    memory_pressure_state,
-                    log_tap_handle,
-                    admin_resource,
-                    cancellation_token,
-                )
-            },
-        )?;
+        let admin_server_handle = if admin_settings.enabled {
+            // Snapshot the resolved resource map (config + auto-detected) for the admin
+            // endpoint's target_info, mirroring the native ITS OTLP resource.
+            let admin_resource = engine.telemetry.resource.clone();
+            Some(spawn_thread_local_task(
+                "http-admin",
+                admin_tracing_setup,
+                move |cancellation_token| {
+                    otel_arrow_dfe_admin::run(
+                        admin_settings.bind_address,
+                        obs_state_handle,
+                        admin_control_plane,
+                        telemetry_registry,
+                        memory_pressure_state,
+                        log_tap_handle,
+                        admin_resource,
+                        cancellation_token,
+                    )
+                },
+            )?)
+        } else {
+            None
+        };
 
         if run_mode == RunMode::ShutdownWhenDone {
             runtime.wait_until_all_producer_instances_exit();
@@ -2075,7 +2137,9 @@ impl<
 
         // All telemetry producers and pipelines have finished; shut down the
         // remaining support tasks and the metric aggregator gracefully.
-        let admin_server_result = admin_server_handle.shutdown_and_join();
+        let admin_server_result = admin_server_handle
+            .map(|handle| handle.shutdown_and_join())
+            .transpose();
         let metrics_agg_result = metrics_agg_handle.shutdown_and_join();
         let obs_state_result = obs_state_join_handle.shutdown_and_join();
         drop(telemetry_system);
@@ -2086,7 +2150,7 @@ impl<
         if let Some(err) = memory_limiter_error {
             return Err(err);
         }
-        admin_server_result?;
+        let _ = admin_server_result?;
         metrics_agg_result?;
         obs_state_result?;
         let _ = shutdown_signal_result?;
@@ -2795,6 +2859,7 @@ impl<
         pipeline_config: PipelineConfig,
         channel_capacity_policy: ChannelCapacityPolicy,
         telemetry_policy: TelemetryPolicy,
+        codecs_config: ResolvedCodecsConfig,
         rate_limiter_policies: BTreeMap<String, RateLimiterPolicy>,
         rate_limiter_scope: Option<otel_arrow_dfe_config::policy::RateLimiterDeclarationScope>,
         telemetry_reporting_interval: Duration,
@@ -2808,6 +2873,7 @@ impl<
         pipeline_completion_msg_rx: PipelineCompletionMsgReceiver<PData>,
         memory_pressure_rx: tokio::sync::watch::Receiver<MemoryPressureChanged>,
         tracing_setup: TracingSetup,
+        local_runtime_settings: otel_arrow_dfe_config::engine::TokioRuntimeSettings,
         internal_telemetry: Option<(
             InternalTelemetrySettings,
             std_mpsc::SyncSender<Result<(), EngineError>>,
@@ -2855,6 +2921,7 @@ impl<
                     pipeline_config.clone(),
                     channel_capacity_policy,
                     telemetry_policy,
+                    codecs_config,
                     rate_limiter_policies,
                     rate_limiter_scope,
                     internal_telemetry_settings,
@@ -2877,6 +2944,7 @@ impl<
                         source: Box::new(e),
                     }
                 })?;
+            runtime_pipeline.set_local_runtime_settings(local_runtime_settings);
 
             let startup_event_reporter = obs_evt_reporter.clone();
             let startup_pipeline_key = pipeline_key.clone();
@@ -3597,6 +3665,38 @@ groups: {}
         result.expect("controller shuts down cleanly");
         let status_line = status_line.expect("admin request completes");
         assert!(status_line.starts_with("HTTP/1.1 200 "), "{status_line}");
+        std::process::exit(0);
+    }
+
+    /// Scenario: HTTP admin is disabled and its configured port is already occupied.
+    /// Guarantees: no admin bind is attempted and controller shutdown still stops observability.
+    #[test]
+    fn disabled_http_admin_skips_bind_and_stops_observability() {
+        use std::net::TcpListener;
+
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::disabled_http_admin_skips_bind_and_stops_observability",
+            );
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+        let address = listener.local_addr().expect("assigned port");
+        let mut config = admin_shutdown_test_config(address);
+        config
+            .engine
+            .http_admin
+            .as_mut()
+            .expect("admin settings are configured")
+            .enabled = false;
+        let (options, context_rx) = admin_shutdown_test_options();
+        Controller::new(test_pipeline_factory())
+            .run_till_shutdown_with_options(config, options)
+            .expect("disabled admin must not try to bind the occupied port");
+        let context = context_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller extension captured observed state");
+        assert_system_observability_stopped(&context);
         std::process::exit(0);
     }
 
@@ -4474,6 +4574,7 @@ groups: {{}}
                 },
                 ..Default::default()
             },
+            codecs: Default::default(),
             role: ResolvedPipelineRole::Regular,
         }
     }

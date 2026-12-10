@@ -42,6 +42,105 @@ fn checkpoint_config() -> CheckpointConfig {
     }
 }
 
+/// Scenario: A generic caller deliberately omits event-time mapping for timestamp-keyed queries.
+/// Guarantees: Generic compilation preserves None rather than imposing a receiver-specific default.
+#[test]
+fn generic_compilation_preserves_unmapped_event_time() {
+    for watermark in [
+        watermark(),
+        WatermarkConfig::Scalar {
+            column: "KEY".into(),
+            bind: "last_key".into(),
+            initial: ScalarValue::Timestamp("2026-01-01T00:00:00Z".into()),
+        },
+    ] {
+        let query = CompiledQuery::compile(
+            "SELECT KEY, BODY FROM EVENTS".into(),
+            polling(),
+            &watermark,
+            &checkpoint_config(),
+            OutputConfig::default(),
+        )
+        .expect("generic query");
+        assert!(query.output().timestamp_column.is_none());
+    }
+}
+
+/// Scenario: Query compilation receives implicit or explicit event time in every watermark mode.
+/// Guarantees: Timestamp defaults and aliases are preserved, while invalid cursor aliases share configuration errors.
+#[test]
+fn compilation_resolves_event_time_columns() {
+    let mut modes = vec![(WatermarkConfig::Snapshot {}, None)];
+    for initial in [
+        ScalarValue::Int64(0),
+        ScalarValue::UInt64(0),
+        ScalarValue::String("start".into()),
+        ScalarValue::Timestamp("2026-01-01T00:00:00Z".into()),
+    ] {
+        let implicit = matches!(initial, ScalarValue::Timestamp(_)).then_some("KEY");
+        modes.push((
+            WatermarkConfig::Scalar {
+                column: "KEY".into(),
+                bind: "last_key".into(),
+                initial,
+            },
+            implicit,
+        ));
+    }
+    modes.push((watermark(), Some("EVENT_TS")));
+    for (watermark, implicit) in modes {
+        for explicit in [
+            None,
+            Some("eVeNt_AlIaS"),
+            Some(""),
+            Some(" "),
+            Some("key"),
+            Some("event_id"),
+        ] {
+            let expected = watermark
+                .event_time_column(explicit)
+                .map(|column| column.map(str::to_owned));
+            let query = CompiledQuery::compile_receiver(
+                "SELECT * FROM EVENTS".into(),
+                polling(),
+                &watermark,
+                &checkpoint_config(),
+                OutputConfig {
+                    timestamp_column: explicit.map(str::to_owned),
+                    validation_columns: vec!["REQUIRED".into()],
+                },
+            );
+            match expected {
+                Ok(expected) => {
+                    let query = query.expect("valid mapping");
+                    assert_eq!(query.output().timestamp_column, expected);
+                    assert_eq!(query.output().validation_columns, ["REQUIRED"]);
+                    if explicit.is_none() {
+                        assert_eq!(query.output().timestamp_column.as_deref(), implicit);
+                    }
+                    assert_eq!(
+                        query.watermark().initial(),
+                        match &watermark {
+                            WatermarkConfig::Snapshot {} => Cursor::Snapshot,
+                            WatermarkConfig::Scalar { initial, .. } => initial.clone().into(),
+                            WatermarkConfig::Composite {
+                                timestamp,
+                                tie_breaker,
+                            } =>
+                                CompositeCursor::new(timestamp.initial.clone(), tie_breaker.initial)
+                                    .into(),
+                        }
+                    );
+                }
+                Err(expected) => assert_eq!(
+                    query.expect_err("invalid mapping"),
+                    QueryError::Config(expected),
+                ),
+            }
+        }
+    }
+}
+
 /// Scenario: Permanent-rejection policy is omitted or explicitly selects pause or retry.
 /// Guarantees: Existing configurations default to source-local pause and compilation preserves explicit retry.
 #[test]
@@ -297,42 +396,42 @@ fn watermark_debug_redacts_initial_values() {
     );
 }
 
-/// Scenario: A query does not start with SELECT.
-/// Guarantees: The shared filter rejects non-SELECT leading keywords without opening a connection.
+/// Scenario: Queries contain a mutation or a read-only CTE.
+/// Guarantees: The one native source parser rejects writes without mistaking CTEs for writes.
 #[test]
 fn rejects_queries_outside_the_read_only_contract() {
-    for sql in [
-        "DELETE FROM AUDIT_LOGS",
-        "WITH rows AS (SELECT 1 FROM DUAL) SELECT * FROM rows",
+    for (sql, accepted) in [
+        ("DELETE FROM AUDIT_LOGS", false),
+        ("WITH rows AS (SELECT 1 FROM DUAL) SELECT * FROM rows", true),
     ] {
-        assert!(matches!(
-            CompiledQuery::compile(
-                sql.to_owned(),
-                polling(),
-                &watermark(),
-                &checkpoint_config(),
-                OutputConfig::default(),
-            ),
-            Err(QueryError::NotReadOnly)
-        ));
+        let query = CompiledQuery::compile(
+            sql.to_owned(),
+            polling(),
+            &WatermarkConfig::Snapshot {},
+            &checkpoint_config(),
+            OutputConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            SourceQuery::compile(&query, DatabaseSystem::Oracle).is_ok(),
+            accepted,
+        );
     }
 }
 
 /// Scenario: Operator SQL is SELECT ... FOR UPDATE.
-/// Guarantees: The shared compiler does not parse locking clauses; a leading
-/// SELECT is accepted so a read-only account and vendor checks remain the control.
+/// Guarantees: Native source validation rejects locking even when neutral configuration is valid.
 #[test]
-fn accepts_select_statements_that_include_for_update() {
-    assert!(
-        CompiledQuery::compile(
-            "SELECT * FROM AUDIT_LOGS FOR UPDATE".to_owned(),
-            polling(),
-            &watermark(),
-            &checkpoint_config(),
-            OutputConfig::default(),
-        )
-        .is_ok()
-    );
+fn rejects_select_statements_that_include_for_update() {
+    let query = CompiledQuery::compile(
+        "SELECT * FROM AUDIT_LOGS FOR UPDATE".to_owned(),
+        polling(),
+        &watermark(),
+        &checkpoint_config(),
+        OutputConfig::default(),
+    )
+    .unwrap();
+    assert!(SourceQuery::compile(&query, DatabaseSystem::Oracle).is_err());
 }
 
 /// Scenario: A row, page, byte, or timing limit is outside its supported range.
@@ -580,6 +679,7 @@ fn cursor_debug_redacts_nested_rows_pages_and_queries() {
         cursor: cursor.clone(),
     };
     let page = QueryPage {
+        completion: QueryCompletion::Complete,
         columns: vec![
             ColumnMetadata {
                 name: "EVENT_TS".to_owned(),

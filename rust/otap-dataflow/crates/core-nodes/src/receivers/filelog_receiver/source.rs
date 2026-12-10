@@ -28,6 +28,13 @@ use nix::sys::statfs::{
     SECURITYFS_MAGIC, SYSFS_MAGIC, TRACEFS_MAGIC, fstatfs,
 };
 
+// XFS filesystem magic number. The `nix` crate omits this constant on musl targets
+#[cfg(target_env = "musl")]
+pub(crate) const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+
+#[cfg(not(target_env = "musl"))]
+pub(crate) use nix::sys::statfs::XFS_SUPER_MAGIC;
+
 /// Policy for the final directory entry only; traversal policy is caller-owned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SymlinkPolicy {
@@ -70,14 +77,20 @@ pub enum FileAccessError {
     /// The supplied name is not a single non-dot directory entry.
     #[error("source name must be one nonempty directory entry, excluding . and ..")]
     InvalidName,
+    /// The lexical or pinned target path is currently excluded.
+    #[error("source is excluded by filelog path policy")]
+    Excluded,
+    /// Current exclusion mappings or pinned target evidence could not be verified.
+    #[error("source path policy is unavailable: {0}")]
+    PolicyUnavailable(#[source] io::Error),
     /// The opened object was neither a regular file nor a directory; no content was read.
     #[error("opened source is not a regular file")]
     NotRegular,
     /// The pin names a directory; discovery may still require subtree traversal.
     #[error("opened source is a directory")]
     IsDirectory,
-    /// The selected locator changed before open completed.
-    #[error("opened source locator does not match the selection: {actual:?}")]
+    /// The selected file or parent directory changed before open completed.
+    #[error("opened locator does not match the selection: {actual:?}")]
     LocatorChanged {
         /// Locator obtained from the newly opened handle.
         actual: FileLocator,
@@ -111,7 +124,9 @@ impl FileAccessError {
     #[must_use]
     pub fn os_error(&self) -> Option<&io::Error> {
         match self {
-            Self::Io(error) | Self::PinnedReopen(error) => Some(error),
+            Self::Io(error) | Self::PinnedReopen(error) | Self::PolicyUnavailable(error) => {
+                Some(error)
+            }
             _ => None,
         }
     }
@@ -372,7 +387,7 @@ pub(crate) fn proc_fd_path(mut fd: u32, buffer: &mut [u8; 32]) -> &CStr {
         .expect("static prefix and descriptor digits contain no NUL")
 }
 
-fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<(), FileAccessError> {
+pub(super) fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<(), FileAccessError> {
     if cancelled() {
         Err(FileAccessError::Cancelled)
     } else {

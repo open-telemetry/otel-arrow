@@ -4,9 +4,14 @@
 //! Blocking Linux checkpoint storage. Call only from the dedicated checkpoint
 //! worker. The caller supplies a provisioned state-root capability,
 //! source/Ack authorization, retry deadlines, and periodic/drain sync scheduling.
-//! Compaction is a separate task; reaching admission returns `CompactionRequired`.
+//! Reaching append admission returns `CompactionRequired`; the worker compacts
+//! before retrying the still-authorized transaction.
 
+mod compaction;
 mod filesystem;
+
+use compaction::CompactionAttempt;
+pub use compaction::CompactionReceipt;
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -80,6 +85,9 @@ pub enum StoreError {
         /// First failed barrier.
         operation: &'static str,
     },
+    /// The caller cancelled startup at a recovery boundary.
+    #[error("checkpoint recovery cancelled")]
+    Cancelled,
     /// Another store owns this exact namespace, including in this process.
     #[error("checkpoint namespace is already locked")]
     Locked,
@@ -116,6 +124,35 @@ pub enum StoreError {
     /// WAL admission would be exceeded; no bytes or live state changed.
     #[error("checkpoint compaction required before append")]
     CompactionRequired,
+    /// The prospective logical snapshot exceeds admission; no write was attempted.
+    #[error(
+        "checkpoint snapshot size {size} exceeds max_snapshot_bytes={max}; reduce retained state through vetted retention or use admitted larger bounds; compaction alone cannot free live-state space"
+    )]
+    SnapshotLimit {
+        /// Exact encoded snapshot section size after the proposed operation.
+        size: u64,
+        /// Configured snapshot section limit.
+        max: u64,
+    },
+    /// A compaction generation cannot wrap or reuse a published number.
+    #[error("checkpoint compaction generation exhausted")]
+    GenerationExhausted,
+    /// The entire proposed ordinary-retention set was rejected before writing.
+    #[error("invalid checkpoint retention set: {0}")]
+    InvalidRetention(&'static str),
+    /// A failed compaction must pass guarded recovery under the retained lock.
+    #[error("checkpoint compaction requires recovery under the held namespace lock")]
+    CompactionRecoveryRequired,
+    /// The temporary checkpoint failed validation before replacing the active file.
+    /// Recovery can validate the active file and clean up the failed temporary.
+    #[error("invalid compaction temporary: {reason}")]
+    CompactionStagingInvalid {
+        /// The validation that failed, without checkpoint contents.
+        reason: &'static str,
+        /// Original codec or replay error, when decoding failed.
+        #[source]
+        source: Option<ReplayError>,
+    },
     /// Hard file or configured replay admission was exceeded during recovery.
     #[error("checkpoint recovery exceeds {0}")]
     RecoveryLimit(&'static str),
@@ -135,6 +172,14 @@ fn io(operation: &'static str, source: impl Into<std::io::Error>) -> StoreError 
 }
 
 /// Store admission. The receiver must additionally admit its aggregate memory.
+///
+/// Set `replay.max_snapshot_bytes` large enough for the full retained table,
+/// including older fingerprint evidence. Receiver callers should use
+/// [`crate::CheckpointBounds::for_population`] to size this budget.
+/// `validate()` checks resource ceilings, but does not prove that every table
+/// allowed by `max_tracked_files` fits. Appends reject prospective snapshot growth
+/// above this budget before writing. Historical WAL replay remains readable;
+/// already-over-budget tables permit only size-neutral or reducing appends.
 #[derive(Debug, Clone, Copy)]
 pub struct StoreConfig {
     /// Record, snapshot, and framing-profile admission.
@@ -202,6 +247,15 @@ pub struct AppendReceipt {
     pub synced: bool,
 }
 
+/// Result of a preflighted append. A full WAL returns the untouched logical work.
+#[derive(Debug)]
+pub enum AppendOutcome {
+    /// The transaction was applied successfully.
+    Applied(AppendReceipt),
+    /// No bytes of this transaction were written. The owner can compact and retry it.
+    NeedsCompaction(Vec<Operation>),
+}
+
 /// Startup recovery facts for caller-owned health reporting.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -214,17 +268,173 @@ pub struct RecoveryReport {
 }
 
 struct Recovered {
-    file: DataFile,
+    file: Option<DataFile>,
     state: ReplayState,
     wal_offset: u64,
     end: u64,
     report: RecoveryReport,
 }
 
+impl Recovered {
+    // Ready/append-recovery states always own a data handle. Compaction closes
+    // it only while CompactionRecoveryRequired blocks those paths.
+    fn file(&self) -> &DataFile {
+        self.file.as_ref().expect("available checkpoint handle")
+    }
+
+    fn file_mut(&mut self) -> &mut DataFile {
+        self.file.as_mut().expect("available checkpoint handle")
+    }
+}
+
 struct Pending {
     frame: Vec<u8>,
     boundary: u64,
     sequence: u64,
+}
+
+/// Exclusive ownership of the namespace before any checkpoint artifact is opened.
+pub struct LockedNamespace {
+    namespace: Namespace,
+    checkpoint_id: String,
+    config: StoreConfig,
+    io: Io,
+}
+
+impl LockedNamespace {
+    /// Acquire ownership without creating, repairing, or cleaning up checkpoint artifacts.
+    pub fn acquire(
+        root: &StateRoot,
+        checkpoint_id: &str,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        Self::acquire_with_io(root, checkpoint_id, config, Io::default())
+    }
+
+    fn acquire_with_io(
+        root: &StateRoot,
+        checkpoint_id: &str,
+        config: StoreConfig,
+        mut io: Io,
+    ) -> Result<Self, StoreError> {
+        let config = config.validate()?;
+        let namespace = Namespace::open(root, checkpoint_id, &mut io)?;
+        Ok(Self {
+            namespace,
+            checkpoint_id: checkpoint_id.to_owned(),
+            config,
+            io,
+        })
+    }
+
+    /// Query the locked directory's identity for include validation.
+    pub fn locator(&self) -> Result<crate::Locator, StoreError> {
+        self.namespace.locator()
+    }
+
+    /// Create or recover the store, transferring the lock to it on success.
+    /// On descriptor exhaustion the lock stays held while the caller waits.
+    /// A wait error, cancellation, or terminal storage error releases ownership.
+    pub fn recover<E: From<StoreError>>(
+        mut self,
+        cancelled: impl FnMut() -> bool,
+        mut wait_for_descriptors: impl FnMut(StoreError) -> Result<(), E>,
+    ) -> Result<CheckpointStore, E> {
+        let mut progress = RecoveryProgress::new(cancelled);
+        let recovered = loop {
+            match self.open_database(&mut progress) {
+                Ok(recovered) => break recovered,
+                Err(error) if error.is_descriptor_exhaustion() => wait_for_descriptors(error)?,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Ok(CheckpointStore {
+            namespace: self.namespace,
+            checkpoint_id: self.checkpoint_id,
+            config: self.config,
+            synced_sequence: recovered.state.last_sequence(),
+            recovered,
+            pending: None,
+            compaction: None,
+            authority_failed: false,
+            io: self.io,
+        })
+    }
+
+    /// Inject a one-shot database open error for startup integration tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_database_open_error(&mut self, errno: i32) {
+        self.io.database_open_error = Some(errno);
+    }
+
+    fn open_database(
+        &mut self,
+        progress: &mut RecoveryProgress<impl FnMut() -> bool>,
+    ) -> Result<Recovered, StoreError> {
+        let namespace = &self.namespace;
+        let io = &mut self.io;
+        let checkpoint_id = &self.checkpoint_id;
+        let config = self.config;
+        progress.check_cancelled()?;
+        let artifacts = namespace.inventory()?;
+        if !artifacts.database {
+            if artifacts.compact {
+                return Err(StoreError::AuthoritativeGenerationMissing);
+            }
+            progress.report.interrupted_creation |= !namespace.created;
+            // Establish a namespace barrier before deleting an interrupted temp.
+            namespace.sync_directory(io, "initial recovery directory sync")?;
+            if artifacts.create {
+                progress.check_cancelled()?;
+                namespace.remove(CREATE)?;
+                namespace.sync_directory(io, "initial cleanup directory sync")?;
+                progress.report.cleaned_temporary = true;
+            }
+            let prefix = encode_checkpoint(0, checkpoint_id, &[])?;
+            let _ = ReplayState::from_checkpoint(&prefix, checkpoint_id, config.replay)?;
+            progress.check_cancelled()?;
+            let mut temp = namespace.create(CREATE)?;
+            io.write_all(&mut temp, &prefix)?;
+            io.sync(&temp, "creation file sync")?;
+            namespace.verify(CREATE, &temp)?;
+            drop(temp);
+            namespace.publish_no_replace()?;
+            namespace.sync_directory(io, "publication directory sync")?;
+        }
+        recover(namespace, checkpoint_id, config, io, None, None, progress)
+    }
+}
+
+// Keep completed repairs in the report when descriptor pressure interrupts a later step.
+struct RecoveryProgress<F> {
+    cancelled: F,
+    report: RecoveryReport,
+}
+
+impl<F: FnMut() -> bool> RecoveryProgress<F> {
+    fn new(cancelled: F) -> Self {
+        Self {
+            cancelled,
+            report: RecoveryReport::default(),
+        }
+    }
+
+    fn check_cancelled(&mut self) -> Result<(), StoreError> {
+        if (self.cancelled)() {
+            Err(StoreError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl StoreError {
+    /// Whether opening a descriptor can be retried after backoff. Failed barriers are terminal.
+    #[must_use]
+    pub fn is_descriptor_exhaustion(&self) -> bool {
+        matches!(self, Self::Io { source, .. } | Self::AuthoritativeGenerationUnreadable(source)
+            if matches!(source.raw_os_error(), Some(nix::libc::EMFILE | nix::libc::ENFILE)))
+    }
 }
 
 /// Exclusive owner of one checkpoint namespace. Drop releases ownership but
@@ -241,6 +451,7 @@ pub struct CheckpointStore {
     recovered: Recovered,
     synced_sequence: u64,
     pending: Option<Pending>,
+    compaction: Option<CompactionAttempt>,
     authority_failed: bool,
     io: Io,
     // Rust drops fields in declaration order: ownership outlives every data handle.
@@ -277,49 +488,38 @@ impl CheckpointStore {
         root: &StateRoot,
         checkpoint_id: &str,
         config: StoreConfig,
-        mut io: Io,
+        io: Io,
     ) -> Result<Self, StoreError> {
-        let config = config.validate()?;
-        let namespace = Namespace::open(root, checkpoint_id, &mut io)?;
-        let artifacts = namespace.inventory()?;
-        let mut interrupted_creation = false;
-        let mut cleaned_creation = false;
-        if !artifacts.database {
-            if artifacts.compact {
-                return Err(StoreError::AuthoritativeGenerationMissing);
-            }
-            interrupted_creation = !namespace.created;
-            // Establish a namespace barrier before deleting an interrupted temp.
-            namespace.sync_directory(&mut io, "initial recovery directory sync")?;
-            if artifacts.create {
-                namespace.remove(CREATE)?;
-                namespace.sync_directory(&mut io, "initial cleanup directory sync")?;
-                cleaned_creation = true;
-            }
-            let prefix = encode_checkpoint(0, checkpoint_id, &[])?;
-            let _ = ReplayState::from_checkpoint(&prefix, checkpoint_id, config.replay)?;
-            let mut temp = namespace.create(CREATE)?;
-            io.write_all(&mut temp, &prefix)?;
-            io.sync(&temp, "creation file sync")?;
-            namespace.verify(CREATE, &temp)?;
-            drop(temp);
-            namespace.publish_no_replace()?;
-            namespace.sync_directory(&mut io, "publication directory sync")?;
-        }
-        let mut recovered = recover(&namespace, checkpoint_id, config, &mut io, None)?;
-        recovered.report.interrupted_creation = interrupted_creation;
-        recovered.report.cleaned_temporary |= cleaned_creation;
-        let synced_sequence = recovered.state.last_sequence();
-        Ok(Self {
-            namespace,
-            checkpoint_id: checkpoint_id.to_owned(),
-            config,
-            recovered,
-            synced_sequence,
-            pending: None,
-            authority_failed: false,
-            io,
-        })
+        LockedNamespace::acquire_with_io(root, checkpoint_id, config, io)?.recover(|| false, Err)
+    }
+
+    /// Whether an append crossed the write-attempt boundary without a settled outcome.
+    /// Inspect immediately after an append error: true requires retaining ownership
+    /// until resolution or teardown. False means that attempted append wrote nothing;
+    /// it does not clear authority or sync failures, nor make every error retryable.
+    #[must_use]
+    pub fn has_unresolved_append(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether this instance can attempt pending recovery without bypassing a
+    /// latched authority or sync failure. The caller must also classify the error.
+    #[must_use]
+    pub fn can_resolve_pending(&self) -> bool {
+        self.pending.is_some() && self.usable().is_ok()
+    }
+
+    /// Inject a one-shot failure after writing this many bytes of the next frame.
+    /// `usize::MAX` writes the complete frame and then reports failure.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_write_failure_after(&mut self, bytes: usize) {
+        self.io.fail_write_after = Some(bytes);
+    }
+
+    /// Inject a one-shot failure at a named synchronization barrier.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_sync_failure(&mut self, operation: &'static str) {
+        self.io.fail_sync = Some(operation);
     }
 
     /// Immutable applied state, unavailable while a write outcome is unresolved.
@@ -335,6 +535,8 @@ impl CheckpointStore {
     }
 
     /// Last sequence covered by a successful file sync in this generation.
+    /// Successful compaction makes earlier applied progress durable and resets
+    /// this value to zero. Do not compare sequences from different generations.
     /// Startup assumes the caller has excluded unresolved prior writeback errors;
     /// a new handle cannot establish that history from a successful fsync.
     #[must_use]
@@ -360,7 +562,7 @@ impl CheckpointStore {
     // This instance must never resume after observing namespace substitution.
     fn verify_authority(&mut self) -> Result<(), StoreError> {
         self.authority_failed = true;
-        self.namespace.verify_database(&self.recovered.file)?;
+        self.namespace.verify_database(self.recovered.file())?;
         self.authority_failed = false;
         Ok(())
     }
@@ -371,7 +573,7 @@ impl CheckpointStore {
         self.authority_failed = true;
         let length = self
             .recovered
-            .file
+            .file()
             .len()
             .map_err(|e| io("stat checkpoint length", e))?;
         if length != self.recovered.end {
@@ -383,6 +585,9 @@ impl CheckpointStore {
 
     fn ready(&self) -> Result<(), StoreError> {
         self.usable()?;
+        if self.compaction.is_some() {
+            return Err(StoreError::CompactionRecoveryRequired);
+        }
         if self.pending.is_some() {
             Err(StoreError::RecoveryRequired)
         } else {
@@ -400,34 +605,53 @@ impl CheckpointStore {
         operations: Vec<Operation>,
         durability: Durability,
     ) -> Result<AppendReceipt, StoreError> {
+        match self.try_append(operations, durability)? {
+            AppendOutcome::Applied(receipt) => Ok(receipt),
+            AppendOutcome::NeedsCompaction(_) => Err(StoreError::CompactionRequired),
+        }
+    }
+
+    /// Like [`Self::append`], but return the original operations on WAL capacity
+    /// rejection so the checkpoint owner can retry without cloning each hot-path append.
+    pub fn try_append(
+        &mut self,
+        operations: Vec<Operation>,
+        durability: Durability,
+    ) -> Result<AppendOutcome, StoreError> {
         self.ready()?;
-        let sequence = self
-            .recovered
-            .state
-            .last_sequence()
-            .checked_add(1)
-            .ok_or(StoreError::CompactionRequired)?;
+        let Some(sequence) = self.recovered.state.last_sequence().checked_add(1) else {
+            return Ok(AppendOutcome::NeedsCompaction(operations));
+        };
         let must_sync = durability == Durability::Sync
-            || operations
-                .iter()
-                .any(|op| !matches!(op, Operation::UpdateProgress(progress) if !progress.finalize));
-        let frame = encode_transaction(&Transaction {
+            || operations.iter().any(|op| !op.is_ordinary_progress());
+        let transaction = Transaction {
             sequence,
             operations,
-        })?;
-        let bytes = self
-            .wal_bytes()
-            .checked_add(frame.len() as u64)
-            .ok_or(StoreError::CompactionRequired)?;
-        if bytes > self.config.max_wal_bytes || sequence > self.config.max_wal_transactions {
-            return Err(StoreError::CompactionRequired);
+        };
+        let frame = encode_transaction(&transaction)?;
+        if sequence > self.config.max_wal_transactions
+            || self
+                .wal_bytes()
+                .checked_add(frame.len() as u64)
+                .is_none_or(|size| size > self.config.max_wal_bytes)
+        {
+            return Ok(AppendOutcome::NeedsCompaction(transaction.operations));
         }
+        drop(transaction);
         let Some(TransactionScan::Complete { transaction, .. }) =
             scan_next_transaction(&frame, sequence)?
         else {
             unreachable!("encoder produced a complete transaction");
         };
         let prepared = self.recovered.state.prepare(transaction)?;
+        if prepared.snapshot_bytes > self.config.replay.max_snapshot_bytes
+            && prepared.snapshot_bytes > self.recovered.state.snapshot_bytes()
+        {
+            return Err(StoreError::SnapshotLimit {
+                size: prepared.snapshot_bytes,
+                max: self.config.replay.max_snapshot_bytes,
+            });
+        }
         self.verify_authority()?;
         self.verify_length()?;
         // Install the retained attempt before any fallible write. A returned
@@ -438,18 +662,22 @@ impl CheckpointStore {
             sequence,
         });
         let pending = self.pending.as_ref().expect("installed pending append");
-        self.recovered.file.append(&mut self.io, &pending.frame)?;
+        self.recovered
+            .file_mut()
+            .append(&mut self.io, &pending.frame)?;
         self.recovered.state.commit(prepared);
         self.recovered.end += pending.frame.len() as u64;
         if must_sync {
-            self.recovered.file.sync(&mut self.io, "append file sync")?;
+            self.recovered
+                .file()
+                .sync(&mut self.io, "append file sync")?;
             self.synced_sequence = sequence;
         }
         self.pending = None;
-        Ok(AppendReceipt {
+        Ok(AppendOutcome::Applied(AppendReceipt {
             sequence,
             synced: must_sync,
-        })
+        }))
     }
 
     /// Syncs all applied progress, including while sources are idle and on drain.
@@ -460,7 +688,7 @@ impl CheckpointStore {
         self.verify_authority()?;
         self.verify_length()?;
         self.recovered
-            .file
+            .file()
             .sync(&mut self.io, "explicit file sync")?;
         self.synced_sequence = self.recovered.state.last_sequence();
         Ok(())
@@ -474,6 +702,9 @@ impl CheckpointStore {
     /// never available after a failed sync; reopening is not a writeback repair.
     pub fn resolve_pending(&mut self) -> Result<AppendReceipt, StoreError> {
         self.usable()?;
+        if self.compaction.is_some() {
+            return Err(StoreError::CompactionRecoveryRequired);
+        }
         if self.pending.is_none() {
             return Err(StoreError::InvalidConfig("no pending append"));
         }
@@ -483,7 +714,7 @@ impl CheckpointStore {
         // Validate before repair that disk cannot extend beyond this attempt.
         let size = self
             .recovered
-            .file
+            .file()
             .len()
             .map_err(|e| io("stat pending append", e))?;
         if size < pending.boundary || size > pending.boundary + pending.frame.len() as u64 {
@@ -494,7 +725,7 @@ impl CheckpointStore {
         // A newly opened handle need not report an already-observed error.
         // This covers both earlier deferred progress and this failed attempt.
         self.recovered
-            .file
+            .file()
             .sync(&mut self.io, "pre-resolution file sync")?;
         let recovery = recover(
             &self.namespace,
@@ -506,6 +737,8 @@ impl CheckpointStore {
                 self.recovered.state.generation(),
                 self.recovered.wal_offset,
             )),
+            None,
+            &mut RecoveryProgress::new(|| false),
         );
         if matches!(
             &recovery,
@@ -524,11 +757,13 @@ impl CheckpointStore {
                 unreachable!("retained frame is complete");
             };
             let prepared = recovered.state.prepare(transaction)?;
-            recovered.file.append(&mut self.io, &pending.frame)?;
+            recovered.file_mut().append(&mut self.io, &pending.frame)?;
             recovered.state.commit(prepared);
             recovered.end += pending.frame.len() as u64;
         }
-        recovered.file.sync(&mut self.io, "resolved append sync")?;
+        recovered
+            .file()
+            .sync(&mut self.io, "resolved append sync")?;
         let receipt = AppendReceipt {
             sequence: pending.sequence,
             synced: true,
@@ -555,10 +790,18 @@ fn recover(
     config: StoreConfig,
     io_ops: &mut Io,
     pending_guard: Option<(&Pending, u64, u64)>,
+    compaction_guard: Option<(&Recovered, &CompactionAttempt)>,
+    progress: &mut RecoveryProgress<impl FnMut() -> bool>,
 ) -> Result<Recovered, StoreError> {
     let artifacts = namespace.inventory()?;
     if !artifacts.database {
         return Err(StoreError::AuthoritativeGenerationMissing);
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(errno) = io_ops.database_open_error.take() {
+        return Err(StoreError::AuthoritativeGenerationUnreadable(
+            std::io::Error::from_raw_os_error(errno),
+        ));
     }
     let mut file = namespace.open_database()?;
     let length = file
@@ -583,6 +826,7 @@ fn recover(
     let mut end = boundary;
     let mut frame = Vec::new();
     while end < length {
+        progress.check_cancelled()?;
         let sequence = state
             .last_sequence()
             .checked_add(1)
@@ -655,6 +899,9 @@ fn recover(
             }
         }
     }
+    if let Some((previous, attempt)) = compaction_guard {
+        attempt.validate_recovery(previous, &state, boundary, end, length)?;
+    }
     // Recheck opened authority before any mutation; the directory barrier must
     // precede both torn-tail truncation and temporary cleanup.
     namespace.verify_database(&file)?;
@@ -666,6 +913,7 @@ fn recover(
         return Err(StoreError::AuthorityChanged);
     }
     namespace.sync_directory(io_ops, "recovery directory sync")?;
+    progress.check_cancelled()?;
     if end != length {
         file.truncate(end)
             .map_err(|e| io("truncate torn WAL tail", e))?;
@@ -675,26 +923,26 @@ fn recover(
     // may not report that failure. Callers must not automatically reopen after
     // SyncFailed/SyncPoisoned; see the storage remediation contract.
     file.sync(io_ops, "recovery file sync")?;
+    progress.report.repaired_tail_bytes += length - end;
     let mut cleaned = false;
     for (exists, name) in [(artifacts.create, CREATE), (artifacts.compact, COMPACT)] {
         if exists {
-            namespace.remove(name)?;
+            progress.check_cancelled()?;
+            namespace.remove_with_io(name, io_ops)?;
             cleaned = true;
         }
     }
     if cleaned {
         namespace.sync_directory(io_ops, "cleanup directory sync")?;
+        progress.report.cleaned_temporary = true;
     }
+    progress.check_cancelled()?;
     Ok(Recovered {
-        file,
+        file: Some(file),
         state,
         wal_offset: boundary,
         end,
-        report: RecoveryReport {
-            repaired_tail_bytes: length - end,
-            cleaned_temporary: cleaned,
-            interrupted_creation: false,
-        },
+        report: progress.report,
     })
 }
 

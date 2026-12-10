@@ -1,0 +1,21 @@
+file_format: definition/2
+events:
+- name: config.fetch.retry
+  brief: Emitted by OTAP Dataflow as `config.fetch.retry`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe
+        severity_levels:
+        - warn
+        sources:
+        - src/main.rs
+        availability: []

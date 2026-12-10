@@ -39,16 +39,19 @@ use super::error::KafkaExporterError;
 use super::metrics::{KafkaExporterMetrics, KafkaTopicSource};
 use crate::common::kafka::validate_kafka_topic;
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_config::transport_headers::TransportHeaderRef;
-use otel_arrow_dfe_otap::pdata::Context;
+use otel_arrow_dfe_config::context::ContextEntryName;
+use otel_arrow_dfe_engine::pdata_context::{
+    ContextDomain, ContextEntrySelector, ContextEntrySelectorForm, ContextEntryTake,
+    ContextEntryTarget, ContextError, ContextNameMatching, Metadata, ReadValue, ValueRead,
+};
 use regex::Regex;
 use std::borrow::Cow;
 
 /// Stateless topic router for the Kafka exporter.
 ///
-/// Resolves the destination Kafka topic by inspecting the per-signal config
-/// and the pdata context's transport headers. No fields, no construction,
-/// no heap allocation.
+/// Resolves the destination Kafka topic from the per-signal config and the
+/// signal's compiled topic read. No fields, no construction, no heap
+/// allocation on the static path.
 ///
 /// The router records `exporter.kafka.routing.messages` with the bounded
 /// `topic.source` value at the point where the source is determined, so callers
@@ -56,6 +59,22 @@ use std::borrow::Cow;
 pub struct TopicRouter;
 
 impl TopicRouter {
+    /// Selects the first case-insensitive header match used for topic routing.
+    ///
+    /// The name is lowercased so spellings that differ only in case produce
+    /// the same selector, and therefore the same declared read.
+    pub(super) fn topic_read_selector(name: &ContextEntryName) -> ContextEntrySelector {
+        ContextEntrySelector {
+            target: ContextEntryTarget::Primitive {
+                domain: ContextDomain::TransportHeader,
+                name: name.to_ascii_lowercase(),
+                matching: ContextNameMatching::AsciiCaseInsensitive,
+            },
+            form: ContextEntrySelectorForm::Value,
+            take: ContextEntryTake::First,
+        }
+    }
+
     /// Resolves the destination topic for a signal and increments the
     /// appropriate topic routing metric.
     ///
@@ -79,29 +98,32 @@ impl TopicRouter {
     ///
     /// # Arguments
     ///
-    /// * `signal_config` - The per-signal config (static topic, header key, exact allowlist)
+    /// * `signal_config` - The per-signal config (static topic, exact allowlist)
     /// * `allowed_regex` - Pre-compiled regex allowlist for the signal, or
     ///   `None` when the signal configures no regex patterns
-    /// * `context` - The pdata context (carries transport headers)
+    /// * `topic_read` - The signal's compiled topic read, or `None` when the
+    ///   signal does not route by transport header
+    /// * `metadata` - The pdata context metadata
     /// * `signal` - Signal used to attribute the bounded routing metric
     /// * `metrics` - Exporter metrics to increment topic routing counters
     pub fn resolve<'a>(
         signal_config: &'a SignalConfig,
         allowed_regex: Option<&[Regex]>,
-        context: &Context,
+        topic_read: Option<&ValueRead>,
+        metadata: &Metadata,
         signal: SignalType,
         metrics: &mut KafkaExporterMetrics,
     ) -> Result<Cow<'a, str>, KafkaExporterError> {
         // Priority 1: topic from a transport header, if configured and present.
-        if let Some(header) = Self::header_topic(signal_config, context) {
+        if let Some(header) = Self::header_topic(topic_read, metadata)? {
             // A present routing header must be a usable Kafka topic. If it is
             // not (non-UTF-8 value, or a value that fails Kafka topic
             // validation) this is non-retryable: surface an error so the batch
             // is permanently nacked rather than silently falling back to the
             // static topic, which would misdeliver the data.
-            let topic = header.value_as_str().ok_or_else(|| {
+            let topic = std::str::from_utf8(header.bytes).map_err(|_| {
                 KafkaExporterError::invalid_header_topic(
-                    String::from_utf8_lossy(header.value.bytes),
+                    String::from_utf8_lossy(header.bytes),
                     "value is not valid UTF-8",
                 )
             })?;
@@ -151,19 +173,27 @@ impl TopicRouter {
         allowed_regex.is_some_and(|patterns| patterns.iter().any(|re| re.is_match(topic)))
     }
 
-    /// Returns the transport header whose name matches this signal's configured
-    /// topic-routing key, or `None` if routing-by-header is not configured for
-    /// the signal or no matching header is present. The first matching header
-    /// wins.
+    /// Returns the first value of the signal's compiled topic read, or `None`
+    /// if routing-by-header is not configured for the signal or no matching
+    /// header is present.
     fn header_topic<'a>(
-        signal_config: &SignalConfig,
-        context: &'a Context,
-    ) -> Option<TransportHeaderRef<'a>> {
-        let header_key = signal_config.topic_from_transport_header()?.as_str();
-        context
-            .transport_headers()?
-            .iter()
-            .find(|h| h.name.as_str().eq_ignore_ascii_case(header_key))
+        topic_read: Option<&'a ValueRead>,
+        metadata: &'a Metadata,
+    ) -> Result<Option<ReadValue<'a>>, ContextError> {
+        let Some(selected) = topic_read
+            .map(|read| read.read(metadata))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let mut first = None;
+        selected.visit_members(|member| {
+            if first.is_none() {
+                first = member.values().next();
+            }
+        });
+        Ok(first)
     }
 }
 
@@ -171,8 +201,10 @@ impl TopicRouter {
 mod tests {
     use super::*;
     use crate::common::kafka::MessageFormat;
-    use otel_arrow_dfe_config::transport_headers::{TransportHeader, TransportHeaders, ValueKind};
-    use otel_arrow_dfe_otap::pdata::Context;
+    use otel_arrow_dfe_config::context::transport_headers::{
+        TransportHeader, TransportHeaders, ValueKind,
+    };
+    use otel_arrow_dfe_engine::testing::context::ContextFixture;
 
     // ---- Test helpers ----
 
@@ -183,14 +215,13 @@ mod tests {
         )
     }
 
-    fn context_with_headers(headers: Vec<TransportHeader>) -> Context {
-        let mut th = TransportHeaders::new();
-        for h in headers {
-            th.push(h);
+    /// Returns the headers of one request, in arrival order.
+    fn request_headers(headers: Vec<TransportHeader>) -> TransportHeaders {
+        let mut request = TransportHeaders::new();
+        for header in headers {
+            request.push(header);
         }
-        let mut ctx = Context::default();
-        ctx.set_transport_headers(th);
-        ctx
+        request
     }
 
     fn make_signal_config(topic: &str, header_key: Option<&str>) -> SignalConfig {
@@ -201,6 +232,100 @@ mod tests {
             ),
             None => config,
         }
+    }
+
+    /// Resolves `request` through one pipeline that captures its headers and
+    /// compiles the read for the signal's configured topic header.
+    fn resolve<'a>(
+        config: &'a SignalConfig,
+        allowed_regex: Option<&[Regex]>,
+        request: &TransportHeaders,
+        signal: SignalType,
+        metrics: &mut KafkaExporterMetrics,
+    ) -> Result<Cow<'a, str>, KafkaExporterError> {
+        let selector = config
+            .topic_from_transport_header()
+            .map(TopicRouter::topic_read_selector);
+        let mut builder = ContextFixture::builder().capture(request);
+        if let Some(selector) = &selector {
+            builder = builder.consumer("topic_router", [selector.clone()]);
+        }
+        let fixture = builder.compile_standalone();
+        let metadata = fixture.form_captured(request, None);
+        let bindings = selector
+            .as_ref()
+            .map(|_| fixture.node_bindings("topic_router"));
+        let read = selector
+            .as_ref()
+            .zip(bindings.as_deref())
+            .map(|(selector, bindings)| bindings.value(selector).expect("topic read"));
+        TopicRouter::resolve(config, allowed_regex, read, &metadata, signal, metrics)
+    }
+
+    /// Scenario: Kafka declares topic routing and partitioning reads over mixed-case, repeated headers.
+    /// Guarantees: the compiled topic read yields the first case-insensitive match, the
+    /// all-captured read yields every stored header in capture order.
+    #[test]
+    fn compiled_reads_match_kafka_header_consumers() {
+        use super::super::exporter::test_support::{
+            EXPORTER_NODE, exporter_fixture, kafka_test_config_builder,
+        };
+
+        let config = kafka_test_config_builder("unused:9092")
+            .with_logs(
+                make_signal_config("fallback", Some("Topic"))
+                    .with_partition_by_transport_headers(true),
+            )
+            .try_into()
+            .expect("routing and partitioning config");
+        // Distinct wire names let one arrival capture stored names that differ
+        // only by ASCII case.
+        let headers = request_headers(vec![
+            TransportHeader::captured(
+                "topic".try_into().expect("header name"),
+                "x-topic-lower",
+                true,
+                ValueKind::Text,
+                b"first".to_vec(),
+            ),
+            TransportHeader::captured(
+                "Topic".try_into().expect("header name"),
+                "x-topic-upper",
+                true,
+                ValueKind::Text,
+                b"second".to_vec(),
+            ),
+            TransportHeader::binary("other".try_into().expect("header name"), b"\xff\0"),
+        ]);
+        let fixture = exporter_fixture(&config, &headers);
+        let bindings = fixture.node_bindings(EXPORTER_NODE);
+        let read = bindings
+            .value(&TopicRouter::topic_read_selector(
+                &"Topic".try_into().expect("context name"),
+            ))
+            .expect("topic read");
+        let headers_read = bindings.headers().expect("partition read");
+
+        let empty = fixture.form_empty();
+        assert_eq!(TopicRouter::header_topic(Some(read), &empty).unwrap(), None);
+        assert_eq!(headers_read.read(&empty).count(), 0);
+
+        let metadata = fixture.form_captured(&headers, None);
+        let topic = TopicRouter::header_topic(Some(read), &metadata)
+            .unwrap()
+            .expect("topic header");
+        assert_eq!((topic.name, topic.bytes), ("topic", b"first".as_slice()));
+        assert_eq!(
+            headers_read
+                .read(&metadata)
+                .map(|value| (value.name, value.bytes))
+                .collect::<Vec<_>>(),
+            vec![
+                ("topic", b"first".as_slice()),
+                ("Topic", b"second".as_slice()),
+                ("other", b"\xff\0".as_slice()),
+            ],
+        );
     }
 
     fn routing_count(
@@ -218,7 +343,7 @@ mod tests {
     #[test]
     fn test_resolve_header_present() {
         let config = make_signal_config("fallback-logs", Some("x-target-topic"));
-        let ctx = context_with_headers(vec![make_transport_header(
+        let request = request_headers(vec![make_transport_header(
             "X-Target-Topic",
             "tenant-a-logs",
         )]);
@@ -226,8 +351,8 @@ mod tests {
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "tenant-a-logs");
         assert!(matches!(topic, Cow::Owned(_)));
         assert_eq!(
@@ -245,13 +370,13 @@ mod tests {
     #[test]
     fn test_resolve_header_absent() {
         let config = make_signal_config("fallback-logs", Some("x-target-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Other-Header", "value")]);
+        let request = request_headers(vec![make_transport_header("X-Other-Header", "value")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("static topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("static topic");
         assert_eq!(&*topic, "fallback-logs");
         assert!(matches!(topic, Cow::Borrowed(_)));
         assert_eq!(
@@ -269,13 +394,13 @@ mod tests {
     #[test]
     fn test_resolve_header_no_transport_headers_on_context() {
         let config = make_signal_config("fallback-logs", Some("x-target-topic"));
-        let ctx = Context::default();
+        let request = TransportHeaders::new();
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("static topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("static topic");
         assert_eq!(&*topic, "fallback-logs");
         assert!(matches!(topic, Cow::Borrowed(_)));
         assert_eq!(
@@ -289,13 +414,13 @@ mod tests {
     #[test]
     fn test_resolve_header_not_configured() {
         let config = make_signal_config("fallback-logs", None);
-        let ctx = context_with_headers(vec![make_transport_header("X-Target-Topic", "topic-a")]);
+        let request = request_headers(vec![make_transport_header("X-Target-Topic", "topic-a")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("static topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("static topic");
         assert_eq!(&*topic, "fallback-logs");
         assert!(matches!(topic, Cow::Borrowed(_)));
         assert_eq!(
@@ -309,7 +434,7 @@ mod tests {
     #[test]
     fn test_resolve_header_wins_over_static() {
         let config = make_signal_config("static-topic", Some("x-target-topic"));
-        let ctx = context_with_headers(vec![make_transport_header(
+        let request = request_headers(vec![make_transport_header(
             "X-Target-Topic",
             "header-topic",
         )]);
@@ -317,8 +442,8 @@ mod tests {
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "header-topic");
         assert_eq!(
             routing_count(&metrics, SignalType::Logs, KafkaTopicSource::Header),
@@ -335,13 +460,13 @@ mod tests {
     #[test]
     fn test_resolve_static_path_returns_borrowed() {
         let config = make_signal_config("my-topic", None);
-        let ctx = Context::default();
+        let request = TransportHeaders::new();
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("static topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("static topic");
         assert_eq!(&*topic, "my-topic");
         assert!(
             matches!(topic, Cow::Borrowed(_)),
@@ -354,13 +479,13 @@ mod tests {
     #[test]
     fn test_resolve_header_path_returns_owned() {
         let config = make_signal_config("fallback", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "dynamic")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "dynamic")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "dynamic");
         assert!(
             matches!(topic, Cow::Owned(_)),
@@ -376,7 +501,7 @@ mod tests {
         let metrics_config = make_signal_config("otlp_metrics", None);
         let logs_config = make_signal_config("otlp_logs", Some("x-logs-topic"));
 
-        let ctx = context_with_headers(vec![
+        let request = request_headers(vec![
             make_transport_header("X-Traces-Topic", "custom-traces"),
             make_transport_header("X-Logs-Topic", "custom-logs"),
         ]);
@@ -385,16 +510,21 @@ mod tests {
         );
 
         // Traces: header present -> dynamic topic
-        let topic =
-            TopicRouter::resolve(&traces_config, None, &ctx, SignalType::Traces, &mut metrics)
-                .expect("valid topic");
+        let topic = resolve(
+            &traces_config,
+            None,
+            &request,
+            SignalType::Traces,
+            &mut metrics,
+        )
+        .expect("valid topic");
         assert_eq!(&*topic, "custom-traces");
 
         // Metrics: no header key configured -> static fallback
-        let topic = TopicRouter::resolve(
+        let topic = resolve(
             &metrics_config,
             None,
-            &ctx,
+            &request,
             SignalType::Metrics,
             &mut metrics,
         )
@@ -402,7 +532,7 @@ mod tests {
         assert_eq!(&*topic, "otlp_metrics");
 
         // Logs: header present -> dynamic topic
-        let topic = TopicRouter::resolve(&logs_config, None, &ctx, SignalType::Logs, &mut metrics)
+        let topic = resolve(&logs_config, None, &request, SignalType::Logs, &mut metrics)
             .expect("valid topic");
         assert_eq!(&*topic, "custom-logs");
 
@@ -426,13 +556,13 @@ mod tests {
     #[test]
     fn test_per_signal_header_key_absent_falls_back() {
         let config = make_signal_config("fallback-logs", Some("x-logs-topic"));
-        let ctx = Context::default();
+        let request = TransportHeaders::new();
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("static topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("static topic");
         assert_eq!(&*topic, "fallback-logs");
         assert_eq!(
             routing_count(&metrics, SignalType::Logs, KafkaTopicSource::StaticConfig),
@@ -451,12 +581,12 @@ mod tests {
     #[test]
     fn test_resolve_invalid_header_topic_empty_errors() {
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -477,12 +607,12 @@ mod tests {
     #[test]
     fn test_resolve_invalid_header_topic_dot_errors() {
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", ".")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", ".")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -502,12 +632,12 @@ mod tests {
     #[test]
     fn test_resolve_invalid_header_topic_dotdot_errors() {
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "..")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "..")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -523,12 +653,12 @@ mod tests {
     #[test]
     fn test_resolve_invalid_header_topic_bad_chars_errors() {
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "bad topic/name")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "bad topic/name")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -549,12 +679,12 @@ mod tests {
     fn test_resolve_invalid_header_topic_too_long_errors() {
         let long_topic = "a".repeat(250);
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", &long_topic)]);
+        let request = request_headers(vec![make_transport_header("X-Topic", &long_topic)]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -582,12 +712,12 @@ mod tests {
             ValueKind::Binary,
             [0xff, 0xfe, 0xfd],
         );
-        let ctx = context_with_headers(vec![header]);
+        let request = request_headers(vec![header]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics);
+        let result = resolve(&config, None, &request, SignalType::Logs, &mut metrics);
         assert!(matches!(
             result,
             Err(KafkaExporterError::InvalidHeaderTopic { .. })
@@ -608,13 +738,13 @@ mod tests {
     #[test]
     fn test_resolve_valid_header_topic_still_works() {
         let config = make_signal_config("fallback-topic", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "Tenant-A.Logs")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "Tenant-A.Logs")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "Tenant-A.Logs");
         assert!(matches!(topic, Cow::Owned(_)));
         assert_eq!(
@@ -632,7 +762,7 @@ mod tests {
     #[test]
     fn test_resolve_matches_default_stored_name_case_insensitively() {
         let config = make_signal_config("fallback-logs", Some("X-Target-Topic"));
-        let ctx = context_with_headers(vec![make_transport_header(
+        let request = request_headers(vec![make_transport_header(
             "x-target-topic",
             "tenant-a-logs",
         )]);
@@ -640,8 +770,8 @@ mod tests {
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "tenant-a-logs");
         assert_eq!(
             routing_count(&metrics, SignalType::Logs, KafkaTopicSource::Header),
@@ -658,13 +788,13 @@ mod tests {
     #[test]
     fn test_resolve_matches_mixed_case_custom_stored_name() {
         let config = make_signal_config("fallback-logs", Some("tenanttopic"));
-        let ctx = context_with_headers(vec![make_transport_header("TenantTopic", "tenant-a-logs")]);
+        let request = request_headers(vec![make_transport_header("TenantTopic", "tenant-a-logs")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "tenant-a-logs");
         assert_eq!(
             routing_count(&metrics, SignalType::Logs, KafkaTopicSource::Header),
@@ -702,15 +832,15 @@ mod tests {
     fn test_allowed_regex_permits_matching_header_topic() {
         let config = make_signal_config("fallback", Some("x-topic"));
         let allowed = compile(&["tenant_.*"]);
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "tenant_a_logs")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "tenant_a_logs")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(
+        let topic = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         )
@@ -739,14 +869,14 @@ mod tests {
         let allowed = compile(&["tenant_.*"]);
 
         // A topic that only contains the pattern as a substring is rejected.
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "x-tenant_evil")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "x-tenant_evil")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
-        let result = TopicRouter::resolve(
+        let result = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         );
@@ -763,14 +893,14 @@ mod tests {
         );
 
         // A topic that matches the pattern as the whole string is permitted.
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "tenant_a_logs")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "tenant_a_logs")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
-        let topic = TopicRouter::resolve(
+        let topic = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         )
@@ -805,14 +935,14 @@ mod tests {
         // pattern would have authorized is rejected.
         let config = make_signal_config("fallback", Some("x-topic"));
         let allowed = compile(&["tenant_.*"]);
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "x-evil_")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "x-evil_")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
-        let result = TopicRouter::resolve(
+        let result = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         );
@@ -839,15 +969,15 @@ mod tests {
     fn test_disallowed_header_topic_is_rejected_without_fallback() {
         let config = make_signal_config("fallback", Some("x-topic"));
         let allowed = compile(&["tenant_.*"]);
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "evil-topic")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "evil-topic")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let result = TopicRouter::resolve(
+        let result = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         );
@@ -873,12 +1003,12 @@ mod tests {
     fn test_exact_allowlist_permits_listed_header_topic() {
         let config = make_signal_config("fallback", Some("x-topic"))
             .with_allowed_topics(["approved-a", "approved-b"]);
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "approved-b")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "approved-b")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
+        let topic = resolve(&config, None, &request, SignalType::Logs, &mut metrics)
             .expect("allowed topic");
         assert_eq!(&*topic, "approved-b");
         assert_eq!(
@@ -900,11 +1030,11 @@ mod tests {
         );
 
         // Matches exact allowlist (not the regex).
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "special-topic")]);
-        let topic = TopicRouter::resolve(
+        let request = request_headers(vec![make_transport_header("X-Topic", "special-topic")]);
+        let topic = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         )
@@ -912,11 +1042,11 @@ mod tests {
         assert_eq!(&*topic, "special-topic");
 
         // Matches the regex (not the exact list).
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "tenant_x")]);
-        let topic = TopicRouter::resolve(
+        let request = request_headers(vec![make_transport_header("X-Topic", "tenant_x")]);
+        let topic = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         )
@@ -924,11 +1054,11 @@ mod tests {
         assert_eq!(&*topic, "tenant_x");
 
         // Matches neither.
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "other")]);
-        let result = TopicRouter::resolve(
+        let request = request_headers(vec![make_transport_header("X-Topic", "other")]);
+        let result = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         );
@@ -944,13 +1074,13 @@ mod tests {
     #[test]
     fn test_no_constraint_allows_any_valid_header_topic() {
         let config = make_signal_config("fallback", Some("x-topic"));
-        let ctx = context_with_headers(vec![make_transport_header("X-Topic", "anything-valid")]);
+        let request = request_headers(vec![make_transport_header("X-Topic", "anything-valid")]);
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(&config, None, &ctx, SignalType::Logs, &mut metrics)
-            .expect("valid topic");
+        let topic =
+            resolve(&config, None, &request, SignalType::Logs, &mut metrics).expect("valid topic");
         assert_eq!(&*topic, "anything-valid");
         assert_eq!(
             routing_count(&metrics, SignalType::Logs, KafkaTopicSource::Header),
@@ -968,15 +1098,15 @@ mod tests {
         // used when no routing header is present.
         let config = make_signal_config("fallback", Some("x-topic"));
         let allowed = compile(&["tenant_.*"]);
-        let ctx = Context::default();
+        let request = TransportHeaders::new();
         let mut metrics = KafkaExporterMetrics::register(
             &crate::exporters::kafka_exporter::exporter::test_support::pipeline_context(),
         );
 
-        let topic = TopicRouter::resolve(
+        let topic = resolve(
             &config,
             Some(&allowed),
-            &ctx,
+            &request,
             SignalType::Logs,
             &mut metrics,
         )

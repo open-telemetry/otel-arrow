@@ -17,11 +17,6 @@ use super::super::identity::DeliveryGeneration;
 use crate::common::kafka::MessageFormat;
 use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_core_nodes::receivers::syslog_cef_receiver::{
-    MAX_MESSAGE_SIZE as MAX_SYSLOG_MESSAGE_SIZE,
-    arrow_records_encoder::ArrowRecordsBuilder as SyslogArrowRecordsBuilder,
-    parser::parse as parse_syslog,
-};
 use otel_arrow_dfe_engine::control::{CallData, Context8u8};
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata};
@@ -30,6 +25,11 @@ use otel_arrow_dfe_pdata::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::encode::record::logs::LogsRecordBatchBuilder;
 use otel_arrow_dfe_pdata::otap::{Logs, OtapArrowRecords, from_record_messages};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{ArrowPayloadType, BatchArrowRecords};
+use otel_arrow_dfe_pdata_codec::builtins::syslog::{
+    MAX_MESSAGE_SIZE as MAX_SYSLOG_MESSAGE_SIZE,
+    arrow_records_encoder::ArrowRecordsBuilder as SyslogArrowRecordsBuilder,
+    parser::parse as parse_syslog,
+};
 use prost::Message;
 use rdkafka::message::BorrowedMessage;
 use smallvec::smallvec;
@@ -282,6 +282,9 @@ impl SignalDecoder {
                 )),
                 SignalType::Traces | SignalType::Metrics => Err(syslog_logs_only_error()),
             },
+            MessageFormat::SyslogInJson => Err(EngineError::PdataConversionError {
+                error: "JSON decoding requires codec-aware admission".to_owned(),
+            }),
         }
     }
 
@@ -366,6 +369,7 @@ where
             MessageFormat::OtapProto => HeaderExtractions::otap(kafka_message, extractors),
             MessageFormat::Plaintext => HeaderExtractions::otap(kafka_message, extractors),
             MessageFormat::Syslog => HeaderExtractions::otap(kafka_message, extractors),
+            MessageFormat::SyslogInJson => return decode(data, message_format),
         };
         if extractions.has_any() {
             return match message_format {
@@ -373,6 +377,7 @@ where
                 MessageFormat::OtapProto => apply_otap(&extractions, data),
                 MessageFormat::Plaintext => apply_plaintext(&extractions, data),
                 MessageFormat::Syslog => apply_syslog(&extractions, data),
+                MessageFormat::SyslogInJson => return decode(data, message_format),
             };
         }
     }

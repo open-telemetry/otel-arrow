@@ -5,7 +5,7 @@
 
 use super::{
     adapter::{CachedSchema, Error, Operation, PostgreSqlAdapter, Result, database, tls_ca_read},
-    query::{CatalogStatements, ResolvedSchema, Signature},
+    query::{Plan, ResolvedSchema},
     value as convert,
 };
 use futures::{StreamExt, future::poll_fn};
@@ -13,8 +13,11 @@ use otel_arrow_dfe_engine::capability::auth::BasicAuthCredential;
 use otel_arrow_dfe_otap::tls_utils::{
     add_system_trust_anchors_to_root_cert_store, read_file_with_limit_async,
 };
+#[cfg(test)]
+use otel_arrow_dfe_scraper::database::ScalarValue;
 use otel_arrow_dfe_scraper::database::{
-    ColumnMetadata, CompiledWatermark, Cursor, CursorRow, QueryPage, Row, ScalarValue,
+    ColumnMetadata, CompiledWatermark, Cursor, CursorRow, QueryCompletion, QueryPage,
+    RowAdmissionError, push_bounded_row_with_validation, row_heap_bytes,
 };
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -38,7 +41,7 @@ use tokio_postgres::{
     CancelToken, Client, IsolationLevel, Statement,
     config::SslMode,
     tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream},
-    types::ToSql,
+    types::{ToSql, Type},
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -317,29 +320,49 @@ pub(crate) struct Session {
     client: Option<Client>,
     driver: JoinHandle<Result<()>>,
     statement: Option<Statement>,
-    catalog: Option<CatalogStatements>,
     receive_failure: ReceiveFailure,
 }
 fn resolve_schema<'a>(
     cache: &'a mut Option<CachedSchema>,
     validated: &super::config::Validated,
-    signature: Signature,
+    resolved: ResolvedSchema,
 ) -> Result<&'a CachedSchema> {
     if let Some(cached) = cache {
-        // Fresh catalog queries already recheck every required uniqueness
-        // property. Compare stable column semantics, not physical index OIDs:
-        // REINDEX CONCURRENTLY can replace an equivalent index.
-        if cached.signature.columns != signature.columns {
+        if cached.resolved != resolved {
             return Err(Error::Metadata);
         }
     } else {
-        let resolved = ResolvedSchema::discover(&validated.plan, &validated.common, &signature)?;
-        *cache = Some(CachedSchema {
-            signature,
-            resolved,
-        });
+        let plan = Plan::resolve(&validated.common, &validated.source, &resolved)?;
+        *cache = Some(CachedSchema { plan, resolved });
     }
     cache.as_ref().ok_or(Error::Metadata)
+}
+
+fn cursor_parameter_types(
+    watermark: &CompiledWatermark,
+    columns: &[tokio_postgres::Column],
+) -> Result<Vec<Type>> {
+    let names = match watermark {
+        CompiledWatermark::Snapshot => vec![],
+        CompiledWatermark::Scalar(cursor) => vec![cursor.column.as_str()],
+        CompiledWatermark::Composite(cursor) => vec![
+            cursor.timestamp_column.as_str(),
+            cursor.tie_breaker_column.as_str(),
+        ],
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let mut matching = columns
+                .iter()
+                .filter(|column| column.name().eq_ignore_ascii_case(name));
+            let column = matching.next().ok_or(Error::Metadata)?;
+            if matching.next().is_some() {
+                return Err(Error::Metadata);
+            }
+            Ok(column.type_().clone())
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -442,16 +465,33 @@ async fn cancel_native(slot: &CancelSlot) {
 }
 
 async fn tls_connector(config: &super::config::Connection) -> Result<Option<MakeRustlsConnect>> {
+    tls_connector_with_system_roots(config, async {
+        let mut roots = RootCertStore::empty();
+        add_system_trust_anchors_to_root_cert_store(&mut roots)
+            .await
+            .map_err(|_| Error::TlsRoots)?;
+        Ok(roots)
+    })
+    .await
+}
+
+// Keep platform trust loading lazy so CA-only connections never consult the
+// system store, including when it is unavailable. Tests supply isolated roots.
+async fn tls_connector_with_system_roots(
+    config: &super::config::Connection,
+    system_roots: impl Future<Output = Result<RootCertStore>>,
+) -> Result<Option<MakeRustlsConnect>> {
     if !config.tls_enabled() {
         return Ok(None);
     }
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .ok_or(Error::TlsProvider)?;
-    let mut roots = RootCertStore::empty();
-    add_system_trust_anchors_to_root_cert_store(&mut roots)
-        .await
-        .map_err(|_| Error::TlsRoots)?;
+    let mut roots = if config.include_system_ca_certs_pool() {
+        system_roots.await?
+    } else {
+        RootCertStore::empty()
+    };
     if let Some(path) = config.ca_file() {
         let pem = read_file_with_limit_async(path)
             .await
@@ -510,12 +550,14 @@ async fn await_operation<T>(
     operation: &Operation,
     cancel: &CancelSlot,
     timeout: Duration,
+    on_failure: &dyn Fn(),
 ) -> OperationCompletion<T> {
     tokio::pin!(future);
     tokio::select! {
         biased;
         result = &mut future => OperationCompletion::Completed(result),
         _ = operation.notify.notified() => {
+            on_failure();
             operation.cancel();
             cancel_native(cancel).await;
             match tokio::time::timeout(CANCEL_COMPLETION_TIMEOUT, &mut future).await {
@@ -524,6 +566,7 @@ async fn await_operation<T>(
             }
         }
         _ = tokio::time::sleep(timeout) => {
+            on_failure();
             operation.cancel();
             cancel_native(cancel).await;
             match tokio::time::timeout(CANCEL_COMPLETION_TIMEOUT, &mut future).await {
@@ -536,7 +579,7 @@ async fn await_operation<T>(
 
 fn session_options(timeout: Duration) -> String {
     format!(
-        "-c search_path=pg_catalog -c TimeZone=UTC -c row_security=off \
+        "-c search_path=pg_catalog -c TimeZone=UTC \
          -c default_transaction_read_only=on -c statement_timeout={} \
          -c idle_in_transaction_session_timeout={} \
          -c application_name=otel_arrow_postgresql_receiver",
@@ -551,14 +594,16 @@ impl PostgreSqlAdapter {
         action: Action,
         operation: &Operation,
         credential: &BasicAuthCredential,
+        on_failure: &dyn Fn(),
     ) -> Result<Reply> {
         let cancel = self.cancel.clone();
         let timeout = self.validated.common.timeout();
         let completion = await_operation(
-            self.perform(action, operation, credential),
+            self.perform(action, operation, credential, on_failure),
             operation,
             &cancel,
             timeout,
+            on_failure,
         )
         .await;
         let mut result = match completion {
@@ -583,6 +628,7 @@ impl PostgreSqlAdapter {
             self.poisoned = true;
         }
         if result.is_err() {
+            on_failure();
             operation.cancel();
             // The failed operation may have left the backend executing, so a
             // driver error here must fence rather than look graceful.
@@ -662,7 +708,6 @@ impl PostgreSqlAdapter {
         let _ = self.cancel.borrow_mut().take();
         if let Some(session) = self.session.as_mut() {
             let _ = session.statement.take();
-            let _ = session.catalog.take();
             let _ = session.client.take();
             let outcome = match tokio::time::timeout(
                 CONNECTION_SHUTDOWN_TIMEOUT,
@@ -806,7 +851,6 @@ impl PostgreSqlAdapter {
             client: Some(client),
             driver,
             statement: None,
-            catalog: None,
             receive_failure,
         });
         op.check()
@@ -817,6 +861,7 @@ impl PostgreSqlAdapter {
         action: Action,
         op: &Operation,
         credential: &BasicAuthCredential,
+        on_failure: &dyn Fn(),
     ) -> Result<Reply> {
         op.check()?;
         if self.poisoned {
@@ -833,7 +878,6 @@ impl PostgreSqlAdapter {
             self.connect(op, credential).await?;
         }
         let session = self.session.as_mut().ok_or(Error::Cleanup)?;
-        let plan = &self.validated.plan;
         let tx = session
             .client
             .as_mut()
@@ -846,24 +890,40 @@ impl PostgreSqlAdapter {
             .map_err(database)?;
         let result = async {
             op.check()?;
-            if session.catalog.is_none() {
-                session.catalog = Some(CatalogStatements::prepare(&tx, op).await?);
-            }
-            // Cache prepared catalog statements, never their results: each page
-            // must re-establish the source contract before using cached decoders.
-            let signature = plan
-                .catalog(&tx, session.catalog.as_ref().ok_or(Error::Metadata)?, op)
-                .await?;
+            let mut described = tx
+                .prepare(self.validated.source.sql())
+                .await
+                .map_err(database)?;
             op.check()?;
-            let cached = resolve_schema(&mut self.schema, &self.validated, signature)?;
+            let native_parameter_types =
+                cursor_parameter_types(self.validated.common.watermark(), described.columns())?;
+            if described.params() != native_parameter_types {
+                // Other expressions can bias untyped inference (for example,
+                // COALESCE($1, 0) infers int4 for a bigint cursor). Only the
+                // description prepared with cursor-native types may be cached.
+                described = tx
+                    .prepare_typed(self.validated.source.sql(), &native_parameter_types)
+                    .await
+                    .map_err(database)?;
+                op.check()?;
+            }
+            let cached = resolve_schema(
+                &mut self.schema,
+                &self.validated,
+                ResolvedSchema::discover(described.columns())?,
+            )?;
             let schema = &cached.resolved;
+            let plan = &cached.plan;
+            let parameter_types: Vec<_> = plan
+                .cursor
+                .indices()
+                .iter()
+                .map(|&index| schema.native_types[index].clone())
+                .collect();
+            if described.params() != parameter_types {
+                return Err(Error::Metadata);
+            }
             if session.statement.is_none() {
-                let parameter_types: Vec<_> = plan
-                    .cursor
-                    .indices()
-                    .iter()
-                    .map(|&index| schema.native_types[index].clone())
-                    .collect();
                 let statement = tx
                     .prepare_typed(&plan.sql, &parameter_types)
                     .await
@@ -874,27 +934,8 @@ impl PostgreSqlAdapter {
                 {
                     return Err(Error::Metadata);
                 }
-                for ((column, reference), expected) in statement
-                    .columns()
-                    .iter()
-                    .zip(&plan.projections)
-                    .zip(&schema.columns)
-                {
-                    let source = cached
-                        .signature
-                        .columns
-                        .get(reference)
-                        .ok_or(Error::Metadata)?;
-                    // Matching names/types alone cannot prove a projection came
-                    // from the expected table and column; check native provenance.
-                    if column.name() != expected.name
-                        || column.table_oid() != Some(source.oid)
-                        || column.column_id() != Some(source.attribute)
-                        || column.type_().oid() != source.type_oid
-                        || column.type_modifier() != source.modifier
-                    {
-                        return Err(Error::Metadata);
-                    }
+                if ResolvedSchema::discover(statement.columns())? != *schema {
+                    return Err(Error::Metadata);
                 }
                 session.statement = Some(statement);
             }
@@ -919,6 +960,7 @@ impl PostgreSqlAdapter {
             let portal = tx.bind(statement, &parameters).await.map_err(database)?;
             op.check()?;
             let mut page = QueryPage {
+                completion: QueryCompletion::Incomplete,
                 columns,
                 rows: Vec::new(),
             };
@@ -933,7 +975,7 @@ impl PostgreSqlAdapter {
                     Error::Limit
                 });
             }
-            let probe_rows = max_rows + usize::from(snapshot);
+            let probe_rows = max_rows + 1;
             'page: while page.rows.len() < probe_rows {
                 op.check()?;
                 // Probe one row initially; retain the largest observed size across
@@ -965,28 +1007,36 @@ impl PostgreSqlAdapter {
                     let decoded =
                         convert::row(&native, plan, schema, &mut self.timestamp_cache, raw_limit)?;
                     op.check()?;
-                    if !snapshot {
-                        ensure_advance(&previous, &decoded.position)?;
-                    }
-                    let row = decoded.row;
-                    let size = row_payload_bytes(&row)? + size_of::<CursorRow>() as u64;
-                    self.fetch_size.observe(size);
+                    let size = row_heap_bytes(&decoded.row) + size_of::<CursorRow>() as u64;
                     // Fetch sizing is only an estimate. Enforce the byte ceiling
                     // without advancing the returned cursor past an unaccepted row.
-                    if !admit_row(&mut page.rows, &mut payload, row, max_rows, limit, snapshot)? {
+                    let admitted = admit_row(
+                        &mut page.rows,
+                        &mut payload,
+                        decoded,
+                        max_rows,
+                        limit,
+                        &previous,
+                    )?;
+                    self.fetch_size.observe(size);
+                    let Some(position) = admitted else {
                         break 'page;
-                    }
-                    previous = decoded.position;
+                    };
+                    previous = position;
                     fetched += 1;
                 }
                 op.check()?;
                 if fetched < target {
+                    page.completion = QueryCompletion::Complete;
                     break;
                 }
             }
             Ok(Reply::Page(page))
         }
         .await;
+        if result.is_err() {
+            on_failure();
+        }
         // Rollback also closes discarded portal rows. Never hold a snapshot over ACK.
         // An error discards the entire partial page; rollback failure takes precedence
         // so no otherwise-successful page escapes without transaction cleanup.
@@ -1006,79 +1056,34 @@ fn page_metadata_bytes(page: &QueryPage) -> u64 {
             .sum::<u64>()
 }
 
-fn row_payload_bytes(row: &CursorRow) -> Result<u64> {
-    let cursor_bytes = match &row.cursor {
-        Cursor::Snapshot | Cursor::Scalar(ScalarValue::Int64(_)) => 0,
-        Cursor::Composite(cursor) => cursor.timestamp.capacity(),
-        Cursor::Scalar(ScalarValue::Timestamp(text)) => text.capacity(),
-        Cursor::Scalar(ScalarValue::UInt64(_) | ScalarValue::String(_)) => {
-            return Err(Error::Value);
-        }
-    };
-    // Row and cursor headers are already included in the CursorRow slots.
-    Ok(row
-        .row
-        .normalized_size()
-        .saturating_sub(size_of::<Row>() as u64)
-        + cursor_bytes as u64)
-}
-
 pub(crate) fn admit_row(
     rows: &mut Vec<CursorRow>,
     payload: &mut u64,
-    row: CursorRow,
+    decoded: convert::DecodedRow,
     max_rows: usize,
     limit: u64,
-    snapshot: bool,
-) -> Result<bool> {
+    previous: &convert::CursorPosition,
+) -> Result<Option<convert::CursorPosition>> {
+    let snapshot = matches!(previous, convert::CursorPosition::Snapshot);
     if snapshot && rows.len() >= max_rows {
         return Err(Error::SnapshotRowLimit { limit: max_rows });
     }
-    match push_bounded_row(rows, payload, row, max_rows, limit) {
+    let result =
+        push_bounded_row_with_validation(rows, payload, decoded.row, max_rows, limit, |_, _| {
+            if !(snapshot && matches!(decoded.position, convert::CursorPosition::Snapshot)) {
+                ensure_advance(previous, &decoded.position)
+                    .map_err(|_| RowAdmissionError::InvalidCursor)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            RowAdmissionError::InvalidCursor => Error::Value,
+            RowAdmissionError::Limit { .. } => Error::Limit,
+        });
+    match result {
         Ok(false) | Err(Error::Limit) if snapshot => Err(Error::SnapshotByteLimit { limit }),
-        result => result,
+        result => result.map(|admitted| admitted.then_some(decoded.position)),
     }
-}
-
-fn push_bounded_row(
-    rows: &mut Vec<CursorRow>,
-    payload: &mut u64,
-    row: CursorRow,
-    max_rows: usize,
-    limit: u64,
-) -> Result<bool> {
-    let next_payload = payload.saturating_add(row_payload_bytes(&row)?);
-    let slot = size_of::<CursorRow>() as u64;
-    let minimum_slots = rows.len() + 1;
-    let minimum = next_payload.saturating_add(minimum_slots as u64 * slot);
-    if rows.len() >= max_rows || minimum > limit {
-        return if rows.is_empty() {
-            Err(Error::Limit)
-        } else {
-            Ok(false)
-        };
-    }
-    let available_slots = ((limit - next_payload) / slot).min(max_rows as u64) as usize;
-    if rows.capacity() > available_slots {
-        // Release speculative spare slots before rejecting a row that really
-        // fits. Recheck actual capacity; allocator behavior is not an exemption.
-        rows.shrink_to_fit();
-    }
-    if rows.len() == rows.capacity() {
-        let target = rows
-            .capacity()
-            .saturating_mul(2)
-            .max(4)
-            .min(available_slots);
-        rows.try_reserve_exact(target - rows.len())
-            .map_err(|_| Error::Limit)?;
-    }
-    if next_payload.saturating_add(rows.capacity() as u64 * slot) > limit {
-        return Err(Error::Limit);
-    }
-    *payload = next_payload;
-    rows.push(row);
-    Ok(true)
 }
 
 fn metadata(schema: &ResolvedSchema) -> Vec<ColumnMetadata> {
@@ -1105,6 +1110,195 @@ fn ensure_advance(
 }
 
 #[cfg(test)]
+mod source_boundary_tests {
+    use super::*;
+    use otel_arrow_dfe_scraper::database::{CellValue, Row, ScalarValue};
+
+    fn row(id: i64) -> convert::DecodedRow {
+        convert::DecodedRow {
+            row: CursorRow {
+                row: Row {
+                    values: vec![CellValue::Int64(id)],
+                },
+                cursor: ScalarValue::Int64(id).into(),
+            },
+            position: convert::CursorPosition::Int64(id),
+        }
+    }
+
+    fn timestamp_row(micros: i64, tie: Option<i64>) -> convert::DecodedRow {
+        let value = convert::decode(&Type::TIMESTAMP, &micros.to_be_bytes()).unwrap();
+        let CellValue::Timestamp(text) = &value else {
+            panic!("timestamp decoder returned a different type");
+        };
+        let native = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            + chrono::Duration::microseconds(micros);
+        let (cursor, position) = match tie {
+            Some(tie) => (
+                Cursor::composite(text.clone(), tie),
+                convert::CursorPosition::Composite(native, tie),
+            ),
+            None => (
+                ScalarValue::Timestamp(text.clone()).into(),
+                convert::CursorPosition::Timestamp(native),
+            ),
+        };
+        convert::DecodedRow {
+            row: CursorRow {
+                row: Row {
+                    values: vec![value],
+                },
+                cursor,
+            },
+            position,
+        }
+    }
+
+    /// Scenario: A duplicate successor would be deferred at a row or normalized-byte limit.
+    /// Guarantees: Admission rejects the cursor before dropping the successor or changing the prefix.
+    #[test]
+    fn deferred_rows_cannot_hide_duplicate_cursors() {
+        let one_row = row_heap_bytes(&row(1).row) + size_of::<CursorRow>() as u64;
+        for (max_rows, limit) in [(1, 4096), (2, one_row)] {
+            let mut rows = Vec::new();
+            let mut payload = 0;
+            let previous = admit_row(
+                &mut rows,
+                &mut payload,
+                row(1),
+                max_rows,
+                limit,
+                &convert::CursorPosition::Int64(0),
+            )
+            .unwrap()
+            .unwrap();
+            let retained = payload;
+            assert_eq!(
+                admit_row(&mut rows, &mut payload, row(1), max_rows, limit, &previous),
+                Err(Error::Value)
+            );
+            assert!(
+                admit_row(&mut rows, &mut payload, row(2), max_rows, limit, &previous)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(payload, retained);
+        }
+    }
+
+    /// Scenario: Native scalar and composite timestamps reach row or byte ceilings.
+    /// Guarantees: Duplicate, backwards and incompatible positions fail before deferral; valid
+    /// successors preserve the exact prefix, payload and capacity when they cannot fit.
+    #[test]
+    fn native_timestamp_ordering_is_checked_before_deferral() {
+        for tie in [None, Some(7)] {
+            let first = timestamp_row(1, tie);
+            let one_row = row_heap_bytes(&first.row) + size_of::<CursorRow>() as u64;
+            for (max_rows, limit) in [(1, 4096), (2, one_row)] {
+                let mut rows = Vec::new();
+                let mut payload = 0;
+                let committed = timestamp_row(0, tie).position;
+                let previous = admit_row(
+                    &mut rows,
+                    &mut payload,
+                    timestamp_row(1, tie),
+                    max_rows,
+                    limit,
+                    &committed,
+                )
+                .unwrap()
+                .unwrap();
+                let prefix = rows.clone();
+                let retained = payload;
+                let capacity = rows.capacity();
+                let mut invalid = vec![timestamp_row(1, tie), timestamp_row(0, tie), row(2)];
+                if tie.is_some() {
+                    invalid.push(timestamp_row(1, Some(6)));
+                }
+                for candidate in invalid {
+                    assert_eq!(
+                        admit_row(
+                            &mut rows,
+                            &mut payload,
+                            candidate,
+                            max_rows,
+                            limit,
+                            &previous
+                        ),
+                        Err(Error::Value)
+                    );
+                }
+                assert!(
+                    admit_row(
+                        &mut rows,
+                        &mut payload,
+                        timestamp_row(2, tie.map(|_| 0)),
+                        max_rows,
+                        limit,
+                        &previous,
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert_eq!(rows, prefix);
+                assert_eq!(payload, retained);
+                assert_eq!(rows.capacity(), capacity);
+            }
+        }
+    }
+
+    /// Scenario: Scalar timestamps advance by a microsecond, or composite ties advance at one time.
+    /// Guarantees: Native ordering admits both page modes and validates the first row against the
+    /// committed position even when no row or byte budget is available.
+    #[test]
+    fn native_timestamp_pages_validate_the_committed_position() {
+        for tie in [None, Some(7)] {
+            let committed = timestamp_row(0, tie).position;
+            let mut rows = Vec::new();
+            let mut payload = 0;
+            assert_eq!(
+                admit_row(
+                    &mut rows,
+                    &mut payload,
+                    timestamp_row(0, tie),
+                    0,
+                    0,
+                    &committed
+                ),
+                Err(Error::Value)
+            );
+            assert!(rows.is_empty());
+            assert_eq!(payload, 0);
+            let previous = admit_row(
+                &mut rows,
+                &mut payload,
+                timestamp_row(1, tie),
+                2,
+                4096,
+                &committed,
+            )
+            .unwrap()
+            .unwrap();
+            let second = if tie.is_some() {
+                timestamp_row(1, Some(8))
+            } else {
+                timestamp_row(2, None)
+            };
+            assert!(
+                admit_row(&mut rows, &mut payload, second, 2, 4096, &previous)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(rows.len(), 2);
+        }
+    }
+}
+
+#[cfg(test)]
 postgresql_module_tests!(worker);
 
 #[cfg(test)]
@@ -1113,3 +1307,7 @@ postgresql_module_tests!(framing);
 #[cfg(test)]
 #[path = "tls_tests.rs"]
 mod tls_tests;
+
+#[cfg(test)]
+#[path = "ci/live_tests.rs"]
+mod live_tests;

@@ -4,8 +4,9 @@
 include directories, applies exclusions, and delivers small batches of
 observations. Each call to `scan` is one pass and returns a `ScanCompletion`.
 
-Reconciliation owns file identity, candidate selection, bindings, and reader
-finalization. The scanner only supplies observations. Linux file access is
+[Reconciliation](reconciliation.md) owns bounded evidence, candidate selection and
+binding proposals. Identity and lifecycle owners decide admission and finalization.
+The scanner only supplies observations. Linux file access is
 separate from the observation and batching contracts for future platform reuse.
 
 ## Complete and incomplete passes
@@ -24,6 +25,12 @@ undiscovered. The worker can retry on a later pass; persistent causes need
 attention. Later comparisons of tracked files' parent directories can also
 invalidate absence conclusions from an otherwise complete pass.
 
+Within a `BindingBatch`, an expired reader handoff latches only that batch.
+The expiring check retains its binding-local `ProbeBusy` result when its parent
+context validates. Later checks perform no I/O and return `Coverage` with
+`context_valid: false`; they provide no negative binding evidence. Immediate
+unregistered contention does not latch, and a fresh batch can probe again.
+
 ## Using the scanner
 
 - Supply absolute directory prefixes, precompiled matchers, symlink policy, and
@@ -38,11 +45,16 @@ invalidate absence conclusions from an otherwise complete pass.
   capacity. Returning `false` stops the scan. A blocked kernel call cannot be
   interrupted by the cancellation callback.
 - Share one `ProbeBudget` with reader reopens. It reserves both temporary source
-  descriptor slots together. A busy probe yields and retries once; if still busy,
-  the scan is incomplete. Worker scheduling owns backoff and fair access. Under
-  sustained reader load, bounded permit holds must still let readers progress
-  and stable scans within the work budget complete, with responsive cancellation.
-  The single retry does not establish that fairness.
+  descriptor slots together. Registered reader and discovery demand alternate at
+  release. Discovery waits for notification for at most 10 ms per handoff, checking
+  cancellation after wakes. Expiry removes its pending demand and reports
+  `ProbeBusy`. Handoff expiry ends the pass as incomplete after delivering
+  collected observations; later candidates and roots do not repeat the wait.
+  The worker retries on a later pass.
+  Resident readers continue independently. Unregistered external pressure returns
+  `ProbeBusy` immediately for that candidate and continues scanning later
+  candidates and roots. Identity preparation uses opportunistic nonblocking
+  acquisition and cannot steal a registered handoff.
 - Consume every batch before acting on the completion result. Overlapping roots
   or aliases can produce duplicates; reconciliation deduplicates its bounded
   tracked and pending populations.
@@ -79,11 +91,13 @@ match, size must not shrink, and the second fingerprint must extend the first.
 Target verification reads the bounded `/proc/self/fd` path and uses
 `openat2(RESOLVE_NO_SYMLINKS)` to check it against the pin. This rejects symlinks
 in any path component. The syscall was introduced in Linux 5.6 and must be
-permitted by the host or container security settings. The first scan checks
-actual availability. If unavailable or blocked, it reports
-`VerificationUnavailable` and admits no candidates; there is no fallback.
-Permanent capability failures are cached until scanner recreation, while
-transient resource failures can retry on a later scan.
+permitted by the host or container security settings. Startup probes the
+operation before opening the checkpoint store. Scans share that result, or
+probe on first use for a standalone scanner.
+Unsupported operations (`ENOSYS`, `EINVAL`) and policy denials (`EPERM`,
+`EACCES`) are cached until scanner recreation. Transient resource failures can
+retry. A failed scan probe reports `VerificationUnavailable` or
+`DescriptorExhausted` and admits no candidates.
 
 Ancestor identities identify directory aliases and the checkpoint namespace.
 Exclusions still use the full pattern. A second target verification checks for

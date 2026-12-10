@@ -14,26 +14,17 @@
 //! This functionality is exposed through various traits implemented by effect handlers.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use otel_arrow_dfe_config::authorized_identity_policy::AuthorizedIdentityPolicy;
-use otel_arrow_dfe_config::transport_headers::{TransportHeaders, TransportHeadersData};
 use otel_arrow_dfe_config::{PortName, SignalType};
 use otel_arrow_dfe_engine::_private::AckNackRouting;
-use otel_arrow_dfe_engine::capability::auth::{AuthorizedIdentity, ClaimValue};
-use otel_arrow_dfe_engine::context_declaration::{
-    ContextDomain, ContextFieldLayout, ContextMaterializationPlan, ContextProjection,
-    ContextValueCardinality, ContextValueKind, ContextValueSource, MaterializedContext,
-    MaterializedContextProjection, MaterializedContextValue, MaterializedContextValues,
-};
 use otel_arrow_dfe_engine::control::{
     AckMsg, CallData, Frame, NackMsg, NodeControlMsg, RouteData, nanos_since_birth,
 };
 use otel_arrow_dfe_engine::error::{Error, TypedError};
 use otel_arrow_dfe_engine::flow_metrics::FlowMetricInterests;
+use otel_arrow_dfe_engine::pdata_context::{ContextMaterializationPlan, Metadata};
 use otel_arrow_dfe_engine::processor::{
     FlowMetricEffectHandler, FlowMetricHook, ProcessorRuntimeRequirements,
 };
@@ -52,361 +43,20 @@ use otel_arrow_dfe_pdata_codec::{
 mod delivery;
 pub use delivery::{OtapPdataUpdateCause, OtapPdataUpdateError, PdataDelivery};
 
-const AUTHORIZED_ENTRY_LEN: usize = 20;
-const AUTHORIZED_VALUE_LEN: usize = 8;
-
-/// A verified authorization claim stored under a configured context entry name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AuthorizedIdentityEntry<'a> {
-    name: &'a str,
-    value: AuthorizedClaimValue<'a>,
-}
-
-impl fmt::Debug for AuthorizedIdentityEntry<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthorizedIdentityEntry")
-            .field("name", &self.name)
-            .field("value_count", &self.value.len())
-            .finish()
-    }
-}
-
-impl<'a> AuthorizedIdentityEntry<'a> {
-    /// Returns the configured context entry name.
-    #[must_use]
-    pub const fn name(&self) -> &'a str {
-        self.name
-    }
-
-    /// Returns the verified claim value without flattening its cardinality.
-    #[must_use]
-    pub const fn value(&self) -> AuthorizedClaimValue<'a> {
-        self.value
-    }
-}
-
-/// Borrowed single- or multi-valued authorized claim.
-#[derive(Clone, Copy)]
-pub struct AuthorizedClaimValue<'a> {
-    storage: &'a PackedAuthorizedIdentity,
-    first_value: usize,
-    value_count: usize,
-    many: bool,
-}
-
-impl PartialEq for AuthorizedClaimValue<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.many == other.many
-            && self.value_count == other.value_count
-            && self.values().eq(other.values())
-    }
-}
-
-impl Eq for AuthorizedClaimValue<'_> {}
-
-impl fmt::Debug for AuthorizedClaimValue<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthorizedClaimValue")
-            .field("value_count", &self.value_count)
-            .field("many", &self.many)
-            .finish()
-    }
-}
-
-impl<'a> AuthorizedClaimValue<'a> {
-    /// Returns the single value, or `None` when the source claim was multi-valued.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&'a str> {
-        (!self.many && self.value_count == 1).then(|| self.storage.decode_value(self.first_value))
-    }
-
-    /// Iterates values in source order.
-    pub fn values(&self) -> impl Iterator<Item = &'a str> + '_ {
-        (0..self.value_count)
-            .map(move |offset| self.storage.decode_value(self.first_value + offset))
-    }
-
-    /// Returns the number of values.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.value_count
-    }
-
-    /// Returns whether the claim contains no values.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.value_count == 0
-    }
-
-    /// Returns whether the source claim used multi-valued cardinality.
-    #[must_use]
-    pub const fn is_many(&self) -> bool {
-        self.many
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct PackedAuthorizedIdentity {
-    bytes: Box<[u8]>,
-    entry_count: usize,
-    value_count: usize,
-}
-
-/// Immutable authorization-derived context entries.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct AuthorizedIdentityEntries {
-    packed: Option<Arc<PackedAuthorizedIdentity>>,
-}
-
-struct AuthorizedIdentityEntriesDebug<'a>(&'a AuthorizedIdentityEntries);
-
-impl fmt::Debug for AuthorizedIdentityEntriesDebug<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
-    }
-}
-
-impl fmt::Debug for AuthorizedIdentityEntries {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthorizedIdentityEntries")
-            .field("entries", &AuthorizedIdentityEntriesDebug(self))
-            .finish()
-    }
-}
-
-impl AuthorizedIdentityEntries {
-    fn capture(policy: &AuthorizedIdentityPolicy, identity: &AuthorizedIdentity) -> Option<Self> {
-        PackedAuthorizedIdentity::capture(policy, identity).map(|packed| Self {
-            packed: Some(Arc::new(packed)),
-        })
-    }
-
-    /// Returns the number of captured entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.packed.as_ref().map_or(0, |packed| packed.entry_count)
-    }
-
-    /// Returns whether no entries were captured.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Iterates over captured entries in policy order.
-    pub fn iter(&self) -> impl Iterator<Item = AuthorizedIdentityEntry<'_>> {
-        self.packed
-            .as_deref()
-            .into_iter()
-            .flat_map(|packed| (0..packed.entry_count).map(|index| packed.decode_entry(index)))
-    }
-
-    /// Finds an entry by exact configured name.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<AuthorizedIdentityEntry<'_>> {
-        self.iter().find(|entry| entry.name == name)
-    }
-}
-
-impl PackedAuthorizedIdentity {
-    fn capture(policy: &AuthorizedIdentityPolicy, identity: &AuthorizedIdentity) -> Option<Self> {
-        let mut entry_count = 0usize;
-        let mut value_count = 0usize;
-        let mut blob_len = 0usize;
-        for projection in policy.iter() {
-            let Some(claim) = identity.claim(&projection.claim) else {
-                continue;
-            };
-            entry_count = entry_count
-                .checked_add(1)
-                .expect("authorized identity entry count overflow");
-            value_count = value_count
-                .checked_add(claim.as_slice().len())
-                .expect("authorized identity value count overflow");
-            blob_len = claim
-                .as_slice()
-                .iter()
-                .try_fold(
-                    blob_len
-                        .checked_add(projection.store_as.as_str().len())
-                        .expect("authorized identity blob length overflow"),
-                    |total, value| total.checked_add(value.len()),
-                )
-                .expect("authorized identity blob length overflow");
-        }
-        if entry_count == 0 {
-            return None;
-        }
-        let entry_bytes = entry_count
-            .checked_mul(AUTHORIZED_ENTRY_LEN)
-            .expect("authorized identity entry descriptor length overflow");
-        let value_bytes = value_count
-            .checked_mul(AUTHORIZED_VALUE_LEN)
-            .expect("authorized identity value descriptor length overflow");
-        let descriptor_len = entry_bytes
-            .checked_add(value_bytes)
-            .expect("authorized identity descriptor length overflow");
-        let mut bytes = vec![
-            0;
-            descriptor_len
-                .checked_add(blob_len)
-                .expect("authorized identity packed length overflow")
-        ];
-        let mut blob_at = descriptor_len;
-        let mut value_index = 0;
-
-        let mut entry_index = 0;
-        for projection in policy.iter() {
-            let Some(claim) = identity.claim(&projection.claim) else {
-                continue;
-            };
-            let entry_at = entry_index * AUTHORIZED_ENTRY_LEN;
-            let name_range = write_context_blob(
-                &mut bytes,
-                &mut blob_at,
-                projection.store_as.as_str().as_bytes(),
-            )
-            .expect("preallocated authorized identity name range");
-            write_context_range(&mut bytes, entry_at, name_range)
-                .expect("authorized identity name range fits descriptor");
-            write_context_u32(&mut bytes, entry_at + 8, value_index)
-                .expect("authorized identity first value fits descriptor");
-            write_context_u32(&mut bytes, entry_at + 12, claim.as_slice().len())
-                .expect("authorized identity value count fits descriptor");
-            bytes[entry_at + 16] = u8::from(matches!(claim, ClaimValue::Many(_)));
-
-            for value in claim.as_slice() {
-                let range = write_context_blob(&mut bytes, &mut blob_at, value.as_bytes())
-                    .expect("preallocated authorized identity value range");
-                let value_at = entry_bytes + value_index * AUTHORIZED_VALUE_LEN;
-                write_context_range(&mut bytes, value_at, range)
-                    .expect("authorized identity value range fits descriptor");
-                value_index += 1;
-            }
-            entry_index += 1;
-        }
-
-        Some(Self {
-            bytes: bytes.into_boxed_slice(),
-            entry_count,
-            value_count,
-        })
-    }
-
-    fn decode_entry(&self, index: usize) -> AuthorizedIdentityEntry<'_> {
-        debug_assert!(
-            index < self.entry_count,
-            "packed authorized identity index must be in bounds"
-        );
-        self.try_decode_entry(index)
-            .expect("in-bounds packed authorized identity entry must decode")
-    }
-
-    fn try_decode_entry(&self, index: usize) -> Option<AuthorizedIdentityEntry<'_>> {
-        let at = index.checked_mul(AUTHORIZED_ENTRY_LEN)?;
-        let name = read_context_str(&self.bytes, read_context_range(&self.bytes, at)?)?;
-        let first_value = read_context_u32(&self.bytes, at + 8)?;
-        let value_count = read_context_u32(&self.bytes, at + 12)?;
-        let _ = first_value
-            .checked_add(value_count)
-            .filter(|end| *end <= self.value_count)?;
-        let many = match *self.bytes.get(at + 16)? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        Some(AuthorizedIdentityEntry {
-            name,
-            value: AuthorizedClaimValue {
-                storage: self,
-                first_value,
-                value_count,
-                many,
-            },
-        })
-    }
-
-    fn value(&self, index: usize) -> Option<&str> {
-        if index >= self.value_count {
-            return None;
-        }
-        let values_at = self.entry_count.checked_mul(AUTHORIZED_ENTRY_LEN)?;
-        let at = values_at.checked_add(index.checked_mul(AUTHORIZED_VALUE_LEN)?)?;
-        read_context_str(&self.bytes, read_context_range(&self.bytes, at)?)
-    }
-
-    fn decode_value(&self, index: usize) -> &str {
-        debug_assert!(
-            index < self.value_count,
-            "packed authorized identity value index must be in bounds"
-        );
-        self.value(index)
-            .expect("in-bounds packed authorized identity value must decode")
-    }
-}
-
-fn write_context_blob(bytes: &mut [u8], at: &mut usize, value: &[u8]) -> Option<(usize, usize)> {
-    let start = *at;
-    let end = start.checked_add(value.len())?;
-    bytes.get_mut(start..end)?.copy_from_slice(value);
-    *at = end;
-    Some((start, value.len()))
-}
-
-fn write_context_range(bytes: &mut [u8], at: usize, range: (usize, usize)) -> Option<()> {
-    write_context_u32(bytes, at, range.0)?;
-    write_context_u32(bytes, at + 4, range.1)
-}
-
-fn write_context_u32(bytes: &mut [u8], at: usize, value: usize) -> Option<()> {
-    bytes
-        .get_mut(at..at.checked_add(4)?)?
-        .copy_from_slice(&u32::try_from(value).ok()?.to_le_bytes());
-    Some(())
-}
-
-fn read_context_range(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-    Some((
-        read_context_u32(bytes, at)?,
-        read_context_u32(bytes, at + 4)?,
-    ))
-}
-
-fn read_context_u32(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
-}
-
-fn read_context_str(bytes: &[u8], range: (usize, usize)) -> Option<&str> {
-    std::str::from_utf8(bytes.get(range.0..range.0.checked_add(range.1)?)?).ok()
-}
-
 /// Context for OTAP requests.
 ///
 /// Carries independent concerns:
 /// - **Routing stack**: Ack/Nack routing frames used by the pipeline engine
 ///   for result notification. Reset at transport boundaries (topic hops).
-/// - **Transport headers**: Protocol-neutral request-scoped metadata captured
-///   from inbound transport headers. Preserved across transport boundaries.
-/// - **Authorized identity**: Verified claims selected by policy and kept
-///   separate from untrusted transport headers. Preserved across transport
-///   boundaries.
-/// - **Materialized entries**: Selected composite snapshots whose values are
-///   fixed for this context's lifetime.
-/// - **Peer address**: Optional socket address observed by the receiving
-///   socket at request acceptance time. Populated by receivers that have a
-///   real socket (OTLP gRPC/HTTP, OTAP gRPC, syslog/CEF) and left `None` by
-///   sourceless receivers (file-based, journald). Preserved across transport
-///   boundaries.
+/// - **Metadata**: Request-scoped message metadata (transport headers,
+///   authorized identity, materialized entries, and peer address). Preserved
+///   across transport boundaries. See [`Metadata`].
+/// - **Flow metric and signal**: Delivery bookkeeping, described below.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Context {
     stack: Vec<Frame>,
-    /// Verified authorization claims selected by policy.
-    authorized_identity: AuthorizedIdentityEntries,
-    /// Captured transport headers and selected materialized composites.
-    materialized: MaterializedContext,
-    /// Peer address observed by the receiving socket at request acceptance
-    /// time. `None` for receivers without a real socket.
-    peer_addr: Option<SocketAddr>,
+    /// Request-scoped message metadata.
+    metadata: Metadata,
     /// Active flow_metric accumulator (nanoseconds).
     ///
     /// `Some(ns)` when a message is inside a flow_metric range (between
@@ -426,6 +76,16 @@ pub struct Context {
     signal: Option<SignalType>,
 }
 
+/// Starts a new message's delivery context from its formed metadata.
+impl From<Metadata> for Context {
+    fn from(metadata: Metadata) -> Self {
+        Self {
+            metadata,
+            ..Self::default()
+        }
+    }
+}
+
 impl Context {
     /// Create a context with reserved frame capacity to avoid reallocating
     /// when the first subscriber is pushed.
@@ -433,9 +93,7 @@ impl Context {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             stack: Vec::with_capacity(capacity),
-            authorized_identity: AuthorizedIdentityEntries::default(),
-            materialized: MaterializedContext::default(),
-            peer_addr: None,
+            metadata: Metadata::default(),
             flow_compute_ns: None,
             signal: None,
         }
@@ -756,90 +414,17 @@ impl Context {
         });
     }
 
-    /// Returns a reference to the captured transport headers, if any.
+    /// Returns the request-scoped message metadata.
     #[must_use]
-    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
-        self.materialized.transport_headers()
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
-    /// Takes and returns the captured transport headers, if any.
+    /// Returns this context with the given message metadata.
     #[must_use]
-    pub fn take_transport_headers(&mut self) -> Option<TransportHeaders> {
-        self.materialized.take_transport_headers()
-    }
-
-    /// Set the transport headers for this context.
-    pub fn set_transport_headers(&mut self, headers: TransportHeaders) {
-        self.materialized.set_transport_headers(headers);
-    }
-
-    /// Returns the authorization-derived context entries, if any.
-    #[must_use]
-    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
-        (!self.authorized_identity.is_empty()).then_some(&self.authorized_identity)
-    }
-
-    fn capture_authorized_identity(
-        &mut self,
-        policy: &AuthorizedIdentityPolicy,
-        identity: &AuthorizedIdentity,
-    ) {
-        self.authorized_identity =
-            AuthorizedIdentityEntries::capture(policy, identity).unwrap_or_default();
-    }
-
-    /// Materializes selected composite snapshots exactly once.
-    pub fn materialize_context(&mut self, plan: &ContextMaterializationPlan) {
-        let source = PdataContextValueSource {
-            authorized_identity: &self.authorized_identity,
-        };
-        self.materialized
-            .materialize_with_stored_transport(plan, &source);
-    }
-
-    /// Returns the materialized composite snapshots, if any.
-    #[must_use]
-    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
-        (!self.materialized.is_empty()).then_some(&self.materialized)
-    }
-
-    /// Resolves an existing materialized composite projection.
-    #[must_use]
-    pub fn resolve_materialized_context<'a>(
-        &'a self,
-        plan: &'a ContextMaterializationPlan,
-        projection: &'a ContextProjection,
-    ) -> Option<MaterializedContextProjection<'a>> {
-        self.materialized.resolve(plan, projection)
-    }
-
-    /// Returns the peer address observed by the receiving socket, if any.
-    #[must_use]
-    pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.peer_addr
-    }
-
-    /// Set the peer address for this context.
-    pub fn set_peer_addr(&mut self, addr: SocketAddr) {
-        self.peer_addr = Some(addr);
-    }
-
-    /// Merge peer addresses from a set of contributing inputs.
-    ///
-    /// Returns `Some(addr)` only when every contributing input observed the
-    /// same peer address. Returns `None` if any input was peerless or if
-    /// distinct peers contributed -- merging processors must use this to
-    /// avoid attributing a multi-peer output to one arbitrary contributor.
-    #[must_use]
-    pub fn merge_peer_addr<I>(inputs: I) -> Option<SocketAddr>
-    where
-        I: IntoIterator<Item = Option<SocketAddr>>,
-    {
-        let mut merger = PeerAddrMerger::new();
-        for next in inputs {
-            merger.push(next);
-        }
-        merger.finish()
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// Get the source node for this context.
@@ -876,101 +461,14 @@ impl Context {
     pub fn clone_detached(&self) -> Self {
         Self {
             stack: Vec::new(),
-            authorized_identity: self.authorized_identity.clone(),
-            materialized: self.materialized.clone(),
-            peer_addr: self.peer_addr,
+            metadata: self.metadata.clone(),
             flow_compute_ns: None,
             signal: None,
         }
     }
 }
 
-struct PdataContextValueSource<'a> {
-    authorized_identity: &'a AuthorizedIdentityEntries,
-}
-
-impl ContextValueSource for PdataContextValueSource<'_> {
-    fn values(&self, field: &ContextFieldLayout) -> Option<MaterializedContextValues> {
-        match field.domain {
-            ContextDomain::TransportHeader => None,
-            ContextDomain::AuthorizedIdentity => {
-                let entry = self.authorized_identity.get(field.name.as_str())?;
-                let claim = entry.value();
-                let cardinality = if claim.is_many() {
-                    ContextValueCardinality::Many
-                } else {
-                    ContextValueCardinality::One
-                };
-                let values = claim
-                    .values()
-                    .map(|value| {
-                        MaterializedContextValue::new(
-                            None,
-                            ContextValueKind::Text,
-                            value.as_bytes().to_vec(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                MaterializedContextValues::new(cardinality, values.into_boxed_slice())
-            }
-        }
-    }
-}
-
 // Frame is defined in otel_arrow_dfe_engine::control (imported above).
-
-/// Incremental builder applying the same merge rule as
-/// [`Context::merge_peer_addr`] without allocating a `Vec` of intermediate
-/// peer addresses.
-///
-/// Use when contributing inputs are observed one-at-a-time as part of an
-/// existing pass over the input list (e.g. a processor's flush loop). Push
-/// each input's `peer_addr` exactly once with [`PeerAddrMerger::push`], then
-/// call [`PeerAddrMerger::finish`] to obtain the merged result.
-///
-/// Modeled as an enum so illegal states (e.g. a peer address present
-/// alongside a poisoned flag) cannot be constructed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum PeerAddrMerger {
-    /// No inputs pushed yet.
-    #[default]
-    Empty,
-    /// Every input pushed so far agreed on this address.
-    Single(SocketAddr),
-    /// At least one input was peerless or distinct from a prior agreed
-    /// address. The merge stays in this state regardless of later pushes.
-    Poisoned,
-}
-
-impl PeerAddrMerger {
-    /// Create an empty merger. `finish` on an unused merger returns `None`.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self::Empty
-    }
-
-    /// Fold one contributing input's `peer_addr` into the running merge.
-    pub fn push(&mut self, peer_addr: Option<SocketAddr>) {
-        *self = match (*self, peer_addr) {
-            (Self::Empty, None) => Self::Poisoned,
-            (Self::Empty, Some(addr)) => Self::Single(addr),
-            (Self::Single(_), None) => Self::Poisoned,
-            (Self::Single(existing), Some(addr)) if existing == addr => Self::Single(existing),
-            (Self::Single(_), Some(_)) => Self::Poisoned,
-            (Self::Poisoned, _) => Self::Poisoned,
-        };
-    }
-
-    /// Return the merged peer address, or `None` if no inputs were pushed or
-    /// the merge was poisoned by a peerless or distinct contributor.
-    #[must_use]
-    pub const fn finish(self) -> Option<SocketAddr> {
-        match self {
-            Self::Single(addr) => Some(addr),
-            Self::Empty | Self::Poisoned => None,
-        }
-    }
-}
 
 impl otel_arrow_dfe_engine::Unwindable for OtapPdata {
     fn has_frames(&self) -> bool {
@@ -1034,7 +532,7 @@ impl FlowMetricAccumulation for OtapPdata {
 impl OtapPdata {
     /// Materializes selected composites.
     pub(crate) fn materialize_context(&mut self, plan: &ContextMaterializationPlan) {
-        self.context.materialize_context(plan);
+        self.context.metadata.materialize_context(plan);
     }
 
     /// Returns `true` if a flow_metric accumulator is currently active.
@@ -1374,74 +872,16 @@ impl OtapPdata {
         self.context.has_ack_or_nack_subscribers()
     }
 
-    /// Returns a reference to the captured transport headers, if any.
+    /// Returns the request-scoped message metadata.
     #[must_use]
-    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
-        self.context.transport_headers()
+    pub const fn metadata(&self) -> &Metadata {
+        self.context.metadata()
     }
 
-    /// Returns the authorization-derived context entries, if any.
+    /// Returns this pdata with the given message metadata.
     #[must_use]
-    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
-        self.context.authorized_identity_entries()
-    }
-
-    /// Returns selected composite snapshots materialized for this pdata.
-    #[must_use]
-    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
-        self.context.materialized_context()
-    }
-
-    /// Resolves an existing materialized composite projection.
-    #[must_use]
-    pub fn resolve_materialized_context<'a>(
-        &'a self,
-        plan: &'a ContextMaterializationPlan,
-        projection: &'a ContextProjection,
-    ) -> Option<MaterializedContextProjection<'a>> {
-        self.context.resolve_materialized_context(plan, projection)
-    }
-
-    pub(crate) fn capture_authorized_identity(
-        &mut self,
-        policy: &AuthorizedIdentityPolicy,
-        identity: &AuthorizedIdentity,
-    ) {
-        self.context.capture_authorized_identity(policy, identity);
-    }
-
-    /// Set transport headers on this pdata's context.
-    pub fn set_transport_headers(&mut self, headers: TransportHeaders) {
-        self.context.set_transport_headers(headers);
-    }
-
-    /// Builder-style method to attach transport headers.
-    #[must_use]
-    pub fn with_transport_headers(mut self, headers: TransportHeaders) -> Self {
-        self.context.set_transport_headers(headers);
-        self
-    }
-
-    /// Returns the peer address observed by the receiving socket, if any.
-    ///
-    /// Receivers backed by a real socket (OTLP gRPC/HTTP, OTAP gRPC,
-    /// syslog/CEF) populate this at request acceptance time. Receivers
-    /// without a socket (file-based, journald) leave it `None`. Processors
-    /// and exporters that do not consult the peer address pay nothing.
-    #[must_use]
-    pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.context.peer_addr()
-    }
-
-    /// Set the peer address on this pdata's context.
-    pub fn set_peer_addr(&mut self, addr: SocketAddr) {
-        self.context.set_peer_addr(addr);
-    }
-
-    /// Builder-style method to attach a peer address.
-    #[must_use]
-    pub fn with_peer_addr(mut self, addr: SocketAddr) -> Self {
-        self.context.set_peer_addr(addr);
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.context = self.context.with_metadata(metadata);
         self
     }
 }
@@ -1745,7 +1185,10 @@ macro_rules! impl_pdata_effect_handler_ext {
                 pdata: OtapPdata,
             ) -> Result<OtapArrowPdata, OtapPdataDecodeError> {
                 let (context, payload) = pdata.into_parts();
-                match payload.try_into_otap(self.codec_service()) {
+                match payload
+                    .try_into_otap_cooperative(self.codec_service(), tokio::task::yield_now)
+                    .await
+                {
                     Ok(records) => Ok(OtapArrowPdata::new(context, records)),
                     Err(error) => {
                         let (source, payload) = error.into_parts();
@@ -1761,7 +1204,9 @@ macro_rules! impl_pdata_effect_handler_ext {
                 &self,
                 payload: OtapPayload,
             ) -> Result<OtapArrowRecords, PdataPayloadDecodeError> {
-                payload.try_into_otap(self.codec_service())
+                payload
+                    .try_into_otap_cooperative(self.codec_service(), tokio::task::yield_now)
+                    .await
             }
 
             async fn view<'a>(
@@ -1769,7 +1214,13 @@ macro_rules! impl_pdata_effect_handler_ext {
                 payload: &'a OtapPayload,
                 accepted_encodings: &AcceptedEncodings,
             ) -> Result<PdataView<'a>, CodecError> {
-                payload.view(self.codec_service(), accepted_encodings)
+                payload
+                    .view_cooperative(
+                        self.codec_service(),
+                        accepted_encodings,
+                        tokio::task::yield_now,
+                    )
+                    .await
             }
 
             async fn with_encoded<R>(
@@ -1778,9 +1229,14 @@ macro_rules! impl_pdata_effect_handler_ext {
                 plan: &EncodingPlan,
                 consume: impl FnOnce(&[u8]) -> R,
             ) -> Result<R, CodecError> {
-                payload.with_encoded_output(self.codec_service(), plan, |output| {
-                    consume(output.as_ref())
-                })
+                payload
+                    .with_encoded_output_cooperative(
+                        self.codec_service(),
+                        plan,
+                        |output| consume(output.as_ref()),
+                        tokio::task::yield_now,
+                    )
+                    .await
             }
 
             async fn encode_owned(
@@ -1788,7 +1244,14 @@ macro_rules! impl_pdata_effect_handler_ext {
                 payload: &mut OtapPayload,
                 plan: &EncodingPlan,
             ) -> Result<bytes::Bytes, CodecError> {
-                payload.encode_bytes(self.codec_service(), plan)
+                payload
+                    .with_encoded_output_cooperative(
+                        self.codec_service(),
+                        plan,
+                        |output| output.into_bytes(),
+                        tokio::task::yield_now,
+                    )
+                    .await
             }
 
             async fn prepare_batch(
@@ -1796,7 +1259,8 @@ macro_rules! impl_pdata_effect_handler_ext {
                 plan: &BatchPlan,
                 payload: &mut OtapPayload,
             ) -> Result<(), CodecError> {
-                plan.prepare(payload, self.codec_service())
+                plan.prepare_cooperative(payload, self.codec_service(), tokio::task::yield_now)
+                    .await
             }
 
             async fn batch(
@@ -1813,7 +1277,8 @@ macro_rules! impl_pdata_effect_handler_ext {
                 plan: &BatchPlan,
                 payload: &mut OtapPayload,
             ) -> Result<(), CodecError> {
-                plan.finish(payload, self.codec_service())
+                plan.finish_cooperative(payload, self.codec_service(), tokio::task::yield_now)
+                    .await
             }
         }
     };
@@ -2063,18 +1528,20 @@ impl otel_arrow_dfe_engine::ReceivedAtNode for OtapPdata {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::net::SocketAddr;
 
     use crate::testing::{
         TestCallData, create_empty_test_pdata, create_test_pdata, next_ack, next_nack,
     };
     use otel_arrow_dfe_channel::mpsc::Channel as LocalChannel;
     use otel_arrow_dfe_config::ContextEntryName;
-    use otel_arrow_dfe_config::context_policy::{
-        ContextEntryDeclaration, ContextEntryDefinition, ContextEntryPart, ContextRandomnessKind,
-        ContextScope,
+    use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
+    use otel_arrow_dfe_config::context::policy::{ContextEntryPart, ContextRandomnessKind};
+    use otel_arrow_dfe_config::context::transport_headers::{
+        TransportHeader, TransportHeaders, ValueKind,
     };
-    use otel_arrow_dfe_config::transport_headers::{TransportHeader, ValueKind};
     use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
+    use otel_arrow_dfe_engine::capability::auth::{AuthorizedIdentity, ClaimValue};
     use otel_arrow_dfe_engine::control::{
         PipelineCompletionMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
     };
@@ -2085,41 +1552,93 @@ mod test {
     use otel_arrow_dfe_engine::local::receiver::EffectHandler as LocalReceiverEffectHandler;
     use otel_arrow_dfe_engine::message::Sender;
     use otel_arrow_dfe_engine::node::NodeId;
+    use otel_arrow_dfe_engine::pdata_context::{
+        Arrival, ArrivalHeaders, ContextEntrySelector, ContextEntrySelectorForm, ContextEntryTake,
+        ContextEntryTarget,
+    };
     use otel_arrow_dfe_engine::shared::exporter::EffectHandler as SharedExporterEffectHandler;
     use otel_arrow_dfe_engine::shared::message::SharedSender;
     use otel_arrow_dfe_engine::shared::processor::EffectHandler as SharedProcessorEffectHandler;
     use otel_arrow_dfe_engine::shared::receiver::EffectHandler as SharedReceiverEffectHandler;
+    use otel_arrow_dfe_engine::testing::context::{
+        ContextFixture, ContextFixtureBuilder, MemberValue, MemberValues, captured_headers,
+        headers_metadata, identity_claim, peer as context_peer, peer_metadata, read_members,
+    };
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use pretty_assertions::assert_eq;
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::mem::size_of;
+    use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    fn materialization_plan(
+    /// Selects every member of the `request` composite.
+    fn request_selector() -> ContextEntrySelector {
+        ContextEntrySelector {
+            target: ContextEntryTarget::Composite {
+                name: ContextEntryName::try_from("request").expect("valid composite name"),
+            },
+            form: ContextEntrySelectorForm::Value,
+            take: ContextEntryTake::All,
+        }
+    }
+
+    /// Compiles a pipeline that defines the `request` composite from `parts`
+    /// and has a `reader` node that reads it whole.
+    fn request_reader(
+        builder: ContextFixtureBuilder,
         parts: Vec<ContextEntryPart>,
-    ) -> (ContextMaterializationPlan, ContextProjection) {
-        let declaration = ContextEntryDeclaration {
-            scope: ContextScope::Engine,
-            name: ContextEntryName::try_from("request").expect("valid composite name"),
-            definition: ContextEntryDefinition(parts),
-        };
-        let plan = ContextMaterializationPlan::compile(&[declaration]).expect("plan compiles");
-        let projection = plan
-            .layout()
-            .resolve_composite(
-                &ContextEntryName::try_from("request").expect("valid composite name"),
+    ) -> ContextFixture {
+        builder
+            .policy(
+                "context",
+                serde_json::json!({ "entries": { "request": parts } }),
             )
-            .expect("projection resolves");
-        (plan, projection)
+            .consumer("reader", [request_selector()])
+            .compile_standalone()
+    }
+
+    /// Reads the `request` composite through the `reader` node's compiled read.
+    fn read_request(
+        reader: &ContextFixture,
+        metadata: &Metadata,
+    ) -> Option<Vec<(String, MemberValues)>> {
+        let bindings = reader.node_bindings("reader");
+        read_members(
+            bindings.value(&request_selector()).expect("compiled read"),
+            metadata,
+        )
+    }
+
+    /// Returns one scalar text member value.
+    fn text_member(value: &str) -> MemberValues {
+        MemberValues {
+            many: false,
+            values: vec![MemberValue {
+                original_name: None,
+                kind: ValueKind::Text,
+                bytes: value.as_bytes().to_vec(),
+            }],
+        }
+    }
+
+    /// Compiles a `reader` for a `request` composite holding one UUID-v7 `id`.
+    fn uuid_reader() -> ContextFixture {
+        request_reader(
+            ContextFixture::builder(),
+            vec![ContextEntryPart::Randomness {
+                name: ContextEntryName::try_from("id").expect("valid member name"),
+                value: ContextRandomnessKind::Uuid7,
+            }],
+        )
     }
 
     /// Scenario: Queued and native-capability pdata are built for a 64-bit target.
-    /// Guarantees: Unified transport and materialized context storage keeps pdata compact.
+    /// Guarantees: Receipt metadata stays inline in a 168-byte queued message, with native-capability storage no larger.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn legacy_otap_pdata_layout_is_stable() {
-        assert_eq!(size_of::<OtapPdata>(), 152);
+        assert_eq!(size_of::<OtapPdata>(), 168);
         assert!(size_of::<OtapArrowPdata>() <= size_of::<OtapPdata>());
         assert_eq!(size_of::<PdataDelivery>(), size_of::<OtapPdata>());
     }
@@ -2147,7 +1666,7 @@ mod test {
                 .expect("lazy admission"),
         );
         let payload = otel_arrow_dfe_pdata_codec::testing::with_cached_item_count(payload, 9);
-        let pdata = OtapPdata::new(Context::default(), payload).with_peer_addr(peer);
+        let pdata = OtapPdata::new(Context::default(), payload).with_metadata(peer_metadata(peer));
 
         let error = handler
             .materialize_otap(pdata)
@@ -2163,7 +1682,7 @@ mod test {
             assert!(!diagnostic.contains("127.0.0.1"));
         }
         let (_, recovered) = error.into_parts();
-        assert_eq!(recovered.peer_addr(), Some(peer));
+        assert_eq!(context_peer(recovered.metadata()), Some(peer));
         assert_eq!(
             recovered.payload_ref().format(),
             PdataFormat::encoded(codec)
@@ -2224,7 +1743,7 @@ mod test {
                         TestCallData::default().into(),
                         777,
                     )
-                    .with_peer_addr("127.0.0.1:1234".parse().unwrap());
+                    .with_metadata(peer_metadata("127.0.0.1:1234".parse().unwrap()));
                 let expected_context = pdata.context.clone();
                 let (delivery, mut work) = pdata.into_work();
                 assert_eq!(delivery.context(), &expected_context);
@@ -2325,7 +1844,7 @@ mod test {
                         TestCallData::default().into(),
                         777,
                     )
-                    .with_peer_addr("127.0.0.1:1234".parse().unwrap());
+                    .with_metadata(peer_metadata("127.0.0.1:1234".parse().unwrap()));
                 let context = pdata.context.clone();
                 let error = handler
                     .update_otap(pdata, |records| {
@@ -2389,7 +1908,7 @@ mod test {
                     otel_arrow_dfe_pdata_codec::testing::with_cached_item_count(payload, 9),
                 )
                 .test_subscribe_to(Interests::NACKS, TestCallData::default().into(), 777)
-                .with_peer_addr("127.0.0.1:1234".parse().unwrap());
+                .with_metadata(peer_metadata("127.0.0.1:1234".parse().unwrap()));
                 let context = pdata.context.clone();
                 let format = pdata.payload_ref().format();
                 let error = handler
@@ -2411,7 +1930,7 @@ mod test {
                 assert_eq!(returned.payload_ref().known_item_count(), Some(9));
                 assert_eq!(returned.signal_type(), signal);
                 assert_eq!(
-                    returned.peer_addr(),
+                    context_peer(returned.metadata()),
                     Some("127.0.0.1:1234".parse().unwrap())
                 );
             }
@@ -3057,21 +2576,23 @@ mod test {
         assert_eq!(sent.get_source_node(), Some(2));
     }
 
+    /// Asserts that `sent` carries a UUID-v7 `id` that `reader` reads from the
+    /// `request` composite.
     fn assert_materialized_uuid(
+        reader: &ContextFixture,
         sent: &OtapPdata,
-        plan: &ContextMaterializationPlan,
-        projection: &ContextProjection,
         expected_source: Option<usize>,
     ) {
         assert_eq!(sent.get_source_node(), expected_source);
-        let resolved = sent
-            .resolve_materialized_context(plan, projection)
-            .expect("context was materialized");
-        resolved.visit_members(|member| {
-            let value = member.values().values()[0].as_str().expect("UUID is text");
-            assert_eq!(value.len(), 36);
-            assert_eq!(value.as_bytes()[14], b'7');
-        });
+        let members = read_request(reader, sent.metadata()).expect("context was materialized");
+        let [(name, id)] = members.as_slice() else {
+            panic!("request holds only `id`: {members:?}");
+        };
+        assert_eq!(name, "id");
+        assert!(!id.many);
+        let value = id.values[0].as_str().expect("UUID is text");
+        assert_eq!(value.len(), 36);
+        assert_eq!(value.as_bytes()[14], b'7');
     }
 
     /// Scenario: a local receiver uses every base and source-tagged send variant.
@@ -3099,11 +2620,8 @@ mod test {
             metrics_reporter,
             otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
         );
-        let (plan, projection) = materialization_plan(vec![ContextEntryPart::Randomness {
-            name: ContextEntryName::try_from("id").expect("valid member name"),
-            value: ContextRandomnessKind::Uuid7,
-        }]);
-        handler.set_context_materializer(plan.clone(), materialize_context);
+        let reader = uuid_reader();
+        handler.set_context_materializer(reader.materialization_plan(), materialize_context);
         handler.set_source_tagging(SourceTagging::Enabled);
 
         handler
@@ -3137,11 +2655,11 @@ mod test {
 
         for expected_source in [None, None, Some(2), Some(2)] {
             let sent = default_rx.recv().await.expect("default message received");
-            assert_materialized_uuid(&sent, &plan, &projection, expected_source);
+            assert_materialized_uuid(&reader, &sent, expected_source);
         }
         for expected_source in [None, None, Some(2), Some(2)] {
             let sent = named_rx.recv().await.expect("named-port message received");
-            assert_materialized_uuid(&sent, &plan, &projection, expected_source);
+            assert_materialized_uuid(&reader, &sent, expected_source);
         }
     }
 
@@ -3168,11 +2686,8 @@ mod test {
             metrics_reporter,
             otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
         );
-        let (plan, projection) = materialization_plan(vec![ContextEntryPart::Randomness {
-            name: ContextEntryName::try_from("id").expect("valid member name"),
-            value: ContextRandomnessKind::Uuid7,
-        }]);
-        handler.set_context_materializer(plan.clone(), materialize_context);
+        let reader = uuid_reader();
+        handler.set_context_materializer(reader.materialization_plan(), materialize_context);
         handler.set_source_tagging(SourceTagging::Enabled);
 
         handler
@@ -3206,19 +2721,21 @@ mod test {
 
         for expected_source in [None, None, Some(3), Some(3)] {
             let sent = default_rx.recv().await.expect("default message received");
-            assert_materialized_uuid(&sent, &plan, &projection, expected_source);
+            assert_materialized_uuid(&reader, &sent, expected_source);
         }
         for expected_source in [None, None, Some(3), Some(3)] {
             let sent = named_rx.recv().await.expect("named-port message received");
-            assert_materialized_uuid(&sent, &plan, &projection, expected_source);
+            assert_materialized_uuid(&reader, &sent, expected_source);
         }
     }
 
     /// Scenario: a composite combines trusted identity, a header condition, and a constant.
-    /// Guarantees: pdata-backed source resolution materializes the composite only when all gates pass.
+    /// Guarantees: pdata-backed source resolution materializes the composite
+    /// only when all gates pass, and a consumer reads exactly the value
+    /// members, without the condition.
     #[test]
     fn materializes_mixed_pdata_sources() {
-        let (plan, projection) = materialization_plan(vec![
+        let parts = vec![
             ContextEntryPart::AuthorizedIdentity {
                 name: ContextEntryName::try_from("sub").expect("valid claim name"),
                 store_as: Some(ContextEntryName::try_from("customer").expect("valid member name")),
@@ -3231,7 +2748,7 @@ mod test {
                 name: ContextEntryName::try_from("route").expect("valid member name"),
                 value: "dedicated".to_owned(),
             },
-        ]);
+        ];
         let identity_policy: AuthorizedIdentityPolicy =
             serde_json::from_value(serde_json::json!([{
                 "claim": "sub",
@@ -3239,36 +2756,49 @@ mod test {
             }]))
             .expect("valid identity policy");
         let identity = AuthorizedIdentity::new().with_subject("customer-42");
-        let mut pdata = create_test_pdata();
-        pdata.capture_authorized_identity(&identity_policy, &identity);
         let mut headers = TransportHeaders::new();
         headers.push(TransportHeader::text(
             ContextEntryName::try_from("environment").expect("valid header name"),
             b"production",
         ));
-        pdata.set_transport_headers(headers);
+        let fixture = ContextFixture::builder()
+            .authorized_identity(&identity_policy)
+            .capture(&headers)
+            .compile_standalone();
+        let reader = request_reader(
+            ContextFixture::builder()
+                .authorized_identity(&identity_policy)
+                .capture(&headers),
+            parts,
+        );
+        let pairs: [(&str, &[u8]); 1] = [("environment", b"production")];
+        let mut pdata = create_test_pdata().with_metadata(fixture.form(Arrival {
+            headers: ArrivalHeaders::Pairs(&pairs),
+            identity: Some(&identity),
+            peer: None,
+        }));
 
-        pdata.context.materialize_context(&plan);
+        materialize_context(&mut pdata, &reader.materialization_plan());
 
-        let resolved = pdata
-            .resolve_materialized_context(&plan, &projection)
-            .expect("composite is present");
-        let mut values = Vec::new();
-        resolved.visit_members(|member| {
-            values.push((
-                member.name().as_str().to_owned(),
-                member.values().values()[0]
-                    .as_str()
-                    .expect("member is text")
-                    .to_owned(),
-            ));
-        });
         assert_eq!(
-            values,
-            [
-                ("customer".to_owned(), "customer-42".to_owned()),
-                ("route".to_owned(), "dedicated".to_owned()),
-            ]
+            read_request(&reader, pdata.metadata()),
+            Some(vec![
+                ("customer".to_owned(), text_member("customer-42")),
+                ("route".to_owned(), text_member("dedicated")),
+            ])
+        );
+
+        let pairs: [(&str, &[u8]); 1] = [("environment", b"staging")];
+        let mut pdata = create_test_pdata().with_metadata(fixture.form(Arrival {
+            headers: ArrivalHeaders::Pairs(&pairs),
+            identity: Some(&identity),
+            peer: None,
+        }));
+        materialize_context(&mut pdata, &reader.materialization_plan());
+        assert_eq!(
+            read_request(&reader, pdata.metadata()),
+            None,
+            "a failed header condition leaves the composite absent"
         );
     }
 
@@ -3277,7 +2807,7 @@ mod test {
     #[test]
     fn materializes_empty_multi_valued_identity_claim() {
         let member_name = ContextEntryName::try_from("access_groups").expect("valid member name");
-        let (plan, projection) = materialization_plan(vec![
+        let parts = vec![
             ContextEntryPart::AuthorizedIdentity {
                 name: ContextEntryName::try_from("groups").expect("valid claim name"),
                 store_as: Some(member_name.clone()),
@@ -3286,7 +2816,7 @@ mod test {
                 name: ContextEntryName::try_from("route").expect("valid member name"),
                 value: "dedicated".to_owned(),
             },
-        ]);
+        ];
         let identity_policy: AuthorizedIdentityPolicy =
             serde_json::from_value(serde_json::json!([{
                 "claim": "groups",
@@ -3295,23 +2825,34 @@ mod test {
             .expect("valid identity policy");
         let identity =
             AuthorizedIdentity::new().with_claim_values("groups", std::iter::empty::<&str>());
-        let mut pdata = create_test_pdata();
-        pdata.capture_authorized_identity(&identity_policy, &identity);
+        let fixture = ContextFixture::builder()
+            .authorized_identity(&identity_policy)
+            .compile_standalone();
+        let reader = request_reader(
+            ContextFixture::builder().authorized_identity(&identity_policy),
+            parts,
+        );
+        let mut pdata = create_test_pdata().with_metadata(fixture.form(Arrival {
+            headers: ArrivalHeaders::Pairs(&[]),
+            identity: Some(&identity),
+            peer: None,
+        }));
 
-        pdata.context.materialize_context(&plan);
+        materialize_context(&mut pdata, &reader.materialization_plan());
 
-        let resolved = pdata
-            .resolve_materialized_context(&plan, &projection)
-            .expect("composite is present");
-        let mut found_empty_groups = false;
-        resolved.visit_members(|member| {
-            if member.name() == &member_name {
-                found_empty_groups = true;
-                assert_eq!(member.values().cardinality(), ContextValueCardinality::Many);
-                assert!(member.values().values().is_empty());
-            }
-        });
-        assert!(found_empty_groups);
+        assert_eq!(
+            read_request(&reader, pdata.metadata()),
+            Some(vec![
+                (
+                    member_name.as_str().to_owned(),
+                    MemberValues {
+                        many: true,
+                        values: Vec::new(),
+                    },
+                ),
+                ("route".to_owned(), text_member("dedicated")),
+            ])
+        );
     }
 
     /// Scenario: repeated captured binary headers retain their complete source representation.
@@ -3322,7 +2863,7 @@ mod test {
             ContextEntryName::try_from("custom-bin").expect("valid stored header name");
         let member_name =
             ContextEntryName::try_from("payload").expect("valid materialized member name");
-        let (plan, projection) = materialization_plan(vec![
+        let parts = vec![
             ContextEntryPart::TransportHeader {
                 name: header_name.clone(),
                 store_as: Some(member_name.clone()),
@@ -3331,7 +2872,7 @@ mod test {
                 name: ContextEntryName::try_from("source").expect("valid constant member name"),
                 value: "test".to_owned(),
             },
-        ]);
+        ];
         let mut headers = TransportHeaders::new();
         headers.push(TransportHeader::captured(
             header_name.clone(),
@@ -3347,32 +2888,29 @@ mod test {
             ValueKind::Binary,
             [0x01, 0xfe],
         ));
-        let mut pdata = create_test_pdata();
-        pdata.set_transport_headers(headers);
+        let reader = request_reader(ContextFixture::builder().capture(&headers), parts);
+        let mut pdata = create_test_pdata().with_metadata(headers_metadata(&headers));
 
-        pdata.context.materialize_context(&plan);
+        materialize_context(&mut pdata, &reader.materialization_plan());
 
-        let resolved = pdata
-            .resolve_materialized_context(&plan, &projection)
-            .expect("composite is present");
-        let mut found_header = false;
-        resolved.visit_members(|member| {
-            if member.name() != &member_name {
-                return;
-            }
-            found_header = true;
-            assert_eq!(member.name(), &member_name);
-            assert_eq!(member.values().cardinality(), ContextValueCardinality::Many);
-            let values = member.values().values();
-            assert_eq!(values.len(), 2);
-            assert_eq!(values[0].kind(), ContextValueKind::Binary);
-            assert_eq!(values[0].original_name(), Some("X-Custom-Bin"));
-            assert_eq!(values[0].bytes(), [0x00, 0xff]);
-            assert_eq!(values[1].kind(), ContextValueKind::Binary);
-            assert_eq!(values[1].original_name(), Some("X-Custom-Bin"));
-            assert_eq!(values[1].bytes(), [0x01, 0xfe]);
-        });
-        assert!(found_header, "materialized header member is present");
+        let binary = |bytes: [u8; 2]| MemberValue {
+            original_name: Some("X-Custom-Bin".to_owned()),
+            kind: ValueKind::Binary,
+            bytes: bytes.to_vec(),
+        };
+        assert_eq!(
+            read_request(&reader, pdata.metadata()),
+            Some(vec![
+                (
+                    member_name.as_str().to_owned(),
+                    MemberValues {
+                        many: true,
+                        values: vec![binary([0x00, 0xff]), binary([0x01, 0xfe])],
+                    },
+                ),
+                ("source".to_owned(), text_member("test")),
+            ])
+        );
     }
 
     #[tokio::test]
@@ -4072,25 +3610,28 @@ mod test {
         ));
 
         let (test_data, pdata) = create_test();
-        let mut pdata = pdata
-            .test_subscribe_to(Interests::ACKS | Interests::NACKS, test_data.into(), 101)
-            .with_peer_addr(addr)
-            .with_transport_headers(headers.clone());
         let identity_policy: AuthorizedIdentityPolicy = serde_json::from_value(
             serde_json::json!([{"claim": "sub", "store_as": "customer_id"}]),
         )
         .expect("valid authorized identity policy");
         let identity = AuthorizedIdentity::new().with_subject("customer-42");
-        pdata.capture_authorized_identity(&identity_policy, &identity);
-        let (materialization_plan, _) = materialization_plan(vec![ContextEntryPart::Randomness {
-            name: ContextEntryName::try_from("id").expect("valid member name"),
-            value: ContextRandomnessKind::Uuid7,
-        }]);
-        pdata.context.materialize_context(&materialization_plan);
-        let materialized = pdata
-            .materialized_context()
-            .expect("randomness materialized")
-            .clone();
+        let fixture = ContextFixture::builder()
+            .authorized_identity(&identity_policy)
+            .capture(&headers)
+            .retain_original_names()
+            .compile_standalone();
+        let pairs: [(&str, &[u8]); 1] = [("x-tenant", b"acme")];
+        let mut pdata = pdata
+            .test_subscribe_to(Interests::ACKS | Interests::NACKS, test_data.into(), 101)
+            .with_metadata(fixture.form(Arrival {
+                headers: ArrivalHeaders::Pairs(&pairs),
+                identity: Some(&identity),
+                peer: Some(addr),
+            }));
+        let reader = uuid_reader();
+        materialize_context(&mut pdata, &reader.materialization_plan());
+        let materialized =
+            read_request(&reader, pdata.metadata()).expect("randomness materialized");
         pdata.start_flow_metric();
         pdata.add_flow_compute(42);
 
@@ -4104,22 +3645,19 @@ mod test {
         let detached = context.clone_detached();
 
         assert_eq!(
-            detached
-                .transport_headers()
-                .expect("transport headers retained"),
-            &headers
+            captured_headers(detached.metadata()).expect("transport headers retained"),
+            headers
         );
-        let authorized = detached
-            .authorized_identity_entries()
-            .expect("authorized identity retained");
         assert_eq!(
-            authorized
-                .get("customer_id")
-                .and_then(|entry| entry.value().as_str()),
-            Some("customer-42")
+            identity_claim(detached.metadata(), "customer_id"),
+            Some(ClaimValue::one("customer-42")),
+            "authorized identity retained"
         );
-        assert_eq!(detached.materialized_context(), Some(&materialized));
-        assert_eq!(detached.peer_addr(), Some(addr));
+        assert_eq!(
+            read_request(&reader, detached.metadata()),
+            Some(materialized)
+        );
+        assert_eq!(context_peer(detached.metadata()), Some(addr));
         assert!(
             !detached.has_ack_or_nack_subscribers(),
             "detached context must not inherit the inbound subscribers"
@@ -4137,185 +3675,6 @@ mod test {
         assert_eq!(context.signal(), Some(SignalType::Logs));
     }
 
-    /// Scenario: an identity contains one selected multi-valued claim while
-    /// another configured claim is absent.
-    /// Guarantees: claim cardinality is preserved and missing claims do not
-    /// create empty context entries.
-    #[test]
-    fn authorized_identity_capture_preserves_many_and_omits_missing() {
-        let policy: AuthorizedIdentityPolicy = serde_json::from_value(serde_json::json!([
-            {"claim": "groups", "store_as": "access_groups"},
-            {"claim": "missing", "store_as": "missing_entry"}
-        ]))
-        .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new().with_claim_values("groups", ["reader", "writer"]);
-        let mut pdata = create_test_pdata();
-
-        pdata.capture_authorized_identity(&policy, &identity);
-
-        let entries = pdata
-            .authorized_identity_entries()
-            .expect("selected claim captured");
-        assert_eq!(entries.len(), 1);
-        let groups = entries
-            .get("access_groups")
-            .expect("groups destination exists")
-            .value();
-        assert_eq!(groups.values().collect::<Vec<_>>(), ["reader", "writer"]);
-        assert!(groups.is_many());
-        assert!(entries.get("missing_entry").is_none());
-    }
-
-    /// Scenario: one claim is encoded as `One` and another as one-element `Many`.
-    /// Guarantees: packed storage preserves cardinality instead of inferring it from count.
-    #[test]
-    fn authorized_identity_capture_preserves_single_value_cardinality() {
-        let policy: AuthorizedIdentityPolicy = serde_json::from_value(serde_json::json!([
-            {"claim": "sub", "store_as": "subject"},
-            {"claim": "groups", "store_as": "groups"}
-        ]))
-        .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new()
-            .with_subject("reader")
-            .with_claim_values("groups", ["reader"]);
-        let mut pdata = create_test_pdata();
-
-        pdata.capture_authorized_identity(&policy, &identity);
-
-        let entries = pdata
-            .authorized_identity_entries()
-            .expect("selected claims captured");
-        let subject = entries.get("subject").expect("subject entry").value();
-        let groups = entries.get("groups").expect("groups entry").value();
-        assert_eq!(subject.as_str(), Some("reader"));
-        assert!(!subject.is_many());
-        assert_eq!(groups.as_str(), None);
-        assert!(groups.is_many());
-        assert_eq!(groups.values().collect::<Vec<_>>(), ["reader"]);
-    }
-
-    /// Scenario: equal claims occupy different offsets in identities with different unrelated data.
-    /// Guarantees: claim and entry equality use cardinality and values, not packed storage identity.
-    #[test]
-    fn authorized_claim_equality_is_value_based() {
-        let subject_first: AuthorizedIdentityPolicy = serde_json::from_value(serde_json::json!([
-            {"claim": "sub", "store_as": "subject"},
-            {"claim": "groups", "store_as": "groups"}
-        ]))
-        .expect("valid authorized identity policy");
-        let groups_first: AuthorizedIdentityPolicy = serde_json::from_value(serde_json::json!([
-            {"claim": "groups", "store_as": "groups"},
-            {"claim": "sub", "store_as": "subject"}
-        ]))
-        .expect("valid authorized identity policy");
-        let left_identity = AuthorizedIdentity::new()
-            .with_subject("reader")
-            .with_claim_values("groups", ["left-group"]);
-        let right_identity = AuthorizedIdentity::new()
-            .with_subject("reader")
-            .with_claim_values("groups", ["right-group"]);
-
-        let left = AuthorizedIdentityEntries::capture(&subject_first, &left_identity)
-            .expect("left identity captured");
-        let right = AuthorizedIdentityEntries::capture(&groups_first, &right_identity)
-            .expect("right identity captured");
-        let left_subject = left.get("subject").expect("left subject");
-        let right_subject = right.get("subject").expect("right subject");
-
-        assert_eq!(left_subject.value(), right_subject.value());
-        assert_eq!(left_subject, right_subject);
-
-        let one_reader = left_subject.value();
-        let many_reader_identity =
-            AuthorizedIdentity::new().with_claim_values("groups", ["reader"]);
-        let many_reader_entries =
-            AuthorizedIdentityEntries::capture(&subject_first, &many_reader_identity)
-                .expect("multi-valued identity captured");
-        let many_reader = many_reader_entries
-            .get("groups")
-            .expect("groups entry")
-            .value();
-        assert_ne!(one_reader, many_reader);
-    }
-
-    /// Scenario: a packed authorized identity descriptor is corrupted below its declared count.
-    /// Guarantees: iteration detects the violated decode invariant instead of omitting it silently.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "in-bounds packed authorized identity entry must decode")]
-    fn authorized_identity_decode_failure_fails_fast() {
-        let policy: AuthorizedIdentityPolicy =
-            serde_json::from_value(serde_json::json!([{"claim": "sub", "store_as": "subject"}]))
-                .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new().with_subject("reader");
-        let mut entries =
-            AuthorizedIdentityEntries::capture(&policy, &identity).expect("captured identity");
-        let packed = Arc::get_mut(entries.packed.as_mut().expect("packed storage is present"))
-            .expect("packed storage is uniquely owned");
-        packed.bytes[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-
-        let _ = entries.iter().next();
-    }
-
-    /// Scenario: a packed authorized identity descriptor has an invalid cardinality flag.
-    /// Guarantees: decoding rejects values outside the encoded single-or-many domain.
-    #[test]
-    #[should_panic(expected = "in-bounds packed authorized identity entry must decode")]
-    fn authorized_identity_invalid_cardinality_fails_fast() {
-        let policy: AuthorizedIdentityPolicy =
-            serde_json::from_value(serde_json::json!([{"claim": "sub", "store_as": "subject"}]))
-                .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new().with_subject("reader");
-        let mut entries =
-            AuthorizedIdentityEntries::capture(&policy, &identity).expect("captured identity");
-        let packed = Arc::get_mut(entries.packed.as_mut().expect("packed storage is present"))
-            .expect("packed storage is uniquely owned");
-        packed.bytes[16] = 2;
-
-        let _ = entries.iter().next();
-    }
-
-    fn corrupt_first_authorized_identity_value(entries: &mut AuthorizedIdentityEntries) {
-        let packed = Arc::get_mut(entries.packed.as_mut().expect("packed storage is present"))
-            .expect("packed storage is uniquely owned");
-        let value_at = packed.entry_count * AUTHORIZED_ENTRY_LEN;
-        packed.bytes[value_at..value_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    }
-
-    /// Scenario: a single-valued authorized claim has a corrupted value descriptor.
-    /// Guarantees: scalar access detects the violated decode invariant instead of returning `None`.
-    #[test]
-    #[should_panic(expected = "in-bounds packed authorized identity value must decode")]
-    fn authorized_identity_scalar_value_decode_failure_fails_fast() {
-        let policy: AuthorizedIdentityPolicy =
-            serde_json::from_value(serde_json::json!([{"claim": "sub", "store_as": "subject"}]))
-                .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new().with_subject("reader");
-        let mut entries =
-            AuthorizedIdentityEntries::capture(&policy, &identity).expect("captured identity");
-        corrupt_first_authorized_identity_value(&mut entries);
-
-        let value = entries.get("subject").expect("subject entry").value();
-        let _ = value.as_str();
-    }
-
-    /// Scenario: a multi-valued authorized claim has a corrupted value descriptor.
-    /// Guarantees: iteration detects the violated decode invariant instead of omitting the value.
-    #[test]
-    #[should_panic(expected = "in-bounds packed authorized identity value must decode")]
-    fn authorized_identity_iterated_value_decode_failure_fails_fast() {
-        let policy: AuthorizedIdentityPolicy =
-            serde_json::from_value(serde_json::json!([{"claim": "groups", "store_as": "groups"}]))
-                .expect("valid authorized identity policy");
-        let identity = AuthorizedIdentity::new().with_claim_values("groups", ["reader", "writer"]);
-        let mut entries =
-            AuthorizedIdentityEntries::capture(&policy, &identity).expect("captured identity");
-        corrupt_first_authorized_identity_value(&mut entries);
-
-        let value = entries.get("groups").expect("groups entry").value();
-        let _ = value.values().next();
-    }
-
     /// Scenario: pdata carries authorized identity entries captured from
     /// single- and multi-valued claims.
     /// Guarantees: debug output exposes destination names and value counts but
@@ -4330,9 +3689,15 @@ mod test {
         let identity = AuthorizedIdentity::new()
             .with_subject("sensitive-subject")
             .with_claim_values("groups", ["sensitive-reader", "sensitive-writer"]);
-        let mut pdata = create_test_pdata();
+        let fixture = ContextFixture::builder()
+            .authorized_identity(&policy)
+            .compile_standalone();
 
-        pdata.capture_authorized_identity(&policy, &identity);
+        let pdata = create_test_pdata().with_metadata(fixture.form(Arrival {
+            headers: ArrivalHeaders::Pairs(&[]),
+            identity: Some(&identity),
+            peer: None,
+        }));
 
         let debug = format!("{pdata:?}");
         assert!(debug.contains("customer_id"));
@@ -4854,99 +4219,21 @@ mod test {
         assert!(!cloned.has_active_flow_metric());
     }
 
-    #[test]
-    fn peer_addr_default_is_none_and_round_trips() {
-        let pdata = create_test_pdata();
-        assert!(pdata.peer_addr().is_none());
-
-        let addr: SocketAddr = "10.0.0.1:5005".parse().unwrap();
-        let pdata = create_test_pdata().with_peer_addr(addr);
-        assert_eq!(pdata.peer_addr(), Some(addr));
-
-        let mut pdata = create_test_pdata();
-        pdata.set_peer_addr(addr);
-        assert_eq!(pdata.peer_addr(), Some(addr));
-    }
-
+    /// Scenario: pdata carrying a peer observed at arrival is cloned across a
+    /// transport boundary with `clone_without_context`.
+    /// Guarantees: the clone resets routing state but still reports the same
+    /// peer address.
     #[test]
     fn peer_addr_survives_clone_without_context() {
         let addr: SocketAddr = "[2001:db8::1]:9999".parse().unwrap();
-        let pdata = create_test_pdata().with_peer_addr(addr);
+        let pdata = create_test_pdata().with_metadata(peer_metadata(addr));
 
         let cloned = pdata.clone_without_context();
         assert_eq!(
-            cloned.peer_addr(),
+            context_peer(cloned.metadata()),
             Some(addr),
             "peer_addr must survive transport-boundary clone"
         );
-    }
-
-    #[test]
-    fn merge_peer_addr_rules() {
-        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
-        let b: SocketAddr = "10.0.0.2:2".parse().unwrap();
-
-        // Empty input -> None.
-        assert_eq!(Context::merge_peer_addr(std::iter::empty()), None);
-
-        // Single Some -> that address.
-        assert_eq!(Context::merge_peer_addr([Some(a)]), Some(a));
-
-        // All identical -> that address.
-        assert_eq!(
-            Context::merge_peer_addr([Some(a), Some(a), Some(a)]),
-            Some(a)
-        );
-
-        // Any None -> None.
-        assert_eq!(Context::merge_peer_addr([Some(a), None]), None);
-        assert_eq!(Context::merge_peer_addr([None, Some(a)]), None);
-        assert_eq!(Context::merge_peer_addr([None, None]), None);
-
-        // Distinct Somes -> None (refuse to misattribute).
-        assert_eq!(Context::merge_peer_addr([Some(a), Some(b)]), None);
-    }
-
-    #[test]
-    fn peer_addr_merger_matches_merge_peer_addr() {
-        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
-        let b: SocketAddr = "10.0.0.2:2".parse().unwrap();
-
-        // Empty.
-        let m = PeerAddrMerger::new();
-        assert_eq!(m.finish(), None);
-
-        // Single Some.
-        let mut m = PeerAddrMerger::new();
-        m.push(Some(a));
-        assert_eq!(m.finish(), Some(a));
-
-        // All identical.
-        let mut m = PeerAddrMerger::new();
-        m.push(Some(a));
-        m.push(Some(a));
-        m.push(Some(a));
-        assert_eq!(m.finish(), Some(a));
-
-        // Any None poisons subsequent pushes.
-        let mut m = PeerAddrMerger::new();
-        m.push(Some(a));
-        m.push(None);
-        m.push(Some(a));
-        assert_eq!(m.finish(), None);
-
-        // Distinct Somes.
-        let mut m = PeerAddrMerger::new();
-        m.push(Some(a));
-        m.push(Some(b));
-        assert_eq!(m.finish(), None);
-
-        // After conflict, further identical pushes do not "heal" the result.
-        let mut m = PeerAddrMerger::new();
-        m.push(Some(a));
-        m.push(Some(b));
-        m.push(Some(a));
-        assert_eq!(m.finish(), None);
     }
 
     /// Scenario: OTLP PData is cloned before and after its item count is measured.

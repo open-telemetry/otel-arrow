@@ -30,11 +30,11 @@ A concrete vendor receiver supplies the adapter and registers the node.
 | Database contracts | Configuration validation, query plans, adapter interfaces, row/cursor/page types, and size-accounting helpers |
 | Checkpointing | Atomic file storage with platform-dependent durability and exclusive ownership of a checkpoint identity |
 | Polling | Scheduling, OTLP mapping, backpressure, ACK/NACK handling, checkpoint integration, lifecycle, and telemetry |
-| Vendor receiver | Native driver, connection/authentication settings, SQL validation, type conversion, and node registration |
+| Vendor receiver | Native driver, connection/authentication settings, result discovery, type conversion, and node registration |
 
 The goal is to share polling, delivery, checkpointing, and resource-management
 behavior without putting every database driver into one receiver. A vendor
-receiver owns its connection configuration, native driver, SQL dialect checks,
+receiver owns its connection configuration, native driver, native bindings,
 and component registration. The shared crate must not depend on those vendor
 implementations.
 
@@ -63,7 +63,7 @@ Existing Dataflow host
 
 | Responsibility | Shared scraper | Vendor receiver / host |
 | --- | --- | --- |
-| Query policy | Common limits and validated plan | Operator-authored SQL and dialect-specific validation |
+| Query policy | One native compiler, read-only policy, and required authored keyset guard | Native SQL preparation, typed parameter binding, and bounded fetching |
 | Cursor parameters | Logical bind names and a typed scalar or composite cursor | Binding through the driver's parameter API |
 | Row representation | Database-neutral values, metadata, and page contract | Native type inspection and precision-preserving conversion |
 | Timing and lifecycle | Common scheduling, control-message handling, and worker cleanup coordination | Native timeout, cancellation, and connection cleanup |
@@ -97,10 +97,26 @@ cargo check -p otel-arrow-dfe-scraper
 cargo test -p otel-arrow-dfe-scraper
 ```
 
+On Windows, `symlink_checkpoint_fails_closed` is ignored by default because
+creating its file-symlink fixture requires symlink creation privilege or
+Developer Mode. Run it explicitly from `rust\otap-dataflow` on a capable host:
+
+```powershell
+cargo test -p otel-arrow-dfe-scraper -j 1 `
+    checkpoint::tests::symlink_checkpoint_fails_closed `
+    -- --exact --ignored --test-threads=1 --nocapture
+```
+
+An ignored test is not executed coverage. The explicit run must create the
+symlink and pass the rejection assertions; fixture creation errors remain test
+failures. Unix symlink and FIFO tests run normally without this qualification.
+
 A receiver implementation uses the library by constructing and validating
 `PollingConfig`, `WatermarkConfig`, `CheckpointConfig`, and `OutputConfig`,
-then passing them with its SQL to `CompiledQuery::compile`. Its adapter
-implements `DriverAdapter` to execute that plan.
+then passing them with authored SQL to `CompiledQuery::compile`. The adapter
+uses `SourceQuery::compile` with its database dialect before native preparation,
+resolves output names/types, and executes the explicit query with native cursor
+bindings and bounded fetching.
 
 The minimal shared polling block is:
 
@@ -149,13 +165,24 @@ use `CompiledQuery::compile`, which validates all four configuration inputs.
 | Field | Type | Default | Validation / meaning |
 | --- | --- | --- | --- |
 | `interval` | duration string | **required** | Between `1ms` and `24h`, inclusive. Delay after a cycle ends, not between its pages; unresolved downstream feedback blocks the next page. |
-| `timeout` | duration string | **required** | Must be greater than zero. The contract exposes a native-call timeout, not a guaranteed whole-poll deadline. |
+| `timeout` | duration string | **required** | Must be greater than zero, with no shared upper bound. Adapters may impose native limits and document call versus whole-operation scope; not a whole-poll deadline. |
 | `max_rows_per_poll` | integer | **required** | Between `1` and `10000`. Hard row ceiling the adapter must enforce while building its returned page. |
 | `fetch_size_rows` | integer rows | **required** | Between `1` and `10000`, and no larger than `max_rows_per_poll`. Target rows per native fetch, not bytes. |
 | `max_batch_bytes` | integer bytes | **required** | Between `1` and `268435456` (256 MiB). Applied separately to accounted normalized-row storage and the exact serialized OTLP payload; not a combined memory ceiling. |
 | `catch_up` | object | Default budgets below | Optional budget overrides for normal bounded paging. Omitted fields use defaults; null and unknown fields are rejected. |
 | `catch_up.max_pages` | integer | `32` | Between `1` and `1024`, inclusive. Maximum page fetches per cycle, including empty probes. Set to `1` for single-page cycles. |
 | `catch_up.max_duration` | duration string | `10s` | Between `1ms` and `5min`, inclusive. Elapsed cycle budget for admitting the next fetch; not a whole-poll hard deadline. |
+
+Shared validation, including directly compiled query plans, accepts any positive
+timeout. Vendor receivers define their defaults and adapter-specific limits;
+Oracle requires whole seconds from `1s` to `5m`. A whole-operation timeout
+starts before credential acquisition and includes connection setup, preparation,
+every fetch/conversion, and transaction completion. It must not reset per native
+call. Adapters implementing this scope discard partial results and confirm native
+cancellation and session cleanup before classifying expiry as retryable. A
+separately bounded cleanup failure is terminal; the receiver keeps source
+ownership until shutdown confirms cleanup, or quarantines it until process exit.
+This does not bound a multi-page cycle, downstream ACK wait, or retry duration.
 
 For example, this explicitly supplies the default cycle budgets without
 introducing another receiver URN or changing the per-page limits:
@@ -201,17 +228,30 @@ successful checkpoint write advances the durable revision. The cursor is JSON
 The next poll starts after `interval`, regardless of catch-up budgets. An empty
 snapshot emits nothing, leaves the checkpoint unchanged, and waits the interval.
 
-Adapters must return a complete bounded snapshot or fail. They must detect
-results exceeding `max_rows_per_poll` or the normalized-byte limit, rather than
-silently return a prefix. The shared encoder rejects snapshots exceeding the
+Adapters must return a complete bounded snapshot or fail. `QueryPage.completion`
+must be `QueryCompletion::Complete` only after a fetch proves exhaustion,
+including for an empty result. Reaching a row limit is not proof: adapters must
+probe for an extra row. A deferred successor or an early byte-bound stop leaves
+the result `Incomplete`. The shared receiver rejects incomplete snapshots before
+encoding or registering an ACK/checkpoint candidate; incremental keyset pages
+may remain incomplete only when they retain a row whose cursor resumes the query.
+An empty `Incomplete` page is invalid in every mode: it neither proves exhaustion
+nor supplies a resumable cursor. Both encoder entry points return
+`OtlpMappingError::EmptyIncompletePage` for this case; the receiver also rejects
+empty incomplete keyset pages as non-advancing. Only complete empty results
+return successful empty output.
+Adapters must detect results exceeding `max_rows_per_poll` or the normalized-byte
+limit, rather than silently return a prefix. The shared encoder rejects snapshots exceeding the
 serialized-byte limit; it never emits or checkpoints a prefix. Split an oversized
 source into independently configured queries or increase the supported bounds.
 An adapter can classify deterministic overflow as source-pausing: the receiver
 retains ownership and its checkpoint, emits nothing, and remains responsive to
 drain and shutdown while unrelated pipeline sources continue.
 
-NACKs, crashes before commit, and restarts re-execute the full query. Retries read
-the data available at that time; no historical result is retained. Unchanged rows
+Retryable NACKs replay the retained encoded snapshot, including its original
+observation timestamps, without querying again. Crashes before commit, restarts,
+and explicitly configured permanent-rejection retries re-execute the full query
+against current data; the replay buffer is not durable. Unchanged rows
 are emitted again on every interval, and changes between polls can be missed.
 This is periodic observation, not CDC, deduplication, or guaranteed replay of
 transient rows. The existing source lease, checkpoint identity checks, permanent
@@ -223,6 +263,9 @@ rejection policy, and worker cleanup rules still apply.
 Vendor receivers must explicitly support
 and validate a mode before executing it; these examples are shared contract
 values, not complete runnable receiver configurations.
+
+See the [SQL watermark compatibility inventory](WATERMARK_COMPATIBILITY.md) for
+adapter-specific native types, precision, and checkpoint compatibility boundaries.
 
 ```yaml
 # A WatermarkConfig value.
@@ -290,7 +333,7 @@ timestamps are not. Timestamp formats match the composite timestamp parser;
 timezone-less values have UTC semantics. Floating-point, decimal, boolean,
 binary, and null cursors are not supported by this scalar contract.
 
-For a dialect using colon-prefixed named parameters, an illustrative query is:
+An illustrative scalar query using a colon-prefixed cursor parameter is:
 
 ```sql
 SELECT EVENT_ID, MESSAGE
@@ -299,10 +342,11 @@ WHERE EVENT_ID > :last_key
 ORDER BY EVENT_ID ASC
 ```
 
-The adapter must bind the native declared type, validate the complete read-only
-keyset predicate and ordering, check metadata and nullability, and reject any
-unsupported type or collation. String ordering must agree with Rust UTF-8 byte
-ordering, including trailing spaces. SQL text interpolation is never permitted.
+The query supplies the exclusive cursor predicate and ascending ordering.
+Adapters bind the declared native type, validate output metadata and actual
+cursor values, and reject unsupported types or collations. String ordering
+must agree with Rust UTF-8 byte ordering, including trailing spaces. Cursor
+values are never interpolated into SQL text.
 
 The initial value is an **exclusive** lower bound, so a source row equal to it
 is not collected. Scalar timestamps must be unique; use composite mode when
@@ -336,7 +380,7 @@ the polling controller manages when the store and lease are used.
 | `directory` | string | **required** | Non-empty path without `..` path components, as interpreted by the host platform. |
 | `on_nack` | string | **required** | Only `rewind` for retryable NACKs; permanent rejection uses the separate policy below. |
 | `on_permanent_nack` | string | `pause` | `pause` stops polling this source until repair and restart; opt-in `retry` uses capped backoff without advancing the checkpoint. |
-| `nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Fixed delay before replay. |
+| `nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Initial retryable-NACK delay; doubles per NACK up to the greater of this value and `30s`. |
 | `max_consecutive_failures` | integer | **required** | Between `1` and `1000`. Consecutive checkpoint-write failure limit, not a limit on all query or NACK retries. |
 
 ```yaml
@@ -355,7 +399,7 @@ max_consecutive_failures: 5
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `timestamp_column` | `None` | Optional non-empty result-column name for event-time mapping |
+| `timestamp_column` | `None` | Optional non-empty name of a native date or timestamp result column for event-time mapping |
 | `validation_columns` | Empty list | Non-empty column names that must exist during live metadata validation |
 
 The OTLP mapper uses a structured key-value body for selected columns.
@@ -364,33 +408,210 @@ infer OTLP fields from matching column names. Richer mapping is future work.
 
 ### SQL Validation
 
-`CompiledQuery::compile` currently performs only these shared SQL checks:
+Oracle, PostgreSQL, and SQL Server use one `SourceQuery` contract. There is no
+strict/relaxed flag or legacy execution fallback. `query.statement` describes
+the data to collect and, for incremental modes, keeps the explicit checkpoint
+predicate and final ascending `ORDER BY`. The receiver binds the saved cursor
+(or configured initial value), adds a fetch bound where appropriate, and
+verifies result metadata and cursor boundaries.
 
-1. The statement is at most 16 KiB, measured in UTF-8 bytes.
-2. Its first whitespace-delimited word is `SELECT`, ignoring ASCII case.
+Allowed native relational SQL includes joins, views, CTEs, subqueries, arbitrary
+`WHERE` expressions, casts and functions, datetime literals, grouping, window
+functions, and set operations. Comments, quoted identifiers, wildcards, and one
+final semicolon are accepted. There is no function allowlist, join-count
+restriction, or mandatory catalog/index proof. Non-cursor projections may use
+expressions; cursor columns must be explicitly selected references to the same
+columns used by the guard, optionally renamed through result aliases.
+The selected dialect must be parseable and composable; native preparation still
+checks database syntax, permissions, and result types.
+SQL Server and Oracle `--` comments must use LF or CRLF line endings; lone CR
+comment boundaries are rejected because the parser cannot represent them safely.
+Carriage returns inside string literals and block comments are preserved.
 
-These checks do not prove SQL is safe. Before executing SQL or starting polling,
-each adapter's `validate_query` must apply its dialect's rules to:
+For example, PostgreSQL source SQL can include:
 
-- Require one read-only SELECT; reject extra statements and row-locking forms
-  such as `SELECT ... FOR UPDATE`.
-- Verify both cursor binds are real parameters used by a complete keyset
-  predicate that selects only rows strictly after the supplied cursor.
-- Require deterministic ascending timestamp/tie-breaker ordering consistent
-  with the predicate and selected cursor columns.
-- Require non-null cursor columns with supported UTC timestamp and signed
-  `int64` tie-breaker types.
+```sql
+SELECT e.event_ts, e.event_id, COALESCE(c.name, 'unknown') AS customer_name
+FROM public.events e
+LEFT JOIN public.customers c ON c.customer_id = e.customer_id
+WHERE e.created_at >= TIMESTAMPTZ '2026-11-01 00:00:00+00'
+  AND (e.status IN ('ready', 'retry') OR e.priority >= 5)
+  AND (
+    e.event_ts > :last_timestamp
+    OR (e.event_ts = :last_timestamp AND e.event_id > :last_id)
+  )
+ORDER BY e.event_ts ASC, e.event_id ASC
+```
 
-Reject unsupported or ambiguous forms. Bind cursor values as parameters, never
-SQL string concatenation. A least-privileged read-only account is required, but
-does not replace adapter validation.
+Scalar mode requires `key > :bind` (or its native dialect equivalent).
+Composite mode requires `ts > :ts OR (ts = :ts AND id > :id)`; PostgreSQL also
+accepts `(ts, id) > (:ts, :id)`. Parentheses are accepted. The keyset must be a
+mandatory top-level `WHERE` condition, optionally combined with arbitrary
+business filters through `AND`. An `OR` outside the keyset that bypasses it is
+rejected. Put a parenthesized composite keyset before adding `AND` filters.
+
+The final order must use the selected cursor columns ascending, with Oracle
+`COLLATE BINARY` for string cursors. The guard must reference the actual selected
+source column, not an unrelated same-named column from another joined table.
+Result aliases may be used for ordering, with the database's identifier-case
+rules. A bare order name must resolve to the cursor result, not a different
+output alias shadowing its input column. When unnamed expressions make that
+resolution ambiguous, use the cursor's explicit result alias or a qualified
+source reference. For CTEs/subqueries/set operations,
+place the guard on the final `SELECT` whose cursor columns are returned; an
+unguarded top-level `UNION` is not an incremental keyset.
+
+SQL Server keeps `@configured_name`, Oracle keeps `:configured_name`, and
+PostgreSQL accepts either `:configured_name` or native `$1`/`$2`, not both in
+one statement. Driver-native parameter rewriting does not touch literals,
+comments, or quoted identifiers. PostgreSQL array-slice delimiters and
+PostgreSQL/SQL Server JSON-constructor separators, such as
+`JSON_OBJECT('id': 1)`, are not parameter markers.
+Top-level incremental `TOP`, `LIMIT`, `OFFSET`, and `FETCH` are rejected because
+the receiver supplies bounded fetching. Oracle `ROWNUM` predicates in the final
+incremental query are also rejected: they can discard rows before cursor sorting
+and skip data. The same restriction applies to nested query scopes when they
+depend on a cursor parameter, directly or through derived inputs and CTE chains.
+For example, an inner `WHERE id > :last_id` combined with `LIMIT`, `TOP`, or
+`ROWNUM` can omit lower IDs before the final sort; an outer guard cannot recover
+those rows. Remove that inner pagination and let the receiver bound the page.
+
+The compiler respects CTE scopes, shadowing, and recursive dependencies.
+Correlated scopes, including `LATERAL` and `APPLY`, conservatively inherit cursor
+dependence from their outer input sources. Static limited sources should be
+separate cursor-independent CTEs or non-lateral derived tables. Identifier
+resolution is conservative where database collation rules are unknown.
+Native ordering/limits inside cursor-independent source queries keep their meaning.
+
+With the pinned parser, unqualified `TABLE events ...` shorthand can hide the
+following clause and is rejected in incremental queries. Use
+`SELECT ... FROM events ...` instead; schema-qualified independent
+`TABLE public.events ...` remains supported.
+
+Snapshots execute the native source unchanged. They may use their own ordering,
+limits, duplicate rows, and nullable values, but the complete requested result
+must fit the receiver's row and byte bounds.
+
+The shared parser rejects additional executable statements, writes (including
+data-modifying CTEs), `INTO`, row locks/isolation overrides (including SQL Server
+`READCOMMITTED` and `SNAPSHOT` hints), unbound parameters,
+and non-tabular clauses that cannot be composed safely. Input is limited to
+16 KiB and bounded parser/expression nesting. Result columns must have unique,
+nonempty names and supported native types; use aliases or explicit casts where
+necessary.
+
+Incremental cursors must be non-null and unique in the **returned result**, not
+just in the driving table. Nullable metadata is accepted; it does not impose a
+new database `NOT NULL` requirement. The receiver leaves the authored `WHERE`
+and `ORDER BY` null semantics unchanged, including native `NULLS FIRST` or
+`NULLS LAST` where supported. It adds neither `OR key IS NULL` nor a null-order
+modifier. Null cursor values actually returned by the query fail explicitly.
+Rows excluded by the query (including null keys excluded by its comparison)
+cannot be diagnosed by the receiver.
+Adapters inspect a successor cursor before cutting at row or normalized-byte
+limits. Duplicate/backward cursors fail before a prefix is returned. The
+controller checks every returned cursor before encoding can make a further
+byte-limited cut.
+
+These checks do not prove future source behavior. Late commits, changing join
+or filter eligibility, volatile cursor expressions, and mutable aggregates can
+violate incremental delivery requirements. Use snapshots when the source
+cannot supply stable, replayable positions. SQL validation is not a sandbox
+for functions or views with external effects: dedicated least-privileged
+accounts and database-enforced read-only execution remain necessary. Row
+limits do not bound database CPU or I/O for a join, sort, or aggregation.
+
+### Checkpoint compatibility
+
+Existing supported queries and configurations continue to work without
+rewriting SQL, resetting cursors, or moving checkpoint directories. The same
+dialect-specific identity algorithms are retained: SQL Server's v1 token
+canonicalization, Oracle's trimmed authored SQL and original mode-specific
+fields, and PostgreSQL's v5 raw-SQL identity. Generated parameter spellings
+and successor probes do not enter the fingerprint.
+
+Changing the query, watermark, or source identity still requires the existing
+compatibility review. A new filter or join can define a different stream;
+permissive validation does not make an old cursor correct for changed semantics.
+Incompatible state is rejected, never ignored or automatically reset. Preserve
+the committed checkpoint and follow stop-before-start ownership when making
+intentional source changes.
+
+### Logical database-source identity
+
+All three adapters build the shared `LogicalSourceId` and attach it to their
+`SourceBinding`. This versioned BLAKE3 ID identifies the configured database,
+query, and static source range independently of checkpoint storage:
+
+- Database system and configured address: normalized host, explicit/default port,
+  and exact database name for PostgreSQL and SQL Server; exact opaque connect
+  string for Oracle. DNS resolution, service aliases, and server catalog state
+  are not consulted. Use one consistent address spelling for a source; update
+  the context revision if an alias is retargeted to a different database.
+- Validated authored SQL, including range predicates and literal values.
+  Existing dialect normalization is preserved: PostgreSQL raw SQL, Oracle
+  trimmed SQL, and SQL Server v1 token canonicalization. Equivalent SQL need not
+  have equal IDs; case, comments, and whitespace are not universally normalized.
+- Cursor mode, column/bind roles, and scalar type. Initial cursor values are
+  excluded: starting later does not establish a non-overlapping partition.
+  They remain part of the adapter's checkpoint compatibility fingerprint.
+- Optional execution context, declared as described below.
+
+Pipeline/group/receiver names, output `source_id`, checkpoint directories,
+passwords, TLS settings, client-library paths, and polling/resource budgets do
+not enter this logical ID. `source_id` remains an output label and storage
+namespace component, not a database-source ownership declaration.
+
+Each receiver accepts an optional top-level configuration block:
+
+```yaml
+source_context:
+  principal: audit_reader
+  schema: public
+  revision: "1"
+```
+
+`principal` and `schema` are required when the block is present; `revision`
+defaults to `"1"`. Each value is an exact, case-sensitive, nonblank string of
+at most 1024 bytes with no control characters. For PostgreSQL, `schema` should
+describe the effective ordered search path. These fields declare semantics;
+they neither set session state nor supply credentials. Never put passwords
+or tokens in this block.
+
+Rotate passwords or refresh credentials without changing context when effective
+principal, object resolution, and row visibility stay the same. Change
+`principal` for a different effective login, `schema` for different default
+object resolution, and `revision` when roles, row-level policies, view
+definitions, or schema changes alter the query's meaning without changing those
+names. Fully qualify objects where possible. Authentication providers do not
+expose a stable effective-principal/schema contract to configuration validation;
+operators must keep these declarations consistent across reconnects and
+credential refreshes. Result-schema checks are not a substitute for this rule.
+
+Without this block, all existing checkpoint paths, payloads, and compatibility
+fingerprints remain byte-for-byte unchanged. Legacy configurations retain the
+existing requirement that credential changes preserve query meaning/visibility.
+Adding, removing, or changing explicit context changes the compatibility
+fingerprint: existing state fails closed, without resetting or rewriting its
+cursor. To adopt context on an existing source, stop the old receiver, preserve
+its state, and explicitly plan a replay position in a new checkpoint namespace
+(including downstream duplicate handling). There is no automatic conversion or
+safe implicit reuse of an unverified legacy cursor.
+
+**Identity is not ownership.** `SourceBinding::acquire_for_source` records this ID
+but still acquires only the checkpoint storage lease. Equal IDs do not prevent
+two bindings on different paths from polling concurrently. Neither overlapping
+queries nor alias-equivalent endpoints are detected. Operators must retain
+single-active-reader deployment and stop-before-start replacement; logical
+ownership, multi-collector coordination, and handoff remain separate engine work
+in [#4001](https://github.com/open-telemetry/otel-arrow/issues/4001) and
+[#4664](https://github.com/open-telemetry/otel-arrow/pull/4664).
 
 ### Authentication and TLS
 
 Operators must provision a dedicated, least-privileged account with only the
 permissions needed for collection. The receiver does not audit account grants
-or roles. The Oracle adapter additionally uses read-only transactions and
-validates supported SQL forms.
+or roles. Oracle and PostgreSQL additionally use read-only transactions.
 
 There are no connection, password, TLS, or secret-provider fields in the shared
 configuration. These belong to the concrete receiver and capability integration.
@@ -410,10 +631,10 @@ support does not by itself implement database login.
 
 | Method / type | Responsibility |
 | --- | --- |
-| `DriverAdapter::system` | Return a stable database-system identity. `DatabaseSystem` currently contains only `Oracle`; that enum value does not include an Oracle driver. |
+| `DriverAdapter::system` | Return the stable Oracle, SQL Server, or PostgreSQL identity without introducing driver dependencies into the shared crate. |
 | `begin_operation` | Reset operation cancellation state and return a cancellation handle before native work begins. |
-| `validate_query` | Validate single-statement/read-only SQL, cursor binds, keyset predicate, ordering, and non-null cursor metadata before polling. |
-| `execute` | Execute the validated query with bound cursor parameters and return a bounded `QueryPage` strictly after the committed cursor. |
+| `validate_query` | Validate the explicit keyset and read-only query, discover native result metadata, and prepare typed cursor bindings before polling. |
+| `execute` | Execute the validated query with bound cursor parameters and return a bounded `QueryPage` strictly after the committed cursor. Notify the accounting-only failure callback before awaiting error cleanup. |
 | `should_pause_source` | Classify deterministic source-local failures that should pause polling without terminating the pipeline; the default is `false`. |
 | `shutdown` | Stop workers and destroy native resources off the pipeline thread. The default is a no-op; an adapter owning such resources must override it. |
 | `classify_error` | Translate an adapter error into an engine `ReceiverErrorKind`; the default is `Other`. |
@@ -422,6 +643,28 @@ support does not by itself implement database login.
 The page's vectors are not intrinsically bounded. The adapter must enforce
 fetch, row, and normalized-byte limits while reading/converting, not after
 materializing an arbitrary result set.
+
+PostgreSQL, Oracle, and SQL Server use shared bounded helpers for
+normalized-row admission. Its payload counter includes `row_heap_bytes` for
+accepted rows and any adapter-accounted fixed overhead; outer `CursorRow`
+vector slots are charged separately using actual capacity. It grows storage
+within both ceilings and releases speculative spare slots when a wider row
+would otherwise be deferred. Row-value vectors, text/binary values, and textual
+cursors are charged by retained capacity, not length; inline row headers are
+not counted twice.
+
+`database::push_bounded_row` validates normalized cursor ordering by default.
+PostgreSQL uses `database::push_bounded_row_with_validation` to check decoded
+native positions without reparsing timestamp cursor text. Its validator runs
+before admission or deferral, including the first row against committed progress;
+the native position advances only after a row is retained.
+
+The helper rejects invalid successor cursors before either limit can defer
+them. A first-row overflow is an error; subsequent overflow returns only a
+fitting prefix. Adapters still validate against the committed cursor, translate
+any snapshot deferral into an all-or-nothing error, and own native fetching,
+decoding, cancellation, and cleanup. This helper does not change `QueryPage`
+or impose a bound on native driver buffers.
 
 ### Values, Metadata, and Pages
 
@@ -476,6 +719,19 @@ up to a 4 MiB capacity bound. This retention bound is not a page or process
 memory limit. Protobuf still requires owned per-record keys and metadata; this
 is not zero-copy encoding. The exact serialized-byte ceiling and the cursor of
 the last emitted row are unchanged.
+
+The controller retains one pristine encoded payload and its candidate cursor
+until a matching ACK is received. Initial delivery and retryable-NACK
+replays share the immutable byte allocation; they do not retain normalized rows
+or run another encoding pass. The `retained.bytes` gauge accounts for these
+serialized bytes (at most `max_batch_bytes` per source), not context overhead,
+encoder scratch, downstream copies, or a process RSS ceiling. Enforced Hard
+pressure gates new fetches and releases encoder scratch, but retained-page retries
+continue on their existing backoff so an ACK can release that memory. A matching
+ACK releases the payload and sets `retained.bytes` to zero before checkpoint I/O;
+only the candidate cursor is needed for checkpoint retries. New queries still
+wait for successful checkpoint completion and memory admission. Stopping releases
+an unacknowledged page without committing it.
 
 An optional cache-reuse microbenchmark compares a warmed encoder with the
 optimized one-shot API. Run it in isolation from the other tests:
@@ -558,7 +814,7 @@ Acquire source ownership and load committed position
 | --- | --- |
 | Downstream backpressure | Stop admitting more work rather than accumulating unbounded pages. |
 | Matching ACK | Advance progress only after checkpoint installation succeeds, subject to the filesystem guarantees below. |
-| Matching retryable NACK | Retain the checkpoint and replay after `nack_backoff`. |
+| Matching retryable NACK | Retain encoded bytes and the candidate; replay with a fresh attempt ID and capped exponential backoff starting at `nack_backoff`. |
 | Matching permanent NACK | Apply `on_permanent_nack`: pause by default or retry with capped backoff; keep the receiver alive, checkpoint unchanged, and lease held. |
 | Stale, malformed, or duplicate ACK/NACK | Discard and count as `stale_feedback`; stale permanent NACKs cannot pause collection or schedule replay. |
 | Crash after destination acceptance but before checkpoint commit | Allow replay; do not claim exactly-once delivery. |
@@ -570,6 +826,11 @@ Acquire source ownership and load committed position
 The runtime keeps one page pending per source. Multiple
 in-flight batches would additionally require a contiguous acknowledgement
 frontier; a later ACK must never skip an earlier unresolved batch.
+Each retryable NACK immediately invalidates its attempt ID, including during
+backoff. Late ACKs and duplicate NACKs cannot commit or reschedule the retained
+page. A matching ACK releases that page and its retryable-NACK backoff, moving
+only the candidate into checkpointing. Durable checkpoint completion is still
+required before advancing committed progress or admitting another query.
 
 ### Permanent Rejection and Recovery
 
@@ -596,7 +857,7 @@ It never advances the checkpoint or skips the rejected rows.
 
 `retry` continues until delivery succeeds or the source is stopped; permanent
 rejections are not implicitly treated as transient failures. Both policies retain
-only bounded controller state, not an encoded-page replay buffer. Replay still
+only bounded controller state, discarding the encoded-page replay buffer. Replay still
 requires the documented source-retention and stable-row guarantees.
 
 The `database_receiver.source_paused` event explains operator recovery. For
@@ -666,7 +927,8 @@ both budgets permit it. When a cycle ends, the normal `interval` starts then.
 There is no separate opt-in or legacy scheduling mode; unresolved feedback still
 blocks another fetch.
 
-A retryable NACK ends the burst and uses `nack_backoff` without advancing the
+A retryable NACK ends the burst and replays retained bytes with capped exponential
+backoff starting at `nack_backoff`, without advancing the
 committed cursor, unless already recovering from a permanent rejection. A
 permanent NACK ends the burst and follows the configured pause/retry policy above.
 Transient query errors end immediate
@@ -717,14 +979,40 @@ source ID and configuration fingerprint.
 The store reads and writes a single checkpoint layout. Without a checkpoint in
 this store's namespace, collection starts from the configured initial cursor.
 Corrupt or incompatible checkpoints within that namespace fail explicitly.
+The newest revision must be a regular file, not a symlink, FIFO, directory,
+or Windows reparse point. Unsafe revisions fail startup without falling back
+to older progress. File type and the 16 KiB size ceiling are checked on the
+opened handle before reading; Unix FIFO opens do not wait for a writer.
+These checks protect the revision file, not ancestor directories: keep the
+state directory and its parents under trusted administrative control.
+
+After a successful commit, cleanup examines at most 32 directory entries and
+attempts at most 8 deletions, including abandoned temporary files. Sweeps resume
+across writes without collecting or sorting the directory or retaining a retry
+queue. The committed revision and its predecessor are never removed; unexpected
+future revisions and other sources' files are also preserved. Older files may
+remain until later writes complete a sweep, so retention is a target of two
+revisions, not a hard disk-usage bound. Failed deletions are retried on later
+sweeps; directory-open or iteration errors restart the sweep on a later write.
+Cleanup errors are logged with the operation, path, and filesystem error and
+counted in `checkpoint_cleanup_failures`, without failing a committed write.
+Cleanup requires further successful writes; stopped sources need operator
+cleanup if stale files remain.
+
+Temporary names include a random process-incarnation identifier so abandoned
+names do not block the first checkpoint after a process ID is reused. Their
+source-specific cleanup prefix is unchanged, so the same bounded post-commit
+sweep removes abandoned names from either naming format.
 
 ### Source Correctness and Ownership
 
 At-least-once behavior requires commit-visible cursor ordering, stable cursor
 and row values, and source retention longer than the expected outage and replay
 window. An increasing timestamp or sequence ID alone is insufficient: an older
-transaction can become visible after the checkpoint has advanced. NACK replay
-re-executes SQL and cannot reproduce rows that have changed or been deleted.
+transaction can become visible after the checkpoint has advanced. Live
+retryable-NACK replay preserves encoded rows even if the source changes, but
+restart and permanent-rejection retry re-execute SQL and cannot reproduce rows
+that have changed or been deleted.
 
 #### Checkpoint Ownership Is Not Database-Source Ownership
 
@@ -733,7 +1021,7 @@ checkpoint, lease, and source-ID arguments. Acquire the binding in the vendor
 factory, before entering the pipeline's local async runtime:
 
 ```rust,ignore
-let source = SourceBinding::acquire(store)?;
+let source = SourceBinding::acquire_for_source(store, logical_source_id)?;
 let receiver = DatabaseReceiver::new(
     adapter,
     query,
@@ -789,16 +1077,40 @@ per-page threads or using Tokio's runtime-owned blocking pool.
 
 The controller continues processing control messages while work runs. On a stop
 request it reserves up to five seconds for cleanup, capped at half the remaining
-time before the supplied deadline. ACK, blocked-send, operation, and checkpoint
+time before the supplied deadline. Blocked-send, operation, and checkpoint
 waits end before that reservation starts. Checkpoint retries inherit the same
 cutoff; phase changes and repeated stop requests cannot extend it. Unacknowledged
 progress is not checkpointed and may replay after restart.
 
+A drain received while a sent page awaits ACK/NACK stops polling and begins
+cleanup immediately, without waiting for downstream feedback. Feedback handled
+before the drain can commit acknowledged progress; feedback queued after the
+drain is not processed. This includes an ACK already observed while a shared
+output send was blocked: it can checkpoint within the existing stop cutoff even
+if the sender had not yet observed delivery success. A saved matching ACK or
+NACK triggers one nonblocking send poll, even at an expired drain cutoff, to
+finish send accounting or propagate a ready error. An unresolved send still
+honors the existing cutoff; feedback alone cannot bypass it.
+Once send success is confirmed, a matching NACK already observed before drain
+records its failure or refused outcome exactly once, without checkpointing or
+scheduling replay. This does not admit feedback received after drain or change
+immediate shutdown handling. An already-started
+checkpoint write keeps the bounded stop behavior above. This avoids waiting for a
+downstream flush that engine shutdown cannot trigger until receivers report
+drained. Late completions are
+not kept alive by this receiver-local policy; shared engine support remains
+tracked in [#3849](https://github.com/open-telemetry/otel-arrow/issues/3849).
+Restart replay requires the source-retention guarantees documented above and
+can duplicate a page that downstream accepted without a committed checkpoint.
+
 Active-operation cancellation and checkpoint stop waits also retain their
 five-second cap. Final adapter and scraper-worker cleanup run concurrently,
 bounded by the original stop deadline and a five-second cap. Error exits during
-a stop retain that deadline; ordinary error exits receive a five-second cleanup
-budget. A drain is reported complete only after worker cleanup is confirmed, and
+a stop retain the original deadline for final metric reporting, independently of
+the cleanup cap. Without a local stop request, fatal reporting reuses the
+pipeline's shared deadline or starts its finite five-second fallback after
+cleanup, so cleanup cannot consume a newly established reporting budget.
+A drain is reported complete only after worker cleanup is confirmed, and
 the notification is also bounded by the original deadline. This is not a
 universal five-second bound on the entire drain.
 
@@ -830,30 +1142,81 @@ the old lease. Coordinated replacement/readiness is separate work tracked in
 
 ### Metric Sets
 
-`DatabaseReceiverMetrics` defines the polling controller's `receiver.database`
-metric set. Concrete receiver construction registers the set and supplies its
-handle to the controller. Configuration validation, checkpoint storage, and
-leases do not emit these runtime metrics by themselves.
+`DatabaseReceiverMetrics` registers shared collection metrics and database
+diagnostics for Oracle, PostgreSQL, and SQL Server. Configuration validation,
+checkpoint storage, and leases do not emit these runtime metrics by themselves.
 
-| Counter fields | Purpose |
+```text
+accept query page -> operation setup/query -> validate/encode -> local outcome
+|<---------------- receiver.processing.duration ------------>|
+                                                               |
+                                                   downstream handoff
+                                                               |
+                                                          ACK / NACK
+                                                               |
+                                                        checkpoint write
+```
+
+| OTLP scope | Instrument | Attributes | Meaning |
+| --- | --- | --- | --- |
+| `receiver.pulled` | `attempts` | `outcome=success/failure` | Completed accepted query-page attempts, including empty results. |
+| `receiver.processing` | `duration` | None | Collection processing time in seconds, for the same terminal attempts. |
+| `receiver.database.lifecycle` | `transitions` | `transition=start/drain/shutdown` | Starts and received stop requests, not successful cleanup. |
+| `receiver.database.feedback` | `responses` | `outcome=success/failure/refused` | Matching ACKs, retryable NACKs, and permanent NACKs, respectively. |
+| `receiver.database.checkpoints` | `writes` | `outcome=success/failure` | Completed durable checkpoint writes. Cleanup errors remain separate. |
+
+A collection attempt starts immediately before query operation setup and ends
+after required cursor validation and OTLP encoding. Valid empty pages succeed
+without producing output. Query, validation, encoding, and worker errors fail
+the attempt. Cancellation and query timeouts record failure before native
+cancellation/join; abandoned results cannot emit output or count again.
+
+Startup readiness, reconnect/revalidation, scheduled waits, memory-pressure
+skips, retry backoff, downstream channel waits, ACK/NACK, and checkpoints are
+outside collection processing. Executing a new query retry starts a collection
+attempt; replaying retained encoded bytes does not execute SQL or add another
+collection attempt. A later delivery or checkpoint failure cannot change an
+already successful collection.
+
+The shared helpers honor node output-count and local-duration interests and the
+configured duration distribution tier. Collection metrics have no `signal`
+attribute, and duration has no `outcome` attribute. See the
+[shared boundary contract](../../docs/telemetry/metrics-guide.md#receiver-initiated-collection).
+
+OTLP exports the metric-set name as the instrumentation scope, separately from
+the instrument name. Instrument names use dots in place of Rust field
+underscores. On the admin Prometheus endpoint, completed attempts are queried
+as `attempts_total{otel_scope_name="receiver.pulled"}`; add `outcome="success"`
+or `outcome="failure"` to select an outcome.
+
+The default pipeline `policies.telemetry.runtime_metrics: basic` disables
+collection counts. Enable pipeline `policies.telemetry.runtime_metrics: normal`
+or `detailed`, or receiver `policies.telemetry.messages: true`, to retain counts.
+Duration separately requires pipeline `detailed` or receiver
+`policies.telemetry.duration: true`.
+
+The following operational instruments retain their names in the
+`receiver.database` scope:
+
+| Instrument | Purpose |
 | --- | --- |
-| `starts`, `polls`, `query_failures` | Receiver starts, attempted page polls including retries, and failed page attempts including operation setup. |
+| `query.failures` | Failed query executions, including operation setup; a narrower diagnostic than collection failure. |
 | `reconnects` | Reconnect operations started after transient errors; not successful reconnections or scheduled retries. |
-| `batches_sent`, `rows_sent`, `encoded_bytes_sent` | Admitted pages, records, and encoded bytes. |
-| `event_time_fallbacks` | Records whose event time cannot fit the OTLP timestamp range. |
-| `acks`, `nacks`, `replays`, `stale_feedback` | Matched downstream outcomes, scheduled NACK replays (not completed attempts), and rejected stale feedback. |
-| `checkpoint_commits`, `checkpoint_failures`, `checkpoint_cleanup_failures` | Durable progress and persistence/cleanup failures. |
-| `cancellations`, `drains`, `shutdowns` | Cancellation attempts and received drain/shutdown requests, including during checkpoint writes and retries; not counts of successful cleanup. |
+| `batches.sent`, `rows.sent`, `encoded.bytes.sent` | Admitted pages, records, and encoded bytes. |
+| `retained.bytes` | Encoded bytes held for delivery or retryable-NACK replay, released on matching ACK before checkpoint I/O; bounded by `max_batch_bytes` per source. |
+| `event.time.fallbacks` | Records whose event time is outside the OTLP timestamp range or equals its reserved zero value. |
+| `replays`, `stale.feedback` | Scheduled NACK replays (not completed attempts) and rejected stale feedback. |
+| `checkpoint.cleanup.failures` | Stale-revision cleanup failures, independent of successful durable writes. |
+| `cancellations` | Cancellation requests for active operations; not counts of successful cleanup. |
 
-The `rejection_paused` gauge is `1` while permanent rejection has paused the
-source and `0` otherwise. Adapter-classified source pauses do not set this
-downstream-rejection-specific gauge. It remains observable even after counters
-have been scraped.
+The `rejection.paused` gauge in scope `receiver.database` is `1` while permanent rejection
+has paused the source and `0` otherwise. Adapter-classified source pauses do not
+set this downstream-rejection-specific gauge. It remains observable even after
+counters have been scraped.
 
-Measurement attributes are intentionally omitted to keep cardinality bounded.
-The RFC's duration histograms, lag gauges, and broader health signals are not
-implemented. SQL, endpoints, table names, row values, cursor values, and raw
-error messages must not become metric dimensions.
+Lifecycle and outcome attributes use closed enums. Lag gauges and broader health
+signals from the RFC are not implemented. SQL, endpoints, table names, source
+IDs, row values, cursor values, and raw error messages are not metric dimensions.
 
 ## Limits
 

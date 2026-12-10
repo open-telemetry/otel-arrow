@@ -80,7 +80,7 @@ pub trait TopicState<T: Send + Sync + 'static>: Send + Sync {
     /// rejected before admission.
     ///
     /// External backend implementations are expected to use a
-    /// [`TrackedPublishTracker`] to construct and resolve tracked receipts with
+    /// [`TrackedPublishTracker`](crate::topic::TrackedPublishTracker) to construct and resolve tracked receipts with
     /// one shared timeout worker rather than per-message timeout tasks.
     fn publish_tracked(
         &self,
@@ -113,6 +113,11 @@ pub trait TopicState<T: Send + Sync + 'static>: Send + Sync {
         &self,
         opts: SubscriberOptions,
     ) -> Result<Box<dyn SubscriptionBackend<T>>, Error>;
+    /// Whether the backend guarantees delivery to at most one subscriber per publication.
+    fn guarantees_single_subscriber(&self) -> bool {
+        false
+    }
+
     /// Effective broadcast lag policy for this topic.
     fn broadcast_on_lag_policy(&self) -> TopicBroadcastOnLagPolicy;
     /// Close the topic. Existing subscriptions eventually observe closure.

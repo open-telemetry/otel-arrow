@@ -11,7 +11,7 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
     let now = Instant::now();
     let previous = checkpoint(1, 41);
     let mut paused = ReceiverState::new(previous.clone(), now, CatchUpConfig::default());
-    paused.record_sent(checkpoint(0, 42).cursor);
+    paused.send_test_page(checkpoint(0, 42).cursor);
     assert_eq!(paused.reject(OnPermanentNack::Pause, now), None);
     assert!(paused.rejection_paused());
     assert!(!paused.can_poll());
@@ -21,8 +21,8 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
 
     let mut retrying = ReceiverState::new(previous.clone(), now, CatchUpConfig::default());
     for seconds in [1, 2, 4, 8, 16, 30, 30] {
-        retrying.record_sent(checkpoint(0, 42).cursor);
-        let rejected_id = retrying.pending.as_ref().expect("pending").id;
+        retrying.send_test_page(checkpoint(0, 42).cursor);
+        let rejected_id = retrying.pending_id().expect("pending");
         let delay = Duration::from_secs(seconds);
         assert_eq!(retrying.reject(OnPermanentNack::Retry, now), Some(delay));
         assert_eq!(retrying.next_poll, now + delay);
@@ -30,14 +30,14 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
         assert!(retrying.can_poll());
         assert_eq!(retrying.committed, previous.cursor);
     }
-    retrying.record_sent(checkpoint(0, 42).cursor);
+    retrying.send_test_page(checkpoint(0, 42).cursor);
     assert!(
         retrying.rejection.is_some(),
         "a successful query/send does not reset rejection"
     );
     retrying.commit(checkpoint(2, 42));
     assert!(retrying.rejection.is_none());
-    retrying.record_sent(checkpoint(0, 43).cursor);
+    retrying.send_test_page(checkpoint(0, 43).cursor);
     assert_eq!(
         retrying.reject(OnPermanentNack::Retry, now),
         Some(RETRY_INITIAL)
@@ -245,15 +245,22 @@ fn paused_source_repair_does_not_restart_healthy_receiver() {
                     .send(pressure(2, MemoryPressureLevel::Normal))
                     .expect("normal");
                 for _ in 0..2 {
-                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                     rejected_tx
                         .send(NodeControlMsg::CollectTelemetry {
                             metrics_reporter: reporter,
                         })
                         .expect("metrics");
-                    let snapshot = reports.recv_async().await.expect("paused status");
+                    let mut snapshots = Vec::new();
+                    while let Ok(snapshot) = reports.recv_async().await {
+                        snapshots.push(snapshot);
+                    }
+                    let snapshot = snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                        .expect("operational snapshot");
                     assert_eq!(
-                        snapshot_counter(&snapshot, "rejection.paused"),
+                        snapshot_counter(snapshot, "rejection.paused"),
                         1,
                         "pause stays observable across scrapes"
                     );
@@ -391,16 +398,42 @@ fn run_rejection_retry(repair: bool) {
                     ctx.send_control_msg(NodeControlMsg::Ack(old_ack))
                         .await
                         .expect("stale ACK");
-                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+                    let (reports, reporter) = MetricsReporter::create_new_and_receiver(16);
                     ctx.send_control_msg(NodeControlMsg::CollectTelemetry {
                         metrics_reporter: reporter,
                     })
                     .await
                     .expect("metrics");
-                    let snapshot = reports.recv_async().await.expect("status");
-                    assert_eq!(snapshot_counter(&snapshot, "starts"), 1);
-                    assert_eq!(snapshot_counter(&snapshot, "rejection.paused"), 0);
-                    assert_eq!(snapshot_counter(&snapshot, "stale.feedback"), 1);
+                    let mut snapshots = Vec::new();
+                    while let Ok(snapshot) = reports.recv_async().await {
+                        snapshots.push(snapshot);
+                    }
+                    let snapshot = snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.descriptor().name == "receiver.database")
+                        .expect("operational snapshot");
+                    assert_eq!(
+                        attributed_counter(
+                            &snapshots,
+                            "receiver.database.lifecycle",
+                            "transitions",
+                            "transition",
+                            "start"
+                        ),
+                        1
+                    );
+                    assert_eq!(
+                        attributed_counter(
+                            &snapshots,
+                            "receiver.database.feedback",
+                            "responses",
+                            "outcome",
+                            "refused"
+                        ),
+                        1
+                    );
+                    assert_eq!(snapshot_counter(snapshot, "rejection.paused"), 0);
+                    assert_eq!(snapshot_counter(snapshot, "stale.feedback"), 1);
                     let worker = ScraperWorker::new().expect("checkpoint probe");
                     assert_eq!(stored_checkpoint(&worker, &stored).await, Some(saved));
                     worker

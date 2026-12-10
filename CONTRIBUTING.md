@@ -52,7 +52,7 @@ functional). (TBD)
 ### Micro Benchmarks
 
 With certain code changes in the rust code base, running micro benchmarks to
-see if there are any issues with the performace could be a good idea. In order
+see if there are any issues with the performance could be a good idea. In order
 to do this `cargobench` label can be added to the pull request, which will
 trigger the [Rust-Benchmarks](.github/workflows/rust-bench.yml) workflow.
 
@@ -60,6 +60,22 @@ trigger the [Rust-Benchmarks](.github/workflows/rust-bench.yml) workflow.
 
 This guide outlines best practices and requirements to ensure a smooth and
 effective contribution process.
+
+### Ready-for-Review Pull Request Limit for New Contributors
+
+New contributors are currently limited to **2 open pull requests marked ready
+for review at a time**. **Draft pull requests do not count toward this limit**.
+This encourages a focus on quality during your first few contributions and
+gives you time to incorporate feedback before submitting more work for review.
+
+If this limit is restricting your contributions, please approach a maintainer
+to request being added to the exclusion list.
+
+Contributors with write access, including approvers and maintainers, have no
+ready-for-review pull request limit. Becoming an approver or maintainer is
+another path to contributing without this limit. See the
+[OpenTelemetry community membership guide](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md)
+for role requirements and how to become an approver or maintainer.
 
 ### Adhering to Coding Standards
 
@@ -345,6 +361,42 @@ maintainers decided to defer the PR to the next release train. Also, maintainers
 may decide to wait for more than one approval for certain PRs, particularly ones
 that are affecting multiple areas, or topics that may warrant more discussion.
 
+### Using Stacked pull requests
+
+Stacked pull requests are a [github feature](https://docs.github.com/en/pull-requests/how-tos/stacked-pull-requests)
+for managing a series of related changes that need to be merged in sequence.
+Stacked PRs allow fast navigation between related PRs which helps reviewers and
+also automates workflows like rebasing multiple branches in a stack at one time.
+
+At the time of writing, Stacked PRs cannot be built from branches in a fork,
+and so this feature can only be used by contributors with access to create
+branches in open-telemetry/otel-arrow. Contributors with access are encouraged
+to try them.
+
+Before using, be aware of the following rules regarding branches:
+
+- Even users with access can only push to branches prefixed with their github
+  user. Two patterns are accepted: `<user>/**/*` and `<user>-*`".
+- Branches must be published to open-telemetry/otel-arrow to create a stack
+- Branch names are case sensitive, so github user `JohnDoe` cannot create
+  `johndoe/mystack`
+
+Some tips:
+
+- Group branches in a stack via a common prefix for easy garbage collection
+  later e.g. `johndoe/feature1/pr1` and `johndoe/feature1/pr2`.
+- Use the gh cli to work with stacks
+  - The `--remote` flag is available on most commands to set the remote to your
+    upstream
+  - `gh stack rebase` will rebase all branches in the stack so that the tip of
+    each branch is in the history of the next one in the stack
+  - `gh stack modify` can rename, reorder, add, or remove branches in the stack
+  - `gh stack submit` opens a TUI to submit PRs. Be aware that data provided in
+      the TUI is ephemeral and if the command fails for any reason it will be
+      lost. It is recommended to write PR desccriptions out of the TUI and copy
+      them in or open PRs in draft first with the default template/commit
+      message and then fill descriptions in the UI.
+
 ### Repository background
 
 The OpenTelemetry Protocol with Apache Arrow project was initially developed in
@@ -438,11 +490,18 @@ repository](https://github.com/open-telemetry/community/blob/main/guides/contrib
 
 - [Aaron Marten](https://github.com/AaronRM), Microsoft
 - [Cijo Thomas](https://github.com/cijothomas), Microsoft
+- [Gokhan Uslu](https://github.com/gouslu), Microsoft
 
 For more information about the approver role, see the [community
 repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
 ### Triagers
+
+- [Ben Du](https://github.com/bendu), Microsoft
+- [Chanly Ly](https://github.com/c1ly), F5
+- [Dipanshu Singh](https://github.com/Dipanshusinghh)
+- [Maksat Maratov](https://github.com/maksmara), Microsoft
+- [Pierre Mariani](https://github.com/pmariani), Microsoft
 
 For more information about the triager role, see the [community
 repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#triager).

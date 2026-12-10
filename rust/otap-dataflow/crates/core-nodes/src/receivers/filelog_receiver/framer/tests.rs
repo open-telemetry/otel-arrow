@@ -1010,3 +1010,182 @@ fn payload_peak_estimate() {
     let text = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 16);
     assert_eq!(text.payload_peak_bytes().unwrap(), 8 * (16 + 16) + 32 + 16);
 }
+
+/// Scenario: UTF-8 input mixes BOM, empty, CRLF, multibyte, malformed, oversized and unterminated lines.
+/// Guarantees: Only complete standalone ASCII steps may omit the scalar shadow; fallback and EOF frames match exactly.
+#[test]
+fn short_ascii_matches_scalar_frames() {
+    let mut data = b"\xef\xbb\xbfhello\n\nplain\nhello\r\nnonascii\xc3\xa9\nbad\xff\n".to_vec();
+    for len in [32, 33, 34, 511, 512, 513] {
+        data.extend(std::iter::repeat_n(b'x', len - 1));
+        data.push(b'\n');
+    }
+    data.extend_from_slice(b"last\npartial");
+    for policy in [OnDecodeError::PreserveRaw, OnDecodeError::Replace] {
+        for oversize in [OversizeBehavior::Split, OversizeBehavior::Truncate] {
+            for limit in [32, 1024] {
+                let cfg = LineConfig {
+                    oversize,
+                    ..config(Encoding::Utf8, policy, limit)
+                };
+                for chunk in [1, 7, 127, 512, data.len()] {
+                    let mut scalar = new(cfg);
+                    let mut expected = Vec::new();
+                    feed(&mut scalar, &data, &mut expected).unwrap();
+                    expected.extend(finish(&mut scalar, PartialCompletion::PermanentEof).unwrap());
+                    let mut fast = new(cfg);
+                    let mut actual = Vec::new();
+                    for mut input in data.chunks(chunk) {
+                        loop {
+                            let start = fast.next_expected_input_offset();
+                            let step = fast.scheduler_step(input).unwrap();
+                            if let Some(frame) = step.frame {
+                                // A whole ASCII line was present and consumed by this single call.
+                                // Leave the full scalar expectation intact for every fallback.
+                                let consumed = &input[..step.consumed];
+                                if policy == OnDecodeError::PreserveRaw
+                                    && frame.frame_range.start == start
+                                    && consumed.len() <= 512
+                                    && consumed.is_ascii()
+                                    && let Some(body) = consumed.strip_suffix(b"\n")
+                                    && body.len() <= limit
+                                {
+                                    let reference: &mut LineFrame = &mut expected[actual.len()];
+                                    assert_eq!(reference.source_body.take().as_deref(), Some(body));
+                                }
+                                actual.push(frame);
+                            }
+                            input = &input[step.consumed..];
+                            if !step.advanced {
+                                assert!(input.is_empty());
+                                break;
+                            }
+                        }
+                    }
+                    actual.extend(finish(&mut fast, PartialCompletion::PermanentEof).unwrap());
+                    assert_eq!(actual, expected, "{cfg:?}, chunk {chunk}");
+                    assert_eq!(fast.next_expected_input_offset(), data.len() as u64);
+                    assert_eq!(fast.pending_source_start(), None);
+                }
+            }
+        }
+    }
+}
+
+/// Scenario: The first of two buffered records ends at the lookahead or configured body limit.
+/// Guarantees: Each eligible call emits exactly one record; exceeding either bound takes a scalar step.
+#[test]
+fn short_ascii_step_includes_lf_in_lookahead_only() {
+    for (len, limit, eligible) in [
+        (511, 1024, true),
+        (512, 1024, true),
+        (513, 1024, false),
+        (33, 32, true),
+        (34, 32, false),
+    ] {
+        let cfg = LineConfig {
+            max_record_bytes: limit,
+            ..config(Encoding::Utf8, OnDecodeError::Fail, 1024)
+        };
+        let mut framer = LineFramer::new(cfg, LineStart::ResumeAt(17)).unwrap();
+        let mut data = vec![b'x'; len - 1];
+        data.extend_from_slice(b"\nnext\n");
+        let step = framer.scheduler_step(&data).unwrap();
+        assert_eq!(step.consumed, if eligible { len } else { 1 });
+        assert_eq!(step.frame.is_some(), eligible);
+    }
+}
+
+/// Scenario: A complete eligible ASCII line precedes malformed UTF-8 under the Fail policy.
+/// Guarantees: The first scheduler step emits the whole line; failure matches scalar consumption and stays latched.
+#[test]
+fn short_ascii_line_then_sticky_decode_failure() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::Fail, 32);
+    let start = LineStart::ResumeAt(17);
+    let mut fast = LineFramer::new(cfg, start).unwrap();
+    let mut scalar = LineFramer::new(cfg, start).unwrap();
+    let input = b"ready\n\xffnext\n";
+    let first = fast.scheduler_step(input).unwrap();
+    assert_eq!(first.consumed, 6);
+    let mut expected = Vec::new();
+    feed(&mut scalar, &input[..first.consumed], &mut expected).unwrap();
+    assert_eq!(expected, [first.frame.unwrap()]);
+
+    let remaining = &input[first.consumed..];
+    let scalar_failure = scalar
+        .next(scalar.next_expected_input_offset(), remaining)
+        .unwrap_err();
+    let failure = fast.scheduler_step(remaining).unwrap_err();
+    assert_eq!(failure, scalar_failure);
+    assert_eq!(failure.consumed, 1);
+    assert!(matches!(
+        failure.error,
+        LineError::Decode(DecodeError::FatalMalformed {
+            range: SourceRange { start: 23, end: 24 },
+            ..
+        })
+    ));
+    let rest = &remaining[failure.consumed..];
+    let repeated = fast.scheduler_step(rest).unwrap_err();
+    assert_eq!(
+        repeated,
+        scalar
+            .next(scalar.next_expected_input_offset(), rest)
+            .unwrap_err()
+    );
+    assert_eq!(
+        repeated,
+        LineFailure {
+            consumed: 0,
+            error: failure.error
+        }
+    );
+}
+
+/// Scenario: A complete clean line is followed by an incomplete ASCII prefix and an invalid byte in the next read.
+/// Guarantees: Only the clean standalone frame omits its shadow; fallback preserves exact bytes and both frames remain owned.
+#[test]
+fn short_ascii_no_shadow_then_malformed_prefix() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 32);
+    let start = LineStart::ResumeAt(17);
+    let mut scalar = LineFramer::new(cfg, start).unwrap();
+    let mut fast = LineFramer::new(cfg, start).unwrap();
+    let first_read = b"clean\ngood";
+    let clean = fast.scheduler_step(first_read).unwrap();
+    assert_eq!(clean.consumed, 6);
+    let held = clean.frame.unwrap();
+    assert_eq!(held.body, text("clean"));
+    assert_eq!(held.source_body, None);
+
+    let mut expected = Vec::new();
+    feed(&mut scalar, first_read, &mut expected).unwrap();
+    let mut scalar_clean = expected.pop().unwrap();
+    assert_eq!(
+        scalar_clean.source_body.take().as_deref(),
+        Some(&b"clean"[..])
+    );
+    assert_eq!(held, scalar_clean);
+
+    let mut prefix = &first_read[clean.consumed..];
+    while !prefix.is_empty() {
+        let step = fast.scheduler_step(prefix).unwrap();
+        assert!(step.consumed > 0 && step.frame.is_none());
+        prefix = &prefix[step.consumed..];
+    }
+
+    let second_read = b"\xff\n";
+    feed(&mut scalar, second_read, &mut expected).unwrap();
+    let invalid = fast.scheduler_step(second_read).unwrap();
+    assert_eq!(invalid.consumed, 1);
+    assert!(invalid.frame.is_none());
+    let lf = fast
+        .scheduler_step(&second_read[invalid.consumed..])
+        .unwrap();
+    assert_eq!(lf.consumed, 1);
+    let frame = lf.frame.unwrap();
+    assert_eq!(frame.body, bytes(b"good\xff"));
+    assert_eq!(frame.body_range, range(23, 28));
+    assert_eq!(frame.frame_range, range(23, 29));
+    assert_eq!(expected, [frame]);
+    assert_eq!(held, scalar_clean);
+}

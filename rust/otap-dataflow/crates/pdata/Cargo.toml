@@ -18,6 +18,7 @@ ahash = { workspace = true }
 arrow = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
 datafusion = { workspace = true }
 ciborium = { workspace = true }
 itertools = { workspace = true }
@@ -48,6 +49,7 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
 [dev-dependencies]
+libtest-mimic.workspace = true
 tokio-stream = { workspace = true }
 prost = { workspace = true }
 criterion = { workspace = true }
@@ -85,3 +87,11 @@ required-features = ["testing", "bench"]
 name = "filter_regex"
 harness = false
 required-features = ["testing"]
+
+[[bench]]
+name = "fixed_size_binary_dictionary"
+harness = false
+
+[[test]]
+name = "test_count_items_allocation"
+harness = false

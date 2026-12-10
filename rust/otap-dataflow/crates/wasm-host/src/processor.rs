@@ -874,9 +874,15 @@ mod tests {
         let guest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/test-plugin");
         let status = std::process::Command::new("rustup")
             .current_dir(&guest_dir)
+            // Host coverage flags and wrappers must not instrument the WASM
+            // guest, whose target does not provide the profiler runtime.
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .args([
                 "run",
-                "nightly",
+                "stable",
                 "cargo",
                 "build",
                 "--release",
@@ -884,12 +890,12 @@ mod tests {
                 "wasm32-wasip3",
             ])
             .status()
-            .expect("failed to spawn rustup to build the guest plugin with nightly cargo");
+            .expect("failed to spawn rustup to build the guest plugin with stable cargo");
         assert!(
             status.success(),
             "building the wasm-host test guest failed; ensure the \
-             nightly toolchain and wasm32-wasip3 target are installed \
-             (`rustup target add --toolchain nightly wasm32-wasip3`)"
+             stable toolchain (Rust 1.100 or newer) and wasm32-wasip3 target are installed \
+             (`rustup toolchain install stable --profile minimal --target wasm32-wasip3`)"
         );
 
         let wasm = guest_dir.join("target/wasm32-wasip3/release/wasm_host_test_guest.wasm");
@@ -1544,7 +1550,7 @@ mod tests {
     /// decision and cannot silently enter the project-owned WIT world.
     #[test]
     fn kernel_processor_world_imports_only_otel_kernels_and_host_services() {
-        let wit_source = include_str!("../wit/plugin.wit");
+        let wit_source = include_str!("../../wasm-guest-sdk/wit/plugin.wit");
         let world_start = wit_source
             .find("world kernel-processor")
             .expect("kernel-processor world must be declared in plugin.wit");

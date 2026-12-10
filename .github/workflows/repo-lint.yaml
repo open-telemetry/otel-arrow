@@ -11,13 +11,59 @@ on:
       - main
   merge_group:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  deny:
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        folder:
+          - otap-dataflow
+          - contrib/data_engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Advisories
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+          manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
+      - name: Licenses
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check licenses
+          manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
+      - name: Bans
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check bans
+          manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
+      - name: Sources
+        if: "!cancelled()"
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check sources
+          manifest-path: ./rust/${{ matrix.folder }}/Cargo.toml
+
   markdownlint:
     runs-on: ubuntu-latest
 
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
       with:
         egress-policy: audit
 
@@ -27,7 +73,7 @@ jobs:
         persist-credentials: false
 
     - name: run markdownlint
-      uses: DavidAnson/markdownlint-cli2-action@21c1be1b93ad9ed58fa840aacc3f279cde2a72ff # v24.2.0
+      uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
       with:
         globs: |
           **/*.md
@@ -37,7 +83,7 @@ jobs:
 
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
       with:
         egress-policy: audit
 
@@ -70,6 +116,12 @@ jobs:
     - name: run owner coverage unit tests
       run: python3 .github/workflows/scripts/test_report_owner_coverage.py
 
+    - name: run cargo-deny issue reporting unit tests
+      run: python3 .github/workflows/scripts/test_report_cargo_deny.py
+
+    - name: run pipeline perf idle-state variance unit tests
+      run: python3 tools/pipeline_perf_test/scripts/test_idle_state_variance.py
+
   renovate-config-validation:
     runs-on: ubuntu-latest
 
@@ -80,9 +132,9 @@ jobs:
         persist-credentials: false
 
     - name: Set up Node.js
-      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: '24'
 
     - name: Validate Renovate config
-      run: npx --yes --package renovate -- renovate-config-validator --strict
+      run: npx --yes --package renovate@44.264.1 -- renovate-config-validator --strict

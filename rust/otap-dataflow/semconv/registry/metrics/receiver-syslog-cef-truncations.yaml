@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: receiver.syslog_cef.truncations.items
+  brief: Truncated payloads
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.syslog_cef.truncations
+      availability: feature = "syslog-cef"

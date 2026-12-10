@@ -4,20 +4,20 @@
 //! Shared ACK-driven snapshot, scalar, and composite receiver core.
 //!
 //! Keyset delivery is at least once subject to source retention. Snapshots are
-//! periodic full observations; retries query current data, not a stored result.
+//! periodic full observations; retryable NACKs replay the retained encoded result.
 //! A page is emitted with a unique batch ID, and the
 //! durable cursor advances only after a matching ACK is followed by a
-//! successful checkpoint write. A retryable NACK replays from the durable cursor
-//! after a fixed backoff; a permanent NACK pauses this source by default or
+//! successful checkpoint write. A retryable NACK replays with capped exponential
+//! backoff; a permanent NACK pauses this source by default or
 //! uses explicitly configured, capped retry without skipping rows.
 
 use crate::checkpoint::{CheckpointState, CheckpointStore};
 use crate::database::{
     CatchUpConfig, ColumnMetadata, CompiledQuery, Cursor, DriverAdapter, DriverCancellation,
-    EncodedPage, OnPermanentNack, OtlpPageEncoder, validate_mapping,
+    EncodedPage, LogicalSourceId, OnPermanentNack, OtlpPageEncoder, validate_mapping,
 };
 use crate::partition::{LeaseError, SourceLease};
-use crate::telemetry::DatabaseReceiverMetrics;
+use crate::telemetry::{DatabaseLifecycle, DatabaseReceiverMetrics};
 use async_trait::async_trait;
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_engine::control::{CallData, Context8u8, NodeControlMsg};
@@ -27,7 +27,8 @@ use otel_arrow_dfe_engine::memory_limiter::{LocalReceiverAdmissionState, MemoryP
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{Interests, ProducerEffectHandlerExtension};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
 use otel_arrow_dfe_telemetry::{otel_debug, otel_info, otel_warn};
 use std::cell::Cell;
 use std::future::Future;
@@ -188,8 +189,9 @@ impl<L> Drop for HeldOwnership<L> {
 /// A checkpoint store and the exclusive lease acquired for that exact store.
 ///
 /// Construct this binding in the receiver factory, before entering the local
-/// async polling runtime. The source ID is derived from the store, never supplied
-/// independently. The binding is moved into the receiver and cannot be cloned.
+/// async polling runtime. The emitted source label is derived from the store,
+/// never supplied independently. A logical database ID can be attached separately;
+/// it does not change storage locking. The binding cannot be cloned.
 ///
 /// Scenario: A factory attempts to combine a store with an independently acquired lease.
 /// Guarantees: Private fields prevent bypassing the store-derived acquisition.
@@ -198,12 +200,13 @@ impl<L> Drop for HeldOwnership<L> {
 /// use otel_arrow_dfe_scraper::{CheckpointStore, SourceBinding, SourceLease};
 ///
 /// fn bind_unchecked(checkpoint: CheckpointStore, lease: SourceLease) -> SourceBinding {
-///     SourceBinding { checkpoint, lease }
+///     SourceBinding { checkpoint, lease, logical_source_id: None }
 /// }
 /// ```
 pub struct SourceBinding {
     checkpoint: CheckpointStore,
     lease: SourceLease,
+    logical_source_id: Option<LogicalSourceId>,
 }
 
 impl SourceBinding {
@@ -214,7 +217,30 @@ impl SourceBinding {
     /// are returned to the factory; no unprotected binding is constructed.
     pub fn acquire(checkpoint: CheckpointStore) -> Result<Self, LeaseError> {
         let lease = SourceLease::acquire(checkpoint.lease_key())?;
-        Ok(Self { checkpoint, lease })
+        Ok(Self {
+            checkpoint,
+            lease,
+            logical_source_id: None,
+        })
+    }
+
+    /// Associates path-independent database identity with a storage binding.
+    ///
+    /// This still locks only checkpoint storage. It does not acquire logical
+    /// ownership or detect duplicate readers with different checkpoint paths.
+    pub fn acquire_for_source(
+        checkpoint: CheckpointStore,
+        logical_source_id: LogicalSourceId,
+    ) -> Result<Self, LeaseError> {
+        let mut binding = Self::acquire(checkpoint)?;
+        binding.logical_source_id = Some(logical_source_id);
+        Ok(binding)
+    }
+
+    /// Returns configured database identity, if supplied by the adapter.
+    #[must_use]
+    pub fn logical_source_id(&self) -> Option<&LogicalSourceId> {
+        self.logical_source_id.as_ref()
     }
 }
 
@@ -226,7 +252,7 @@ pub struct DatabaseReceiver<A> {
     nack_backoff: Duration,
     max_consecutive_failures: u32,
     admission: LocalReceiverAdmissionState,
-    metrics: Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: Option<DatabaseReceiverMetrics>,
 }
 
 impl<A> DatabaseReceiver<A>
@@ -248,7 +274,7 @@ where
         nack_backoff: Duration,
         max_consecutive_failures: u32,
         admission: LocalReceiverAdmissionState,
-        metrics: Option<MetricSet<DatabaseReceiverMetrics>>,
+        metrics: Option<DatabaseReceiverMetrics>,
     ) -> Self {
         Self {
             adapter,
@@ -262,11 +288,12 @@ where
     }
 }
 
-/// One page awaiting downstream ACK or NACK.
-#[derive(Clone, Debug)]
-struct PendingPage {
-    id: u64,
-    candidate: Cursor,
+/// Encoded delivery and scheduling state share the candidate's lifetime.
+#[derive(Debug)]
+struct RetainedPage {
+    encoded: EncodedPage,
+    attempt: Option<u64>,
+    backoff: RetryBackoff,
 }
 
 #[derive(Clone, Debug)]
@@ -282,11 +309,12 @@ struct RejectionState {
 }
 
 /// Committed cursor plus in-flight and scheduling state.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ReceiverState {
     committed: Cursor,
     revision: u64,
-    pending: Option<PendingPage>,
+    retained: Option<RetainedPage>,
+    checkpointing: bool,
     next_batch_id: u64,
     next_poll: Instant,
     draining: bool,
@@ -298,6 +326,8 @@ struct ReceiverState {
 
 #[derive(Debug, thiserror::Error)]
 enum ProgressError {
+    #[error("database query returned an incomplete snapshot")]
+    IncompleteSnapshot,
     #[error("database query returned a page that did not advance the committed cursor")]
     NonAdvancingCursor,
     #[error(transparent)]
@@ -319,6 +349,14 @@ fn ensure_page_advanced(
     committed: &Cursor,
     page: &crate::database::QueryPage,
 ) -> Result<(), ProgressError> {
+    if matches!(committed, Cursor::Snapshot)
+        && page.completion != crate::database::QueryCompletion::Complete
+    {
+        return Err(ProgressError::IncompleteSnapshot);
+    }
+    if page.completion == crate::database::QueryCompletion::Incomplete && page.is_empty() {
+        return Err(ProgressError::NonAdvancingCursor);
+    }
     let mut previous = committed;
     for row in &page.rows {
         ensure_cursor_advanced(previous, &row.cursor)?;
@@ -339,7 +377,8 @@ impl ReceiverState {
         Self {
             committed: checkpoint.cursor,
             revision: checkpoint.revision,
-            pending: None,
+            retained: None,
+            checkpointing: false,
             next_batch_id: 1,
             next_poll: now,
             draining: false,
@@ -355,11 +394,31 @@ impl ReceiverState {
     /// At most one page is in flight per source, so a pending ACK/NACK blocks
     /// the next poll and prevents overlapping database work.
     fn can_poll(&self) -> bool {
-        !self.draining && !self.source_paused && self.pending.is_none() && !self.rejection_paused()
+        self.can_attempt() && self.retained.is_none()
+    }
+
+    fn can_replay(&self) -> bool {
+        self.can_attempt() && self.retained.is_some()
+    }
+
+    fn can_attempt(&self) -> bool {
+        !self.draining
+            && !self.source_paused
+            && !self.checkpointing
+            && self.pending_id().is_none()
+            && !self.rejection_paused()
+    }
+
+    fn can_fetch_or_replay(&self, pressure_paused: bool) -> bool {
+        self.can_replay() || (self.can_poll() && !pressure_paused)
+    }
+
+    fn pending_id(&self) -> Option<u64> {
+        self.retained.as_ref().and_then(|page| page.attempt)
     }
 
     fn pause_source(&mut self) {
-        self.pending = None;
+        self.retained = None;
         self.cycle = None;
         self.source_paused = true;
     }
@@ -371,7 +430,8 @@ impl ReceiverState {
     }
 
     fn reject(&mut self, policy: OnPermanentNack, now: Instant) -> Option<Duration> {
-        self.pending = None;
+        // Permanent rejection deliberately keeps its existing re-query policy.
+        self.retained = None;
         self.cycle = None;
         let rejection = self.rejection.get_or_insert_with(|| RejectionState {
             policy,
@@ -424,41 +484,54 @@ impl ReceiverState {
         }
     }
 
-    fn record_sent(&mut self, candidate: Cursor) {
-        debug_assert!(self.pending.is_none());
-        let id = self.next_batch_id;
-        self.next_batch_id = self.next_batch_id.saturating_add(1);
-        self.pending = Some(PendingPage { id, candidate });
+    fn retain(&mut self, encoded: EncodedPage, initial_backoff: Duration) {
+        self.retained = Some(RetainedPage {
+            encoded,
+            attempt: None,
+            backoff: RetryBackoff {
+                next: initial_backoff,
+            },
+        });
     }
 
-    /// Returns the candidate only when the feedback matches the in-flight page.
-    fn ack_candidate(&self, batch_id: u64) -> Option<Cursor> {
-        self.pending
-            .as_ref()
-            .filter(|pending| pending.id == batch_id)
-            .map(|pending| pending.candidate.clone())
+    fn record_sent(&mut self) {
+        debug_assert!(self.pending_id().is_none());
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        self.retained
+            .as_mut()
+            .expect("encoded page retained")
+            .attempt = Some(id);
+    }
+
+    /// Moves acknowledged progress to checkpointing, releasing the replay payload.
+    fn ack_candidate(&mut self, batch_id: u64) -> Option<Cursor> {
+        if self.pending_id() != Some(batch_id) {
+            return None;
+        }
+        self.checkpointing = true;
+        self.retained.take().map(|page| page.encoded.candidate)
     }
 
     fn commit(&mut self, checkpoint: CheckpointState) {
         self.committed = checkpoint.cursor;
         self.revision = checkpoint.revision;
-        self.pending = None;
+        self.retained = None;
+        self.checkpointing = false;
         self.rejection = None;
     }
 
-    /// Rewinds to the committed cursor when the feedback matches; else no-op.
-    fn nack(&mut self, batch_id: u64, replay_at: Instant) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|pending| pending.id != batch_id)
-        {
-            return false;
+    /// Invalidates the attempt, preserving the encoded page and its candidate.
+    fn nack(&mut self, batch_id: u64, now: Instant, initial: Duration) -> Option<Duration> {
+        if self.pending_id() != Some(batch_id) {
+            return None;
         }
-        self.pending = None;
+        let retained = self.retained.as_mut().expect("matching retained page");
+        retained.attempt = None;
+        let delay = retained.backoff.next_delay_capped(RETRY_MAX.max(initial));
         self.cycle = None;
-        self.next_poll = replay_at;
-        true
+        self.next_poll = now.checked_add(delay).unwrap_or(now);
+        Some(delay)
     }
 
     const fn begin_drain(&mut self) {
@@ -511,7 +584,9 @@ where
             admission,
             mut metrics,
         } = *self;
-        let SourceBinding { checkpoint, lease } = source;
+        let SourceBinding {
+            checkpoint, lease, ..
+        } = source;
         let source_id = checkpoint.source_id().to_owned();
         let lease = HeldOwnership {
             lease: Some(lease),
@@ -543,7 +618,7 @@ where
             &stopping,
         ).await? {
             OperationOutcome::Completed(result) => result?,
-            OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &metrics)),
+            OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
         };
         let mut state = ReceiverState::new(
             loaded.unwrap_or_else(|| CheckpointState {
@@ -557,7 +632,7 @@ where
             receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
         })?;
         if let Some(metrics) = metrics.as_mut() {
-            metrics.starts.add(1);
+            metrics.record_lifecycle(DatabaseLifecycle::Start);
         }
         let _telemetry_timer = effect_handler
             .start_periodic_telemetry(Duration::from_secs(1))
@@ -587,7 +662,7 @@ where
         {
             OperationOutcome::Completed(columns) => columns,
             OperationOutcome::Stopped(stop) => {
-                return Ok(stopped_state(stop, &metrics));
+                return Ok(stopped_state(stop, &mut metrics));
             }
         };
         let mut encoder = OtlpPageEncoder::new(
@@ -600,29 +675,28 @@ where
         let mut deferred_feedback = None;
 
         'receiver: loop {
+            if let Some(stop) = stopping.request.get()
+                && !matches!(
+                    (&stop, &deferred_feedback),
+                    (StopRequest::Drain(_), Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)))
+                )
+            {
+                return Ok(stopped_state(stop, &mut metrics));
+            }
             if let Some(metrics) = metrics.as_mut() {
-                metrics.rejection_paused.set(u64::from(state.rejection_paused()));
+                metrics.operational.rejection_paused.set(u64::from(state.rejection_paused()));
+                metrics.operational.retained_bytes.set(state.retained.as_ref().map_or(
+                    0, |page| page.encoded.encoded_bytes as u64,
+                ));
             }
             // I/O helpers may have consumed pressure updates, including on an
             // empty query. Reconcile pressure whenever encoder ownership is local.
             let pressure_paused = pause_for_pressure(
                 &admission, &mut state, &mut encoder, query.interval(), Instant::now(),
             );
-            let can_poll = state.can_poll() && !pressure_paused;
+            let can_poll = state.can_fetch_or_replay(pressure_paused);
             tokio::select! {
                 biased;
-
-                () = deadline_elapsed(stopping.wait_deadline.get()), if stopping.request.get().is_some() => {
-                    let Some(stop) = stopping.request.get() else { continue };
-                    if state.pending.is_some() {
-                        otel_warn!(
-                            "database_receiver.drain_wait_expired",
-                            source_id = source_id.as_str(),
-                            message = "Delivery wait ended to reserve worker cleanup time; the checkpoint was not advanced"
-                        );
-                    }
-                    return Ok(stopped_state(stop, &metrics));
-                }
 
                 control = async {
                     match deferred_feedback.take() {
@@ -645,8 +719,11 @@ where
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             };
+                            // Feedback itself can own the same encoded allocation.
+                            drop(ack);
                             if let Some(metrics) = metrics.as_mut() {
-                                metrics.acks.add(1);
+                                metrics.record_feedback(Outcome::Success);
+                                metrics.operational.retained_bytes.set(0);
                             }
                             let committed = commit_checkpoint(
                                 worker,
@@ -669,7 +746,7 @@ where
                             let committed = match committed {
                                 CommitOutcome::Committed(committed) => committed,
                                 CommitOutcome::Stopped(stop) => {
-                                    return Ok(stopped_state(stop, &metrics));
+                                    return Ok(stopped_state(stop, &mut metrics));
                                 }
                             };
                             // In-memory state advances only after the durable write.
@@ -691,7 +768,7 @@ where
                                 admission.cycle_interrupted.get(),
                             );
                             if let Some(stop) = stopping.request.get() {
-                                return Ok(stopped_state(stop, &metrics));
+                                return Ok(stopped_state(stop, &mut metrics));
                             }
                         }
                         NodeControlMsg::Nack(nack) => {
@@ -701,12 +778,21 @@ where
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             };
-                            if state.pending.as_ref().is_none_or(|pending| pending.id != batch_id) {
+                            if state.pending_id() != Some(batch_id) {
                                 count_stale_feedback(&mut metrics);
                                 continue;
                             }
                             if let Some(metrics) = metrics.as_mut() {
-                                metrics.nacks.add(1);
+                                metrics.record_feedback(if nack.permanent {
+                                    Outcome::Refused
+                                } else {
+                                    Outcome::Failure
+                                });
+                            }
+                            // Count saved pre-drain feedback without scheduling
+                            // replay or entering permanent-rejection recovery.
+                            if let Some(stop) = stopping.request.get() {
+                                return Ok(stopped_state(stop, &mut metrics));
                             }
                             if nack.permanent || state.rejection.is_some() {
                                 let delay = state.reject(query.on_permanent_nack(), Instant::now());
@@ -722,7 +808,7 @@ where
                                     ),
                                     Some(delay) => {
                                         if let Some(metrics) = metrics.as_mut() {
-                                            metrics.replays.add(1);
+                                            metrics.operational.replays.add(1);
                                         }
                                         otel_warn!(
                                             "database_receiver.rejection_retry_scheduled",
@@ -734,39 +820,46 @@ where
                                     }
                                 }
                                 if let Some(stop) = stopping.request.get() {
-                                    return Ok(stopped_state(stop, &metrics));
+                                    return Ok(stopped_state(stop, &mut metrics));
                                 }
                                 continue;
                             }
-                            let replay_at = Instant::now()
-                                .checked_add(nack_backoff)
-                                .unwrap_or_else(Instant::now);
-                            if state.nack(batch_id, replay_at) {
+                            if let Some(delay) = state.nack(
+                                batch_id, tokio::time::Instant::now().into_std(), nack_backoff,
+                            ) {
                                 if let Some(metrics) = metrics.as_mut() {
-                                    metrics.replays.add(1);
+                                    metrics.operational.replays.add(1);
                                 }
                                 otel_warn!(
                                     "database_receiver.page_nacked",
                                     source_id = source_id.as_str(),
                                     batch_id = batch_id,
-                                    backoff_millis = nack_backoff.as_millis() as u64,
-                                    message = "Database receiver retained its checkpoint and will replay the page"
+                                    backoff_millis = delay.as_millis() as u64,
+                                    message = "Database receiver will replay retained encoded bytes without querying"
                                 );
                                 if let Some(stop) = stopping.request.get() {
-                                    return Ok(stopped_state(stop, &metrics));
+                                    return Ok(stopped_state(stop, &mut metrics));
                                 }
                             }
                         }
                         NodeControlMsg::DrainIngress { deadline, .. } => {
                             state.begin_drain();
                             let stop = stopping.record(StopRequest::Drain(deadline), Instant::now());
-                            if state.pending.is_none() {
-                                return Ok(stopped_state(stop, &metrics));
+                            if state.pending_id().is_some() {
+                                otel_info!(
+                                    "database_receiver.pending_page_deferred",
+                                    source_id = source_id.as_str(),
+                                    message = "Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart"
+                                );
                             }
+                            // Downstream shutdown (and its flush) may require us to
+                            // report drained first. Do not spend the stop budget on
+                            // feedback that cannot arrive until after cleanup.
+                            return Ok(stopped_state(stop, &mut metrics));
                         }
                         NodeControlMsg::Shutdown { deadline, .. } => {
                             let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
-                            return Ok(stopped_state(stop, &metrics));
+                            return Ok(stopped_state(stop, &mut metrics));
                         }
                         _ => {}
                     }
@@ -786,46 +879,125 @@ where
                         admission.cycle_interrupted.set(false);
                     }
                     state.begin_poll(now);
-                    let cursor = state.committed.clone();
-                    let page = loop {
-                        if database_retry.failures > 0
-                            && let Some(stop) = wait_database_retry(
-                                Instant::now(), &mut ctrl_msg_recv, &mut metrics,
-                                &admission, &stopping,
-                            ).await?
-                        {
-                            return Ok(stopped_state(stop, &metrics));
-                        }
-                        if let Some(metrics) = metrics.as_mut() {
-                            metrics.polls.add(1);
-                        }
-                        let page = match adapter.begin_operation() {
-                            Ok(cancellation) => match await_database_operation_or_stop(
-                                adapter.execute(&query, &cursor),
-                                cancellation,
-                                &mut ctrl_msg_recv,
-                                &mut metrics,
-                                &lease.abandoned,
-                                &admission,
-                                &stopping,
-                            ).await? {
-                                OperationOutcome::Completed(result) => result,
-                                OperationOutcome::Stopped(stop) => {
-                                    return Ok(stopped_state(stop, &metrics));
+                    if state.retained.is_none() {
+                        let cursor = state.committed.clone();
+                        let page = loop {
+                            if database_retry.failures > 0
+                                && let Some(stop) = wait_database_retry(
+                                    Instant::now(), &mut ctrl_msg_recv, &mut metrics,
+                                    &admission, &stopping,
+                                ).await?
+                            {
+                                return Ok(stopped_state(stop, &mut metrics));
+                            }
+                            let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
+                            let on_failure = || {
+                                if let Some(collection) = &collection {
+                                    collection.cancel();
                                 }
-                            },
-                            Err(error) => Err(error),
+                            };
+                            let page = match adapter.begin_operation() {
+                                Ok(cancellation) => match await_database_operation_or_stop(
+                                    adapter.execute(&query, &cursor, &on_failure),
+                                    cancellation,
+                                    &mut ctrl_msg_recv,
+                                    &mut metrics,
+                                    &lease.abandoned,
+                                    &admission,
+                                    &stopping,
+                                ).await? {
+                                    OperationOutcome::Completed(result) => result,
+                                    OperationOutcome::Stopped(stop) => {
+                                        return Ok(stopped_state(stop, &mut metrics));
+                                    }
+                                },
+                                Err(error) => Err(error),
+                            };
+                            match page {
+                                Ok(page) => {
+                                    database_retry.recovered(&source_id);
+                                    break page;
+                                }
+                                Err(error) => {
+                                    if let Some(metrics) = metrics.as_mut() {
+                                        metrics.collection_failed();
+                                        metrics.operational.query_failures.add(1);
+                                    }
+                                    if A::should_pause_source(&error) {
+                                        state.pause_source();
+                                        admission.interrupt_cycle();
+                                        encoder.release_scratch();
+                                        otel_warn!(
+                                            "database_receiver.source_paused",
+                                            source_id = source_id.as_str(),
+                                            error = %error,
+                                            message = "Database query exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
+                                        );
+                                        continue 'receiver;
+                                    }
+                                    database_retry.failed::<A>(
+                                        error, "execute", &source_id, &effect_handler,
+                                    )?;
+                                    admission.interrupt_cycle();
+                                    encoder.release_scratch();
+                                    match prepare_database(
+                                        &mut adapter, &query, &mut database_retry, &source_id,
+                                        &mut ctrl_msg_recv, &effect_handler, &mut metrics,
+                                        &lease.abandoned, &admission, &stopping,
+                                    ).await? {
+                                        OperationOutcome::Completed(_) => {}
+                                        OperationOutcome::Stopped(stop) => {
+                                            return Ok(stopped_state(stop, &mut metrics));
+                                        }
+                                    }
+                                }
+                            }
                         };
-                        match page {
-                            Ok(page) => {
-                                database_retry.recovered(&source_id);
-                                break page;
+                        let observed_time = observed_time_unix_nano().map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                        })?;
+                        let limit = query.max_batch_bytes();
+                        // One bounded page per receiver; encoding is CPU-intensive and
+                        // must not monopolize the thread-per-core engine runtime.
+                        // Move the single-owner cache into the job and back, avoiding
+                        // per-poll configuration clones or a shared mutable cache.
+                        let validation_cursor = state.committed.clone();
+                        let encoding = worker.run(move || {
+                            let encoded = ensure_page_advanced(&validation_cursor, &page)
+                                .map(|()| encoder.encode_page(page, observed_time, limit));
+                            (encoder, encoded)
+                        }).map_err(|error| receiver_error(
+                            &effect_handler, ReceiverErrorKind::Other, error,
+                        ))?;
+                        let (returned_encoder, encoded) = match await_database_operation_or_stop(
+                            encoding, NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
+                        ).await? {
+                            OperationOutcome::Completed(result) => result,
+                            OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
+                        }.map_err(|error| receiver_error(
+                            &effect_handler, ReceiverErrorKind::Other, error,
+                        ))?;
+                        encoder = returned_encoder;
+                        if admission.state.should_shed_ingress() {
+                            encoder.release_scratch();
+                        }
+                        let encoded = encoded.map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                        })?;
+                        let encoded = match encoded {
+                            Ok(Some(encoded)) => encoded,
+                            Ok(None) => {
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.collection_succeeded();
+                                }
+                                state.finish_cycle(query.interval(), Instant::now());
+                                continue;
                             }
                             Err(error) => {
                                 if let Some(metrics) = metrics.as_mut() {
-                                    metrics.query_failures.add(1);
+                                    metrics.collection_failed();
                                 }
-                                if A::should_pause_source(&error) {
+                                if should_pause_encoding_error(&error) {
                                     state.pause_source();
                                     admission.interrupt_cycle();
                                     encoder.release_scratch();
@@ -833,98 +1005,45 @@ where
                                         "database_receiver.source_paused",
                                         source_id = source_id.as_str(),
                                         error = %error,
-                                        message = "Database query exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
+                                        message = "Snapshot encoding exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
                                     );
                                     continue 'receiver;
                                 }
-                                database_retry.failed::<A>(
-                                    error, "execute", &source_id, &effect_handler,
-                                )?;
-                                admission.interrupt_cycle();
-                                encoder.release_scratch();
-                                match prepare_database(
-                                    &mut adapter, &query, &mut database_retry, &source_id,
-                                    &mut ctrl_msg_recv, &effect_handler, &mut metrics,
-                                    &lease.abandoned, &admission, &stopping,
-                                ).await? {
-                                    OperationOutcome::Completed(_) => {}
-                                    OperationOutcome::Stopped(stop) => {
-                                        return Ok(stopped_state(stop, &metrics));
-                                    }
-                                }
+                                // An oversized first row or an invalid mapping
+                                // cannot be skipped without losing data.
+                                return Err(receiver_error(
+                                    &effect_handler,
+                                    ReceiverErrorKind::Configuration,
+                                    error,
+                                ));
                             }
+                        };
+                        ensure_cursor_advanced(&state.committed, &encoded.candidate).map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                        })?;
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.collection_succeeded();
+                            metrics.operational.retained_bytes.set(encoded.encoded_bytes as u64);
+                            metrics.operational.event_time_fallbacks.add(encoded.event_time_fallbacks as u64);
                         }
-                    };
-                    let observed_time = observed_time_unix_nano().map_err(|error| {
-                        receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-                    })?;
-                    let limit = query.max_batch_bytes();
-                    // One bounded page per receiver; encoding is CPU-intensive and
-                    // must not monopolize the thread-per-core engine runtime.
-                    // Move the single-owner cache into the job and back, avoiding
-                    // per-poll configuration clones or a shared mutable cache.
-                    let validation_cursor = state.committed.clone();
-                    let encoding = worker.run(move || {
-                        let encoded = ensure_page_advanced(&validation_cursor, &page)
-                            .map(|()| encoder.encode_page(page, observed_time, limit));
-                        (encoder, encoded)
-                    }).map_err(|error| receiver_error(
-                        &effect_handler, ReceiverErrorKind::Other, error,
-                    ))?;
-                    let (returned_encoder, encoded) = match await_database_operation_or_stop(
-                        encoding, NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
-                    ).await? {
-                        OperationOutcome::Completed(result) => result,
-                        OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &metrics)),
-                    }.map_err(|error| receiver_error(
-                        &effect_handler, ReceiverErrorKind::Other, error,
-                    ))?;
-                    encoder = returned_encoder;
-                    if admission.state.should_shed_ingress() {
-                        encoder.release_scratch();
+                        if encoded.event_time_fallbacks > 0 {
+                            otel_warn!(
+                                "database_receiver.event_time_fallback",
+                                source_id = source_id.as_str(),
+                                records = encoded.event_time_fallbacks as u64,
+                                message = "Database records used observation time because source event time was outside the OTLP range"
+                            );
+                        }
+                        state.retain(encoded, nack_backoff);
                     }
-                    let encoded = encoded.map_err(|error| {
-                        receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-                    })?;
-                    let encoded = match encoded {
-                        Ok(Some(encoded)) => encoded,
-                        Ok(None) => {
-                            state.finish_cycle(query.interval(), Instant::now());
-                            continue;
-                        }
-                        Err(error) => {
-                            if should_pause_encoding_error(&error) {
-                                state.pause_source();
-                                admission.interrupt_cycle();
-                                encoder.release_scratch();
-                                otel_warn!(
-                                    "database_receiver.source_paused",
-                                    source_id = source_id.as_str(),
-                                    error = %error,
-                                    message = "Snapshot encoding exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
-                                );
-                                continue 'receiver;
-                            }
-                            // An oversized first row or an invalid mapping
-                            // cannot be skipped without losing data.
-                            return Err(receiver_error(
-                                &effect_handler,
-                                ReceiverErrorKind::Configuration,
-                                error,
-                            ));
-                        }
-                    };
-                    let EncodedPage {
-                        mut pdata,
-                        candidate,
-                        row_count,
-                        encoded_bytes,
-                        deferred_rows,
-                        event_time_fallbacks,
-                    } = encoded;
-                    ensure_cursor_advanced(&state.committed, &candidate).map_err(|error| {
-                        receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-                    })?;
+
+                    let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
+                    // The pristine context never receives a subscription. Cloning
+                    // pdata shares its immutable Bytes allocation, not row/encoding work.
+                    let mut pdata = retained.pdata.clone();
+                    let row_count = retained.row_count;
+                    let encoded_bytes = retained.encoded_bytes;
+                    let deferred_rows = retained.deferred_rows;
 
                     let batch_id = state.next_batch_id;
                     let mut call_data = CallData::new();
@@ -946,27 +1065,16 @@ where
                     {
                         SendOutcome::Sent => {}
                         SendOutcome::Stopped(stop) => {
-                            return Ok(stopped_state(stop, &metrics));
+                            return Ok(stopped_state(stop, &mut metrics));
                         }
                     }
-                    // Recording after the successful send keeps the pending
-                    // page and the emitted batch ID consistent on every path.
-                    state.record_sent(candidate);
+                    // Record only after delivery is confirmed by send success
+                    // or its matching ACK, keeping the emitted ID consistent.
+                    state.record_sent();
                     if let Some(metrics) = metrics.as_mut() {
-                        metrics.batches_sent.add(1);
-                        metrics.rows_sent.add(row_count as u64);
-                        metrics.encoded_bytes_sent.add(encoded_bytes as u64);
-                        metrics
-                            .event_time_fallbacks
-                            .add(event_time_fallbacks as u64);
-                    }
-                    if event_time_fallbacks > 0 {
-                        otel_warn!(
-                            "database_receiver.event_time_fallback",
-                            source_id = source_id.as_str(),
-                            records = event_time_fallbacks as u64,
-                            message = "Database records used observation time because source event time was outside the OTLP range"
-                        );
+                        metrics.operational.batches_sent.add(1);
+                        metrics.operational.rows_sent.add(row_count as u64);
+                        metrics.operational.encoded_bytes_sent.add(encoded_bytes as u64);
                     }
                     otel_debug!(
                         "database_receiver.page_sent",
@@ -980,61 +1088,82 @@ where
             }
         }
         }.await;
-        let deadline = worker_stop_deadline(stopping.request.get().map_or_else(
+        if let Some(metrics) = metrics.as_mut() {
+            metrics.collection_failed();
+        }
+        let cleanup_deadline = worker_stop_deadline(stopping.request.get().map_or_else(
             || Instant::now() + WORKER_STOP_TIMEOUT,
             StopRequest::deadline,
         ));
-        // Both cleanup paths get the same budget and are polled even when it
-        // has expired. Never block this core on a std::thread::JoinHandle.
-        let (adapter_stopped, scraper_stopped) = tokio::join!(
-            tokio::time::timeout_at(deadline.into(), adapter.shutdown()),
-            async {
-                match worker {
-                    Some(worker) => worker.stop(deadline).await,
-                    None => Ok(()),
+        let cleanup_result = async {
+            // Both cleanup paths get the same budget and are polled even when it
+            // has expired. Never block this core on a std::thread::JoinHandle.
+            let (adapter_stopped, scraper_stopped) = tokio::join!(
+                tokio::time::timeout_at(cleanup_deadline.into(), adapter.shutdown()),
+                async {
+                    match worker {
+                        Some(worker) => worker.stop(cleanup_deadline).await,
+                        None => Ok(()),
+                    }
                 }
+            );
+            if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
+                // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
+                lease.abandoned.set(false);
+                lease.cleanup_joined.set(true);
+            } else {
+                lease.abandoned.set(true);
             }
-        );
-        if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
-            // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
-            lease.abandoned.set(false);
-            lease.cleanup_joined.set(true);
-        } else {
-            lease.abandoned.set(true);
+            if let Ok(Err(error)) = adapter_stopped {
+                return Err(receiver_error(
+                    &effect_handler,
+                    A::classify_error(&error),
+                    AdapterCleanupError(error),
+                ));
+            }
+            if let Err(error) = scraper_stopped {
+                return Err(receiver_error(
+                    &effect_handler,
+                    ReceiverErrorKind::Shutdown,
+                    error,
+                ));
+            }
+            if lease.abandoned.get() {
+                return Err(receiver_error(
+                    &effect_handler,
+                    ReceiverErrorKind::Shutdown,
+                    WorkerStopDeadline,
+                ));
+            }
+            // Notification can itself wait on the runtime control channel. Complete
+            // cleanup first so a blocked notification cannot consume its reservation.
+            if result.is_ok()
+                && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
+            {
+                tokio::time::timeout_at(deadline.into(), effect_handler.notify_receiver_drained())
+                    .await
+                    .map_err(|error| {
+                        receiver_error(&effect_handler, ReceiverErrorKind::Shutdown, error)
+                    })??;
+            }
+            Ok(())
         }
-        if let Ok(Err(error)) = adapter_stopped {
-            return Err(receiver_error(
-                &effect_handler,
-                A::classify_error(&error),
-                AdapterCleanupError(error),
-            ));
+        .await;
+        let (terminal, result) = receiver_terminal_state(result, &stopping, &mut metrics, || {
+            effect_handler.terminal_metrics_deadline()
+        });
+        let result = cleanup_result.and(result);
+        if let Err(error) = result {
+            if let Err(report_error) = effect_handler.report_terminal_metrics(terminal).await {
+                otel_warn!(
+                    "database_receiver.terminal_metrics_failed",
+                    source_id = source_id.as_str(),
+                    error = %report_error
+                );
+            }
+            return Err(error);
         }
-        if let Err(error) = scraper_stopped {
-            return Err(receiver_error(
-                &effect_handler,
-                ReceiverErrorKind::Shutdown,
-                error,
-            ));
-        }
-        if lease.abandoned.get() {
-            return Err(receiver_error(
-                &effect_handler,
-                ReceiverErrorKind::Shutdown,
-                WorkerStopDeadline,
-            ));
-        }
-        // Notification can itself wait on the runtime control channel. Complete
-        // cleanup first so a blocked notification cannot consume its reservation.
-        if result.is_ok()
-            && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
-        {
-            tokio::time::timeout_at(deadline.into(), effect_handler.notify_receiver_drained())
-                .await
-                .map_err(|error| {
-                    receiver_error(&effect_handler, ReceiverErrorKind::Shutdown, error)
-                })??;
-        }
-        result
+        Ok(terminal)
     }
 }
 
@@ -1058,8 +1187,12 @@ impl Default for RetryBackoff {
 
 impl RetryBackoff {
     fn next_delay(&mut self) -> Duration {
+        self.next_delay_capped(RETRY_MAX)
+    }
+
+    fn next_delay_capped(&mut self, cap: Duration) -> Duration {
         let delay = self.next;
-        self.next = delay.saturating_mul(2).min(RETRY_MAX);
+        self.next = delay.saturating_mul(2).min(cap);
         delay
     }
 }
@@ -1119,7 +1252,7 @@ impl DatabaseRetry {
 async fn wait_database_retry(
     retry_at: Instant,
     controls: &mut local::ControlChannel<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     admission: &PollAdmission,
     stopping: &StopState,
 ) -> Result<Option<StopRequest>, Error> {
@@ -1150,7 +1283,7 @@ async fn prepare_database<A: DriverAdapter>(
     source_id: &str,
     controls: &mut local::ControlChannel<OtapPdata>,
     effects: &local::EffectHandler<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     abandoned: &Cell<bool>,
     admission: &PollAdmission,
     stopping: &StopState,
@@ -1171,7 +1304,7 @@ async fn prepare_database<A: DriverAdapter>(
             let result = match adapter.begin_operation() {
                 Ok(cancellation) => {
                     if let Some(metrics) = metrics.as_mut() {
-                        metrics.reconnects.add(1);
+                        metrics.operational.reconnects.add(1);
                     }
                     match await_database_operation_or_stop(
                         adapter.reconnect(query),
@@ -1301,8 +1434,9 @@ async fn deadline_elapsed(deadline: Option<Instant>) {
 /// Waits until the next poll is due, or forever when polling is blocked.
 async fn poll_due(next_poll: Instant, can_poll: bool) {
     if can_poll {
-        if next_poll > Instant::now() {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(next_poll)).await;
+        let next_poll = tokio::time::Instant::from_std(next_poll);
+        if next_poll > tokio::time::Instant::now() {
+            tokio::time::sleep_until(next_poll).await;
         }
     } else {
         std::future::pending::<()>().await;
@@ -1337,7 +1471,7 @@ async fn commit_checkpoint(
     source_id: &str,
     batch_id: u64,
     effect_handler: &local::EffectHandler<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     abandoned: &Cell<bool>,
     ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
     stopping: &StopState,
@@ -1396,8 +1530,9 @@ async fn commit_checkpoint(
             Ok((checkpoint, outcome)) => {
                 *consecutive_failures = 0;
                 if let Some(metrics) = metrics.as_mut() {
-                    metrics.checkpoint_commits.add(1);
+                    metrics.record_checkpoint(Outcome::Success);
                     metrics
+                        .operational
                         .checkpoint_cleanup_failures
                         .add(outcome.cleanup_failures as u64);
                 }
@@ -1406,7 +1541,8 @@ async fn commit_checkpoint(
                         "database_receiver.checkpoint_cleanup_failed",
                         source_id = source_id,
                         failures = outcome.cleanup_failures as u64,
-                        message = "Database receiver could not remove stale checkpoint revisions"
+                        message =
+                            "Database receiver checkpoint directory or stale-file cleanup failed"
                     );
                 }
                 otel_debug!(
@@ -1421,6 +1557,9 @@ async fn commit_checkpoint(
                 return Ok(CommitOutcome::Committed(checkpoint));
             }
             Err(error) => {
+                if let Some(metrics) = metrics.as_mut() {
+                    metrics.record_checkpoint(Outcome::Failure);
+                }
                 admission.interrupt_cycle();
                 if let Some(stop @ StopRequest::Shutdown(_)) = stopping.request.get() {
                     return Ok(CommitOutcome::Stopped(stop));
@@ -1433,9 +1572,6 @@ async fn commit_checkpoint(
                 // The in-memory cursor is never advanced on a failed write, so
                 // a later retry or restart replays the same page.
                 *consecutive_failures = consecutive_failures.saturating_add(1);
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics.checkpoint_failures.add(1);
-                }
                 otel_warn!(
                     "database_receiver.checkpoint_failed",
                     source_id = source_id,
@@ -1495,7 +1631,7 @@ async fn await_database_operation_or_stop<F, T, C>(
     operation: F,
     cancellation: C,
     ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     abandoned: &Cell<bool>,
     admission: &PollAdmission,
     stopping: &StopState,
@@ -1518,7 +1654,7 @@ where
                         if let Some(stop) = stop_request(&control) {
                             let stop = stopping.record(stop, Instant::now());
                             if let Some(metrics) = metrics.as_mut() {
-                                metrics.cancellations.add(1);
+                                metrics.operational.cancellations.add(1);
                             }
                             let deadline = stopping.wait_deadline.get().expect("stop recorded");
                             if !cancel_and_join(operation.as_mut(), &cancellation, deadline).await {
@@ -1529,7 +1665,8 @@ where
                     }
                     Err(error) => {
                         if let Some(metrics) = metrics.as_mut() {
-                            metrics.cancellations.add(1);
+                            metrics.collection_failed();
+                            metrics.operational.cancellations.add(1);
                         }
                         if !cancel_and_join(operation.as_mut(), &cancellation, Instant::now() + WORKER_STOP_TIMEOUT).await {
                             abandoned.set(true);
@@ -1575,7 +1712,7 @@ async fn send_or_stop(
     ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
     effect_handler: &local::EffectHandler<OtapPdata>,
     state: &mut ReceiverState,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     stopping: &StopState,
     deferred_feedback: &mut Option<NodeControlMsg<OtapPdata>>,
     generation: u64,
@@ -1613,6 +1750,20 @@ async fn send_or_stop(
                     NodeControlMsg::DrainIngress { deadline, .. } => {
                         state.begin_drain();
                         _ = stopping.record(StopRequest::Drain(deadline), Instant::now());
+                        // Shared output can deliver and return feedback before its sender
+                        // completes accounting. Poll once without waiting so a
+                        // ready send finishes bookkeeping (or propagates failure).
+                        // Synthetic feedback cannot bypass an unresolved send or
+                        // extend the existing drain wait cutoff.
+                        if matches!(deferred_feedback, Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)))
+                            && let std::task::Poll::Ready(result) =
+                                std::future::poll_fn(|cx| {
+                                    std::task::Poll::Ready(send.as_mut().poll(cx))
+                                }).await
+                        {
+                            result.map_err(Error::from)?;
+                            return Ok(SendOutcome::Sent);
+                        }
                     }
                     NodeControlMsg::Shutdown { deadline, .. } => {
                         let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
@@ -1626,7 +1777,8 @@ async fn send_or_stop(
                         };
                         // Only one page can be in flight. Retain its first feedback
                         // without allowing stale or duplicate messages to grow a queue.
-                        if deferred_feedback.is_none()
+                        if stopping.request.get().is_none()
+                            && deferred_feedback.is_none()
                             && batch_id_from_call_data(calldata, generation) == Some(state.next_batch_id)
                         {
                             *deferred_feedback = Some(control);
@@ -1645,16 +1797,16 @@ async fn send_or_stop(
     }
 }
 
-fn count_stale_feedback(metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>) {
+fn count_stale_feedback(metrics: &mut Option<DatabaseReceiverMetrics>) {
     if let Some(metrics) = metrics.as_mut() {
-        metrics.stale_feedback.add(1);
+        metrics.operational.stale_feedback.add(1);
     }
 }
 
 /// During query/encoding and checkpoint waits, no new feedback can be accepted.
 fn count_discarded_feedback(
     control: &NodeControlMsg<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
 ) {
     if matches!(control, NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)) {
         count_stale_feedback(metrics);
@@ -1665,15 +1817,17 @@ fn count_discarded_feedback(
 /// The caller retains phase-specific ACK, drain and shutdown behavior.
 fn handle_common_control(
     control: NodeControlMsg<OtapPdata>,
-    metrics: &mut Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
     admission: &PollAdmission,
 ) -> Option<NodeControlMsg<OtapPdata>> {
     match control {
         NodeControlMsg::CollectTelemetry {
             mut metrics_reporter,
         } => {
-            if let Some(metrics) = metrics.as_mut() {
-                _ = metrics_reporter.report(metrics);
+            if let Some(metrics) = metrics.as_mut()
+                && let Err(error) = metrics.report(&mut metrics_reporter)
+            {
+                otel_warn!("database_receiver.telemetry_failed", error = %error);
             }
             None
         }
@@ -1683,10 +1837,11 @@ fn handle_common_control(
         }
         control => {
             if let (Some(stop), Some(metrics)) = (stop_request(&control), metrics.as_mut()) {
-                match stop {
-                    StopRequest::Drain(_) => metrics.drains.add(1),
-                    StopRequest::Shutdown(_) => metrics.shutdowns.add(1),
-                }
+                metrics.collection_failed();
+                metrics.record_lifecycle(match stop {
+                    StopRequest::Drain(_) => DatabaseLifecycle::Drain,
+                    StopRequest::Shutdown(_) => DatabaseLifecycle::Shutdown,
+                });
             }
             Some(control)
         }
@@ -1701,13 +1856,35 @@ fn stop_request(control: &NodeControlMsg<OtapPdata>) -> Option<StopRequest> {
     }
 }
 
+fn receiver_terminal_state(
+    result: Result<TerminalState, Error>,
+    stopping: &StopState,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
+    fallback_deadline: impl FnOnce() -> Instant,
+) -> (TerminalState, Result<(), Error>) {
+    match result {
+        Ok(terminal) => (terminal, Ok(())),
+        Err(error) => {
+            let stop = stopping
+                .request
+                .get()
+                .unwrap_or_else(|| StopRequest::Shutdown(fallback_deadline()));
+            (stopped_state(stop, metrics), Err(error))
+        }
+    }
+}
+
 fn stopped_state(
     stop: StopRequest,
-    metrics: &Option<MetricSet<DatabaseReceiverMetrics>>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
 ) -> TerminalState {
     let deadline = stop.deadline();
     match metrics {
-        Some(metrics) => TerminalState::new(deadline, [metrics.snapshot()]),
+        Some(metrics) => {
+            // Returning drops the local page, including shutdown during replay backoff.
+            metrics.operational.retained_bytes.set(0);
+            TerminalState::new(deadline, metrics.terminal_snapshots())
+        }
         None => TerminalState::new::<[MetricSetSnapshot; 0]>(deadline, []),
     }
 }

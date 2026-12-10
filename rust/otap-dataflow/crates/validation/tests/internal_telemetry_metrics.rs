@@ -138,7 +138,7 @@ fn decode_test_metrics(bytes: &[u8]) -> ((String, String, i64), i64) {
                 continue;
             }
             for metric in scope_metrics.metrics {
-                if metric.name != VIEWED_METRIC_NAME && metric.name != "emitted" {
+                if metric.name != VIEWED_METRIC_NAME && metric.name != "test.its.pipeline.emitted" {
                     continue;
                 }
                 let metric_name = metric.name;
@@ -296,6 +296,7 @@ groups: {{}}
     let pipeline_id = observability_pipeline.pipeline_id.clone();
     let channel_capacity = observability_pipeline.policies.channel_capacity.clone();
     let telemetry_policy = observability_pipeline.policies.telemetry.clone();
+    let codecs_config = observability_pipeline.codecs;
     let controller_context = ControllerContext::new(registry.clone());
     let pipeline_context = controller_context.pipeline_context_with(
         pipeline_group_id.clone(),
@@ -311,6 +312,7 @@ groups: {{}}
             observability_pipeline.pipeline,
             channel_capacity.clone(),
             telemetry_policy,
+            codecs_config,
             std::collections::BTreeMap::new(),
             None,
             Some(internal_settings),

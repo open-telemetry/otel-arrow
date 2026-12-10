@@ -155,6 +155,7 @@ pub struct LineFrame {
     pub body: LineBody,
     /// Exact body bytes for clean preserve-raw text, needed if later multiline
     /// content changes the grouped representation. Byte bodies need no shadow.
+    /// Validated standalone ASCII lines already own the exact text and omit the shadow.
     /// Charge this buffer's capacity separately from the decoded body.
     pub source_body: Option<Vec<u8>>,
     /// Exact source bytes represented by the body.
@@ -179,7 +180,9 @@ pub struct LineFrame {
 #[derive(Debug)]
 #[must_use = "advance input by consumed and retain any returned frame"]
 pub struct LineStep {
-    /// Fresh input bytes accepted this call (at most the decoder's per-call bound).
+    /// Fresh input bytes accepted by this call. [`LineFramer::next`] accepts at most four.
+    /// In standalone UTF-8 line mode, `scheduler_step` can accept one complete eligible
+    /// ASCII line of up to 512 bytes including LF.
     pub consumed: usize,
     /// At most one frame. Stop calling to apply backpressure.
     pub frame: Option<LineFrame>,
@@ -309,7 +312,57 @@ impl LineFramer {
         })
     }
 
-    /// Processes at most one decoded unit or retained overflow unit.
+    /// Standalone UTF-8 line scheduling can consume one complete eligible ASCII line.
+    /// The 512-byte bound includes LF. A 512-byte line fits; a 513-byte line uses scalar steps.
+    /// Ineligible input falls back to [`Self::next`].
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn scheduler_step(&mut self, input: &[u8]) -> Result<LineStep, LineFailure> {
+        let Some((body, end)) = self.take_ascii_line(input) else {
+            return self.next(self.next_expected_input_offset(), input);
+        };
+        debug_assert!(self.text.is_empty() && self.raw.is_empty());
+        let consumed = body.len() + 1;
+        self.text
+            .try_reserve_exact(body.len())
+            .map_err(|_| self.failure(LineError::Allocation, consumed))?;
+        self.text.push_str(body);
+        self.body_range.end = end - 1;
+        // Validation covered the complete line. The owned text contains its exact body bytes.
+        let frame = self
+            .emit_with_shadow(end, end - 1, LineEnding::Lf, false)
+            .map_err(|error| self.failure(error, consumed))?;
+        Ok(LineStep {
+            consumed,
+            advanced: true,
+            frame: Some(frame),
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn take_ascii_line<'a>(&mut self, input: &'a [u8]) -> Option<(&'a str, u64)> {
+        if self.frame_start != self.processed_end
+            || !matches!(self.state, State::Line)
+            || self.pending.is_some()
+            || self.completing.is_some()
+            || self.terminal_error.is_some()
+            || self.config.encoding != Encoding::Utf8
+        {
+            return None;
+        }
+        // The work budget includes LF. The configured body limit excludes it.
+        const LOOKAHEAD: usize = 512;
+        let len = input.len().min(LOOKAHEAD).min(self.limit + 1);
+        let lf = memchr::memchr(b'\n', &input[..len])?;
+        let body = &input[..lf];
+        if !body.is_ascii() {
+            return None;
+        }
+        let text = std::str::from_utf8(body).ok()?;
+        let end = self.decoder.advance_ascii_line(self.frame_start, lf + 1)?;
+        Some((text, end))
+    }
+
+    /// Processes at most one decoded unit or retained overflow unit, accepting at most four fresh bytes.
     ///
     /// Empty input drains complete pending work, never completes an incomplete
     /// line. Both success and failure report exact fresh-byte consumption.
@@ -546,6 +599,16 @@ impl LineFramer {
         body_end: u64,
         ending: LineEnding,
     ) -> Result<LineFrame, LineError> {
+        self.emit_with_shadow(end, body_end, ending, self.keeps_raw())
+    }
+
+    fn emit_with_shadow(
+        &mut self,
+        end: u64,
+        body_end: u64,
+        ending: LineEnding,
+        keep_text_shadow: bool,
+    ) -> Result<LineFrame, LineError> {
         let is_last = ending != LineEnding::Split;
         let (fragment, continuation) = if let State::Split(coordinates) = self.state {
             let continuation = if is_last {
@@ -577,7 +640,7 @@ impl LineFramer {
             self.text.clear();
             (LineBody::Bytes(std::mem::take(&mut self.raw)), None)
         } else {
-            let shadow = self.keeps_raw().then(|| std::mem::take(&mut self.raw));
+            let shadow = keep_text_shadow.then(|| std::mem::take(&mut self.raw));
             (LineBody::Text(std::mem::take(&mut self.text)), shadow)
         };
         let frame = LineFrame {

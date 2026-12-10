@@ -3,7 +3,7 @@
 
 //! End-to-end integration test for the WASM host-kernel processor plugin.
 //!
-//! Builds standalone `wasm32-wasip3` guests with Rust nightly. The reference
+//! Builds standalone `wasm32-wasip3` guests with Rust stable. The reference
 //! `severity-filter` proves the normal end-to-end processor path and import
 //! allowlist, while the purpose-built test guest exercises startup failures.
 
@@ -34,9 +34,15 @@ fn build_guest_wasm(plugin_dir: &str, artifact: &str) -> PathBuf {
 
     let status = Command::new("rustup")
         .current_dir(&guest_dir)
+        // Host coverage flags and wrappers must not instrument the WASM
+        // guest, whose target does not provide the profiler runtime.
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .args([
             "run",
-            "nightly",
+            "stable",
             "cargo",
             "build",
             "--release",
@@ -44,12 +50,12 @@ fn build_guest_wasm(plugin_dir: &str, artifact: &str) -> PathBuf {
             "wasm32-wasip3",
         ])
         .status()
-        .expect("failed to spawn rustup to build the guest plugin with nightly cargo");
+        .expect("failed to spawn rustup to build the guest plugin with stable cargo");
     assert!(
         status.success(),
         "building guest plugin {plugin_dir} failed; ensure the \
-         nightly toolchain and wasm32-wasip3 target are installed \
-         (`rustup target add --toolchain nightly wasm32-wasip3`)"
+         stable toolchain (Rust 1.100 or newer) and wasm32-wasip3 target are installed \
+         (`rustup toolchain install stable --profile minimal --target wasm32-wasip3`)"
     );
 
     let wasm = guest_dir
@@ -248,12 +254,12 @@ fn guest_imports_only_the_sandboxed_interfaces() {
     let unexpected: Vec<&String> = imports
         .iter()
         .filter(|name| {
-            !matches!(
+            !(matches!(
                 name.as_str(),
                 "otel:otap-dataflow-plugin/otel-kernels@0.1.0"
                     | "otel:otap-dataflow-plugin/host-services@0.1.0"
-            ) && !(name.starts_with("wasi:cli/") && name.ends_with("@0.3.0"))
-                && !(name.starts_with("wasi:clocks/") && name.ends_with("@0.3.0"))
+            ) || (name.starts_with("wasi:cli/") && name.ends_with("@0.3.0"))
+                || (name.starts_with("wasi:clocks/") && name.ends_with("@0.3.0")))
         })
         .collect();
     assert!(

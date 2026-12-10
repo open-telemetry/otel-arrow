@@ -6,8 +6,8 @@
 use super::sql::SqlServerStatement;
 use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
 use otel_arrow_dfe_scraper::database::{
-    CatchUpConfig, CheckpointConfig, CompiledQuery, OutputConfig, PollingConfig, ScalarValue,
-    WatermarkConfig,
+    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseEndpoint, DatabaseSystem,
+    LogicalSourceId, OutputConfig, PollingConfig, ScalarValue, SourceContext, WatermarkConfig,
 };
 use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -21,6 +21,7 @@ pub struct SqlServerReceiverConfig {
     statement: SqlServerStatement,
     checkpoint: CheckpointConfig,
     fingerprint: String,
+    logical_source_id: LogicalSourceId,
 }
 
 impl<'de> Deserialize<'de> for SqlServerReceiverConfig {
@@ -41,7 +42,13 @@ impl fmt::Debug for SqlServerReceiverConfig {
 }
 
 impl SqlServerReceiverConfig {
-    /// Returns the non-secret logical source identifier.
+    /// Returns database/query identity independently of checkpoint paths and node names.
+    #[must_use]
+    pub fn logical_source_id(&self) -> &LogicalSourceId {
+        &self.logical_source_id
+    }
+
+    /// Returns the non-secret output label and checkpoint namespace.
     #[must_use]
     pub fn source_id(&self) -> &str {
         &self.source_id
@@ -77,14 +84,10 @@ impl SqlServerReceiverConfig {
         &self.fingerprint
     }
 
-    /// Returns the bound TOP value, including the snapshot overflow probe.
+    /// Returns the row ceiling including the overflow or successor probe.
     #[must_use]
     pub fn page_limit(&self) -> usize {
-        self.query.max_rows()
-            + usize::from(matches!(
-                self.query.watermark(),
-                otel_arrow_dfe_scraper::database::CompiledWatermark::Snapshot
-            ))
+        self.query.max_rows() + 1
     }
 
     fn compile(mut raw: RawConfig) -> Result<Self, SqlServerConfigError> {
@@ -113,28 +116,24 @@ impl SqlServerReceiverConfig {
             .validate()
             .map_err(|e| SqlServerConfigError(e.to_string()))?;
 
-        let output = match &mut raw.watermark {
-            WatermarkConfig::Snapshot {} => OutputConfig::default(),
+        let validation_columns = match &mut raw.watermark {
+            WatermarkConfig::Snapshot {} => vec![],
             WatermarkConfig::Scalar {
                 column, initial, ..
             } => {
                 super::sql::validate_column_name(column)?;
-                let timestamp_column = match initial {
-                    ScalarValue::Int64(_) => None,
+                match initial {
+                    ScalarValue::Int64(_) => {}
                     ScalarValue::Timestamp(value) => {
                         *value = normalize_timestamp(value)?;
-                        Some(column.clone())
                     }
                     ScalarValue::UInt64(_) | ScalarValue::String(_) => {
                         return Err(error(
                             "SQL Server scalar cursors support only int64 and datetime2 timestamps",
                         ));
                     }
-                };
-                OutputConfig {
-                    timestamp_column,
-                    validation_columns: vec![column.clone()],
                 }
+                vec![column.clone()]
             }
             WatermarkConfig::Composite {
                 timestamp,
@@ -143,13 +142,25 @@ impl SqlServerReceiverConfig {
                 super::sql::validate_column_name(&timestamp.column)?;
                 super::sql::validate_column_name(&tie_breaker.column)?;
                 timestamp.initial = normalize_timestamp(&timestamp.initial)?;
-                OutputConfig {
-                    timestamp_column: Some(timestamp.column.clone()),
-                    validation_columns: vec![tie_breaker.column.clone()],
-                }
+                vec![tie_breaker.column.clone()]
             }
         };
-        let statement = SqlServerStatement::compile(&raw.query.statement, &raw.watermark)?;
+        let output = OutputConfig {
+            timestamp_column: raw.query.event_time_column.clone(),
+            validation_columns,
+        };
+        let query = CompiledQuery::compile_receiver(
+            raw.query.statement.clone(),
+            polling,
+            &raw.watermark,
+            &raw.checkpoint,
+            output,
+        )
+        .map_err(|e| SqlServerConfigError(e.to_string()))?;
+        if let Some(name) = raw.query.event_time_column.as_deref() {
+            super::sql::validate_column_name(name)?;
+        }
+        let statement = SqlServerStatement::compile(&query)?;
         let fingerprint_input = Fingerprint {
             version: 1,
             database_system: "microsoft.sql_server",
@@ -157,22 +168,29 @@ impl SqlServerReceiverConfig {
             host: &connection.host,
             port: connection.port,
             database: &connection.database,
-            statement: statement.canonical_sql(),
+            statement: statement.fingerprint_sql(),
             watermark: FingerprintWatermark::from(&raw.watermark),
         };
         let bytes = Zeroizing::new(
             serde_json::to_vec(&fingerprint_input)
                 .map_err(|_| error("failed to fingerprint SQL Server configuration"))?,
         );
-        let fingerprint = blake3::hash(&bytes).to_hex().to_string();
-        let query = CompiledQuery::compile(
-            statement.canonical_sql().to_owned(),
-            polling,
-            &raw.watermark,
-            &raw.checkpoint,
-            output,
-        )
-        .map_err(|e| SqlServerConfigError(e.to_string()))?;
+        let legacy = blake3::hash(&bytes).to_hex().to_string();
+        let fingerprint = raw.source_context.as_ref().map_or_else(
+            || legacy.clone(),
+            |context| context.checkpoint_fingerprint(&legacy),
+        );
+        let logical_source_id = LogicalSourceId::new(
+            DatabaseSystem::SqlServer,
+            DatabaseEndpoint::Network {
+                host: &connection.host,
+                port: connection.port,
+                database: &connection.database,
+            },
+            statement.fingerprint_sql(),
+            query.watermark(),
+            raw.source_context.as_ref(),
+        );
         Ok(Self {
             source_id: raw.source_id,
             connection,
@@ -180,6 +198,7 @@ impl SqlServerReceiverConfig {
             statement,
             checkpoint: raw.checkpoint,
             fingerprint,
+            logical_source_id,
         })
     }
 }
@@ -382,6 +401,8 @@ impl Default for TlsConfig {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     source_id: String,
+    #[serde(default)]
+    source_context: Option<SourceContext>,
     connection: RawConnectionConfig,
     query: QueryConfig,
     watermark: WatermarkConfig,
@@ -405,6 +426,8 @@ struct RawConnectionConfig {
 #[serde(deny_unknown_fields)]
 struct QueryConfig {
     statement: String,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     interval: Duration,
     #[serde(default = "default_query_timeout", with = "humantime_serde")]

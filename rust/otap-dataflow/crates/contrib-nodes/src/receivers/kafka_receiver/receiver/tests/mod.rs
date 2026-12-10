@@ -12,6 +12,7 @@ use crate::receivers::kafka_receiver::config::{
     HeaderExtraction, IsolationLevel, KafkaReceiverConfigBuilder, RebalanceStrategy, SignalConfig,
     TransientNackConfig, TransientNackMode,
 };
+use crate::receivers::kafka_receiver::testing::receiver_context;
 
 use crate::common::kafka::MessageFormat;
 use crate::common::kafka::node_harness::KafkaReceiverHarness;
@@ -21,7 +22,7 @@ use crate::common::kafka::test::consumer::{RebalanceTrigger, committed_offset};
 use crate::common::kafka::test::producer::{SendRecord, TestProducer};
 use crate::common::kafka::test::wait::poll_until;
 use crate::common::kafka::test::with_cluster;
-use otel_arrow_dfe_config::transport_headers_policy::{CaptureDefaults, CaptureRule};
+use otel_arrow_dfe_config::context::transport_policy::{CaptureDefaults, CaptureRule};
 use otel_arrow_dfe_engine::context::ControllerContext;
 use otel_arrow_dfe_engine::control::RuntimeControlMsg;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
@@ -591,7 +592,20 @@ fn make_config(
     .expect("test config should be valid")
 }
 
+/// Returns a receiver context with compiled bindings and no capture policy.
 fn make_pipeline_ctx(
+    core_id: usize,
+    num_cores: usize,
+    deployment_generation: u64,
+) -> PipelineContext {
+    receiver_context(
+        uncompiled_pipeline_ctx(core_id, num_cores, deployment_generation),
+        None,
+    )
+}
+
+/// Returns a receiver context without compiled context bindings.
+fn uncompiled_pipeline_ctx(
     core_id: usize,
     num_cores: usize,
     deployment_generation: u64,

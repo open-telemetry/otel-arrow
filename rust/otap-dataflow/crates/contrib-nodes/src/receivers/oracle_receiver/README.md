@@ -34,6 +34,11 @@ exactly once and does not implement every capability proposed in the
 
 ## Getting Started
 
+For startup-only Azure Key Vault credentials, see the
+[AKV Basic Auth provider](../../../../contrib-extensions/src/azure_key_vault_user_pass_auth/README.md)
+and [complete AKV pipeline](../../../../../configs/oracle-akv-console.yaml).
+This uses the same `basic_auth_provider` binding, without local password files.
+
 1. Choose [snapshot polling](#snapshot-mode) for periodic full results, or prepare
    stable rows with a unique, commit-ordered scalar or composite cursor. Read
    [Delivery guarantees](#delivery-guarantees) before choosing a timestamp column.
@@ -72,7 +77,8 @@ including `max_batch_bytes` and `nack_backoff`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `source_id` | string | **required** | Non-empty logical source identity, at most 256 UTF-8 bytes. Used in checkpoints and emitted telemetry; do not include credentials or sensitive connection details. |
+| `source_id` | string | **required** | Non-empty output label and checkpoint namespace, at most 256 UTF-8 bytes. Do not include credentials or sensitive connection details. |
+| `source_context` | object | omitted | Optional effective principal, default schema, and visibility revision; see [logical source context](#logical-source-context). |
 | `connection` | object | **required** | Oracle connection string and Instant Client directory. |
 | `query` | object | **required** | One SQL statement and its polling, row, byte, and timeout limits. |
 | `watermark` | object | **required** | Snapshot selection, or a scalar/composite cursor definition and initial position. |
@@ -81,6 +87,16 @@ including `max_batch_bytes` and `nack_backoff`.
 These fields belong inside a node's `config:` block, not at the pipeline root.
 There is no `queries` list, `query.name`, configurable `query.output`, or
 `query.error_policy` field.
+
+### Logical source context
+
+Optional top-level `source_context: {principal: audit_reader, schema: AUDIT,
+revision: "1"}` declares the effective login, default schema, and visibility
+policy version. Context changes reject existing saved progress; password-only
+rotation does not. This does not configure the session or coordinate readers.
+See [logical database-source identity and migration](../../../../scraper/README.md#logical-database-source-identity)
+before enabling it for an existing checkpoint. The output `source_id` is a label,
+not the path-independent database identity or an exclusive-reader guard.
 
 ### Connection
 
@@ -149,12 +165,13 @@ reuse a checkpoint for a different schema or source.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `query.statement` | string | **required** | One SELECT in the [supported query shape](#required-query-shape), at most 16 KiB after trimming the optional trailing semicolon and surrounding whitespace. |
+| `query.statement` | string | **required** | One read-only [native query](#native-source-sql), retaining explicit cursor predicates/order in incremental modes, at most 16 KiB after trimming surrounding whitespace and the optional final semicolon. |
+| `query.event_time_column` | string | unset | Selected `DATE` or `TIMESTAMP` family column or alias for event time in any watermark mode. Values without a timezone are interpreted as UTC. |
 | `query.interval` | duration string | `1m` | Between `1m` and `24h`, inclusive, with whole-second precision. `1.5m` is valid (90 seconds); `60.5s` is not. Delay after a poll cycle ends; acknowledged catch-up pages do not wait this interval. |
 | `query.fetch_size_rows` | integer | `300` | Between `1` and `10000`, and no greater than `max_rows_per_poll`. Target rows per native fetch, further capped by row and byte budgets. |
 | `query.max_rows_per_poll` | integer | **required** | Between `1` and `10000`. Maximum rows fetched per page, including catch-up pages. |
 | `query.max_batch_bytes` | byte count or size string | **required** | Between 1 byte and 256 MiB, inclusive. For example, `10485760` or `10 MiB`. Applied separately to normalized row storage and encoded OTLP. |
-| `query.timeout` | duration string | `30s` | Positive whole seconds from `1s` through `5m`. Native Oracle call timeout, not a whole-query, whole-poll or downstream-ACK deadline. |
+| `query.timeout` | duration string | `30s` | Positive whole seconds from `1s` through `5m`. Whole-operation deadline for each validation, reconnect, or page fetch, plus bounded cleanup below. Not a whole-poll or downstream-ACK deadline. |
 | `query.catch_up.max_pages` | integer | `32` | Between `1` and `1024`. Maximum page fetches per cycle, including empty probes. Set to `1` for single-page cycles. |
 | `query.catch_up.max_duration` | duration string | `10s` | Between `1ms` and `5m`. Elapsed cycle budget for admitting another fetch, not an in-flight query deadline. |
 
@@ -192,19 +209,21 @@ configured initial pair; subsequent polls use the last committed pair.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `watermark.mode` | string | **required** | `composite` for the fields below; `scalar` uses the separate schema below. `snapshot` requires only the mode field. |
-| `watermark.timestamp.column` | string | **required** | Unquoted Oracle identifier for the timestamp cursor column. |
-| `watermark.timestamp.bind` | string | **required** | Named parameter without `:`. ASCII letters, digits, and `_` only, starting with a letter or `_`. |
+| `watermark.timestamp.column` | string | **required** | Timestamp result-column name, including aliases. |
+| `watermark.timestamp.bind` | string | **required** | Named query parameter without `:`. ASCII letters, digits, and `_` only, starting with a letter or `_`. |
 | `watermark.timestamp.initial` | string | **required** | Oracle timestamp text, such as `"1970-01-01 00:00:00"`, with at most nine digits per numeric component. Fractional precision above nine digits is rejected, not truncated. Used only when no checkpoint exists. |
 | `watermark.timestamp.timezone` | string | **required** | Must be `UTC`, ignoring ASCII case. The adapter sets its Oracle session timezone to UTC. |
-| `watermark.tie_breaker.column` | string | **required** | Unquoted Oracle identifier for the signed integer tie-breaker column. |
+| `watermark.tie_breaker.column` | string | **required** | Signed-integer tie-breaker result-column name. |
 | `watermark.tie_breaker.bind` | string | **required** | Named parameter with the same syntax as the timestamp bind. |
 | `watermark.tie_breaker.initial` | signed 64-bit integer | **required** | Initial tie-breaker; zero is valid but is not a default. |
 
 Cursor columns and bind names must each be distinct, ignoring ASCII case.
-Cursor column identifiers must start with an ASCII letter, followed by letters,
-digits, `_`, `$`, or `#`. Quoted or qualified cursor identifiers are rejected.
+Cursor column settings are result names, not SQL identifier expressions.
+Names may contain spaces or punctuation; the receiver resolves live metadata
+and checks them against the explicitly selected cursor references. Use the name itself, without
+adding SQL quoting. Names are limited to 128 bytes without control characters.
 
-Both cursor columns must be declared `NOT NULL`. Supported timestamp metadata
+Both returned cursor values must be non-null; nullable metadata is accepted. Supported timestamp metadata
 is Oracle `DATE`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, or
 `TIMESTAMP WITH LOCAL TIME ZONE`. Tie-breaker metadata must be `Int64` or
 `NUMBER(p,0)` with `1 <= p <= 18`; unconstrained, fractional, unsigned, and
@@ -237,7 +256,7 @@ watermark:
     value: 0
 ```
 
-For integers and timestamps, the supported predicate and ordering are:
+For integers and timestamps, keep the explicit cursor predicate and ordering:
 
 ```sql
 SELECT EVENT_ID, PAYLOAD FROM OTAP_ORACLE_EVENTS
@@ -245,13 +264,10 @@ WHERE EVENT_ID > :last_key
 ORDER BY EVENT_ID ASC
 ```
 
-Replace the column and bind with the configured names. One enclosing pair of
-predicate parentheses is accepted. Extra predicates, OR branches, non-strict
-comparisons, subqueries, and alternate ordering are rejected, as in composite
-mode. The cursor column must be selected directly under its configured name;
-aliases and derived cursor expressions are rejected. Other result columns may
-use aliases or expressions. Native parameters are bound directly, never
-interpolated into SQL text.
+Return the configured cursor reference, optionally under a result alias.
+Native filters, joins, and subqueries are allowed. Keep the required keyset
+as a mandatory `WHERE` condition and add business filters with `AND`. The
+receiver binds cursor values through typed parameters, never SQL interpolation.
 
 | `initial.type` | Oracle column | Value requirements |
 | --- | --- | --- |
@@ -260,21 +276,24 @@ interpolated into SQL text.
 | `timestamp` | DATE or TIMESTAMP family | Parseable UTC timestamp, with no numeric component longer than nine digits. |
 | `string` | VARCHAR2 only | Nonempty UTF-8 text, no NUL, at most 1024 UTF-8 bytes. See collation requirements below. |
 
-All scalar columns must be declared NOT NULL. Unsupported or unspecified numeric
+Actual scalar cursor values must be non-null. Unsupported or unspecified numeric
 precision/scale, floating point, decimal/fractional, boolean, RAW, CHAR, and
 national-character cursor types are rejected. A NUMBER column can contain values
 outside the selected Rust integer range; those rows stop progress rather than
 rounding or wrapping. Full uint64 values never pass through i64 or floating point.
 
 Scalar and composite timestamps use native type-aware handling. Metadata
-discovery uses a universal zoned bind; subsequent polls use the exact Oracle
-timestamp family and precision. Configured initial timestamps are canonicalized
+discovery uses a lossless zoned timestamp bind; normal paging uses the exact
+Oracle timestamp family and precision. Configured initial timestamps are canonicalized
 to UTC before fingerprinting. Cursors are extracted from the already-normalized
 output row, without a second native decode.
 
-Only timestamp scalar keys are also used as the OTLP event timestamp. Integer
-and string keys remain ordinary body fields; their event time uses the shared
-observation-time fallback instead of treating a key as time.
+Set `query.event_time_column: EVENT_TIME` to use a selected timestamp column
+or result alias without changing paging or checkpoints. This takes precedence
+over the timestamp cursor in timestamp scalar and composite modes. If unset,
+the timestamp cursor supplies event time when present. With no mapped column,
+a null value, the Unix epoch, or a value outside OTLP's timestamp range, the
+record uses observation time. The column remains in the body.
 
 For example, consider an integer scalar watermark on `EVENT_ID` with
 `source_id: oracle-audit`. The query returns this input row:
@@ -312,7 +331,7 @@ and support for Oracle's COLLATE operator. The receiver checks the database
 character set once per connection before preparing the configured query. The
 account must be able to read `NLS_DATABASE_PARAMETERS`; failure is not bypassed.
 
-Both predicate operands and the ordering key must explicitly use BINARY collation:
+Keep explicit BINARY collation on both predicate operands and the ordering key:
 
 ```sql
 SELECT EVENT_KEY, PAYLOAD FROM OTAP_ORACLE_EVENTS
@@ -356,10 +375,15 @@ watermark:
   mode: snapshot
 ```
 
-Snapshot SQL retains the single read-only `SELECT` restriction: no real bind
-parameters, `FOR UPDATE`, `INTO`, comments, subqueries, or set operations.
-All returned columns are mapped to the log body. Event timestamps use observation
-time because snapshot mode selects no timestamp cursor column.
+Snapshot SQL retains the single read-only source restriction: no user
+parameters, `FOR UPDATE`, `INTO`, or additional executable statements.
+Native joins, CTEs, subqueries, expressions, comments, and set operations are
+allowed. Source ordering and row limits retain their native meaning.
+All returned columns are mapped to the log body. To use a selected timestamp
+column or alias as event time, set `query.event_time_column`. Without this
+setting, or when the value is null or outside OTLP's range, event time is the
+poll observation time. Snapshot mode still returns the complete result on
+every poll, including unchanged rows.
 
 For example, if the query returns this result row:
 
@@ -399,10 +423,13 @@ The affected source pauses without emitting or checkpointing a partial result;
 other pipeline sources continue. Split the query or increase the bound, then
 restart or reconfigure this source.
 
-NACK and restart re-run the full query against current data. No historical result
-is retained, so transient or deleted rows may not be replayable. Unchanged rows
-are intentionally emitted on every poll; snapshot mode offers neither CDC nor
-deduplication. The keyset source-ordering requirements below apply only to scalar
+Retryable NACKs replay the retained immutable encoded snapshot and candidate
+without re-querying or re-encoding; edits to source rows do not change that
+retained observation. This buffer is not durable: restart and opt-in
+permanent-rejection retry re-run the full query against current data, so changed
+or deleted rows may not be reproducible. Unchanged rows are intentionally emitted
+on every poll; snapshot mode offers neither CDC nor deduplication.
+The keyset source-ordering requirements below apply only to scalar
 and composite modes. Snapshot checkpoints still use source ownership, identity
 validation, and the configured permanent-NACK policy. Changing SQL, database,
 source identity, or mode requires a compatible checkpoint identity; it never
@@ -421,56 +448,68 @@ are required.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `checkpoint.directory` | string | **required** | Non-empty state directory without `..` components. Supports the `${engine.state_dir}` prefix; keep this directory persistent across restarts. |
-| `checkpoint.on_nack` | string | **required** | Only `rewind`: retain committed progress and re-query after a matching retryable NACK. |
+| `checkpoint.on_nack` | string | **required** | Only `rewind`: keep committed progress unchanged and replay the retained encoded page and candidate after a matching retryable NACK. |
 | `checkpoint.on_permanent_nack` | string | `pause` | Pause until repair and restart, or explicitly `retry` with shared capped backoff. Neither policy skips rows. |
-| `checkpoint.nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Fixed NACK replay delay; also used between checkpoint-write retries. |
+| `checkpoint.nack_backoff` | duration string | **required** | Between `1ms` and `5m`, inclusive. Initial retryable-NACK delay; doubles per NACK up to the greater of this value and `30s`. Also used between checkpoint-write retries. |
 | `checkpoint.max_consecutive_failures` | integer | **required** | Between `1` and `1000`. Consecutive checkpoint-write failures before termination; not a query-error or NACK retry limit. |
 
 See [Live configuration changes](#live-configuration-changes) for source
 ownership and [Delivery guarantees](#delivery-guarantees) for recovery behavior.
 
-### Required Query Shape
+### Native source SQL
 
-The following example matches the cursor configuration in the complete pipeline:
+The following source matches the cursor configuration in the complete pipeline
+and adds native filters:
 
 ```sql
 SELECT EVENT_ID, EVENT_TS, PAYLOAD
 FROM OTAP_ORACLE_EVENTS
 WHERE (
     EVENT_TS > :last_timestamp
-    OR (
-        EVENT_TS = :last_timestamp
-        AND EVENT_ID > :last_tie_breaker
-    )
+    OR (EVENT_TS = :last_timestamp AND EVENT_ID > :last_tie_breaker)
 )
+  AND EVENT_TS >= TIMESTAMP '2026-11-01 00:00:00'
+  AND EVENT_ID BETWEEN 1 AND 1000000
 ORDER BY EVENT_TS ASC, EVENT_ID ASC
 ```
 
-Configuration validation requires:
+Oracle uses the same [source-query contract](../../../../scraper/README.md#sql-validation)
+as SQL Server and PostgreSQL, without an opt-in or legacy validator. Joins,
+views, CTEs, subqueries, casts/functions, grouping, windows, and set operations
+are accepted when parseable/composable. For incremental set sources, use a CTE
+or subquery beneath a final guarded `SELECT`. Comments, quoted identifiers,
+non-cursor wildcards/expressions, and one final semicolon are supported. Explicitly
+select the cursor column references, optionally aliased. Output names must be unique ignoring
+ASCII case, and native result types must be supported.
 
-- One SELECT, with no SQL comments or extra statements. One final semicolon is
-  accepted and removed.
-- No subqueries or set operations such as `UNION ALL`, `INTERSECT`, or `MINUS`.
-- Exactly the top-level predicate
-  `timestamp > :timestamp OR (timestamp = :timestamp AND id > :id)`, optionally
-  enclosed in one additional pair of parentheses. Arbitrary extra predicates
-  are not supported.
-- Both configured binds as real parameter tokens, not string literals or
-  prefixes of other parameter names.
-- Both configured cursor columns selected directly under their configured
-  names. Cursor aliases and derived cursor expressions are rejected; other
-  result columns may use aliases or expressions.
-- A final outer `ORDER BY <timestamp> ASC, <tie_breaker> ASC`. Trailing clauses,
-  including `FOR UPDATE`, are rejected.
+Keep cursor parameters and ascending final order in `query.statement`. The
+standard strict keyset must constrain every returned incremental row; combine
+business filters through `AND`, never a bypassing `OR`. Conflicting order and
+top-level incremental row limits are rejected, including `ROWNUM` predicates in
+the final query block and cursor-dependent nested scopes. Oracle applies those
+filters before sorting, which can advance a checkpoint past rows that were never
+returned. Dependence is tracked through derived inputs, CTE chains, and correlated
+outer sources. Cursor-independent source subqueries and snapshot queries retain
+their native limits. Writes, extra
+statements, locks, and undeclared parameters are rejected in every mode.
 
-The adapter binds cursor values through named parameters, uses read-only
-transactions, and checks live result metadata before polling. Result-column
-names must be unique, ignoring ASCII case.
+The returned incremental result must have a stable, non-null, unique cursor per
+output row. No catalog/index proof is required, but a one-to-many join needs a
+cursor distinguishing each output row. Returned null, duplicate, or backward
+keys fail explicitly, including the successor at a row or normalized-byte
+boundary. Authored null filtering and `NULLS FIRST`/`NULLS LAST` ordering are
+preserved; the receiver adds neither. It cannot diagnose null keys filtered out
+by the authored SQL and does not require `NOT NULL` metadata.
+Snapshot results do not require cursor uniqueness or ordering.
 
-**Source-query responsibility:** the validator proves that configured cursor
-columns are selected directly and used in the required predicate and ordering.
-It does not prove that every other selected database function is free of side
-effects. Use a least-privileged account and a reviewed query.
+The adapter uses read-only transactions and re-describes source metadata before
+each page. Functions and views are not proven free of external side effects,
+and future source visibility/replayability cannot be certified by a parser.
+Use a reviewed query and a dedicated least-privileged account.
+
+Existing supported explicit queries and [checkpoint identities](../../../../scraper/README.md#checkpoint-compatibility)
+remain compatible, including the original Oracle mode-specific fingerprint
+format. No migration or reset is required for unchanged configurations.
 
 ### Output Mapping
 
@@ -478,7 +517,7 @@ effects. Use a least-privileged account and a reviewed query.
 | --- | --- |
 | Signal | Logs only; one `LogRecord` per emitted row. |
 | Body | Structured key-value body containing all selected columns under their returned names. |
-| Event timestamp | Configured timestamp cursor column; observation time is used if the source time cannot fit OTLP's unsigned nanosecond range. |
+| Event timestamp | Explicit `query.event_time_column`, otherwise the timestamp cursor if present. Observation time is used if no column is mapped or the value is null, the Unix epoch, or outside OTLP's range. |
 | Observed timestamp | Time the page was observed by the receiver. |
 | Severity / event name | `INFO` / `database.query.row`. |
 | Resource attributes | `db.system.name=oracle.db` and `receiver.database.source_id=<source_id>`. |
@@ -503,15 +542,14 @@ are possible, do not use string watermarks until strict decoding is available.
 
 ### Schema Changes
 
-Changing the query's result schema while the receiver is running is unsupported.
-The Oracle driver caches column metadata on reused statements, so the per-poll
-metadata comparison may not detect changed column names or types.
+The source is described through a fresh statement before each page, because the
+Oracle driver caches metadata on reused statements. Reported changes in result
+names, types, or nullability stop collection without advancing the checkpoint.
 
-Stop the receiver instance before making these schema changes, then restart it
-to create a new connection, prepare the query, and validate fresh metadata.
-Restarting does not make unsupported types valid. If SQL or cursor definitions
-also change, resolve checkpoint-compatibility errors explicitly; do not delete
-checkpoints to bypass validation.
+Stop the receiver before intentional schema changes, review the new result and
+cursor contract, then restart to validate it. Restarting does not make unsupported
+types valid. Resolve checkpoint compatibility explicitly when SQL or cursor
+definitions change; do not delete checkpoints to bypass validation.
 
 ## Delivery guarantees
 
@@ -524,7 +562,7 @@ duplicates are possible; exactly-once delivery is not provided.
 | --- | --- |
 | Commit-visible cursor ordering | Once progress passes a cursor, no transaction may later expose a row at or before that cursor. Increasing IDs or append-only storage alone do not ensure this. |
 | Unique cursor | Rows must not share the same scalar key or timestamp/tie-breaker pair; otherwise a page boundary can exclude an unread row with an equal cursor. |
-| Stable cursor and selected values | A NACK executes the query again, rather than replaying an immutable saved payload. Updates can change both which rows qualify and what they contain. |
+| Stable cursor and selected values | Live retryable-NACK replay preserves the encoded page, but restart and opt-in permanent-rejection retry re-query. Updates can change both which rows qualify and what they contain on those paths. |
 | Sufficient retention | Keep rows available and unchanged throughout the maximum outage, downstream retry, and checkpoint-recovery window. Deletion or expiration before replay can lose the original data. |
 | Stable query semantics | The selected cursor must match the predicate/order values, and the query must continue to describe the same logical stream. |
 
@@ -533,10 +571,12 @@ Transaction B commits a row at 10:05, which is delivered and checkpointed.
 If A commits afterward, the next query starts after 10:05 and misses A.
 **Append-only data does not prevent this late-commit case.**
 
-Likewise, if a returned row is changed or deleted before a NACK retry, the
-original row cannot necessarily be reproduced. Backdated inserts, late commits
-behind the checkpoint, cursor reuse, mutable selected values, and insufficient
-retention are unsupported for the at-least-once guarantee.
+Likewise, if a returned row is changed or deleted before restart replay or opt-in
+permanent-rejection retry, the original row cannot necessarily be reproduced.
+Live retryable-NACK replay retains the original encoded bytes despite source
+edits; it does not make the buffer durable. Backdated inserts, late commits behind
+the checkpoint, cursor reuse, mutable selected values, and insufficient retention
+are unsupported for the at-least-once guarantee.
 
 ### Downstream Acknowledgement Boundary
 
@@ -555,8 +595,8 @@ formatting; it is not a durable production destination.
 | Condition | Receiver behavior |
 | --- | --- |
 | Matching ACK | Write the last emitted cursor to the checkpoint, then advance in-memory progress. |
-| Matching retryable NACK | Keep the committed cursor and re-query after `nack_backoff`. The returned page may differ if source rows changed. |
-| Matching permanent NACK | Pause this source by default, retaining ownership and committed progress; opt-in `retry` uses capped backoff. |
+| Matching retryable NACK | Keep committed progress unchanged and replay the retained immutable encoded bytes and candidate without querying or encoding again. Each send gets a fresh attempt ID; backoff doubles from `nack_backoff`, capped at the greater of `30s` and `nack_backoff`. Source edits do not change the retained page. |
+| Matching permanent NACK | Pause this source by default, retaining ownership and committed progress; opt-in `retry` discards the encoded page and re-queries with shared capped backoff. |
 | Stale or duplicate feedback | Do not advance progress. |
 | Empty query result | Wait for the next polling interval without advancing the cursor. |
 | Transient database availability failure | Discard failed session state and partial results; reconnect and revalidate through the shared polling runtime. |
@@ -568,10 +608,42 @@ formatting; it is not a durable production destination.
 The shared runtime owns retry scheduling: transient database failures retry at
 1, 2, 4, 8, 16 and then 30 seconds, capped, until recovery or stop. Oracle uses
 an explicit allowlist for broken sessions, listener/database unavailability and
-native call timeouts. Authentication, permissions, invalid SQL/schema/values,
+native call timeouts, plus whole-operation expiry after confirmed cleanup.
+Authentication, permissions, invalid SQL/schema/values,
 and unconfirmed worker cleanup are not retryable. A native operation must
 finish and drop failed session state on its worker before reporting a retryable
 failure; a stuck operation follows shared bounded cleanup and ownership quarantine.
+
+`query.timeout` bounds the entire adapter operation without resetting per OCI
+call. It defaults to `30s` and accepts whole seconds from `1s` through `5m`.
+Each validation, reconnect, and page fetch
+gets one fresh budget covering credential acquisition, worker queueing,
+connection startup, preparation/metadata, all fetches and conversions, and
+transaction completion. Long operations can time out even when individual
+native calls complete quickly; tune the query, page size, or timeout
+within the supported range.
+
+On expiry the adapter requests operation-scoped cancellation on the dedicated
+native cancellation worker. It allows up to five additional seconds total to
+join the operation and cancellation and destroy the session on the query worker,
+discarding all partial results. Only confirmed cleanup returns a retryable
+timeout. A native cancellation error does not skip session discard when both
+workers have completed; retry still requires successful discard within the same
+five-second budget and confirmed cancellation state. Worker or state failures,
+unfinished work, and failed or unconfirmed discard remain terminal.
+Deterministic local query failures, such as snapshot row/byte limits or
+incompatible result metadata, keep their original error and source-pause policy
+when teardown crosses the operation deadline but cleanup is confirmed within
+that budget. They do not become retryable timeouts. Native interruption errors
+are not treated as deterministic local failures.
+Shared recovery then reconnects/revalidates and replays from the
+committed cursor using the shared capped backoff; there is no
+adapter-local retry loop or separate retry budget. Unconfirmed cleanup fails closed
+and rejects new work. Shared shutdown owns its bounded cleanup attempt
+and retains source ownership if native cleanup cannot be confirmed.
+No async deadline can forcibly terminate a stuck OCI call or destructor; a
+quarantined source requires process restart. The query deadline does not cover
+downstream delivery/ACK, checkpoint I/O, a whole catch-up cycle, or all retries.
 
 Reconnect replaces the session on the existing query worker using the current
 provider credentials. Shared code revalidates metadata before fetching again.
@@ -581,8 +653,10 @@ cannot cancel a newer attempt.
 
 Permanent rejection with `pause` retains the checkpoint and lease without
 restarting the receiver; repair the destination and restart the source.
-With `retry`, shared capped backoff continues until a matching ACK is durably
-committed. The engine's separate runtime recovery policy can restart terminal
+With `retry`, re-query from committed progress after 1, 2, 4, 8, 16, then 30 seconds,
+capped at 30 seconds thereafter, until a matching ACK is durably committed.
+Subsequent retryable NACKs stay on this permanent-rejection re-query schedule
+until that commit. The engine's separate runtime recovery policy can restart terminal
 pipeline failures; disable it when testing source-local recovery in isolation.
 
 ## Live configuration changes
@@ -807,6 +881,17 @@ cargo test -p otel-arrow-dfe-scraper
 cargo test -p otel-arrow-dfe-contrib-nodes --features oracle --example oracle_load_generator
 ```
 
+The `deadline_tests` unit tests use controlled Tokio time and explicitly gated
+native workers, not an Oracle database. They cover one budget across credential
+waits and queued native work in validation/reconnect/execution, retry only after
+cleanup, native cancellation errors followed by successful or failed discard,
+and non-retryable worker/state failures or unconfirmed cleanup. Test-only hooks
+inject numeric native errors on the cancellation worker and gate discard
+completion; they do not simulate OCI interruption or destruction.
+The opt-in native tests below supplement, rather than replace, these controlled
+unit tests. Passing unit tests or the row-ingestion smoke test alone does not
+establish OCI interruption or cleanup guarantees.
+
 The factory tests cover existing shared checkpoints, exact lease ownership and
 case-distinct sources. The generator regression test keeps its `NUMBER(18)`
 cursor compatible with the adapter's supported integer precision.
@@ -820,39 +905,125 @@ set `OTAP_ORACLE_RECEIVER_E2E=1`, `ORACLE_CONNECT_STRING`,
 cargo test -p otel-arrow-dfe-contrib-nodes --features oracle emits_oracle_rows_when_live_test_is_enabled -- --nocapture
 ```
 
+#### Native qualification
+
+The existing [`ci/integration-test.json`](ci/integration-test.json) entry invokes
+[`ci/run.sh`](ci/run.sh) on Ubuntu 24.04, remains non-required, and retains its
+45-minute job budget. It uses the digest-pinned Oracle Free image and
+checksum-pinned Linux x64 Instant Client Basic Lite 23.26. The script allocates
+an owned bridge-network container and randomly named disposable schema. The
+Linux runner connects directly to the container address without publishing a
+host port. [`ci/cleanup.sh`](ci/cleanup.sh) removes only the recorded container and
+password file. The creating shell claims an exclusive fixture directory before
+registering an EXIT cleanup trap. Only that shell passes its ownership pointer
+to cleanup; the integration runner's separate cleanup invocation is harmless
+without it. A refused second invocation cannot remove the first one's state.
+The trap also cleans up when tests fail.
+
+Run the database-free invocation-ownership regressions with:
+
+```sh
+python3 crates/contrib-nodes/src/receivers/oracle_receiver/ci/test-fixtures.py
+```
+
+The pinned database image ships with `DISABLE_OOB=ON` and
+`BREAK_POLL_SKIP=1000`. The qualification fixture explicitly changes only the
+owned container's `DISABLE_OOB` to `OFF`, retaining the poll setting, before
+opening receiver connections. This enables Oracle Net out-of-band interruption;
+it changes neither production receiver settings nor an external database.
+Client and transport must support this profile. Docker's published-port proxy
+can reject an OOB-enabled handshake with ORA-12637, including on hosted Linux
+runners, so the fixture bypasses it. Docker Desktop does not expose its Linux
+bridge directly to the host; local qualification there needs a client in the
+owned database's network namespace rather than this hosted-runner entrypoint.
+
+Native investigation with Oracle Free 23.26.2 and Instant Client 23.26 showed
+that the default image profile completed the sleep function's normal marker
+despite `break_execution()` returning successfully. A standalone native
+reproduction bypassing the adapter and cancellation token behaved identically,
+including on direct container loopback. Changing only the owned server's OOB
+setting allowed the same workload to be interrupted without the completion
+marker. Client-only `DISABLE_OOB=ON` did not fix the default profile and restored
+deferred interruption even against the OOB-enabled server. These observations
+do not establish cancellation guarantees for every server or network profile.
+The unchanged five-second cleanup/quarantine rules remain necessary for
+uninterruptible work.
+
+The script seeds the existing load generator's ten rows with collision groups
+of two, then selects the smoke test and all native qualification tests:
+
+```sh
+OTAP_ORACLE_RECEIVER_E2E=1 cargo test --locked \
+  -p otel-arrow-dfe-contrib-nodes --features oracle --lib \
+  when_live_test_is_enabled -- --nocapture --test-threads=1
+```
+
+Live cases retain the entrypoint's serial execution to avoid competing database
+load during deadline qualification. Native workers and the observer still run
+concurrently within each cancellation test.
+
+In addition to the smoke test, the selected tests exercise:
+
+- Several real OCI calls inside one overall deadline. Completed-call counts
+  distinguish this from a single slow call. After expiry, the cached session
+  must be empty and its weak connection reference expired before reconnect.
+  Revalidation and the next page use a temporary durable checkpoint and must
+  return exactly the next two seeded IDs, without changing committed progress.
+  This is adapter/checkpoint qualification, not an end-to-end downstream ACK test.
+- Cancellation during OCI execute and the production SELECT/fetch path.
+  An own-schema autonomous function commits a readiness marker before a bounded
+  database sleep. An independent native connection observes that marker before
+  requesting break. The completion marker must remain absent after the call
+  joins, proving interruption rather than rejection after normal completion.
+  Session discard and both native-worker shutdown acknowledgements are awaited.
+- Connect cancellation before a session exists, against an owned loopback
+  listener that accepts TCP but never speaks Oracle Net. The accepted socket
+  stays open until the native connect timeout returns, so this is not an EOF
+  test. No late connection may be cached; shutdown must join cleanup.
+
+`CREATE PROCEDURE` is granted only to the generated disposable test user to
+create the readiness function. Existing fixture table/index privileges and
+public `DBMS_SESSION` access are also needed. These are **not production receiver
+privileges**. Function/table names are unique per test and dropped on success;
+the owned database container is removed on failure. No catalog grants are added.
+Do not run these tests in a user or production schema.
+
+The five-second production cleanup bound, fail-closed behavior, quarantine,
+and error redaction are unchanged. The loopback connect case relies on native
+connect bounds, not on OCI break being able to interrupt connection establishment.
+Stop racing with expiry, a hung OCI cancellation worker, database process death,
+server-observed session disappearance, and controller-level ACK/retry integration
+remain separate qualification gaps. Windows, other OCI versions, and other
+database/OS combinations are not covered by this Linux CI entry. A test skipped
+because the opt-in variable is absent is not native qualification.
+
+Native test output is written to `oracle-receiver-test.log` in the integration
+artifact directory and the job log. Existing CI uploads artifacts on failure;
+successful output remains in the job log.
+
 ## Telemetry
 
-The receiver uses the shared `receiver.database` metric set. These instruments
-describe receiver activity, not database monitoring metrics.
+The receiver uses shared collection metrics and database-specific diagnostics.
+These instruments describe receiver activity, not database monitoring metrics.
 
 ### Metric Sets
 
-#### `receiver.database`
+Oracle uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
+`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
+`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
+checkpoint, and operational diagnostics. The same contract applies to
+PostgreSQL and SQL Server.
 
-Metrics are counters except for the rejection-pause gauge, with no custom measurement attributes.
-Common engine resource and node context may still accompany them.
+Collection succeeds after query validation and encoding, including empty
+results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
+separate from collection outcomes.
 
-| Metric | Unit | Description |
-| --- | --- | --- |
-| `receiver.database.starts` | `{start}` | Receiver starts. |
-| `receiver.database.polls` | `{poll}` | Attempted bounded query polls. |
-| `receiver.database.query_failures` | `{failure}` | Failed query executions. |
-| `receiver.database.reconnects` | `{attempt}` | Reconnect attempts after transient database failures. |
-| `receiver.database.batches_sent` | `{batch}` | Pages sent downstream. |
-| `receiver.database.rows_sent` | `{row}` | Rows sent downstream. |
-| `receiver.database.encoded_bytes_sent` | `By` | Encoded OTLP bytes sent downstream. |
-| `receiver.database.event_time_fallbacks` | `{record}` | Records using observation time because source time is outside OTLP's range. |
-| `receiver.database.acks` | `{ack}` | Matching downstream ACKs; not necessarily successful checkpoint commits. |
-| `receiver.database.nacks` | `{nack}` | Matching downstream NACKs. |
-| `receiver.database.rejection_paused` | `1` | Gauge: one while permanent rejection pauses this source, otherwise zero. |
-| `receiver.database.replays` | `{replay}` | Replay requests recorded when a matching NACK rewinds the pending page. |
-| `receiver.database.stale_feedback` | `{feedback}` | Correlated feedback rejected because it does not match the pending page. |
-| `receiver.database.checkpoint_commits` | `{commit}` | Successful checkpoint commits. |
-| `receiver.database.checkpoint_failures` | `{failure}` | Failed checkpoint writes. |
-| `receiver.database.checkpoint_cleanup_failures` | `{failure}` | Reported stale-revision cleanup failures. |
-| `receiver.database.cancellations` | `{cancellation}` | Cancellation requests for active operations. |
-| `receiver.database.drains` | `{drain}` | Ingress drain requests handled by the receiver. |
-| `receiver.database.shutdowns` | `{shutdown}` | Immediate shutdown requests handled by the receiver. |
+The `retained.bytes` gauge in scope `receiver.database` uses unit `By` and
+measures encoded payload bytes retained for delivery or replay until a matching
+ACK, before checkpoint I/O. Hard memory pressure pauses new queries, not retries
+of retained pages on their existing backoff. An ACK releases the payload, but the
+next query still waits for successful checkpoint completion and memory admission.
+The gauge is not a process-memory ceiling.
 
 ### Events
 
@@ -870,9 +1041,12 @@ Common engine resource and node context may still accompany them.
 | `database_receiver.checkpoint_failed` | `warn` | Checkpoint write failed; includes attempt count. |
 | `database_receiver.checkpoint_cleanup_failed` | `warn` | Stale revisions could not be removed. |
 | `database_receiver.event_time_fallback` | `warn` | Source event time required an observation-time fallback. |
-| `database_receiver.drain_deadline_reached` | `warn` | Drain deadline reached during unresolved delivery. |
+| `database_receiver.pending_page_deferred` | `info` | Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart. |
+| `database_receiver.drain_wait_expired` | `warn` | Downstream send wait ended to reserve worker cleanup time. |
 | `database_receiver.cancellation_failed` | `warn` | An active operation could not be interrupted. |
 | `database_receiver.worker_abandoned` | `warn` | Worker cleanup could not be joined; ownership retained until process exit. |
+| `database_receiver.telemetry_failed` | `warn` | Periodic metric reporting failed. |
+| `database_receiver.terminal_metrics_failed` | `warn` | Final metric reporting failed during a fatal exit. |
 
 ## Limits
 

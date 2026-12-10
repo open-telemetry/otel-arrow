@@ -34,12 +34,12 @@
 //! in parallel on different cores, each with its own exporter instance.
 
 use crate::Interests;
-use crate::context_declaration::CompiledHeaderPropagationPolicy as HeaderPropagationPolicy;
 use crate::control::{AckMsg, NackMsg};
 use crate::effect_handler::{EffectHandlerCore, TelemetryTimerCancelHandle, TimerCancelHandle};
 use crate::error::Error;
 use crate::message::ExporterInbox;
 use crate::node::NodeId;
+use crate::pdata_context::{NodeBindings, SinkBinding};
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
 use crate::terminal_state::TerminalState;
 use async_trait::async_trait;
@@ -48,7 +48,7 @@ use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetHandler};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use std::marker::PhantomData;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A trait for egress exporters (!Send definition).
@@ -100,9 +100,8 @@ pub trait Exporter<PData> {
 pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     _pd: PhantomData<PData>,
-    /// Immutable propagation policy shared by local handler clones.
-    /// `None` disables propagation.
-    propagation_policy: Option<Rc<HeaderPropagationPolicy>>,
+    /// Compiler-owned runtime bindings shared with the node's pipeline context.
+    node_bindings: Option<Arc<NodeBindings>>,
 }
 
 impl<PData> EffectHandler<PData> {
@@ -116,7 +115,7 @@ impl<PData> EffectHandler<PData> {
         EffectHandler {
             core: EffectHandlerCore::new(node_id, metrics_reporter, runtime_services),
             _pd: PhantomData,
-            propagation_policy: None,
+            node_bindings: None,
         }
     }
 
@@ -132,17 +131,20 @@ impl<PData> EffectHandler<PData> {
         self.core.node_interests()
     }
 
-    /// Returns the propagation policy.
-    ///
-    /// `None` disables propagation.
+    /// Returns this exporter's immutable runtime bindings.
     #[must_use]
-    pub fn propagation_policy(&self) -> Option<&HeaderPropagationPolicy> {
-        self.propagation_policy.as_deref()
+    pub fn node_bindings(&self) -> Option<&Arc<NodeBindings>> {
+        self.node_bindings.as_ref()
     }
 
-    /// Sets the propagation policy for transport header filtering.
-    pub fn set_propagation_policy(&mut self, policy: Option<HeaderPropagationPolicy>) {
-        self.propagation_policy = policy.map(Rc::new);
+    pub(crate) fn set_node_bindings(&mut self, bindings: Arc<NodeBindings>) {
+        self.node_bindings = Some(bindings);
+    }
+
+    /// Returns the compiled sink operation, if propagation is configured.
+    #[must_use]
+    pub fn sink(&self) -> Option<&SinkBinding> {
+        self.node_bindings.as_deref()?.sink()
     }
 
     /// Print an info message to the engine's diagnostic stream (stderr).

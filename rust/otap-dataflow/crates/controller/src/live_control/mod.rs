@@ -24,10 +24,13 @@ use otel_arrow_dfe_admin::{
     PipelineRolloutSummary as ApiPipelineRolloutSummary, PipelineShutdownInitiator,
     ReconfigureRequest, RolloutCoreStatus, RolloutStatus, ShutdownCoreStatus, ShutdownStatus,
 };
+use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_state::conditions::ConditionStatus;
 use otel_arrow_dfe_state::phase::PipelinePhase;
-use otel_arrow_dfe_state::pipeline_status::{PipelineRolloutState, PipelineRolloutSummary};
+use otel_arrow_dfe_state::pipeline_status::{
+    PipelineRolloutState, PipelineRolloutSummary, RuntimeInstanceKey,
+};
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
@@ -549,9 +552,33 @@ impl<
             should_compact
         };
         if should_compact {
-            self.observed_state_store
-                .compact_pipeline_instances(pipeline_key);
+            self.compact_pipeline_observed_instances(pipeline_key);
         }
+    }
+
+    /// Keeps active non-serving instances visible without changing probe selection.
+    fn compact_pipeline_observed_instances(&self, pipeline_key: &PipelineKey) {
+        let active_instances = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .runtime_instances
+                .iter()
+                .filter(|(key, instance)| {
+                    key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                        && key.pipeline_id == *pipeline_key.pipeline_id()
+                        && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                })
+                .map(|(key, _)| RuntimeInstanceKey {
+                    core_id: key.core_id,
+                    deployment_generation: key.deployment_generation,
+                })
+                .collect::<Vec<_>>()
+        };
+        self.observed_state_store
+            .compact_pipeline_instances(pipeline_key, active_instances);
     }
 }
 
@@ -665,6 +692,23 @@ impl<
         group: PipelineGroupConfig,
     ) -> Result<PipelineGroupConfig, ControlPlaneError> {
         self.runtime.create_group(pipeline_group_id, group)
+    }
+
+    fn set_log_level(&self, level: Option<LogLevel>) -> Result<LogLevel, ControlPlaneError> {
+        let _guard = self
+            .runtime
+            .begin_named_engine_operation("set-log-level".into())?;
+        self.runtime.log_filter_handle.apply(level.as_ref());
+        let mut state = self
+            .runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.live_config.engine.telemetry.logs.level != level {
+            state.live_config.engine.telemetry.logs.level = level;
+            state.config_revision += 1;
+        }
+        Ok(self.runtime.log_filter_handle.effective_level())
     }
 
     fn engine_config_snapshot(&self) -> Result<OtelDataflowSpec, ControlPlaneError> {

@@ -129,6 +129,7 @@ impl<
 
         let channel_capacity_policy = deployment.resolved.policies.channel_capacity.clone();
         let telemetry_policy = deployment.resolved.policies.telemetry.clone();
+        let codecs_config = deployment.resolved.codecs.clone();
         let rate_limiter_policies = deployment.resolved.policies.rate_limiters.clone();
         let rate_limiter_scope = deployment.resolved.policies.rate_limiter_scope.clone();
         let pipeline_config = deployment.resolved.pipeline.clone();
@@ -157,6 +158,15 @@ impl<
         let engine_event_reporter = self.engine_event_reporter.clone();
         let metrics_reporter = self.metrics_reporter.clone();
         let telemetry_reporting_interval = self.telemetry_reporting_interval;
+        let local_runtime_settings = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live_config
+            .engine
+            .runtime
+            .tokio
+            .clone();
         self.reserve_instance_launch(
             &pipeline_key,
             Arc::clone(&context_bindings),
@@ -172,6 +182,7 @@ impl<
                         pipeline_config,
                         channel_capacity_policy,
                         telemetry_policy,
+                        codecs_config,
                         rate_limiter_policies,
                         rate_limiter_scope,
                         telemetry_reporting_interval,
@@ -185,6 +196,7 @@ impl<
                         pipeline_completion_msg_rx,
                         memory_pressure_rx,
                         tracing_setup,
+                        local_runtime_settings,
                         internal_telemetry,
                         thread_startup_ready,
                     )
@@ -406,8 +418,7 @@ impl<
                 launched.pipeline_key.pipeline_group_id.clone(),
                 launched.pipeline_key.pipeline_id.clone(),
             );
-            self.observed_state_store
-                .compact_pipeline_instances(&logical_pipeline_key);
+            self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         if let Some(RuntimeInstanceExit::Error(error)) = pending_exit {
             self.finish_instance_failure(launched.pipeline_key, context_bindings, error);
@@ -482,8 +493,7 @@ impl<
                 pipeline_key.pipeline_group_id.clone(),
                 pipeline_key.pipeline_id.clone(),
             );
-            self.observed_state_store
-                .compact_pipeline_instances(&logical_pipeline_key);
+            self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         self.state_changed.notify_all();
         if exit_was_applied && let RuntimeInstanceExit::Error(error) = exit {
@@ -1545,6 +1555,16 @@ impl<
                 return Ok(());
             }
 
+            // Global shutdown already sent stop to this instance; waiting for it
+            // to drain would only delay the caller's cleanup.
+            if self.global_shutdown_requested() {
+                return Err(format!(
+                    "engine shutdown requested before pipeline reported ready on core {} \
+                     (generation {})",
+                    deployed_key.core_id, deployed_key.deployment_generation
+                ));
+            }
+
             let mut observed_terminal_phase = false;
             if let Some(status) = self.observed_state_handle.pipeline_status(&pipeline_key)
                 && let Some(instance) =
@@ -1584,6 +1604,14 @@ impl<
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Returns whether engine-wide shutdown has started.
+    pub(super) fn global_shutdown_requested(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .global_shutdown_requested
     }
 
     /// Returns the terminal exit result for one deployed instance, if any.
@@ -1644,15 +1672,12 @@ impl<
                 RuntimeInstanceLifecycle::Active => {}
             }
 
-            instance.control_sender.clone().ok_or_else(|| {
-                format!(
-                    "shutdown already requested for pipeline {}:{} core={} generation={}",
-                    deployed_key.pipeline_group_id.as_ref(),
-                    deployed_key.pipeline_id.as_ref(),
-                    deployed_key.core_id,
-                    deployed_key.deployment_generation
-                )
-            })?
+            let Some(sender) = instance.control_sender.clone() else {
+                // Shutdown is already pending. Callers still wait for exit
+                // under their completion deadline; do not send a second stop.
+                return Ok(());
+            };
+            sender
         };
 
         if let Err(err) = sender.try_send_shutdown(drain_deadline, reason.to_owned()) {

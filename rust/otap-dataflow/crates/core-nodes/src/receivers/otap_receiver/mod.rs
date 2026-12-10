@@ -14,17 +14,16 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.receiver.otap",
 );
 
-use otel_arrow_dfe_otap::compression::CompressionMethod;
-use otel_arrow_dfe_otap::memory_pressure_layer::{MemoryPressureLayer, ReceiverRejectionMetrics};
-use otel_arrow_dfe_otap::otap_grpc::middleware::zstd_header::ZstdRequestHeaderAdapter;
-use otel_arrow_dfe_otap::otap_grpc::otlp::server::{RouteResponse, SharedState};
-use otel_arrow_dfe_otap::otap_grpc::{
+use otel_arrow_dfe_otap::grpc::middleware::zstd_header::ZstdRequestHeaderAdapter;
+use otel_arrow_dfe_otap::grpc::otap::ack::{RouteResponse, SharedState};
+use otel_arrow_dfe_otap::grpc::otap::server::{
     ArrowLogsServiceImpl, ArrowMetricsServiceImpl, ArrowTracesServiceImpl, OtapReceiverTelemetry,
-    OtapStreamTaskManager, Settings, common,
+    OtapStreamTaskManager, Settings,
 };
+use otel_arrow_dfe_otap::memory_pressure_layer::{MemoryPressureLayer, ReceiverRejectionMetrics};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::tls_utils::{build_tls_acceptor, create_tls_stream};
-use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, otap_grpc};
+use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, grpc};
 
 use async_trait::async_trait;
 use linkme::distributed_slice;
@@ -38,6 +37,7 @@ use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind, format_error_sources};
 use otel_arrow_dfe_engine::memory_limiter::SharedReceiverAdmissionState;
 use otel_arrow_dfe_engine::node::NodeId;
+use otel_arrow_dfe_engine::pdata_context::ContextDeclarationProvider;
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::shared::receiver as shared;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
@@ -80,18 +80,7 @@ const MIN_CONCURRENT_STREAMS: u32 = 3;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(flatten)]
-    grpc: otap_grpc::GrpcServerSettings,
-
-    /// Deprecated: use `request_compression` and `response_compression` instead.
-    ///
-    /// When set, this single compression method is applied to both accepted requests and sent
-    /// responses, matching the pre-`GrpcServerSettings` behavior. It cannot be combined with the
-    /// `request_compression` or `response_compression` fields. Accepts a single method or `"none"`.
-    #[serde(
-        default,
-        deserialize_with = "otel_arrow_dfe_otap::compression::deserialize_compression_methods"
-    )]
-    compression_method: Option<Vec<CompressionMethod>>,
+    grpc: grpc::settings::GrpcServerSettings,
 
     /// Maximum number of concurrent wait-for-result requests admitted from one OTAP stream.
     ///
@@ -111,60 +100,6 @@ pub struct Config {
     /// the stream handler stops reading new batches until the client catches up, applying
     /// per-stream backpressure.
     response_stream_channel_size: usize,
-}
-
-impl Config {
-    /// Validates the deprecated `compression_method` alias against the shared gRPC settings.
-    ///
-    /// This performs no mutation. The legacy field only ever accepted a single method (or
-    /// `"none"`), and it is mutually exclusive with `request_compression`/`response_compression`;
-    /// combining them is rejected as an ambiguous configuration.
-    fn validate_compression(&self) -> Result<(), otel_arrow_dfe_config::error::Error> {
-        let Some(methods) = self.compression_method.as_ref() else {
-            return Ok(());
-        };
-
-        // The legacy field only ever accepted a single method (or `"none"`, an empty list here).
-        if methods.len() > 1 {
-            return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-                error: "`compression_method` accepts a single compression method or \"none\"; \
-                        use `request_compression`/`response_compression` for multiple methods"
-                    .to_owned(),
-            });
-        }
-
-        if self.grpc.request_compression.is_some() || self.grpc.response_compression.is_some() {
-            return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-                error: "`compression_method` is deprecated and cannot be combined with \
-                        `request_compression` or `response_compression`; use the new fields only"
-                    .to_owned(),
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Returns the compression methods accepted for requests, honoring the deprecated alias.
-    ///
-    /// When the deprecated `compression_method` is set it applies to both directions; otherwise the
-    /// shared gRPC default applies (an omitted `request_compression` accepts zstd, gzip, deflate).
-    fn effective_request_compression(&self) -> Vec<CompressionMethod> {
-        match self.compression_method.as_ref() {
-            Some(methods) => methods.clone(),
-            None => self.grpc.request_compression_methods(),
-        }
-    }
-
-    /// Returns the compression methods offered for responses, honoring the deprecated alias.
-    ///
-    /// When the deprecated `compression_method` is set it applies to both directions; otherwise the
-    /// shared gRPC default applies (an omitted `response_compression` sends uncompressed).
-    fn effective_response_compression(&self) -> Vec<CompressionMethod> {
-        match self.compression_method.as_ref() {
-            Some(methods) => methods.clone(),
-            None => self.grpc.response_compression_methods(),
-        }
-    }
 }
 
 fn default_max_concurrent_requests_per_stream() -> NonZeroUsize {
@@ -222,7 +157,7 @@ pub static OTAP_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
                     .with_startup_readiness(),
             )
         },
-    context_declarations: None,
+    context_declarations: Some(ContextDeclarationProvider::arriving()),
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<Config>,
 };
@@ -238,15 +173,6 @@ impl OTAPReceiver {
                 error: e.to_string(),
             }
         })?;
-
-        config.validate_compression()?;
-        if config.compression_method.is_some() {
-            otel_warn!(
-                "otap_receiver.deprecated_compression_method",
-                message = "`compression_method` is deprecated; use `request_compression` and \
-                           `response_compression` instead"
-            );
-        }
 
         if let Some(value) = config.grpc.max_concurrent_streams
             && value > 0
@@ -280,7 +206,7 @@ impl OTAPReceiver {
     /// Mirrors the OTLP receiver: a default (0) adopts the channel capacity, and any larger value
     /// is clamped to it so backpressure flows upstream automatically.
     fn tune_max_concurrent_requests(&mut self, downstream_capacity: usize) {
-        common::tune_max_concurrent_requests(&mut self.config.grpc, downstream_capacity);
+        grpc::settings::tune_max_concurrent_requests(&mut self.config.grpc, downstream_capacity);
     }
 
     fn route_ack_response(
@@ -578,6 +504,20 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
             listening_addr = %self.config.grpc.listening_addr
         );
 
+        // Each batch forms its whole context through the arrival binding.
+        if effect_handler
+            .node_bindings()
+            .and_then(|bindings| bindings.arrival())
+            .is_none()
+        {
+            return Err(Error::ReceiverError {
+                receiver: effect_handler.receiver_id(),
+                kind: ReceiverErrorKind::Configuration,
+                error: "OTAP receiver requires a compiled arrival binding".to_owned(),
+                source_detail: String::new(),
+            });
+        }
+
         // create listener on addr provided from config
         let listener = effect_handler.tcp_listener(self.config.grpc.listening_addr)?;
         let incoming = self.config.grpc.build_tcp_incoming(listener);
@@ -612,9 +552,8 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
         let mut traces_server = ArrowTracesServiceServer::new(traces_service);
 
         // Apply accepted request compression. An omitted `request_compression` defaults to
-        // accepting zstd, gzip, and deflate, matching the OTLP receiver. The deprecated
-        // `compression_method` alias, when set, applies to both directions.
-        for codec in self.config.effective_request_compression() {
+        // accepting zstd, gzip, and deflate, matching the OTLP receiver.
+        for codec in self.config.grpc.request_compression_methods() {
             let encoding = codec.map_to_compression_encoding();
             logs_server = logs_server.accept_compressed(encoding);
             metrics_server = metrics_server.accept_compressed(encoding);
@@ -623,7 +562,7 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
 
         // Apply response compression. Enabling several codecs lets tonic pick one per request from
         // the client's `grpc-accept-encoding` header; an omitted setting sends uncompressed.
-        for codec in self.config.effective_response_compression() {
+        for codec in self.config.grpc.response_compression_methods() {
             let encoding = codec.map_to_compression_encoding();
             logs_server = logs_server.send_compressed(encoding);
             metrics_server = metrics_server.send_compressed(encoding);
@@ -639,7 +578,8 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
         }
 
         // Also applies the request timeout, if configured.
-        let mut server_builder = common::apply_server_tuning(Server::builder(), &self.config.grpc);
+        let mut server_builder =
+            grpc::server::apply_server_tuning(Server::builder(), &self.config.grpc);
 
         // Apply the HTTP/2 `max_concurrent_streams` limit with OTAP-specific policy.
         //
@@ -955,6 +895,10 @@ mod tests {
     }
 
     async fn start_receiver_expect_error(receiver: OTAPReceiver) -> Error {
+        start_expect_error(receiver, true).await
+    }
+
+    async fn start_expect_error(receiver: OTAPReceiver, arrival_binding: bool) -> Error {
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
         let _ctrl_tx = ctrl_tx;
         let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel(1);
@@ -970,7 +914,12 @@ mod tests {
             runtime_ctrl_tx,
             metrics_reporter,
             otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
-        )
+        );
+        let effect_handler = if arrival_binding {
+            otel_arrow_dfe_engine::testing::receiver::with_arrival_binding(effect_handler)
+        } else {
+            effect_handler
+        }
         .with_readiness_signaller_for_test(readiness_signaller);
 
         let error = match <OTAPReceiver as shared_receiver::Receiver<OtapPdata>>::start(
@@ -989,6 +938,34 @@ mod tests {
             "failed startup must not signal readiness"
         );
         error
+    }
+
+    /// Scenario: The OTAP receiver starts without a compiled arrival binding.
+    /// Guarantees: startup fails with a configuration error before listening,
+    /// instead of accepting requests whose context cannot be formed.
+    #[tokio::test]
+    async fn otap_startup_requires_arrival_binding() {
+        let receiver = OTAPReceiver::from_config(
+            test_pipeline_context(),
+            &serde_json::json!({
+                "listening_addr": "127.0.0.1:0",
+                "response_stream_channel_size": 1
+            }),
+        )
+        .expect("valid OTAP config");
+
+        let error = start_expect_error(receiver, false).await;
+        assert!(
+            matches!(
+                &error,
+                Error::ReceiverError {
+                    kind: ReceiverErrorKind::Configuration,
+                    error,
+                    ..
+                } if error.contains("compiled arrival binding")
+            ),
+            "unexpected startup error: {error:?}"
+        );
     }
 
     /// Scenario: The OTAP listening address is already owned by another TCP listener.
@@ -1665,7 +1642,7 @@ mod tests {
         // run the test
         let telemetry = MetricsReporter::create_new_and_receiver(16);
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario(grpc_endpoint, telemetry))
             .run_validation(validation_procedure());
     }
@@ -1735,7 +1712,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(|_ctx| async {});
     }
@@ -1805,7 +1782,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(|_ctx| async {});
     }
@@ -1874,7 +1851,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(validation);
     }
@@ -1995,7 +1972,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(validation);
     }
@@ -2033,7 +2010,6 @@ mod tests {
         // An omitted request_compression keeps the shared default (accept zstd, gzip, deflate).
         assert!(receiver.config.grpc.request_compression.is_none());
         assert!(receiver.config.grpc.response_compression.is_none());
-        assert!(receiver.config.compression_method.is_none());
         assert!(receiver.config.grpc.timeout.is_none());
         // Omitted: the OTAP receiver leaves the HTTP/2 stream limit uncapped by default.
         assert!(receiver.config.grpc.max_concurrent_streams.is_none());
@@ -2168,12 +2144,11 @@ mod tests {
         assert_eq!(receiver.config.grpc.max_concurrent_streams, Some(2));
     }
 
-    /// Scenario: The deprecated `compression_method` alias drives effective compression purely.
-    /// Guarantees: A single method fans out to both directions without mutating the shared gRPC
-    /// fields, "none" clears both, a list is rejected, and combining it with the new fields errors.
+    /// Scenario: An OTAP receiver config uses the removed `compression_method` field.
+    /// Guarantees: The receiver rejects the obsolete field and requires directional compression
+    /// settings.
     #[test]
-    fn deprecated_compression_method_alias() {
-        use otel_arrow_dfe_otap::compression::CompressionMethod;
+    fn removed_compression_method_is_rejected() {
         use serde_json::json;
 
         let telemetry_registry_handle =
@@ -2183,53 +2158,13 @@ mod tests {
         let pipeline_ctx =
             controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
 
-        // A single legacy method drives both request and response compression...
-        let config_legacy = json!({
+        let config = json!({
             "listening_addr": "127.0.0.1:4330",
             "response_stream_channel_size": 100,
             "compression_method": "zstd"
         });
-        let receiver = OTAPReceiver::from_config(pipeline_ctx.clone(), &config_legacy).unwrap();
-        assert_eq!(
-            receiver.config.effective_request_compression(),
-            vec![CompressionMethod::Zstd]
-        );
-        assert_eq!(
-            receiver.config.effective_response_compression(),
-            vec![CompressionMethod::Zstd]
-        );
-        // ...without mutating the shared gRPC settings.
-        assert!(receiver.config.grpc.request_compression.is_none());
-        assert!(receiver.config.grpc.response_compression.is_none());
-
-        // "none" clears compression in both directions.
-        let config_legacy_none = json!({
-            "listening_addr": "127.0.0.1:4331",
-            "response_stream_channel_size": 100,
-            "compression_method": "none"
-        });
-        let receiver =
-            OTAPReceiver::from_config(pipeline_ctx.clone(), &config_legacy_none).unwrap();
-        assert_eq!(receiver.config.effective_request_compression(), vec![]);
-        assert_eq!(receiver.config.effective_response_compression(), vec![]);
-
-        // The legacy field rejects a list (it only ever accepted a single method).
-        let config_legacy_list = json!({
-            "listening_addr": "127.0.0.1:4332",
-            "response_stream_channel_size": 100,
-            "compression_method": ["zstd", "gzip"]
-        });
-        assert!(OTAPReceiver::from_config(pipeline_ctx.clone(), &config_legacy_list).is_err());
-
-        // Combining the legacy alias with the new fields is rejected as ambiguous.
-        let config_legacy_conflict = json!({
-            "listening_addr": "127.0.0.1:4333",
-            "response_stream_channel_size": 100,
-            "compression_method": "zstd",
-            "request_compression": "gzip"
-        });
-        let err = match OTAPReceiver::from_config(pipeline_ctx, &config_legacy_conflict) {
-            Ok(_) => panic!("legacy alias combined with new fields should be rejected"),
+        let err = match OTAPReceiver::from_config(pipeline_ctx, &config) {
+            Ok(_) => panic!("removed compression_method field should be rejected"),
             Err(err) => err,
         };
         assert!(format!("{err}").contains("compression_method"));
@@ -2433,7 +2368,7 @@ mod tests {
 
         let telemetry = MetricsReporter::create_new_and_receiver(16);
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario(grpc_endpoint, telemetry))
             .run_validation_concurrent(validation_procedure());
     }
@@ -2476,7 +2411,7 @@ mod tests {
 
         let telemetry = MetricsReporter::create_new_and_receiver(16);
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(nack_scenario(grpc_endpoint, telemetry)) // Use NACK-specific scenario
             .run_validation_concurrent(nack_validation_procedure()); // Use NACK-specific validation
     }
@@ -2583,7 +2518,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(validation);
     }
@@ -2667,7 +2602,7 @@ mod tests {
         };
 
         test_runtime
-            .set_receiver(receiver)
+            .set_arrival_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(validation);
     }

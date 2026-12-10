@@ -33,7 +33,6 @@
 //! parallel on different cores, each with its own receiver instance.
 
 use crate::Interests;
-use crate::context_declaration::ContextMaterializationPlan;
 use crate::control::{NodeControlMsg, RuntimeCtrlMsgSender};
 use crate::effect_handler::{
     EffectHandlerCore, SourceTagging, TelemetryTimerCancelHandle, TimerCancelHandle,
@@ -41,16 +40,20 @@ use crate::effect_handler::{
 use crate::error::{Error, TypedError};
 use crate::node::NodeId;
 use crate::output_router::OutputRouter;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::pdata_context::ContextMaterializationPlan;
+use crate::pdata_context::{Arrival, ContextError, Metadata, NodeBindings};
 use crate::readiness::ReadinessSignaller;
 use crate::receiver::ReceiverContextMaterialization;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::receiver::default_arrival_bindings;
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::terminal_state::TerminalState;
 use async_trait::async_trait;
 use otel_arrow_dfe_channel::error::RecvError;
 use otel_arrow_dfe_config::PortName;
-use otel_arrow_dfe_config::authorized_identity_policy::AuthorizedIdentityPolicy;
-use otel_arrow_dfe_config::transport_headers_policy::CompiledHeaderCapturePolicy;
+use otel_arrow_dfe_config::context::transport_policy::CaptureStats;
 use otel_arrow_dfe_pdata_codec::CodecService;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetHandler};
@@ -110,11 +113,9 @@ pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     /// Output-port router.
     pub router: OutputRouter<SharedSender<PData>>,
-    /// Immutable capture policy shared by request handlers.
-    /// `None` disables capture.
-    capture_policy: Option<Arc<CompiledHeaderCapturePolicy>>,
-    /// Immutable authorized identity policy shared by request handlers.
-    authorized_identity_policy: Option<Arc<AuthorizedIdentityPolicy>>,
+    /// Compiler-owned runtime bindings shared with the node's pipeline context,
+    /// or a test default arrival.
+    node_bindings: Option<Arc<NodeBindings>>,
     /// Data-type-specific context materialization shared by request handlers.
     context_materialization_plan: Option<ReceiverContextMaterialization<PData>>,
     /// Optional signal used to gate pipeline startup on receiver initialization.
@@ -139,8 +140,7 @@ impl<PData> EffectHandler<PData> {
         EffectHandler {
             core,
             router,
-            capture_policy: None,
-            authorized_identity_policy: None,
+            node_bindings: None,
             context_materialization_plan: None,
             readiness: None,
         }
@@ -176,31 +176,45 @@ impl<PData> EffectHandler<PData> {
         self.core.node_interests()
     }
 
-    /// Returns the capture policy.
+    /// Installs a default arrival binding when the handler has no node bindings.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn install_default_arrival(&mut self) {
+        if self.node_bindings.is_none() {
+            self.node_bindings = Some(default_arrival_bindings(
+                self.context_materialization_plan.as_ref(),
+            ));
+        }
+    }
+
+    /// Returns this receiver's immutable runtime bindings.
+    #[must_use]
+    pub fn node_bindings(&self) -> Option<&Arc<NodeBindings>> {
+        self.node_bindings.as_ref()
+    }
+
+    pub(crate) fn set_node_bindings(&mut self, bindings: Arc<NodeBindings>) {
+        self.node_bindings = Some(bindings);
+    }
+
+    /// Forms complete request metadata without removing the legacy send hook.
     ///
-    /// `None` disables capture.
-    #[must_use]
-    pub fn capture_policy(&self) -> Option<&CompiledHeaderCapturePolicy> {
-        self.capture_policy.as_deref()
-    }
-
-    /// Sets the capture policy for transport header extraction.
-    pub fn set_capture_policy(&mut self, policy: Option<CompiledHeaderCapturePolicy>) {
-        self.capture_policy = policy.map(Arc::new);
-    }
-
-    /// Returns the authorized identity claim projection policy.
-    #[must_use]
-    pub fn authorized_identity_policy(&self) -> Option<&AuthorizedIdentityPolicy> {
-        self.authorized_identity_policy.as_deref()
-    }
-
-    /// Sets the authorized identity claim projection policy.
-    pub fn set_authorized_identity_policy(&mut self, policy: Option<AuthorizedIdentityPolicy>) {
-        self.authorized_identity_policy = policy.map(Arc::new);
+    /// A receiver rejects the request when this fails.
+    /// Requires an installed arrival binding, even when no capture is configured.
+    pub fn form_context(
+        &self,
+        arrival: Arrival<'_>,
+    ) -> Result<(Metadata, Option<CaptureStats>), ContextError> {
+        self.node_bindings
+            .as_deref()
+            .and_then(NodeBindings::arrival)
+            .ok_or(ContextError::MissingArrivalBinding)?
+            .form(arrival)
     }
 
     /// Materializes configured context entries before receiver output.
+    ///
+    /// Used by the send-time context materializer; not a node-facing API.
+    #[doc(hidden)]
     pub fn materialize_context(&self, data: &mut PData) {
         if let Some(materialization) = &self.context_materialization_plan {
             materialization.apply(data);
@@ -212,17 +226,28 @@ impl<PData> EffectHandler<PData> {
         &mut self,
         materialization: Option<ReceiverContextMaterialization<PData>>,
     ) {
+        if let Some(bindings) = &mut self.node_bindings {
+            Arc::make_mut(bindings).set_materialization_plan(
+                materialization
+                    .as_ref()
+                    .map(|materialization| materialization.plan.clone())
+                    .unwrap_or_default(),
+            );
+        }
         self.context_materialization_plan = materialization;
     }
 
     /// Installs a data-type-specific context materializer.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_context_materializer(
         &mut self,
         plan: ContextMaterializationPlan,
         materialize: fn(&mut PData, &ContextMaterializationPlan),
     ) {
-        self.context_materialization_plan =
-            Some(ReceiverContextMaterialization::new(plan, materialize));
+        self.set_context_materialization(Some(ReceiverContextMaterialization::new(
+            plan,
+            materialize,
+        )));
     }
 
     pub(crate) fn set_readiness_signaller(&mut self, readiness: Option<ReadinessSignaller>) {
@@ -267,6 +292,9 @@ impl<PData> EffectHandler<PData> {
     /// Returns a [`TypedError::ChannelSendError`] containing [`SendError::Full`] if the
     /// channel is full, or [`SendError::Closed`] if the channel is closed.
     /// Returns a [`TypedError::Error`] if no default port is configured.
+    ///
+    /// [`SendError::Full`]: otel_arrow_dfe_channel::error::SendError::Full
+    /// [`SendError::Closed`]: otel_arrow_dfe_channel::error::SendError::Closed
     #[inline]
     pub fn try_send_message(&self, mut data: PData) -> Result<(), TypedError<PData>> {
         self.materialize_context(&mut data);
@@ -297,6 +325,9 @@ impl<PData> EffectHandler<PData> {
     /// Returns a [`TypedError::ChannelSendError`] containing [`SendError::Full`] if the
     /// channel is full, or [`SendError::Closed`] if the channel is closed.
     /// Returns a [`TypedError::Error`] if the port does not exist.
+    ///
+    /// [`SendError::Full`]: otel_arrow_dfe_channel::error::SendError::Full
+    /// [`SendError::Closed`]: otel_arrow_dfe_channel::error::SendError::Closed
     #[inline]
     pub fn try_send_message_to<P>(&self, port: P, mut data: PData) -> Result<(), TypedError<PData>>
     where

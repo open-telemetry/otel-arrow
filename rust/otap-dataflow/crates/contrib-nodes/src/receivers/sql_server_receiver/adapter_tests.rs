@@ -23,7 +23,7 @@ use otel_arrow_dfe_engine::{
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_scraper::database::{
     CellValue, ColumnMetadata, CompiledQuery, Cursor, DatabaseSystem, DriverAdapter,
-    DriverCancellation, ScalarValue,
+    DriverCancellation, QueryCompletion, ScalarValue,
 };
 use serde_json::{Value, json};
 use std::{
@@ -49,7 +49,7 @@ fn config_with_bytes(snapshot: bool, bytes: u64) -> SqlServerReceiverConfig {
     serde_json::from_value(raw_config(snapshot, bytes)).unwrap()
 }
 
-fn raw_config(snapshot: bool, bytes: u64) -> Value {
+pub(super) fn raw_config(snapshot: bool, bytes: u64) -> Value {
     json!({
         "source_id":"events",
         "connection":{"host":"localhost","database":"fixture"},
@@ -74,6 +74,41 @@ fn column(kind: NativeType, scale: u8, nullable: bool) -> ColumnPlan {
         scale,
         max_length: 8,
     }
+}
+
+/// Scenario: A SQL Server snapshot requests an event-time alias in described metadata.
+/// Guarantees: Nullable datetime2 and datetimeoffset aliases are accepted; text, date-only, and missing columns are rejected.
+#[test]
+fn snapshot_event_time_column_requires_native_sql_server_metadata() {
+    let mut raw = raw_config(true, 4096);
+    raw["query"]["statement"] = json!("SELECT CREATED_AT AS PRIVATE_TS FROM dbo.events");
+    raw["query"]["event_time_column"] = json!("private_ts");
+    let config: SqlServerReceiverConfig = serde_json::from_value(raw).expect("snapshot config");
+    let query = config.query();
+    for (kind, source_type, accepted) in [
+        (NativeType::DateTime2, "datetime2(7)", true),
+        (NativeType::DateTimeOffset, "datetimeoffset(7)", true),
+        (NativeType::Text, "nvarchar(100)", false),
+        (NativeType::Date, "date", false),
+    ] {
+        let mut metadata = column(kind, 0, true);
+        metadata.metadata.name = "PRIVATE_TS".into();
+        metadata.metadata.source_type = source_type.into();
+        let result = ResultPlan::new(vec![metadata], query, config.statement());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::Metadata)));
+        }
+    }
+    assert!(matches!(
+        ResultPlan::new(
+            vec![column(NativeType::DateTime2, 0, true)],
+            query,
+            config.statement(),
+        ),
+        Err(Error::Metadata)
+    ));
 }
 
 /// Scenario: Decimal values span all 38 digits, including a fractional decimal(38,38).
@@ -165,6 +200,116 @@ fn cursor_bindings_preserve_native_range_and_precision() {
     );
 }
 
+/// Scenario: Stock Tiberius rows contain signed integer endpoints or a nullable scalar key.
+/// Guarantees: Every admitted width rebinds exactly, while SQL NULL never advances the cursor.
+#[test]
+fn scalar_integer_native_roundtrip_preserves_both_endpoints() {
+    let config = config(false);
+    for (kind, native, endpoints) in [
+        (
+            NativeType::SmallInt,
+            ColumnType::Int2,
+            [
+                ColumnData::I16(Some(i16::MIN)),
+                ColumnData::I16(Some(i16::MAX)),
+            ],
+        ),
+        (
+            NativeType::Int,
+            ColumnType::Int4,
+            [
+                ColumnData::I32(Some(i32::MIN)),
+                ColumnData::I32(Some(i32::MAX)),
+            ],
+        ),
+        (
+            NativeType::BigInt,
+            ColumnType::Int8,
+            [
+                ColumnData::I64(Some(i64::MIN)),
+                ColumnData::I64(Some(i64::MAX)),
+            ],
+        ),
+    ] {
+        let metadata = column(kind, 0, true);
+        let plan =
+            ResultPlan::new(vec![metadata.clone()], config.query(), config.statement()).unwrap();
+        for endpoint in endpoints {
+            let row = tiberius::Row::builder()
+                .column("ID", native, endpoint.clone())
+                .build();
+            let row = plan.row(row).unwrap();
+            let Cursor::Scalar(value) = &row.cursor else {
+                panic!("scalar integer");
+            };
+            assert_eq!(bind_scalar(&metadata, value).unwrap(), endpoint);
+            assert!(
+                plan.request(config.statement(), config.query(), &row.cursor)
+                    .is_ok()
+            );
+        }
+        let null = match kind {
+            NativeType::SmallInt => ColumnData::I16(None),
+            NativeType::Int => ColumnData::I32(None),
+            _ => ColumnData::I64(None),
+        };
+        let row = tiberius::Row::builder().column("ID", native, null).build();
+        assert_eq!(plan.row(row).unwrap_err(), Error::Cursor);
+    }
+}
+
+/// Scenario: Stock datetime2 rows retain a 100ns tick at the first and last supported dates.
+/// Guarantees: Durable scalar checkpoints rebind identical native values; nullable temporal keys fail closed.
+#[test]
+fn scalar_timestamp_native_roundtrip_preserves_boundary_ticks() {
+    use otel_arrow_dfe_scraper::{CheckpointStore, SourceLease};
+
+    let mut raw = raw_config(false, 4096);
+    raw["watermark"]["initial"] = json!({"type":"timestamp","value":"0001-01-01T00:00:00Z"});
+    let config: SqlServerReceiverConfig = serde_json::from_value(raw).unwrap();
+    let metadata = column(NativeType::DateTime2, 7, true);
+    let plan = ResultPlan::new(vec![metadata.clone()], config.query(), config.statement()).unwrap();
+    for (days, ticks, expected) in [
+        (0, 1, "0001-01-01T00:00:00.0000001Z"),
+        (3_652_058, 863_999_999_999, "9999-12-31T23:59:59.9999999Z"),
+    ] {
+        let native = ColumnData::DateTime2(Some(time::DateTime2::new(
+            time::Date::new(days),
+            time::Time::new(ticks, 7),
+        )));
+        let row = tiberius::Row::builder()
+            .column("ID", ColumnType::Datetime2, native.clone())
+            .build();
+        let cursor = plan.row(row).unwrap().cursor;
+        assert_eq!(cursor, ScalarValue::Timestamp(expected.into()).into());
+        let directory = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(
+            directory.path(),
+            "group",
+            "pipeline",
+            "sql",
+            config.source_id(),
+            config.config_fingerprint().into(),
+        );
+        let _lease = SourceLease::acquire(store.lease_key()).unwrap();
+        let (committed, _) = store.write(0, &cursor).unwrap();
+        let restored = store.read().unwrap().unwrap();
+        assert_eq!(restored, committed);
+        let Cursor::Scalar(value) = &restored.cursor else {
+            panic!("scalar timestamp");
+        };
+        assert_eq!(bind_scalar(&metadata, value).unwrap(), native);
+        assert!(
+            plan.request(config.statement(), config.query(), &restored.cursor)
+                .is_ok()
+        );
+    }
+    let row = tiberius::Row::builder()
+        .column("ID", ColumnType::Datetime2, ColumnData::DateTime2(None))
+        .build();
+    assert_eq!(plan.row(row).unwrap_err(), Error::Cursor);
+}
+
 /// Scenario: Wire temporal values carry invalid scales, out-of-day times, or invalid offsets.
 /// Guarantees: Malformed temporal input errors rather than wrapping, saturating, or panicking.
 #[test]
@@ -199,8 +344,14 @@ fn malformed_temporal_values_are_rejected() {
 /// Guarantees: Rows become shared values/cursors only under an unambiguous validated schema.
 #[test]
 fn row_conversion_checks_metadata_and_cursor() {
-    let query = config(false).query().clone();
-    let plan = ResultPlan::new(vec![column(NativeType::BigInt, 0, false)], &query).unwrap();
+    let config = config(false);
+    let query = config.query().clone();
+    let plan = ResultPlan::new(
+        vec![column(NativeType::BigInt, 0, false)],
+        &query,
+        config.statement(),
+    )
+    .unwrap();
     let row = tiberius::Row::builder()
         .column("ID", ColumnType::Int8, ColumnData::I64(Some(42)))
         .build();
@@ -211,10 +362,19 @@ fn row_conversion_checks_metadata_and_cursor() {
         .column("id", ColumnType::Int8, ColumnData::I64(Some(42)))
         .build();
     assert_eq!(plan.row(wrong), Err(Error::Metadata));
-    assert!(ResultPlan::new(vec![column(NativeType::BigInt, 0, true)], &query).is_err());
+    let nullable = ResultPlan::new(
+        vec![column(NativeType::BigInt, 0, true)],
+        &query,
+        config.statement(),
+    )
+    .unwrap();
+    let null_row = tiberius::Row::builder()
+        .column("ID", ColumnType::Int8, ColumnData::I64(None))
+        .build();
+    assert_eq!(nullable.row(null_row), Err(Error::Cursor));
 }
 
-struct Credentials;
+pub(super) struct Credentials;
 #[async_trait(?Send)]
 impl BasicAuthProvider for Credentials {
     async fn get_credential(&self) -> Result<BasicAuthCredential, CapabilityError> {
@@ -390,7 +550,7 @@ async fn credential_acquisition_obeys_connect_deadline() {
     let result = tokio::time::timeout(Duration::from_secs(2), adapter.validate_query(&query))
         .await
         .expect("adapter must enforce its own connect deadline");
-    assert_eq!(result, Err(Error::Deadline));
+    assert_eq!(result, Err(Error::ConnectTimeout));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     assert_eq!(acquisitions.get(), 1);
     assert_eq!(calls.connections.load(Ordering::Relaxed), 0);
@@ -420,7 +580,7 @@ async fn credentials_and_connector_share_one_deadline() {
     let result = tokio::time::timeout(Duration::from_secs(2), adapter.validate_query(&query))
         .await
         .expect("credential acquisition must not restart the connect deadline");
-    assert_eq!(result, Err(Error::Deadline));
+    assert_eq!(result, Err(Error::ConnectTimeout));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     assert_eq!(acquisitions.get(), 1);
     assert_eq!(connections.get(), 1);
@@ -456,7 +616,7 @@ async fn reconnect_uses_newly_acquired_credentials() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     let first_page = adapter
-        .execute(&query, &query.watermark().initial())
+        .execute(&query, &query.watermark().initial(), &|| {})
         .await
         .unwrap();
     assert_eq!(acquisitions.get(), 1);
@@ -467,7 +627,7 @@ async fn reconnect_uses_newly_acquired_credentials() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     let second_page = adapter
-        .execute(&query, &first_page.rows[0].cursor)
+        .execute(&query, &first_page.rows[0].cursor, &|| {})
         .await
         .unwrap();
     assert_eq!(
@@ -503,8 +663,47 @@ fn driver_errors_are_redacted_and_retries_are_allowlisted() {
     assert!(SqlServerAdapter::<PendingConnector>::is_retryable(
         &Error::QueryTimeout
     ));
+    for kind in [
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::NetworkDown,
+    ] {
+        assert!(SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::ConnectTransport(kind)
+        ));
+        assert!(!SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::Transport(kind)
+        ));
+    }
+    for kind in [
+        io::ErrorKind::Other,
+        io::ErrorKind::NotFound,
+        io::Error::from_raw_os_error(i32::MAX).kind(),
+    ] {
+        assert!(SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::NameResolution(kind)
+        ));
+        assert!(!SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::ConnectTransport(kind)
+        ));
+        assert!(!SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::Transport(kind)
+        ));
+    }
+    for kind in [
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Unsupported,
+    ] {
+        assert!(!SqlServerAdapter::<PendingConnector>::is_retryable(
+            &Error::NameResolution(kind)
+        ));
+    }
     for error in [
         Error::Tls,
+        Error::TlsConfiguration,
         Error::Credentials,
         Error::Metadata,
         Error::Deadline,
@@ -527,6 +726,7 @@ struct ProtocolCalls {
     requests: AtomicUsize,
     checked_logins: AtomicUsize,
     resets: AtomicUsize,
+    checked_cursors: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -553,6 +753,7 @@ struct ScriptedStream {
     fault: Option<ResponseFault>,
     delayed: Option<(Pin<Box<tokio::time::Sleep>>, Vec<u8>)>,
     reset: bool,
+    expected_cursor: Option<i64>,
 }
 
 impl AsyncRead for ScriptedStream {
@@ -610,6 +811,30 @@ impl AsyncWrite for ScriptedStream {
                 break;
             }
             let end = self.writing[1] & 1 != 0;
+            if let Some(cursor) = self.expected_cursor
+                && self.writing[0] == 3
+                && end
+            {
+                let describe = "sys.dm_exec_describe_first_result_set"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>();
+                if !self.writing[..length]
+                    .windows(describe.len())
+                    .any(|value| value == describe)
+                {
+                    // RPC parameter @P1, no flags, INTN(8), eight value bytes.
+                    let mut parameter = vec![3, b'@', 0, b'P', 0, b'1', 0, 0, 0x26, 8, 8];
+                    parameter.extend(cursor.to_le_bytes());
+                    assert!(
+                        self.writing[..length]
+                            .windows(parameter.len())
+                            .any(|value| value == parameter),
+                        "scalar fetch must bind the last durable cursor"
+                    );
+                    _ = self.calls.checked_cursors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if self.writing[0] == 0x10
                 && let Some(expected) = self.expected_login.take()
             {
@@ -683,24 +908,24 @@ fn login_field(login: &[u8], offset: usize, password: bool) -> String {
     String::from_utf16(&value).unwrap()
 }
 
-fn packet(body: Vec<u8>) -> Vec<u8> {
+pub(super) fn packet(body: Vec<u8>) -> Vec<u8> {
     let length = u16::try_from(body.len() + 8).unwrap().to_be_bytes();
     let mut bytes = vec![4, 1, length[0], length[1], 0, 0, 1, 0];
     bytes.extend(body);
     bytes
 }
 
-fn done() -> Vec<u8> {
+pub(super) fn done() -> Vec<u8> {
     vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn attention_done() -> Vec<u8> {
+pub(super) fn attention_done() -> Vec<u8> {
     let mut bytes = done();
     bytes[1] = 0x20;
     packet(bytes)
 }
 
-fn login() -> Vec<u8> {
+pub(super) fn login() -> Vec<u8> {
     let mut body = vec![0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0];
     body.extend(done());
     packet(body)
@@ -719,7 +944,7 @@ fn nvarchar(bytes: &mut Vec<u8>, value: Option<&str>) {
     }
 }
 
-fn metadata_response() -> Vec<u8> {
+pub(super) fn metadata_response() -> Vec<u8> {
     metadata_response_with(false, None)
 }
 
@@ -776,7 +1001,7 @@ fn metadata_response_with_type(
     packet(body)
 }
 
-fn rows_response(values: &[i64]) -> Vec<u8> {
+pub(super) fn rows_response(values: &[i64]) -> Vec<u8> {
     let mut body = vec![0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x7f, 2, b'I', 0, b'D', 0];
     for value in values {
         body.push(0xd1);
@@ -786,12 +1011,32 @@ fn rows_response(values: &[i64]) -> Vec<u8> {
     packet(body)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ConnectStep {
+    Ready,
+    Fail(Error),
+    Stall,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ConnectCleanup {
+    #[default]
+    Confirmed,
+    Failed,
+    Stalled,
+}
+
 struct FixtureConnector {
     sessions: VecDeque<Vec<Vec<u8>>>,
     calls: Arc<ProtocolCalls>,
     expected_credentials: VecDeque<BasicAuthCredential>,
     fault: Option<ResponseFault>,
-    connect_errors: VecDeque<Error>,
+    connect_steps: VecDeque<ConnectStep>,
+    connect_times: Rc<RefCell<Vec<tokio::time::Instant>>>,
+    cleanup_times: Rc<RefCell<Vec<tokio::time::Instant>>>,
+    connection_pending: bool,
+    connect_cleanup: Rc<Cell<ConnectCleanup>>,
+    expected_cursor: Option<i64>,
 }
 
 impl FixtureConnector {
@@ -801,7 +1046,12 @@ impl FixtureConnector {
             calls: Arc::default(),
             expected_credentials: VecDeque::new(),
             fault: None,
-            connect_errors: VecDeque::new(),
+            connect_steps: VecDeque::new(),
+            connect_times: Rc::default(),
+            cleanup_times: Rc::default(),
+            connection_pending: false,
+            connect_cleanup: Rc::default(),
+            expected_cursor: None,
         }
     }
 }
@@ -815,8 +1065,20 @@ impl SqlServerConnector for FixtureConnector {
         mut config: tiberius::Config,
     ) -> Result<tiberius::Client<Self::Stream>, Error> {
         _ = self.calls.connections.fetch_add(1, Ordering::Relaxed);
-        if let Some(error) = self.connect_errors.pop_front() {
-            return Err(error);
+        assert!(!self.connection_pending, "no overlapping connection work");
+        self.connect_times
+            .borrow_mut()
+            .push(tokio::time::Instant::now());
+        match self.connect_steps.pop_front().unwrap_or(ConnectStep::Ready) {
+            ConnectStep::Fail(error) => {
+                self.connection_pending = true;
+                return Err(error);
+            }
+            ConnectStep::Stall => {
+                self.connection_pending = true;
+                return futures::future::pending().await;
+            }
+            ConnectStep::Ready => {}
         }
         // Test-only login against in-memory bytes, not a production TLS connector.
         config.encryption(tiberius::EncryptionLevel::NotSupported);
@@ -834,10 +1096,27 @@ impl SqlServerConnector for FixtureConnector {
                 fault: self.fault,
                 delayed: None,
                 reset: false,
+                expected_cursor: self.expected_cursor,
             },
         )
         .await
         .map_err(Error::from)
+    }
+
+    async fn shutdown(&mut self) -> Result<(), Error> {
+        if self.connection_pending {
+            match self.connect_cleanup.get() {
+                ConnectCleanup::Confirmed => {
+                    self.connection_pending = false;
+                    self.cleanup_times
+                        .borrow_mut()
+                        .push(tokio::time::Instant::now());
+                }
+                ConnectCleanup::Failed => return Err(Error::Driver),
+                ConnectCleanup::Stalled => return futures::future::pending().await,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -876,33 +1155,248 @@ async fn stock_driver_reads_a_validated_page() {
     assert_eq!(columns[0].name, "ID");
     _ = adapter.begin_operation().unwrap();
     let page = adapter
-        .execute(&query, &query.watermark().initial())
+        .execute(&query, &query.watermark().initial(), &|| {})
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[1].cursor, Cursor::Scalar(ScalarValue::Int64(2)));
+    assert_eq!(page.completion, QueryCompletion::Complete);
     adapter.shutdown().await.unwrap();
 }
 
-/// Scenario: A snapshot fits entirely within the row budget.
-/// Guarantees: Real Tiberius rows carry Snapshot cursors rather than invented incremental keys.
+/// Scenario: A duplicated cursor is the first deferred row at a row or normalized-byte boundary.
+/// Guarantees: Successor lookahead rejects the whole page instead of returning a prefix that would skip a tied row.
 #[tokio::test]
-async fn stock_driver_reads_snapshot_rows() {
+async fn stock_driver_rejects_duplicate_boundary_cursors() {
+    use otel_arrow_dfe_scraper::database::{CursorRow, Row};
+    let one_row = Row {
+        values: vec![CellValue::Int64(1)],
+    }
+    .normalized_size()
+        - size_of::<Row>() as u64
+        + size_of::<CursorRow>() as u64;
+    for (max_rows, bytes, ids) in [
+        (1, 4096, vec![1, 1]),
+        (2, one_row, vec![1, 1]),
+        (2, 4096, vec![1, 2, 2]),
+    ] {
+        let mut raw = raw_config(false, bytes);
+        raw["query"]["max_rows_per_poll"] = json!(max_rows);
+        raw["query"]["fetch_size_rows"] = json!(1);
+        let config: SqlServerReceiverConfig = serde_json::from_value(raw).unwrap();
+        let query = config.query().clone();
+        let connector = FixtureConnector::new([vec![
+            metadata_response(),
+            metadata_response(),
+            rows_response(&ids),
+            attention_done(),
+        ]]);
+        let mut adapter = SqlServerAdapter::new(config, connector, Box::new(Credentials));
+        _ = adapter.begin_operation().unwrap();
+        _ = adapter.validate_query(&query).await.unwrap();
+        _ = adapter.begin_operation().unwrap();
+        assert_eq!(
+            adapter
+                .execute(&query, &query.watermark().initial(), &|| {})
+                .await,
+            Err(Error::Cursor)
+        );
+        adapter.shutdown().await.unwrap();
+    }
+}
+
+fn timestamp_cursor_fixture(composite: bool, bytes: u64) -> (SqlServerReceiverConfig, ResultPlan) {
+    let mut raw = raw_config(false, bytes);
+    raw["query"]["statement"] = if composite {
+        json!(
+            "SELECT EVENT_TS, ID FROM dbo.events WHERE EVENT_TS > @ts OR (EVENT_TS = @ts AND ID > @id) ORDER BY EVENT_TS, ID"
+        )
+    } else {
+        json!("SELECT EVENT_TS FROM dbo.events WHERE EVENT_TS > @ts ORDER BY EVENT_TS")
+    };
+    let timestamp = json!({
+        "column":"EVENT_TS","bind":"ts","initial":"0001-01-01T00:00:00Z","timezone":"UTC"
+    });
+    raw["watermark"] = if composite {
+        json!({
+            "mode":"composite", "timestamp":timestamp,
+            "tie_breaker":{"column":"ID","bind":"id","initial":0}
+        })
+    } else {
+        json!({
+            "mode":"scalar","column":"EVENT_TS","bind":"ts",
+            "initial":{"type":"timestamp","value":"0001-01-01T00:00:00Z"}
+        })
+    };
+    let config: SqlServerReceiverConfig = serde_json::from_value(raw).unwrap();
+    let mut timestamp = column(NativeType::DateTime2, 7, false);
+    timestamp.metadata.name = "EVENT_TS".into();
+    timestamp.metadata.source_type = "datetime2(7)".into();
+    let mut columns = vec![timestamp];
+    if composite {
+        columns.push(column(NativeType::BigInt, 0, false));
+    }
+    let plan = ResultPlan::new(columns, config.query(), config.statement()).unwrap();
+    (config, plan)
+}
+
+fn timestamp_rows_response(values: &[(u64, i64)], composite: bool) -> Vec<u8> {
+    let mut body = vec![0x81];
+    body.extend((if composite { 2u16 } else { 1u16 }).to_le_bytes());
+    body.extend([0, 0, 0, 0, 0, 0, 0x2a, 7, 8]);
+    for c in "EVENT_TS".encode_utf16() {
+        body.extend(c.to_le_bytes());
+    }
+    if composite {
+        body.extend([0, 0, 0, 0, 0, 0, 0x7f, 2, b'I', 0, b'D', 0]);
+    }
+    for (ticks, id) in values {
+        body.extend([0xd1, 8]);
+        body.extend(&ticks.to_le_bytes()[..5]);
+        body.extend([0, 0, 0]); // Date ordinal zero: 0001-01-01.
+        if composite {
+            body.extend(id.to_le_bytes());
+        }
+    }
+    body.extend(done());
+    packet(body)
+}
+
+/// Scenario: Real Tiberius timestamp rows reach first-row, in-page, row-limit, and byte-limit ordering checks.
+/// Guarantees: Scalar and composite cursors reject non-advancing rows before deferral and retain only valid prefixes.
+#[tokio::test]
+async fn stock_driver_timestamp_ordering_at_admission_boundaries() {
+    use otel_arrow_dfe_scraper::database::{CursorRow, row_heap_bytes};
+    for composite in [false, true] {
+        let (_, plan) = timestamp_cursor_fixture(composite, 4096);
+        let native_row = tiberius::Row::builder().column(
+            "EVENT_TS",
+            ColumnType::Datetime2,
+            ColumnData::DateTime2(Some(time::DateTime2::new(
+                time::Date::new(0),
+                time::Time::new(1, 7),
+            ))),
+        );
+        let native_row = if composite {
+            native_row.column("ID", ColumnType::Int8, ColumnData::I64(Some(1)))
+        } else {
+            native_row
+        };
+        let first = plan.row(native_row.build()).unwrap();
+        let one_row_bytes = row_heap_bytes(&first) + size_of::<CursorRow>() as u64;
+        // All cases pass through session::fetch and the stock driver's TDS decoder.
+        for (values, byte_limited, expected) in [
+            (vec![(0, 0)], false, Err(Error::Cursor)),
+            (vec![(1, 1), (1, 1)], false, Err(Error::Cursor)),
+            (vec![(2, 2), (1, 1)], false, Err(Error::Cursor)),
+            (vec![(1, 1), (2, 2), (2, 2)], false, Err(Error::Cursor)),
+            (vec![(1, 1), (2, 2), (1, 3)], false, Err(Error::Cursor)),
+            (vec![(1, 1), (1, 1)], true, Err(Error::Cursor)),
+            (vec![(2, 2), (1, 1)], true, Err(Error::Cursor)),
+            (vec![(1, 1), (2, 2), (3, 3)], false, Ok(2)),
+            (vec![(1, 1), (2, 2)], true, Ok(1)),
+            (
+                vec![(1, 1), (1, 2), (2, 0)],
+                false,
+                if composite { Ok(2) } else { Err(Error::Cursor) },
+            ),
+            (vec![(1, 2), (1, 1)], false, Err(Error::Cursor)),
+        ] {
+            let (case, _) = timestamp_cursor_fixture(
+                composite,
+                if byte_limited { one_row_bytes } else { 4096 },
+            );
+            let mut connector =
+                FixtureConnector::new([vec![timestamp_rows_response(&values, composite)]]);
+            let mut client = connector
+                .connect(case.connection(), tiberius::Config::new())
+                .await
+                .unwrap();
+            let mut pending = false;
+            let result = super::session::fetch(
+                &mut client,
+                case.statement(),
+                &plan,
+                case.query(),
+                &case.query().watermark().initial(),
+                &mut pending,
+            )
+            .await;
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|page| page.rows.len())
+                    .map_err(Clone::clone),
+                expected,
+                "composite={composite}, byte_limited={byte_limited}, values={values:?}"
+            );
+            if let Ok(page) = result {
+                assert_eq!(page.rows[0].cursor, first.cursor);
+            }
+        }
+    }
+}
+
+/// Scenario: A full incremental page has a strictly later successor row.
+/// Guarantees: The successor is checked but not emitted, and the completed bounded response permits reuse.
+#[tokio::test]
+async fn stock_driver_probes_and_defers_valid_successors() {
     let (mut adapter, query) = adapter(
-        true,
+        false,
         vec![
             metadata_response(),
             metadata_response(),
-            rows_response(&[1, 1]),
+            rows_response(&[1, 2, 3]),
+            metadata_response(),
+            rows_response(&[3]),
         ],
     );
     _ = adapter.begin_operation().unwrap();
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
-    let page = adapter.execute(&query, &Cursor::Snapshot).await.unwrap();
+    let page = adapter
+        .execute(&query, &query.watermark().initial(), &|| {})
+        .await
+        .unwrap();
     assert_eq!(page.rows.len(), 2);
-    assert!(page.rows.iter().all(|row| row.cursor == Cursor::Snapshot));
+    assert_eq!(page.rows[1].cursor, ScalarValue::Int64(2).into());
+    assert_eq!(page.completion, QueryCompletion::Incomplete);
+    _ = adapter.begin_operation().unwrap();
+    let next = adapter
+        .execute(&query, &page.rows[1].cursor, &|| {})
+        .await
+        .unwrap();
+    assert_eq!(next.rows.len(), 1);
+    assert_eq!(next.rows[0].cursor, ScalarValue::Int64(3).into());
+    assert_eq!(next.completion, QueryCompletion::Complete);
     adapter.shutdown().await.unwrap();
+}
+
+/// Scenario: A snapshot is empty, below its row bound, or exactly fills the row budget.
+/// Guarantees: Only exhausted responses are complete, with Snapshot cursors rather than invented keys.
+#[tokio::test]
+async fn stock_driver_reads_snapshot_rows() {
+    for ids in [vec![], vec![1], vec![1, 1]] {
+        let (mut adapter, query) = adapter(
+            true,
+            vec![
+                metadata_response(),
+                metadata_response(),
+                rows_response(&ids),
+            ],
+        );
+        _ = adapter.begin_operation().unwrap();
+        _ = adapter.validate_query(&query).await.unwrap();
+        _ = adapter.begin_operation().unwrap();
+        let page = adapter
+            .execute(&query, &Cursor::Snapshot, &|| {})
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), ids.len());
+        assert!(page.rows.iter().all(|row| row.cursor == Cursor::Snapshot));
+        assert_eq!(page.completion, QueryCompletion::Complete);
+        adapter.shutdown().await.unwrap();
+    }
 }
 
 /// Scenario: The snapshot overflow probe returns one row more than the limit.
@@ -922,7 +1416,7 @@ async fn stock_driver_rejects_snapshot_overflow() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     assert_eq!(
-        adapter.execute(&query, &Cursor::Snapshot).await,
+        adapter.execute(&query, &Cursor::Snapshot, &|| {}).await,
         Err(Error::SnapshotLimit)
     );
     adapter.shutdown().await.unwrap();
@@ -941,7 +1435,7 @@ async fn query_deadline_and_failed_cleanup_prevent_reconnect() {
     _ = adapter.begin_operation().unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(4),
-        adapter.execute(&query, &query.watermark().initial()),
+        adapter.execute(&query, &query.watermark().initial(), &|| {}),
     )
     .await
     .unwrap();
@@ -975,7 +1469,7 @@ async fn stock_driver_cleanup_survives_outer_timeout() {
             if validating {
                 adapter.validate_query(&query).await.map(|_| ())
             } else {
-                adapter.execute(&query, &cursor).await.map(|_| ())
+                adapter.execute(&query, &cursor, &|| {}).await.map(|_| ())
             }
         });
         assert!(futures::poll!(operation.as_mut()).is_pending());
@@ -999,7 +1493,7 @@ async fn stock_driver_cleanup_survives_outer_timeout() {
             Err(Error::NotValidated)
         );
         assert_eq!(
-            adapter.execute(&query, &cursor).await,
+            adapter.execute(&query, &cursor, &|| {}).await,
             Err(Error::NotValidated)
         );
         assert_eq!(adapter.shutdown().await, Err(Error::Driver));
@@ -1037,7 +1531,7 @@ async fn stock_driver_confirmed_cleanup_allows_revalidation() {
             if validating {
                 adapter.validate_query(&query).await.map(|_| ())
             } else {
-                adapter.execute(&query, &cursor).await.map(|_| ())
+                adapter.execute(&query, &cursor, &|| {}).await.map(|_| ())
             }
         });
         assert!(futures::poll!(operation.as_mut()).is_pending());
@@ -1056,6 +1550,7 @@ fn uncertain_response(fault: ResponseFault) -> (SqlServerReceiverConfig, Fixture
         values: vec![CellValue::Int64(8)],
     }
     .normalized_size()
+        - size_of::<Row>() as u64
         + size_of::<CursorRow>() as u64;
     let config = config_with_bytes(false, bytes);
     let rows = if matches!(fault, ResponseFault::ResetAfterWrite) {
@@ -1134,7 +1629,7 @@ async fn acknowledged_query_timeouts_are_retryable() {
             adapter.validate_query(&query).await.unwrap_err()
         } else {
             adapter
-                .execute(&query, &query.watermark().initial())
+                .execute(&query, &query.watermark().initial(), &|| {})
                 .await
                 .unwrap_err()
         };
@@ -1145,6 +1640,68 @@ async fn acknowledged_query_timeouts_are_retryable() {
         _ = adapter.begin_operation().unwrap();
         adapter.shutdown().await.unwrap();
     }
+}
+
+/// Scenario: A query times out while its cancellation acknowledgement remains delayed.
+/// Guarantees: One failure and duration are visible at timeout, before cleanup, without allowing adapter reuse.
+#[tokio::test(start_paused = true)]
+async fn query_timeout_metrics_precede_cancellation_cleanup() {
+    let config = config(false);
+    let query = config.query().clone();
+    let mut connector = FixtureConnector::new([vec![
+        metadata_response(),
+        metadata_response(),
+        vec![],
+        attention_done(),
+    ]]);
+    connector.fault = Some(ResponseFault::LateAttention);
+    let mut adapter = SqlServerAdapter::new(config, connector, Box::new(Credentials));
+    _ = adapter.begin_operation().unwrap();
+    _ = adapter.validate_query(&query).await.unwrap();
+    _ = adapter.begin_operation().unwrap();
+    let (pipeline, _registry) = otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests(
+        otel_arrow_dfe_engine::Interests::NODE_OUTPUT_METRICS
+            | otel_arrow_dfe_engine::Interests::NODE_LOCAL_DURATION,
+    );
+    let mut metrics = otel_arrow_dfe_otap::metrics::ReceiverPullMetrics::register(&pipeline);
+    let attempt = metrics.processing();
+    let cancellation = attempt.cancellation_handle();
+    let on_failure = || cancellation.cancel();
+    let cursor = query.watermark().initial();
+    let started = tokio::time::Instant::now();
+    {
+        let execution = adapter.execute(&query, &cursor, &on_failure);
+        tokio::pin!(execution);
+        assert!(futures::poll!(&mut execution).is_pending());
+        tokio::time::advance(query.timeout()).await;
+        assert!(futures::poll!(&mut execution).is_pending());
+        let snapshots = metrics.terminal_snapshots();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(
+            snapshots[0].measurement_attribute_value("outcome"),
+            Some("failure")
+        );
+        assert_eq!(snapshots[0].get_metrics()[0].to_u64_lossy(), 1);
+        let otel_arrow_dfe_telemetry::metrics::MetricValue::Distribution(duration) =
+            &snapshots[1].get_metrics()[0]
+        else {
+            panic!("processing duration");
+        };
+        let timeout = query.timeout().as_secs_f64();
+        assert_eq!(duration.summary(), (1, timeout, timeout, timeout));
+        assert_eq!(execution.await.unwrap_err(), Error::Driver);
+    }
+    assert!(
+        started.elapsed() > query.timeout(),
+        "cleanup advances the virtual clock"
+    );
+    drop(attempt);
+    assert!(
+        metrics.terminal_snapshots().is_empty(),
+        "cleanup must not record a second outcome"
+    );
+    assert!(adapter.begin_operation().is_err());
+    assert_eq!(adapter.shutdown().await, Err(Error::Driver));
 }
 
 /// Scenario: Streaming reports a transport reset but a later cancellation response is acknowledged.
@@ -1159,7 +1716,7 @@ async fn acknowledged_transport_cleanup_preserves_original_error() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     let error = adapter
-        .execute(&query, &query.watermark().initial())
+        .execute(&query, &query.watermark().initial(), &|| {})
         .await
         .unwrap_err();
     assert_eq!(error, Error::Transport(io::ErrorKind::BrokenPipe));
@@ -1183,7 +1740,7 @@ async fn interrupted_transport_cleanup_retains_cause() {
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            adapter.execute(&query, &query.watermark().initial()),
+            adapter.execute(&query, &query.watermark().initial(), &|| {}),
         )
         .await
         .is_err()
@@ -1219,7 +1776,7 @@ async fn published_driver_contains_uncertain_cancellation() {
         _ = adapter.begin_operation().unwrap();
         let cursor = Cursor::Scalar(ScalarValue::Int64(7));
         let started = tokio::time::Instant::now();
-        let operation = adapter.execute(&query, &cursor);
+        let operation = adapter.execute(&query, &cursor, &|| {});
         if matches!(fault, ResponseFault::DroppedCleanup) {
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), operation)
@@ -1258,7 +1815,7 @@ async fn published_driver_contains_uncertain_cancellation() {
             Err(Error::NotValidated)
         );
         assert_eq!(
-            adapter.execute(&query, &cursor).await,
+            adapter.execute(&query, &cursor, &|| {}).await,
             Err(Error::NotValidated)
         );
         assert_eq!(adapter.shutdown().await, Err(uncertain_error(fault)));
@@ -1278,6 +1835,7 @@ async fn published_driver_contains_uncertain_cancellation() {
 struct CleanupFailureProbe {
     receiver: otel_arrow_dfe_scraper::DatabaseReceiver<SqlServerAdapter<FixtureConnector>>,
     expected: Error,
+    cleanup_failed: bool,
 }
 
 #[async_trait(?Send)]
@@ -1296,7 +1854,11 @@ impl local::Receiver<OtapPdata> for CleanupFailureProbe {
         let Err(error) = result else {
             panic!("cleanup cannot report success")
         };
-        assert!(error.to_string().contains("cleanup failed"), "{error}");
+        assert_eq!(
+            error.to_string().contains("cleanup failed"),
+            self.cleanup_failed,
+            "{error}"
+        );
         assert!(
             error.to_string().contains(&self.expected.to_string()),
             "{error}"
@@ -1344,6 +1906,7 @@ fn run_uncertain_response(directory: &std::path::Path, fault: ResponseFault) {
         CleanupFailureProbe {
             receiver,
             expected: uncertain_error(fault),
+            cleanup_failed: true,
         },
         test_node(runtime.config().name.clone()),
         Arc::new(NodeUserConfig::new_receiver_config(
@@ -1427,6 +1990,9 @@ fn shared_controller_quarantines_uncertain_driver_responses() {
             std::fs::create_dir(&directory).unwrap();
             run_uncertain_response(&directory, fault);
         }
+        let directory = std::path::PathBuf::from(&root).join("connection");
+        std::fs::create_dir(&directory).unwrap();
+        run_connection_failure(&directory, Error::Transport(io::ErrorKind::TimedOut), true);
         return;
     }
     // Quarantined real leases intentionally live until process exit; isolate them
@@ -1475,7 +2041,9 @@ async fn executed_result_type_drift_fails_closed() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     assert_eq!(
-        adapter.execute(&query, &query.watermark().initial()).await,
+        adapter
+            .execute(&query, &query.watermark().initial(), &|| {})
+            .await,
         Err(Error::Metadata)
     );
     adapter.shutdown().await.unwrap();
@@ -1557,7 +2125,10 @@ async fn early_response_failures_require_confirmed_cleanup() {
                 if case.validating {
                     adapter.validate_query(&query).await.map(|_| ())
                 } else {
-                    adapter.execute(&query, &Cursor::Snapshot).await.map(|_| ())
+                    adapter
+                        .execute(&query, &Cursor::Snapshot, &|| {})
+                        .await
+                        .map(|_| ())
                 }
             };
             if matches!(cleanup, Cleanup::Dropped) {
@@ -1590,7 +2161,7 @@ async fn early_response_failures_require_confirmed_cleanup() {
                     Err(Error::NotValidated)
                 );
                 assert_eq!(
-                    adapter.execute(&query, &Cursor::Snapshot).await,
+                    adapter.execute(&query, &Cursor::Snapshot, &|| {}).await,
                     Err(Error::NotValidated)
                 );
                 assert_eq!(adapter.shutdown().await, Err(Error::Driver));
@@ -1622,7 +2193,7 @@ async fn unfinished_submission_survives_outer_timeout() {
                 adapter.validate_query(&query).await.map(|_| ())
             } else {
                 adapter
-                    .execute(&query, &query.watermark().initial())
+                    .execute(&query, &query.watermark().initial(), &|| {})
                     .await
                     .map(|_| ())
             }
@@ -1655,7 +2226,7 @@ async fn completed_response_errors_do_not_cancel_idle_sessions() {
         _ = adapter.validate_query(&query).await.unwrap();
         _ = adapter.begin_operation().unwrap();
         assert_eq!(
-            adapter.execute(&query, &Cursor::Snapshot).await,
+            adapter.execute(&query, &Cursor::Snapshot, &|| {}).await,
             Err(if snapshot {
                 Error::Metadata
             } else {
@@ -1698,6 +2269,7 @@ fn composite_conversion_and_binds_use_both_keys() {
     let plan = ResultPlan::new(
         vec![time_column, column(NativeType::BigInt, 0, false)],
         config.query(),
+        config.statement(),
     )
     .unwrap();
     let row = tiberius::Row::builder()
@@ -1815,7 +2387,7 @@ async fn byte_limited_prefix_reuses_acknowledged_connection() {
     let row = Row {
         values: vec![CellValue::Int64(1)],
     };
-    let one_row = row.normalized_size() + size_of::<CursorRow>() as u64;
+    let one_row = row.normalized_size() - size_of::<Row>() as u64 + size_of::<CursorRow>() as u64;
     let config = config_with_bytes(false, one_row);
     let query = config.query().clone();
     let connector = FixtureConnector::new([vec![
@@ -1832,17 +2404,19 @@ async fn byte_limited_prefix_reuses_acknowledged_connection() {
     _ = adapter.validate_query(&query).await.unwrap();
     _ = adapter.begin_operation().unwrap();
     let first = adapter
-        .execute(&query, &query.watermark().initial())
+        .execute(&query, &query.watermark().initial(), &|| {})
         .await
         .unwrap();
     assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.completion, QueryCompletion::Incomplete);
     _ = adapter.begin_operation().unwrap();
     stale.cancel().await.unwrap();
     let next = adapter
-        .execute(&query, &first.rows[0].cursor)
+        .execute(&query, &first.rows[0].cursor, &|| {})
         .await
         .unwrap();
     assert_eq!(next.rows[0].cursor, Cursor::Scalar(ScalarValue::Int64(2)));
+    assert_eq!(next.completion, QueryCompletion::Complete);
     assert_eq!(calls.connections.load(Ordering::Relaxed), 1);
     assert_eq!(calls.requests.load(Ordering::Relaxed), 8);
     adapter.shutdown().await.unwrap();
@@ -1855,6 +2429,7 @@ enum SafeRecovery {
     ConnectReset,
     AcknowledgedReset,
     AcknowledgedPrefix,
+    ConnectFailure { step: ConnectStep, reconnect: bool },
 }
 
 struct SafeRecoveryProbe(
@@ -1869,7 +2444,7 @@ impl local::Receiver<OtapPdata> for SafeRecoveryProbe {
         effects: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, EngineError> {
         tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             local::Receiver::start(Box::new(self.0), controls, effects),
         )
         .await
@@ -1926,6 +2501,7 @@ fn run_safe_recovery(case: SafeRecovery) {
 
     let prefix = matches!(case, SafeRecovery::AcknowledgedPrefix);
     let mut raw = raw_config(false, 4096);
+    raw["connection"]["connect_timeout"] = json!("1s");
     raw["query"]["catch_up"] = json!({"max_pages":if prefix { 3 } else { 1 }});
     if prefix {
         raw["query"]["max_rows_per_poll"] = json!(5);
@@ -1964,8 +2540,10 @@ fn run_safe_recovery(case: SafeRecovery) {
         SafeRecovery::ConnectReset => {
             let mut connector = FixtureConnector::new([recovered]);
             connector
-                .connect_errors
-                .push_back(Error::Transport(io::ErrorKind::ConnectionReset));
+                .connect_steps
+                .push_back(ConnectStep::Fail(Error::Transport(
+                    io::ErrorKind::ConnectionReset,
+                )));
             (connector, 5)
         }
         SafeRecovery::AcknowledgedReset => {
@@ -1986,8 +2564,26 @@ fn run_safe_recovery(case: SafeRecovery) {
             ]]),
             10,
         ),
+        SafeRecovery::ConnectFailure { step, reconnect } => {
+            let mut connector = if reconnect {
+                let (_, mut connector) = uncertain_response(ResponseFault::ResetOnceDuringRows);
+                connector.sessions.push_back(recovered);
+                connector
+            } else {
+                FixtureConnector::new([recovered])
+            };
+            connector.connect_steps = if reconnect {
+                VecDeque::from([ConnectStep::Ready, step, ConnectStep::Ready])
+            } else {
+                VecDeque::from([step, step, ConnectStep::Ready])
+            };
+            connector.expected_cursor = Some(7);
+            (connector, if reconnect { 11 } else { 5 })
+        }
     };
     let calls = Arc::clone(&connector.calls);
+    let connect_times = Rc::clone(&connector.connect_times);
+    let cleanup_times = Rc::clone(&connector.cleanup_times);
     let directory = tempfile::tempdir().unwrap();
     let store = CheckpointStore::new(
         directory.path(),
@@ -2034,7 +2630,7 @@ fn run_safe_recovery(case: SafeRecovery) {
             };
             let mut committed = previous;
             for ids in expected_pages {
-                let data = tokio::time::timeout(Duration::from_secs(8), ctx.recv())
+                let data = tokio::time::timeout(Duration::from_secs(20), ctx.recv())
                     .await
                     .expect("safe recovery emits")
                     .expect("row page");
@@ -2043,6 +2639,10 @@ fn run_safe_recovery(case: SafeRecovery) {
                     checkpoint.read().unwrap(),
                     Some(committed.clone()),
                     "{case:?}: failed operation and unacknowledged page cannot advance progress"
+                );
+                assert!(
+                    SourceBinding::acquire(checkpoint.clone()).is_err(),
+                    "ownership stays held through recovery and downstream ACK"
                 );
                 let (_, ack) = next_ack(AckMsg::new(data)).unwrap();
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
@@ -2067,7 +2667,13 @@ fn run_safe_recovery(case: SafeRecovery) {
         });
     assert_eq!(
         calls.connections.load(Ordering::Relaxed),
-        if prefix { 1 } else { 2 }
+        if prefix {
+            1
+        } else if matches!(case, SafeRecovery::ConnectFailure { .. }) {
+            3
+        } else {
+            2
+        }
     );
     assert_eq!(
         calls.requests.load(Ordering::Relaxed),
@@ -2076,6 +2682,28 @@ fn run_safe_recovery(case: SafeRecovery) {
     );
     if matches!(case, SafeRecovery::AcknowledgedReset) {
         assert_eq!(calls.resets.load(Ordering::Relaxed), 1);
+    }
+    if let SafeRecovery::ConnectFailure { reconnect, .. } = case {
+        assert_eq!(
+            calls.checked_cursors.load(Ordering::Relaxed),
+            if reconnect { 2 } else { 1 }
+        );
+        assert_eq!(calls.resets.load(Ordering::Relaxed), usize::from(reconnect));
+        let times = connect_times.borrow();
+        let cleanup = cleanup_times.borrow();
+        assert_eq!(cleanup.len(), if reconnect { 1 } else { 2 });
+        if reconnect {
+            assert!(times[1].duration_since(times[0]) >= Duration::from_secs(1));
+            assert!(times[2].duration_since(cleanup[0]) >= Duration::from_secs(2));
+        } else {
+            for index in 0..2 {
+                assert!(
+                    times[index + 1].duration_since(cleanup[index])
+                        >= Duration::from_secs(1 << index),
+                    "controller backoff starts only after confirmed connection cleanup"
+                );
+            }
+        }
     }
     drop(SourceBinding::acquire(store).expect("confirmed shutdown releases ownership"));
 }
@@ -2098,6 +2726,181 @@ fn shared_controller_recovers_safe_transport_failures() {
     }
 }
 
+fn transient_connect_steps() -> [ConnectStep; 7] {
+    [
+        ConnectStep::Stall,
+        ConnectStep::Fail(Error::Transport(io::ErrorKind::TimedOut)),
+        ConnectStep::Fail(Error::Transport(io::ErrorKind::HostUnreachable)),
+        ConnectStep::Fail(Error::Transport(io::ErrorKind::NetworkUnreachable)),
+        ConnectStep::Fail(Error::Transport(io::ErrorKind::NetworkDown)),
+        ConnectStep::Fail(Error::NameResolution(io::ErrorKind::Other)),
+        ConnectStep::Fail(Error::NameResolution(
+            io::Error::from_raw_os_error(i32::MAX).kind(),
+        )),
+    ]
+}
+
+fn run_connection_failure(directory: &std::path::Path, error: Error, cleanup_failed: bool) {
+    use otel_arrow_dfe_config::node::NodeUserConfig;
+    use otel_arrow_dfe_engine::{
+        memory_limiter::{LocalReceiverAdmissionState, MemoryPressureState},
+        receiver::ReceiverWrapper,
+        testing::{receiver::TestRuntime, test_node},
+    };
+    use otel_arrow_dfe_scraper::{CheckpointStore, DatabaseReceiver, SourceBinding};
+    let config = config(false);
+    let query = config.query().clone();
+    let mut connector = FixtureConnector::new([]);
+    connector.connect_steps.push_back(ConnectStep::Fail(error));
+    if cleanup_failed {
+        connector.connect_cleanup.set(ConnectCleanup::Failed);
+    }
+    let calls = Arc::clone(&connector.calls);
+    let store = CheckpointStore::new(
+        directory,
+        "group",
+        "pipeline",
+        "connection",
+        "events",
+        config.config_fingerprint().to_owned(),
+    );
+    let source = SourceBinding::acquire(store.clone()).unwrap();
+    let previous = store
+        .write(0, &Cursor::Scalar(ScalarValue::Int64(7)))
+        .unwrap()
+        .0;
+    let receiver = DatabaseReceiver::new(
+        SqlServerAdapter::new(config, connector, Box::new(Credentials)),
+        query,
+        source,
+        Duration::from_millis(1),
+        5,
+        LocalReceiverAdmissionState::from_process_state(&MemoryPressureState::default()),
+        None,
+    );
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let wrapper = ReceiverWrapper::local(
+        CleanupFailureProbe {
+            receiver,
+            expected: if cleanup_failed { Error::Driver } else { error },
+            cleanup_failed,
+        },
+        test_node(runtime.config().name.clone()),
+        Arc::new(NodeUserConfig::new_receiver_config(
+            "urn:otel:receiver:sql_server_test",
+        )),
+        runtime.config(),
+    );
+    runtime
+        .set_receiver(wrapper)
+        .run_test(|_| async {})
+        .run_validation_concurrent(|mut ctx| async move {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(8), ctx.recv())
+                    .await
+                    .unwrap()
+                    .is_err(),
+                "failed connections cannot emit"
+            );
+        });
+    assert_eq!(store.read().unwrap(), Some(previous));
+    assert_eq!(calls.connections.load(Ordering::Relaxed), 1, "no reconnect");
+    assert_eq!(calls.requests.load(Ordering::Relaxed), 0, "no SQL");
+    if cleanup_failed {
+        assert!(
+            SourceBinding::acquire(store).is_err(),
+            "ownership stays quarantined"
+        );
+    } else {
+        drop(SourceBinding::acquire(store).expect("confirmed cleanup releases ownership"));
+    }
+}
+
+/// Scenario: Connection setup returns certificate/configuration/credential failures or known invalid resolver input.
+/// Guarantees: The controller terminates without retry, SQL, output, or checkpoint movement after confirmed cleanup.
+#[test]
+fn shared_controller_connection_policy_keeps_permanent_failures_terminal() {
+    for error in [
+        Error::Tls,
+        Error::TlsConfiguration,
+        Error::Credentials,
+        Error::NameResolution(io::ErrorKind::InvalidInput),
+        Error::NameResolution(io::ErrorKind::PermissionDenied),
+        Error::ConnectTransport(io::ErrorKind::Other),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        run_connection_failure(directory.path(), error, false);
+    }
+}
+
+/// Scenario: Initial connections repeatedly time out or fail on unreachable networks or unresolved DNS causes.
+/// Guarantees: One controller backs off after confirmed cleanup, revalidates, emits saved-cursor rows, and commits only on ACK.
+#[test]
+fn shared_controller_recovers_transient_initial_connections() {
+    // Real checkpoint-worker I/O requires real time; timestamps assert minimum
+    // backoff, never an upper performance bound or scheduler ordering.
+    for step in transient_connect_steps() {
+        run_safe_recovery(SafeRecovery::ConnectFailure {
+            step,
+            reconnect: false,
+        });
+    }
+}
+
+/// Scenario: A streaming reset with acknowledged cleanup starts recovery, but reconnect suffers a transient outage.
+/// Guarantees: Backoff grows across phases and recovery revalidates without partial output or premature durable progress.
+#[test]
+fn shared_controller_recovers_transient_reconnect_failures() {
+    for step in transient_connect_steps() {
+        run_safe_recovery(SafeRecovery::ConnectFailure {
+            step,
+            reconnect: true,
+        });
+    }
+}
+
+/// Scenario: A retryable connection failure leaves a worker whose cleanup fails or never acknowledges completion.
+/// Guarantees: The adapter returns a terminal error, blocks every reuse path, and retains uncertainty for shutdown.
+#[tokio::test(start_paused = true)]
+async fn connection_retry_requires_confirmed_cleanup() {
+    for cleanup in [ConnectCleanup::Failed, ConnectCleanup::Stalled] {
+        for step in [
+            ConnectStep::Stall,
+            ConnectStep::Fail(Error::Transport(io::ErrorKind::TimedOut)),
+        ] {
+            let config = config(false);
+            let query = config.query().clone();
+            let mut connector = FixtureConnector::new([]);
+            connector.connect_steps.push_back(step);
+            connector.connect_cleanup.set(cleanup);
+            let cleanup_state = Rc::clone(&connector.connect_cleanup);
+            let calls = Arc::clone(&connector.calls);
+            let mut adapter = SqlServerAdapter::new(config, connector, Box::new(Credentials));
+            _ = adapter.begin_operation().unwrap();
+            assert_eq!(adapter.validate_query(&query).await, Err(Error::Driver));
+            assert!(!SqlServerAdapter::<FixtureConnector>::is_retryable(
+                &Error::Driver
+            ));
+            assert!(adapter.begin_operation().is_err());
+            assert_eq!(adapter.reconnect(&query).await, Err(Error::NotValidated));
+            assert_eq!(
+                adapter.validate_query(&query).await,
+                Err(Error::NotValidated)
+            );
+            assert_eq!(
+                adapter
+                    .execute(&query, &query.watermark().initial(), &|| {})
+                    .await,
+                Err(Error::NotValidated)
+            );
+            // Even a later exit cannot erase the earlier unconfirmed state.
+            cleanup_state.set(ConnectCleanup::Confirmed);
+            assert_eq!(adapter.shutdown().await, Err(Error::Driver));
+            assert_eq!(calls.connections.load(Ordering::Relaxed), 1);
+            assert_eq!(calls.requests.load(Ordering::Relaxed), 0);
+        }
+    }
+}
 /// Scenario: A byte-limited page is acknowledged by both server cancellation and downstream delivery.
 /// Guarantees: The same logged-in session emits consecutive nonoverlapping cursor rows with freshly validated metadata.
 #[test]
@@ -2113,7 +2916,10 @@ async fn stock_driver_prefix_cleanup_survives_outer_timeout() {
     let row = Row {
         values: vec![CellValue::Int64(1)],
     };
-    let config = config_with_bytes(false, row.normalized_size() + size_of::<CursorRow>() as u64);
+    let config = config_with_bytes(
+        false,
+        row.normalized_size() - size_of::<Row>() as u64 + size_of::<CursorRow>() as u64,
+    );
     let query = config.query().clone();
     let connector = FixtureConnector::new([vec![
         metadata_response(),
@@ -2129,7 +2935,7 @@ async fn stock_driver_prefix_cleanup_survives_outer_timeout() {
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            adapter.execute(&query, &query.watermark().initial()),
+            adapter.execute(&query, &query.watermark().initial(), &|| {}),
         )
         .await
         .is_err()
@@ -2147,7 +2953,8 @@ async fn stock_driver_fits_exact_capacity_budget() {
     let row = Row {
         values: vec![CellValue::Int64(1)],
     };
-    let budget = 3 * (row.normalized_size() + size_of::<CursorRow>() as u64);
+    let budget =
+        3 * (row.normalized_size() - size_of::<Row>() as u64 + size_of::<CursorRow>() as u64);
     for snapshot in [true, false] {
         let mut raw = raw_config(snapshot, budget);
         raw["query"]["max_rows_per_poll"] = json!(4);
@@ -2164,10 +2971,18 @@ async fn stock_driver_fits_exact_capacity_budget() {
         _ = adapter.validate_query(&query).await.unwrap();
         _ = adapter.begin_operation().unwrap();
         let page = adapter
-            .execute(&query, &query.watermark().initial())
+            .execute(&query, &query.watermark().initial(), &|| {})
             .await
             .unwrap();
         assert_eq!(page.rows.len(), 3);
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(otel_arrow_dfe_scraper::database::row_heap_bytes)
+                .sum::<u64>()
+                + (page.rows.capacity() * size_of::<CursorRow>()) as u64,
+            budget
+        );
         assert_eq!(
             calls.requests.load(Ordering::Relaxed),
             5,
@@ -2185,7 +3000,8 @@ async fn stock_driver_minimum_capacity_preserves_byte_limit() {
     let row = Row {
         values: vec![CellValue::Int64(1)],
     };
-    let budget = 3 * (row.normalized_size() + size_of::<CursorRow>() as u64) - 1;
+    let budget =
+        3 * (row.normalized_size() - size_of::<Row>() as u64 + size_of::<CursorRow>() as u64) - 1;
     for snapshot in [true, false] {
         let mut raw = raw_config(snapshot, budget);
         raw["query"]["max_rows_per_poll"] = json!(4);
@@ -2202,13 +3018,23 @@ async fn stock_driver_minimum_capacity_preserves_byte_limit() {
         _ = adapter.begin_operation().unwrap();
         _ = adapter.validate_query(&query).await.unwrap();
         _ = adapter.begin_operation().unwrap();
-        let result = adapter.execute(&query, &query.watermark().initial()).await;
+        let result = adapter
+            .execute(&query, &query.watermark().initial(), &|| {})
+            .await;
         if snapshot {
             assert_eq!(result, Err(Error::SnapshotLimit));
         } else {
             let page = result.unwrap();
             assert_eq!(page.rows.len(), 2);
             assert_eq!(page.rows[1].cursor, Cursor::Scalar(ScalarValue::Int64(2)));
+            assert!(
+                page.rows
+                    .iter()
+                    .map(otel_arrow_dfe_scraper::database::row_heap_bytes)
+                    .sum::<u64>()
+                    + (page.rows.capacity() * size_of::<CursorRow>()) as u64
+                    <= budget
+            );
         }
         assert_eq!(
             calls.requests.load(Ordering::Relaxed),
@@ -2401,7 +3227,7 @@ async fn database_rejection_prevents_execution() {
         assert!(!format!("{error} {error:?}").contains("SENSITIVE"));
         _ = adapter.begin_operation().unwrap();
         assert_eq!(
-            adapter.execute(&query, &Cursor::Snapshot).await,
+            adapter.execute(&query, &Cursor::Snapshot, &|| {}).await,
             Err(Error::NotValidated)
         );
         assert_eq!(calls.connections.load(Ordering::Relaxed), 1);
@@ -2576,7 +3402,10 @@ fn shared_controller_revalidates_database_after_reconnect() {
 fn shared_controller_rejects_invalid_metadata_before_polling() {
     for reconnect in [false, true] {
         for response in [
-            vec![metadata_response_with(true, None)],
+            vec![
+                metadata_response_with_type(false, None, 241, "xml"),
+                attention_done(),
+            ],
             vec![metadata_response_with(false, Some(11509)), attention_done()],
         ] {
             run_validation_failure(config(false), response, Error::Metadata, reconnect);

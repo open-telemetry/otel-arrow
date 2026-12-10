@@ -37,11 +37,42 @@ Supported config sources:
 | `env:MY_VAR`                | Environment variable containing the full configuration text.                               |
 | `yaml:<content>`            | Inline YAML. `::` expands nested keys for small test fragments.                            |
 | `http://host/path`          | Unauthenticated HTTP GET. JSON is detected from `Content-Type`; otherwise YAML is assumed. |
+| `https://host/path`         | Verified, unauthenticated HTTPS GET. Same format detection as HTTP.                        |
 
 <!-- markdownlint-enable MD013 -->
 
-The `http:` provider retries failed fetches with exponential backoff. `https:`,
-authenticated config sources, and multi-file merge are not implemented.
+HTTP and HTTPS requests have a 30-second timeout per request. Failed fetches,
+including TLS failures and non-2xx responses, retry with exponential backoff
+starting at 500ms and capped at 60 seconds between attempts. By default, startup
+waits indefinitely for a successful fetch. Validation (`--validate-and-exit`)
+defaults to one attempt. Use `--config-max-attempts COUNT` to override either
+default. The first retry failure is reported immediately; subsequent retry
+diagnostics are limited to one every 30 seconds.
+
+Remote response bodies are limited to 5 MiB (5,242,880 bytes), even when
+`Content-Length` is absent. Oversized responses fail without retrying.
+Use `--config-max-bytes BYTES` to increase the limit. Both limits must be nonzero.
+Local configuration sources do not initialize HTTP clients or TLS.
+
+HTTPS verifies the server certificate and hostname using the default TLS trust
+configuration and the binary's selected `crypto-*` backend. Certificate
+verification is never disabled. HTTPS redirects are followed up to 10 hops;
+redirects to plaintext HTTP are rejected. No Authorization header or client
+certificate is configured. URL credentials are rejected, including in redirect
+targets, and automatic Referer headers are disabled. Diagnostics and validation
+output replace supplied usernames, passwords, queries, and fragments with
+`[REDACTED]` markers so their presence remains visible. Query names and values are
+both hidden; signed queries remain intact in actual requests. Authenticated config
+sources, custom CA options, and multi-file merge are not implemented.
+
+Fetch a remote configuration over HTTPS, or validate it without starting
+pipelines:
+
+```bash
+df_engine --config https://config.example.com/pipeline.yaml
+df_engine --config https://config.example.com/pipeline.json --validate-and-exit
+df_engine --config https://config.example.com/pipeline.yaml --config-max-attempts 3 --config-max-bytes 10485760
+```
 
 Run with a config file:
 
@@ -81,16 +112,19 @@ Every runtime file is a single root document that describes the engine process:
 ```yaml
 version: otel_dataflow/v1
 policies: {}
+codecs: {}
 topics: {}
 engine: {}
 groups:
     default:
         topics: {}
         policies: {}
+        codecs: {}
         pipelines:
             main:
                 type: otap
                 policies: {}
+                codecs: {}
                 extensions: {}
                 nodes: {}
                 connections: []
@@ -105,6 +139,7 @@ Required root fields:
 Optional root fields:
 
 - `policies`: top-level policy defaults.
+- `codecs`: optional codec bindings and named configurations inherited by pipelines.
 - `topics`: global topic declarations.
 - `engine`: engine-wide settings.
 
@@ -141,6 +176,18 @@ groups:
                     - from: batch
                       to: otlp/export
 ```
+
+## Codec Defaults
+
+Codecs convert encoded telemetry to and from native OTAP records on demand.
+Use `codecs.bindings.otlp-bytes.decode.validation: strict` to validate complete
+OTLP batches when decoding. Without codec declarations, all registered encodings
+use their distribution defaults. Bindings can select inline settings or reusable
+named configurations. The section can appear at root, group, pipeline, or
+observability-pipeline scope, alongside `policies`.
+
+Matching forwarding and borrowed encoded views do not run a decoder. See
+[PData codecs](codecs.md) for names, inheritance, validation costs, and examples.
 
 ## Receivers, Processors, and Exporters
 
@@ -483,7 +530,7 @@ limits, see [Topic Declarations](configuration-model.md#topic-declarations).
 
 The optional `engine` section controls engine-wide settings:
 
-- `http_admin`: HTTP admin server bind address.
+- `http_admin`: HTTP admin server enablement and bind address.
 - `telemetry`: telemetry backend configuration shared across pipelines.
 - `observed_state`: observed-state store settings.
 - `topics`: engine-wide topic runtime defaults.
@@ -495,8 +542,38 @@ HTTP admin bind example:
 ```yaml
 engine:
     http_admin:
+        enabled: true
         bind_address: "127.0.0.1:8080"
 ```
+
+The HTTP admin server is enabled by default, including when `http_admin` is
+omitted, and binds to `127.0.0.1:8080` unless configured otherwise. To run
+without an admin listener, disable it explicitly:
+
+```yaml
+engine:
+    http_admin:
+        enabled: false
+```
+
+Disabling the server makes all of its endpoints unavailable, including health
+checks, the dashboard, and Prometheus metrics at `/api/v1/metrics`. Internal telemetry
+and the observability pipeline continue to run. The `--http-admin-bind` CLI flag
+only overrides `bind_address`; it does not re-enable a disabled server.
+
+Disabling the server also removes `POST /api/v1/groups/shutdown`. The
+`df_engine` binary still shuts down gracefully on SIGINT or SIGTERM (Ctrl-C on
+Windows). `Controller::run_forever` does not handle OS signals by default and
+keeps running after the last pipeline stops, so embedding applications that
+disable the server need another shutdown path: set
+`ControllerRunOptions::handle_os_signals` and call `run_forever_with_options`,
+or call `shutdown_all` from a controller extension.
+
+The `controller.start` event reports the configured value as
+`http_admin_enabled`. When the server is enabled, `endpoint.start` confirms
+that it is listening on `bind_address`. If the bind fails,
+`endpoint.bind_failed` is logged instead and the engine keeps running without
+the admin server.
 
 An observability pipeline reads internal telemetry and exports it like any other
 pipeline. The engine installs one by default: metrics use the noop exporter,
@@ -611,6 +688,10 @@ engine:
                   to: otlp
 ```
 
+On Windows, the engine also reports `memory.commit` for private committed memory,
+including paged-out private memory. Select it separately from `memory.rss`, which
+continues to report resident memory on every platform.
+
 Apply these mappings when migrating:
 
 - Remove `metrics.provider`; ITS is now the only internal metrics path.
@@ -649,12 +730,17 @@ no migration is required: the built-in observability pipeline consumes metrics
 with a noop exporter.
 
 For exact engine-level fields, see
-[Engine Section](configuration-model.md#engine-section).
+[Engine Section](configuration-model.md#engine-section). For the embedded
+debugging UI, admin telemetry endpoints, Prometheus mapping rules, and the
+engine and runtime metrics reference, see
+[Self-observability](self-observability.md).
 
 ## Other Information
 
 Useful adjacent docs:
 
+- [Self-observability](self-observability.md): embedded debugging UI, admin
+  telemetry endpoints, and engine and runtime metrics reference.
 - [Core-node catalog](../crates/core-nodes/README.md): node list and links to
   per-node configuration docs beside the implementation.
 - [Contrib-node catalog](../crates/contrib-nodes/README.md): optional
@@ -715,6 +801,7 @@ in the root model, use the
 ## Reference
 
 - [Runnable examples](../configs/README.md)
+- [Self-observability](self-observability.md)
 - [Core-node catalog](../crates/core-nodes/README.md)
 - [Contrib-node catalog](../crates/contrib-nodes/README.md)
 - [Configuration model reference](configuration-model.md)

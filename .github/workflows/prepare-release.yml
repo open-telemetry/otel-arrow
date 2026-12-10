@@ -57,7 +57,7 @@ jobs:
 
       - name: Create GitHub App token
         if: env.DRY_RUN == 'false'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           client-id: ${{ vars.OTELBOT_ARROW_CLIENT_ID }}
@@ -85,7 +85,7 @@ jobs:
           # zizmor: ignore[artipacked] Credentials are required by the release branch push below.
           persist-credentials: true
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           cache-dependency-path: "**/*.sum"
@@ -234,7 +234,11 @@ jobs:
           CURRENT_VERSION=$(sed -n 's/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"/\1/p' rust/otap-dataflow/Cargo.toml | head -1)
           PDATA_VIEWS_VERSION=$(sed -n 's/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"/\1/p' rust/otap-dataflow/crates/pdata-views/Cargo.toml | head -1)
           CURRENT_VERSION_PATTERN=$(printf '%s' "${CURRENT_VERSION}" | sed 's/\./\\./g')
-          sed -i "s/${CURRENT_VERSION_PATTERN}/${RUST_VERSION}/g" rust/otap-dataflow/Cargo.toml
+          sed -i \
+            -e "/^\[workspace\.package\]$/,/^\[/ s/^version = \"${CURRENT_VERSION_PATTERN}\"/version = \"${RUST_VERSION}\"/" \
+            -e "/^\[package\]$/,/^\[/ s/^version = \"${CURRENT_VERSION_PATTERN}\"/version = \"${RUST_VERSION}\"/" \
+            -e "/^\[workspace\.dependencies\]$/,/^\[/ { /^otel-arrow-dfe-.*path = / s/version = \"${CURRENT_VERSION_PATTERN}\"/version = \"${RUST_VERSION}\"/; }" \
+            rust/otap-dataflow/Cargo.toml
 
           if [ "$INCLUDE_PDATA_VIEWS" = "true" ]; then
             sed -i \
@@ -252,11 +256,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         if: steps.plan.outputs.rust_release == 'true'
         with:
-          toolchain: 1.98.0
+          toolchain: 1.96.1
 
       - name: Update Rust lockfile
         if: steps.plan.outputs.rust_release == 'true'
-        run: cargo generate-lockfile --manifest-path rust/otap-dataflow/Cargo.toml
+        # Preserve third-party versions when bumping workspace crates.
+        run: cargo update --workspace --manifest-path rust/otap-dataflow/Cargo.toml
+
+      - name: Update WASM guest lockfiles
+        if: steps.plan.outputs.rust_release == 'true'
+        # The standalone guests are excluded from the workspace, so the version
+        # bump above does not reach their lockfiles, and CI builds them with
+        # --locked. Only the SDK's own version entry changes; third-party
+        # versions are preserved.
+        run: |
+          for manifest in rust/otap-dataflow/crates/wasm-host/plugins/*/Cargo.toml; do
+            cargo update --workspace --manifest-path "$manifest"
+          done
 
       - name: Validate Rust crates.io publish plan
         if: steps.plan.outputs.rust_release == 'true'

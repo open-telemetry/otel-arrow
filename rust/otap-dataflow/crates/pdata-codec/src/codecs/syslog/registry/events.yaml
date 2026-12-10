@@ -1,0 +1,303 @@
+groups:
+  - id: syslog.common
+    type: attribute_group
+    stability: development
+    brief: Shared syslog and CEF headers for independently named data profiles.
+    attributes:
+      - id: syslog.host_name
+        type: string
+        brief: Sending host.
+        examples: [edge-01, edge-02, gateway-03, firewall-04, proxy-05, worker-06, api-07, batch-08]
+      - id: syslog.app_name
+        type: string
+        brief: Application name.
+        examples: [application, scheduler, auth, proxy, storage, dns, worker, monitor]
+      - id: syslog.process_id
+        type: int
+        brief: Numeric application process ID.
+        examples: [1234, 5678, 10231, 28467, 39103, 47219, 58133, 65535]
+      - id: syslog.msg_id
+        type: string
+        brief: Message identifier.
+        examples: [ID47, ID48, AUTH12, NET305, TASK901, DNS27, HTTP503, AUDIT88]
+      - id: syslog.facility
+        type: int
+        brief: System, security, and local-use facilities.
+        examples: [0, 1, 3, 4, 10, 16, 17, 18, 22, 23]
+      - id: syslog.severity
+        type: int
+        brief: Syslog severity independent of CEF severity.
+        examples: [0, 1, 2, 3, 4, 5, 6, 7]
+      - id: syslog.content
+        type: string
+        brief: RFC 3164 message text as emitted by the parser.
+        examples: &application_messages
+          - Request completed
+          - Worker started
+          - Scheduled task finished
+          - 'Authentication failed for user=user7281 src=192.0.2.83 reason=invalid_credentials'
+          - 'GET /api/v2/orders?limit=100 status=200 duration_ms=417 bytes_out=29371 request_id=5f8c31a29b7046de'
+          - 'Backend timeout upstream=198.51.100.27:8443 retries=3 elapsed_ms=30000 action=failover'
+          - 'Object uploaded bucket=audit-exports key=2026/12/04/batch-93ac71.parquet bytes=9382715 checksum=8a91b3c70d5e246f'
+          - 'Policy audit rule=default path=C:\logs\security.log result=deny reason="source zone mismatch"'
+          - 'NOTCEF: source=loadgen action=test status=success'
+          - &generic_request >-
+            NOTCEF: source=loadgen action=request severity=info category=benchmark
+            host=worker-06 process=request-router pid=28467 user=user7281
+            session=5f8c31a29b70 status=success duration=417 bytes_in=827361
+            bytes_out=17392 packets=283 protocol=tcp src_ip=192.0.2.83
+            dst_ip=198.51.100.27 src_port=52719 dst_port=443
+            message=Performance test log entry for throughput measurement
+      - id: syslog.message
+        type: string
+        brief: RFC 5424 message text as emitted by the parser.
+        examples:
+          - Request completed
+          - Worker started
+          - Scheduled task finished
+          - 'Authentication failed for user=user7281 src=192.0.2.83 reason=invalid_credentials'
+          - 'GET /api/v2/orders?limit=100 status=200 duration_ms=417 bytes_out=29371 request_id=5f8c31a29b7046de'
+          - 'Backend timeout upstream=198.51.100.27:8443 retries=3 elapsed_ms=30000 action=failover'
+          - 'Object uploaded bucket=audit-exports key=2026/12/04/batch-93ac71.parquet bytes=9382715 checksum=8a91b3c70d5e246f'
+          - 'Policy audit rule=default path=C:\logs\security.log result=deny reason="source zone mismatch"'
+          - 'NOTCEF: source=loadgen action=test status=success'
+          - *generic_request
+          - >-
+            NOTCEF: source=loadgen action=audit severity=warning category=security
+            host=gateway-03 process=audit-agent pid=39103 user=user2841
+            session=38b7e1420ca9 status=denied duration=1937 bytes_in=291837
+            bytes_out=8271 packets=4913 protocol=tcp src_ip=192.0.2.142
+            dst_ip=198.51.100.219 src_port=60137 dst_port=8443
+            request_id=8a91b3c70d5e246f193a6b80c427de51
+            parent_id=37f2a981c6d04b7e825193af60ce4d12
+            policy=deny-untrusted rule_id=942100 source_zone=external
+            destination_zone=production device=fw-cluster-02 interface=ethernet1/3
+            request_method=POST request_path=/api/v2/admin/export
+            response_status=403 retry_count=3 tls_version=TLS1.3
+            cipher=TLS_AES_256_GCM_SHA384 certificate_fingerprint=c4917e2a8b630f5d
+            file_hash=5d281b9f73e04a6c8192d370b4af65e8
+            object_key=exports/2026/12/04/audit-93ac71.parquet
+            labels=security,production,restricted
+            trace_token=6b3819e24d7f0a53a182ce904b7d6f21
+            deployment=prod-west-03 tenant=tenant-7281
+            policy_revision=2026.12.04.7 signature_version=AppThreat-11274-5281
+            remediation=Verify source identity and review the matched access-control rule
+            reason=Access denied by network policy after repeated authentication failures
+            message=Verbose audit record retaining request context for security investigation
+      - id: msg
+        type: string
+        brief: CEF message extension as emitted by the parser.
+        examples: *application_messages
+      - id: cef.device_vendor
+        type: string
+        brief: Synthetic device vendor.
+        examples: [trafficgen, ExampleSecurity, ExampleNetworks, ExampleCloud]
+      - id: cef.device_product
+        type: string
+        brief: Synthetic security product.
+        examples: [application, scheduler, audit-service, endpoint-agent]
+      - id: cef.device_version
+        type: string
+        brief: Device version.
+        examples: ["1.0", "2.7.3", "6.42", "9.1.8"]
+      - id: cef.device_event_class_id
+        type: string
+        brief: Security event class.
+        examples: ["100", "104", "117", "132"]
+      - id: cef.name
+        type: string
+        brief: Security event name.
+        examples: [Application activity, Task completed, Authentication event, Audit record]
+      - id: cef.severity
+        type: int
+        brief: CEF event severity.
+        examples: [0, 1, 3, 5, 6, 8, 9, 10]
+
+  - id: syslog.application
+    type: event
+    name: syslog.application
+    extends: syslog.common
+    stability: development
+    brief: Application lifecycle, request, and generic audit messages without network or vendor extensions.
+
+  - id: syslog.firewall
+    type: event
+    name: syslog.firewall
+    extends: syslog.common
+    stability: development
+    brief: Firewall network activity with standard CEF extensions.
+    attributes:
+      - ref: syslog.content
+        examples: &network_messages
+          - Connection accepted
+          - Connection denied
+          - 'Session closed src=192.0.2.83:52719 dst=198.51.100.27:443 bytes_in=827361 bytes_out=17392'
+          - 'Rate limit exceeded rule=RL-7b3e92 burst=8192 interval_ms=1000 action=throttle'
+          - 'TLS handshake failed peer=198.51.100.72 reason=certificate_expired session=38b7e1420ca96d5f'
+          - 'DNS response query=api.service.internal type=A rcode=NXDOMAIN elapsed_ms=27'
+      - ref: syslog.message
+        examples: *network_messages
+      - ref: msg
+        examples: *network_messages
+      - ref: syslog.app_name
+        examples: [firewall, gateway, vpn, ids, proxy, loadbalancer]
+      - ref: cef.device_product
+        examples: [firewall, gateway, intrusion-detection, vpn-concentrator]
+      - ref: cef.device_event_class_id
+        examples: ["200", "206", "219", "241"]
+      - ref: cef.name
+        examples: [Network activity, ACL deny, TLS handshake, Session closed]
+      - id: src
+        type: string
+        brief: Documentation-range source address.
+        examples: [192.0.2.10, 192.0.2.20, 192.0.2.37, 192.0.2.83, 192.0.2.119, 192.0.2.142, 192.0.2.201, 192.0.2.254]
+      - id: dst
+        type: string
+        brief: Documentation-range destination address.
+        examples: [198.51.100.10, 198.51.100.20, 198.51.100.27, 198.51.100.72, 198.51.100.103, 198.51.100.166, 198.51.100.219, 198.51.100.253]
+      - id: spt
+        type: int
+        brief: Source port.
+        examples: [1024, 12345, 28471, 39103, 44840, 52719, 60137, 65535]
+      - id: dpt
+        type: int
+        brief: Destination port.
+        examples: [22, 25, 53, 80, 443, 514, 8443, 9000]
+      - id: proto
+        type: string
+        brief: Transport protocol.
+        examples: [TCP, UDP, ICMP]
+      - id: suser
+        type: string
+        brief: Synthetic source user.
+        examples: [user1027, user2841, user3913, user4729, user5813, user6827, user7281, user9347]
+      - id: deviceExternalId
+        type: string
+        brief: Synthetic device identifier.
+        examples: ["0120010106097", "0281749365021", "0391038274619", "0472196381053", "0581337204961", "0682714930527", "0728193650413", "0934710286159"]
+      - id: act
+        type: string
+        brief: Device action.
+        examples: [allow, deny, alert, drop, reset, throttle]
+
+  - id: syslog.vendor_firewall
+    type: event
+    name: syslog.vendor_firewall
+    extends: syslog.firewall
+    stability: development
+    brief: Synthetic vendor firewall events with labeled custom and vendor-defined extensions.
+    attributes:
+      - ref: syslog.content
+        examples: &vendor_messages
+          - Request completed
+          - Connection denied
+          - 'rule=default path=C:\logs'
+          - 'SSH login attempt user=admin result=blocked reason=invalid_credentials'
+          - 'Threat detected file=/tmp/payload_93ac71.bin action=quarantine signature=ML_Detection'
+          - 'Policy matched rule="allow web" source=trusted destination=untrusted'
+      - ref: syslog.message
+        examples: *vendor_messages
+      - ref: msg
+        examples: *vendor_messages
+      - ref: cef.device_product
+        examples: [vendor-firewall, vendor-endpoint, vendor-proxy, vendor-ids]
+      - ref: cef.device_event_class_id
+        examples: ["300", "31914", "106023", "942100"]
+      - ref: cef.name
+        examples: [Policy matched, 'Policy | audit \ event', SSH login attempt, Malware detected]
+      - id: cs1Label
+        type: string
+        brief: Vendor-specific meaning of custom string slot 1.
+        examples: [PolicyName]
+      - id: cs1
+        type: string
+        brief: Synthetic vendor policy name.
+        examples: [allow-web, deny-untrusted, inspect-egress, quarantine-endpoint]
+      - id: cn1Label
+        type: string
+        brief: Vendor-specific meaning of custom numeric slot 1.
+        examples: [SessionId]
+      - id: cn1
+        type: int
+        brief: Synthetic vendor session identifier.
+        examples: [67640598, 18372941, 92746103, 52819367, 39103721, 84721963, 25163809, 71392847]
+      - id: vendorZone
+        type: string
+        brief: Synthetic vendor-defined extension outside the standard CEF dictionary.
+        examples: [trusted, untrusted, dmz, management]
+      - id: cn2
+        type: int
+        brief: Synthetic parent session identifier.
+        examples: [1207111110, 8372194631, 2910374827, 5827163941]
+      - id: cnt
+        type: int
+        brief: Event repetition count.
+        examples: [1, 17, 283, 4913]
+      - id: app
+        type: string
+        brief: Detected application.
+        examples: [ssh, https, dns, smtp]
+      - id: destinationTranslatedAddress
+        type: string
+        brief: Documentation-range translated destination address.
+        examples: [0.0.0.0, 203.0.113.27, 203.0.113.103, 203.0.113.219]
+      - id: destinationTranslatedPort
+        type: int
+        brief: Translated destination port.
+        examples: [0, 443, 8443, 9000]
+      - id: sourceTranslatedAddress
+        type: string
+        brief: Documentation-range translated source address.
+        examples: [0.0.0.0, 203.0.113.37, 203.0.113.142, 203.0.113.201]
+      - id: sourceTranslatedPort
+        type: int
+        brief: Translated source port.
+        examples: [0, 28471, 44840, 60137]
+      - id: deviceInboundInterface
+        type: string
+        brief: Ingress interface.
+        examples: [ethernet1/1, ethernet1/3, bond0.100, tunnel.7]
+      - id: deviceOutboundInterface
+        type: string
+        brief: Egress interface.
+        examples: [ethernet1/2, ethernet1/4, bond0.200, tunnel.9]
+      - id: dvcpid
+        type: int
+        brief: Device process identifier.
+        examples: [12337, 28471, 39103, 58133, 72819, 93471]
+      - id: fileHash
+        type: string
+        brief: Synthetic 32-character file digest.
+        examples: [8a91b3c70d5e246f193a6b80c427de51, 37f2a981c6d04b7e825193af60ce4d12, c4917e2a8b630f5d1479a0ec2863bd51, 5d281b9f73e04a6c8192d370b4af65e8]
+      - id: filePath
+        type: string
+        brief: File path with platform-specific separators.
+        examples: ["", /tmp/quarantine/payload.bin, /var/log/audit/security.log, 'C:\Program Files\Agent\events.log']
+      - id: fname
+        type: string
+        brief: File name.
+        examples: ["", payload_93ac71.bin, export_27bf10.parquet, agent_91de63.exe]
+      - id: request
+        type: string
+        brief: Request URL with query delimiters.
+        examples: ["", "https://api.example.com/v2/orders?limit=100&region=west", "https://storage.example.com/exports/93ac71.parquet", "https://auth.example.com/login?user=admin"]
+      - id: requestMethod
+        type: string
+        brief: HTTP method when applicable.
+        examples: ["", GET, POST, PUT]
+      - id: suid
+        type: string
+        brief: Synthetic eight-character source user identifier.
+        examples: [a7B3c9D1, e2F8g4H6, j9K1m7N3, p4Q6r2S8]
+      - id: vendorThreatCategory
+        type: string
+        brief: Vendor-specific threat category.
+        examples: [brute-force, malware, data-exfiltration, command-and-control]
+      - id: vendorTunnelId
+        type: int
+        brief: Vendor-specific tunnel identifier.
+        examples: [0, 17, 283, 4913]
+      - id: vendorTunnelType
+        type: string
+        brief: Vendor-specific tunnel type.
+        examples: [N/A, ipsec, gre, wireguard]
