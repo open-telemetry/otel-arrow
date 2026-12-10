@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796862228200,
+  "lastUpdate": 1796941530036,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -108769,6 +108769,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/6d9c7d04792554ff7926b3ec7fc2d399a3961c31"
         },
         "date": 1796862202672,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.95,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "54870357+MSNev@users.noreply.github.com",
+            "name": "Nev",
+            "username": "MSNev"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "2e3167074a27e6309929beb48a5c5cc32e41e362",
+          "message": "chore(xtask): fix Windows semantic-convention source discovery (#5077)\n\n# Chore Summary\n\nFix false semantic-convention drift reported by `cargo xtask check` on\nnative Windows.\n\nCanonicalizing the workspace root adds a Windows `\\\\?\\` prefix, but\nCargo target paths were compared against it before canonicalization.\nThis excluded every production target from source discovery.\n\n- Canonicalize target source paths before checking workspace\ncontainment.\n- Reuse canonical paths across inventory scan phases.\n- Add a regression test verified to fail before the fix and pass\nafterward on Windows.\n\nDeveloper-tooling fix only; no runtime behavior or registry changes. No\nchangelog entry is needed.\n\n## Related issue\n\nCloses open-telemetry/otel-arrow#5072\n\n## Validation\n\nVerified locally on native Windows/MSVC:\n\n- `cargo check -p xtask` - passed.\n- `cargo test -p xtask cargo_targets_include_workspace_sources --\n--nocapture` - failed before the fix; passed afterward.\n- `cargo test -p xtask` - passed, all 88 tests.\n- `cargo xtask semconv-check` - passed: 416 metrics, 84 attribute sets,\nand 626 events match the registry.\n- `cargo xtask semconv-inventory` - passed with the same counts.\n- `cargo xtask check` - passed, including structure checks, component\ninventory, formatting, workspace clippy, no_std builds, and all\nworkspace tests.",
+          "timestamp": "2026-12-10T21:35:42Z",
+          "tree_id": "c15731cf283c454a16974038901f64378bcddfaa",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/2e3167074a27e6309929beb48a5c5cc32e41e362"
+        },
+        "date": 1796941504132,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
