@@ -437,7 +437,7 @@ fn filtered_start_allows_later_summary_without_invented_sample() {
             Ok(()),
             start + Duration::from_secs(40),
             start + Duration::from_secs(60),
-            "",
+            "suppressed_summary_body",
             &formats,
         );
     });
@@ -468,11 +468,8 @@ fn filtered_start_allows_later_summary_without_invented_sample() {
         attr(&summary.attributes, "total_successful_attempts"),
         &Value::IntValue(1)
     );
-    assert_eq!(
-        attr(&summary.attributes, "retryable"),
-        &Value::BoolValue(true)
-    );
-    assert_eq!(summary.body, Some(AnyValue::new_string("")));
+    assert_eq!(summary.body, None);
+    assert!(!summary.attributes.iter().any(|kv| kv.key == "retryable"));
     assert!(
         !summary
             .attributes
@@ -678,4 +675,48 @@ fn malformed_saved_record_drops_corrupt_entries_without_panicking() {
         panic!("expected preserved array prefix");
     };
     assert_eq!(arr.values, vec![AnyValue::new_string("keep")]);
+}
+
+/// Scenario: First failure carries a 300-byte nested `detail` attribute and the episode recovers.
+/// Guarantees: Nested members share `episode.start_event`'s top-level allowance without double-halving truncation.
+#[test]
+fn recovery_preserves_300_byte_nested_detail_in_snapshot() {
+    let (setup, _, rx) = setup("info");
+    let mut state = EpisodeSampler::new(setup.log_emitter());
+    let start = Instant::now();
+    let detail = "d".repeat(300);
+
+    setup.with_subscriber(|| {
+        let mut first = state.observe(Err(DiagnosticErrorKind::Transport), start, start);
+        otel_warn!(
+            logger: first,
+            "test.failure",
+            detail = detail.as_str(),
+            message = "connect failed"
+        );
+        drop(first);
+
+        let mut end = state.observe(
+            Ok(()),
+            start + Duration::from_secs(1),
+            start + Duration::from_secs(31),
+        );
+        otel_info!(logger: end, "test.recovered", message = "recovered");
+    });
+
+    let _ = receive(&rx);
+    let (raw_end, decoded_end) = receive(&rx);
+    assert!(rx.is_empty());
+    assert_eq!(raw_end.dropped_attributes_count, 0);
+
+    let Value::KvlistValue(snapshot) = attr(&decoded_end.attributes, "episode.start_event") else {
+        panic!("expected episode.start_event map");
+    };
+    let Value::KvlistValue(inner_attrs) = attr(&snapshot.values, "attributes") else {
+        panic!("expected nested attributes map");
+    };
+    assert_eq!(
+        attr(&inner_attrs.values, "detail"),
+        &Value::StringValue(detail)
+    );
 }

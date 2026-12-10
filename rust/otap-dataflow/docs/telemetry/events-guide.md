@@ -469,15 +469,19 @@ a separate INFO statement.
 The recovery attribute `episode.start_event` contains `event_name`, `scope`,
 `body`, `attributes`, and `dropped_attributes_count`.
 It is an OTLP map-valued AnyValue, converted to CBOR by the ordinary OTAP map
-encoding. The body's and attributes' values are read through borrowed views
-and encoded with per-item budgets, not escaped as log text.
+encoding. The body's and attributes' values are read through borrowed views;
+`episode.start_event` gets at most half the remaining space as a top-level
+attribute, and its nested map entries and array elements share that allowance
+instead of being escaped as log text.
 
 Each diagnostic is bounded to 2048 encoded body/attribute bytes. Ordinary
-fields get at most half; counters and the nested snapshot share the remainder.
-Nested values use the usual half-remaining-space budget and at most 16 recursive
-container levels. A partial snapshot counts as one dropped top-level attribute;
-its own `dropped_attributes_count` describes losses in the original warning.
-Encoding never emits a partial protobuf field or invalid UTF-8 string.
+fields get at most half; counters and `episode.start_event` share the
+remainder. Within `episode.start_event`'s top-level allowance, nested map
+entries and array elements share the parent's remaining budget, with a separate
+16-level recursive container depth limit. A partial snapshot counts as one
+dropped top-level attribute; its own `dropped_attributes_count` describes losses
+in the original warning. Encoding never emits a partial protobuf field or
+invalid UTF-8 string.
 
 Observe delivery completions before choosing either log statement. INFO filtering
 must not prevent episode recovery or release of the snapshot. Runtime filtering

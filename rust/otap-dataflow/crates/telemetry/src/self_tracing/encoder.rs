@@ -445,9 +445,11 @@ impl<'buf, B: BoundedBuf> DirectFieldVisitor<'buf, B> {
 
     /// Encodes a saved record as a map, borrowing its body and attribute values.
     ///
-    /// Every map member shares the existing half-remaining-space budget. Any
-    /// nested truncation counts this top-level attribute once, like a truncated
-    /// string. The saved record's own dropped count is included inside the map.
+    /// As a top-level attribute, the map gets up to half the remaining record
+    /// budget; its nested map entries and array elements share that parent
+    /// allowance. Any nested truncation counts this top-level attribute once,
+    /// like a truncated string. The saved record's own dropped count is included
+    /// inside the map.
     pub fn record_log_record(&mut self, key: &str, record: &LogRecord) {
         self.write_attribute(key, |buf| {
             let mut value = ValueEncoder::new(buf);
@@ -767,26 +769,23 @@ impl<'a, B: BoundedBuf> NestedEncoder<'a, B> {
         bounded::value_encoder(self.buf, ARRAY_VALUE_VALUES, self.depth, &mut f)
     }
 
-    /// Encodes one member atomically inside half the remaining buffer budget.
+    /// Encodes one member atomically inside the parent's remaining buffer budget.
     fn bounded_member(
         &mut self,
         encode: impl FnOnce(&mut B, usize) -> TruncateResult,
     ) -> Result<Truncation, ()> {
-        let budget = self.buf.remaining().div_ceil(2);
         let depth = self.depth;
         let mut truncation = Truncation::None;
         self.buf
             .try_atomic(|buf| {
-                buf.with_max_remaining(budget, |buf| {
-                    truncation = encode(buf, depth)?;
-                    Ok::<_, EncodeFailure>(())
-                })
+                truncation = encode(buf, depth)?;
+                Ok::<_, EncodeFailure>(())
             })
             .map(|()| truncation)
             .map_err(|_| ())
     }
 
-    /// Encodes one map entry atomically in half remaining space, rolling back on drop/error.
+    /// Encodes one map entry atomically in the parent's remaining space, rolling back on drop/error.
     fn entry_bounded(
         &mut self,
         key: &str,
@@ -798,7 +797,7 @@ impl<'a, B: BoundedBuf> NestedEncoder<'a, B> {
         .unwrap_or(Truncation::Some)
     }
 
-    /// Encodes one array element atomically in half remaining space.
+    /// Encodes one array element atomically in the parent's remaining space.
     /// Returns `None` if rolled back so callers can preserve prefix indices.
     fn element_bounded(
         &mut self,

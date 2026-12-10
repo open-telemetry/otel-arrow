@@ -197,7 +197,18 @@ impl<E: AttributeEnum> DiagnosticEmission<'_, E> {
                     .expect("retained prefix fits the diagnostic budget");
                 dropped = u32::from(saved.dropped_attributes_count);
             }
-            _ => {
+            Sample::Replay(None) => {
+                // Keep callsite, context, signal, and counts, but skip the event
+                // body and failure fields when the start failure was filtered out.
+                if let Some(signal) = self.signal {
+                    buf.with_max_remaining(DIAGNOSTIC_RECORD_LIMIT / 2, |buf| {
+                        let mut visitor = DirectFieldVisitor::new(buf);
+                        visitor.write_str("signal", signal.as_str());
+                        dropped = visitor.dropped_count();
+                    });
+                }
+            }
+            Sample::None | Sample::Start(_) | Sample::End(_) => {
                 buf.with_max_remaining(DIAGNOSTIC_RECORD_LIMIT / 2, |buf| {
                     let mut visitor = DirectFieldVisitor::new(buf);
                     if let Some(signal) = self.signal {
