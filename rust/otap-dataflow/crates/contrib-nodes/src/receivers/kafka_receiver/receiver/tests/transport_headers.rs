@@ -4,6 +4,37 @@
 //! Transport-header and header-extraction integration tests.
 
 use super::*;
+use crate::receivers::kafka_receiver::testing::receiver_node;
+use otel_arrow_dfe_config::context::transport_policy::HeaderCapturePolicy;
+use otel_arrow_dfe_core_nodes::exporters::noop_exporter::NOOP_EXPORTER_URN;
+use otel_arrow_dfe_engine::testing::context::captured_headers;
+use otel_arrow_dfe_engine::testing::install_test_context_bindings;
+use otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY;
+
+/// A downstream exporter requests original wire names, so capture retains them
+/// even for headers stored under an alias. Only the receiver is started.
+fn context_preserving_wire_names(capture: HeaderCapturePolicy) -> PipelineContext {
+    let receiver = receiver_node(Some(capture));
+    let pipeline = serde_json::from_value(serde_json::json!({"nodes": {
+        "kafka-receiver": &receiver,
+        "sink": {
+            "type": NOOP_EXPORTER_URN,
+            "header_propagation": {
+                "default": {"selector": {"type": "all_captured"}, "name": "preserve"}
+            }
+        }
+    }}))
+    .expect("capture and propagation config");
+    let mut ctx = uncompiled_pipeline_ctx(0, 1, 0);
+    install_test_context_bindings(&mut ctx, &OTAP_PIPELINE_FACTORY, pipeline)
+        .expect("capture and propagation bindings");
+    ctx.with_node_context(
+        "kafka-receiver".into(),
+        receiver.r#type.clone(),
+        receiver.kind(),
+        HashMap::new(),
+    )
+}
 
 /// Scenario: (routing and payload correctness) an OTLP-proto trace record carries a Kafka header `x-tenant-id`
 /// while the receiver is configured to map that header to a resource
@@ -359,15 +390,16 @@ async fn test_kafka_receiver_capture_policy_captures_headers() {
                 MessageFormat::OtlpProto,
                 HashMap::new(),
             );
-            let mut receiver =
-                KafkaReceiverHarness::start_with_capture(&cluster, cfg, Some(capture_policy));
+            let mut receiver = KafkaReceiverHarness::start_with_context(
+                cfg,
+                context_preserving_wire_names(capture_policy),
+            );
 
             let pdata = receiver.recv_pdata().await;
 
             // Verify transport headers were captured.
-            let transport_headers = pdata
-                .transport_headers()
-                .expect("transport_headers should be set");
+            let transport_headers =
+                captured_headers(pdata.metadata()).expect("transport_headers should be set");
 
             // Two headers should be captured (X-Tenant-Id and X-Request-Id).
             assert_eq!(
@@ -449,7 +481,7 @@ async fn test_kafka_receiver_no_capture_policy_no_transport_headers() {
 
             // Transport headers should NOT be set when no capture policy is configured.
             assert!(
-                pdata.transport_headers().is_none(),
+                captured_headers(pdata.metadata()).is_none(),
                 "transport_headers should be None when no capture policy is configured"
             );
 
@@ -528,9 +560,8 @@ async fn test_kafka_receiver_capture_policy_coexists_with_resource_attrs_from_he
             let mut pdata = receiver.recv_pdata().await;
 
             // 1. Verify transport headers were captured (capture policy).
-            let transport_headers = pdata
-                .transport_headers()
-                .expect("transport_headers should be set");
+            let transport_headers =
+                captured_headers(pdata.metadata()).expect("transport_headers should be set");
             let tenant_headers: Vec<_> = transport_headers.find_by_name("tenant_id").collect();
             assert_eq!(tenant_headers.len(), 1);
             assert_eq!(tenant_headers[0].value_as_str(), Some("acme-corp"));
@@ -625,8 +656,7 @@ async fn test_kafka_receiver_capture_policy_otap_format() {
             let pdata = receiver.recv_pdata().await;
 
             // Verify transport headers were captured for OTAP format.
-            let transport_headers = pdata
-                .transport_headers()
+            let transport_headers = captured_headers(pdata.metadata())
                 .expect("transport_headers should be set for OTAP messages");
             let tenant_headers: Vec<_> = transport_headers.find_by_name("tenant_id").collect();
             assert_eq!(tenant_headers.len(), 1);

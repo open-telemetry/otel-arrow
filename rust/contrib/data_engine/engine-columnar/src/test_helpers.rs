@@ -3,17 +3,23 @@
 
 #![allow(unused)]
 
-use std::{cell::RefCell, collections::HashMap, fmt::Display};
+use std::{cell::RefCell, collections::HashMap, fmt::Display, sync::Arc};
 
+use ahash::AHashMap;
 use arrow::{array::*, compute::kernels::filter, datatypes::*};
 use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
 
-use crate::{execution_context::*, resolved_value::*, scalars::execute_scalar_expression, *};
+use crate::{
+    execution_context::*, logical_expressions::execute_logical_expression, resolved_value::*,
+    scalars::execute_scalar_expression, *,
+};
 
 #[derive(Default)]
 pub(crate) struct ExecutionContextState<'pipeline> {
+    diagnostic_level: Option<ColumnarEngineDiagnosticLevel>,
     pipeline: Option<&'pipeline PipelineExpression>,
+    global_variables: AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
     records: Option<TestRecords<'pipeline>>,
 }
 
@@ -22,8 +28,24 @@ impl<'pipeline> ExecutionContextState<'pipeline> {
         Default::default()
     }
 
+    pub fn with_diagnostic_level(
+        mut self,
+        diagnostic_level: ColumnarEngineDiagnosticLevel,
+    ) -> Self {
+        self.diagnostic_level = Some(diagnostic_level);
+        self
+    }
+
     pub fn with_pipeline(mut self, pipeline: &'pipeline PipelineExpression) -> Self {
         self.pipeline = Some(pipeline);
+        self
+    }
+
+    pub fn with_global_variables(
+        mut self,
+        global_variables: AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
+    ) -> Self {
+        self.global_variables = global_variables;
         self
     }
 
@@ -35,10 +57,10 @@ impl<'pipeline> ExecutionContextState<'pipeline> {
 
 pub(crate) fn run_scalar_expression_test<FValidate>(
     records: TestRecords,
-    expression: ScalarExpression,
+    expression: &ScalarExpression,
     validate: FValidate,
 ) where
-    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>),
+    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>, &[ColumnarEngineDiagnostic]),
 {
     run_scalar_expression_test_with_state(
         ExecutionContextState::new().with_records(records),
@@ -49,10 +71,10 @@ pub(crate) fn run_scalar_expression_test<FValidate>(
 
 pub(crate) fn run_scalar_expression_test_with_state<FValidate>(
     state: ExecutionContextState<'_>,
-    expression: ScalarExpression,
+    expression: &ScalarExpression,
     validate: FValidate,
 ) where
-    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>),
+    for<'a, 'b> FValidate: FnOnce(ResolvedScalarValue<'a, 'b>, &[ColumnarEngineDiagnostic]),
 {
     let d = RefCell::new(vec![]);
 
@@ -63,13 +85,72 @@ pub(crate) fn run_scalar_expression_test_with_state<FValidate>(
         local_pipeline.as_ref().expect("has pipeline")
     });
 
-    let ec = ExecutionContext::new(ColumnarEngineDiagnosticLevel::Verbose, &d, p, state.records);
+    let global_variables = RefCell::new(state.global_variables);
 
-    let result = execute_scalar_expression(&ec, &expression);
+    let ec = ExecutionContext::new(
+        state
+            .diagnostic_level
+            .unwrap_or(ColumnarEngineDiagnosticLevel::Verbose),
+        &d,
+        p,
+        &global_variables,
+        state.records,
+    );
+
+    let result = execute_scalar_expression(&ec, expression);
 
     println!("{ec}");
 
-    validate(result)
+    validate(result, d.borrow().as_slice());
+}
+
+pub(crate) fn run_logical_expression_test<FValidate>(
+    records: TestRecords,
+    expression: &LogicalExpression,
+    validate: FValidate,
+) where
+    FValidate: FnOnce(ResolvedLogicalValue, &[ColumnarEngineDiagnostic]),
+{
+    run_logical_expression_test_with_state(
+        ExecutionContextState::new().with_records(records),
+        expression,
+        validate,
+    )
+}
+
+pub(crate) fn run_logical_expression_test_with_state<FValidate>(
+    state: ExecutionContextState<'_>,
+    expression: &LogicalExpression,
+    validate: FValidate,
+) where
+    FValidate: FnOnce(ResolvedLogicalValue, &[ColumnarEngineDiagnostic]),
+{
+    let d = RefCell::new(vec![]);
+
+    let mut local_pipeline = None;
+
+    let p = state.pipeline.unwrap_or_else(|| {
+        local_pipeline = Some(Default::default());
+        local_pipeline.as_ref().expect("has pipeline")
+    });
+
+    let global_variables = RefCell::new(state.global_variables);
+
+    let ec = ExecutionContext::new(
+        state
+            .diagnostic_level
+            .unwrap_or(ColumnarEngineDiagnosticLevel::Verbose),
+        &d,
+        p,
+        &global_variables,
+        state.records,
+    );
+
+    let result = execute_logical_expression(&ec, expression);
+
+    println!("{ec}");
+
+    validate(result, d.borrow().as_slice());
 }
 
 pub(crate) fn run_bound_diagnostic_test<FRun, FValidate>(run: FRun, validate: FValidate)
@@ -77,7 +158,7 @@ where
     for<'a, 'b> FRun: FnOnce(
         &ColumnarEngineBoundDiagnosticReceiver<'a, 'b, ColumnarEngineDiagnosticReceiverImpl<'a, 'b>>,
     ),
-    FValidate: FnOnce(Vec<ColumnarEngineDiagnostic>),
+    FValidate: FnOnce(&[ColumnarEngineDiagnostic]),
 {
     run_bound_diagnostic_test_with_level(ColumnarEngineDiagnosticLevel::Verbose, run, validate)
 }
@@ -90,7 +171,7 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
     for<'a, 'b> FRun: FnOnce(
         &ColumnarEngineBoundDiagnosticReceiver<'a, 'b, ColumnarEngineDiagnosticReceiverImpl<'a, 'b>>,
     ),
-    FValidate: FnOnce(Vec<ColumnarEngineDiagnostic>),
+    FValidate: FnOnce(&[ColumnarEngineDiagnostic]),
 {
     let d = RefCell::new(vec![]);
 
@@ -98,7 +179,15 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
 
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
 
-    let ec = ExecutionContext::<EmptyRecords>::new(diagnostic_level, &d, &pipeline, None);
+    let global_variables = RefCell::new(AHashMap::new());
+
+    let ec = ExecutionContext::<EmptyRecords>::new(
+        diagnostic_level,
+        &d,
+        &pipeline,
+        &global_variables,
+        None,
+    );
 
     let receiver = ec.get_diagnostic_receiver().bind(&expression);
 
@@ -114,7 +203,7 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
         ));
     }
 
-    validate(diagnostics)
+    validate(diagnostics.as_slice())
 }
 
 pub(crate) fn build_dictionary(

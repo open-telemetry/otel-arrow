@@ -31,10 +31,6 @@ use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_channel::mpsc;
 use otel_arrow_dfe_config::PortName;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
-#[cfg(any(test, feature = "test-utils"))]
-use otel_arrow_dfe_config::context::transport_policy::CompiledHeaderCapturePolicy;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use std::collections::HashMap;
@@ -68,22 +64,20 @@ impl<PData> ReceiverContextMaterialization<PData> {
     }
 }
 
-/// Returns bindings for the legacy policy setters, creating handler-local
-/// bindings that retain any installed materialization plan.
-///
-/// TODO(4541): This will be removed in migration step 5.
+/// Returns bindings holding only an empty arrival binding that keeps the
+/// receiver's materialization plan, so a hand-built receiver can form
+/// context without compiled bindings.
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn legacy_bindings_mut<'a, PData>(
-    bindings: &'a mut Option<Arc<NodeBindings>>,
+pub(crate) fn default_arrival_bindings<PData>(
     materialization: Option<&ReceiverContextMaterialization<PData>>,
-) -> &'a mut NodeBindings {
-    Arc::make_mut(bindings.get_or_insert_with(|| {
-        let mut bindings = NodeBindings::default();
-        if let Some(materialization) = materialization {
-            bindings.set_materialization_plan(materialization.plan.clone());
-        }
-        Arc::new(bindings)
-    }))
+) -> Arc<NodeBindings> {
+    let mut bindings = NodeBindings::default();
+    bindings.set_materialization_plan(
+        materialization
+            .map(|materialization| materialization.plan.clone())
+            .unwrap_or_default(),
+    );
+    Arc::new(bindings)
 }
 
 /// Engine-managed startup-readiness state carried by a receiver wrapper.
@@ -653,32 +647,11 @@ impl<PData> NodeWithPDataSender<PData> for ReceiverWrapper<PData> {
 }
 
 impl<PData> ReceiverWrapper<PData> {
-    /// Returns the wrapper with the given pre-resolved capture engine for
-    /// transport header extraction.
+    /// Returns the wrapper with a default arrival binding when it has no
+    /// node bindings.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn with_capture_policy(
-        mut self,
-        policy: Option<CompiledHeaderCapturePolicy>,
-    ) -> Self {
-        self.legacy_bindings_mut().set_header_capture_policy(policy);
-        self
-    }
-
-    /// Returns the wrapper with the authorized identity claim projection policy.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn with_authorized_identity_policy(
-        mut self,
-        policy: Option<AuthorizedIdentityPolicy>,
-    ) -> Self {
-        self.legacy_bindings_mut()
-            .set_authorized_identity_policy(policy);
-        self
-    }
-
-    /// Returns bindings for the legacy policy builders.
-    #[cfg(any(test, feature = "test-utils"))]
-    fn legacy_bindings_mut(&mut self) -> &mut NodeBindings {
-        match self {
+    pub(crate) fn with_default_arrival(mut self) -> Self {
+        match &mut self {
             Self::Local {
                 node_bindings,
                 context_materialization_plan,
@@ -688,8 +661,15 @@ impl<PData> ReceiverWrapper<PData> {
                 node_bindings,
                 context_materialization_plan,
                 ..
-            } => legacy_bindings_mut(node_bindings, context_materialization_plan.as_ref()),
+            } => {
+                if node_bindings.is_none() {
+                    *node_bindings = Some(default_arrival_bindings(
+                        context_materialization_plan.as_ref(),
+                    ));
+                }
+            }
         }
+        self
     }
 
     /// Returns the wrapper with the compiler-owned bindings for this receiver.
@@ -892,7 +872,11 @@ mod tests {
             effect_handler: local::EffectHandler<TestMsg>,
         ) -> Result<TerminalState, Error> {
             assert!(
-                self.bindings.arrival().is_none(),
+                effect_handler
+                    .node_bindings()
+                    .expect("producer bindings")
+                    .arrival()
+                    .is_none(),
                 "producers have no arrival binding"
             );
             let formed = self
@@ -1450,76 +1434,5 @@ connections:
     #[test]
     fn producing_receiver_factory_skips_send_time_materialization() {
         run_context_materialization_wiring_test(PRODUCING_WIRING_RECEIVER_URN, "received");
-    }
-
-    // -- with_capture_policy tests --------------------------------------------
-
-    use otel_arrow_dfe_config::context::transport_policy::HeaderCapturePolicy;
-
-    #[test]
-    fn test_with_capture_policy_none_by_default() {
-        let (port_tx, _port_rx) = oneshot::channel();
-        let test_runtime = TestRuntime::<TestMsg>::new();
-        let wrapper = ReceiverWrapper::local(
-            TestReceiver::new(test_runtime.counters(), port_tx),
-            test_node("recv"),
-            Arc::new(NodeUserConfig::new_receiver_config("test")),
-            test_runtime.config(),
-        );
-
-        match wrapper {
-            ReceiverWrapper::Local { node_bindings, .. } => {
-                assert!(node_bindings.is_none(), "should be None by default")
-            }
-            _ => panic!("expected Local variant"),
-        }
-    }
-
-    #[test]
-    fn test_with_capture_policy_local() {
-        let (port_tx, _port_rx) = oneshot::channel();
-        let test_runtime = TestRuntime::<TestMsg>::new();
-        let wrapper = ReceiverWrapper::local(
-            TestReceiver::new(test_runtime.counters(), port_tx),
-            test_node("recv"),
-            Arc::new(NodeUserConfig::new_receiver_config("test")),
-            test_runtime.config(),
-        )
-        .with_capture_policy(Some(HeaderCapturePolicy::default().compile(|_| true)));
-
-        match wrapper {
-            ReceiverWrapper::Local { node_bindings, .. } => assert!(
-                node_bindings
-                    .as_deref()
-                    .and_then(NodeBindings::header_capture_policy)
-                    .is_some(),
-                "should be set after with_capture_policy"
-            ),
-            _ => panic!("expected Local variant"),
-        }
-    }
-
-    #[test]
-    fn test_with_capture_policy_shared() {
-        let (port_tx, _port_rx) = oneshot::channel();
-        let test_runtime = TestRuntime::<TestMsg>::new();
-        let wrapper = ReceiverWrapper::shared(
-            TestReceiver::new(test_runtime.counters(), port_tx),
-            test_node("recv"),
-            Arc::new(NodeUserConfig::new_receiver_config("test")),
-            test_runtime.config(),
-        )
-        .with_capture_policy(Some(HeaderCapturePolicy::default().compile(|_| true)));
-
-        match wrapper {
-            ReceiverWrapper::Shared { node_bindings, .. } => assert!(
-                node_bindings
-                    .as_deref()
-                    .and_then(NodeBindings::header_capture_policy)
-                    .is_some(),
-                "should be set after with_capture_policy"
-            ),
-            _ => panic!("expected Shared variant"),
-        }
     }
 }

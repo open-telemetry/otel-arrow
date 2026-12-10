@@ -14,7 +14,8 @@ use otel_arrow_dfe_engine::error::ReceiverErrorKind;
 use otel_arrow_dfe_engine::local::capability::auth::basic_auth_provider::BasicAuthProvider;
 use otel_arrow_dfe_scraper::database::{
     CellValue, ColumnMetadata, CompiledQuery, CompiledWatermark, CompositeCursor, Cursor,
-    CursorRow, DatabaseSystem, DriverAdapter, DriverCancellation, QueryPage, Row, ScalarValue,
+    CursorRow, DatabaseSystem, DriverAdapter, DriverCancellation, QueryCompletion, QueryPage, Row,
+    RowAdmissionError, ScalarValue,
 };
 use std::mem::size_of;
 use std::str::FromStr;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 // the one-time directory choice when multiple pipeline instances start.
 static ORACLE_CLIENT_DIRECTORY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 const MAX_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const QUERY_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TIMESTAMP_COMPONENT_DIGITS: usize = 9;
 
 #[derive(Clone)]
@@ -44,6 +46,8 @@ pub struct OracleAdapter {
     worker: Option<NativeWorker<Option<OracleSession>>>,
     cancellation: OracleCancellation,
     stopping_cancellation: Option<NativeWorker<()>>,
+    #[cfg(test)]
+    discard_gate: Option<tokio::sync::oneshot::Receiver<Result<(), OracleAdapterError>>>,
 }
 
 /// One exclusively owned Oracle connection and the query artifacts prepared on it.
@@ -94,6 +98,8 @@ impl OracleAdapter {
             worker: None,
             cancellation: OracleCancellation::default(),
             stopping_cancellation: None,
+            #[cfg(test)]
+            discard_gate: None,
         }
     }
 
@@ -125,6 +131,139 @@ impl OracleAdapter {
 
     /// Runs one synchronous Oracle operation without blocking the local engine core.
     async fn run_blocking<T, F>(
+        &mut self,
+        query: &CompiledQuery,
+        cursor: &Cursor,
+        on_failure: &dyn Fn(),
+        operation: F,
+    ) -> Result<T, OracleAdapterError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                Option<OracleSession>,
+                &OracleAdapterConfig,
+                &BasicAuthCredential,
+                &CompiledQuery,
+                &Cursor,
+                &OracleCancellation,
+                &dyn Fn(),
+            ) -> Result<(OracleSession, T), OracleAdapterError>
+            + Send
+            + 'static,
+    {
+        // One budget includes provider waits, queued work, connection startup,
+        // every native call, normalization, and transaction completion.
+        let deadline = tokio::time::Instant::now() + query.timeout();
+        let cancellation = self.cancellation.clone();
+        let cleanup_deadline;
+        let joined = {
+            let work = self.run_blocking_inner(query, cursor, on_failure, operation);
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {}
+                result = &mut work => return result,
+            }
+            cleanup_deadline = tokio::time::Instant::now() + QUERY_CLEANUP_TIMEOUT;
+            tokio::time::timeout_at(cleanup_deadline, async {
+                // Poll both: cancellation itself may block in OCI, while work
+                // may already be unwinding. Neither may outlive a safe retry.
+                let (cancelled, completed) = tokio::join!(cancellation.cancel(), work);
+                // A native break error still confirms that cancellation
+                // returned and dropped its temporary connection reference.
+                // Worker/state failures do not confirm native completion.
+                match (cancelled, completed) {
+                    (
+                        Ok(()) | Err(OracleAdapterError::Cancellation(_)),
+                        Err(
+                            error @ (OracleAdapterError::Worker(_)
+                            | OracleAdapterError::CancellationWorker(_)
+                            | OracleAdapterError::CancellationState),
+                        ),
+                    ) => Err(error),
+                    (Ok(()) | Err(OracleAdapterError::Cancellation(_)), completed) => {
+                        Ok(completed.err().filter(Self::is_deterministic_query_error))
+                    }
+                    (Err(error), _) => Err(error),
+                }
+            })
+            .await
+        };
+        let cleaned = matches!(joined, Ok(Ok(_)))
+            && cancellation.cleanup_ready()
+            && tokio::time::Instant::now() < cleanup_deadline
+            && matches!(
+                tokio::time::timeout_at(cleanup_deadline, self.discard_session()).await,
+                Ok(Ok(()))
+            );
+        if let Ok(Ok(terminal_error)) = joined
+            && cleaned
+            && cancellation.cleanup_ready()
+            && tokio::time::Instant::now() < cleanup_deadline
+        {
+            Err(terminal_error.unwrap_or(OracleAdapterError::QueryTimeout))
+        } else {
+            // Fail closed until shutdown confirms both workers' cleanup. Never
+            // let a caller start another generation on unconfirmed native work.
+            if let Ok(mut state) = self.cancellation.state.lock() {
+                state.stopped = true;
+            }
+            Err(OracleAdapterError::QueryTimeoutCleanup)
+        }
+    }
+
+    /// Local contract failures cannot be caused by interrupting an OCI call.
+    fn is_deterministic_query_error(error: &OracleAdapterError) -> bool {
+        matches!(
+            error,
+            OracleAdapterError::SourceQuery(_)
+                | OracleAdapterError::SnapshotRowLimit { .. }
+                | OracleAdapterError::SnapshotNormalizedByteLimit { .. }
+                | OracleAdapterError::NormalizedByteLimit { .. }
+                | OracleAdapterError::UnsupportedScalarType
+                | OracleAdapterError::UnsupportedScalarCharset
+                | OracleAdapterError::InvalidScalarCursor
+                | OracleAdapterError::ClientAlreadyInitialized
+                | OracleAdapterError::ClientDirectoryConflict
+                | OracleAdapterError::ConnectDescriptorUnsupported
+                | OracleAdapterError::ConnectTimeoutOverride
+                | OracleAdapterError::ConnectRetryUnsupported
+                | OracleAdapterError::MultipleAddressUnsupported
+                | OracleAdapterError::NonFiniteFloat
+                | OracleAdapterError::UnsupportedType
+                | OracleAdapterError::ResultMetadataChanged
+                | OracleAdapterError::MissingCursorColumn
+                | OracleAdapterError::DuplicateColumns
+                | OracleAdapterError::NullableCursorColumn
+                | OracleAdapterError::UnsupportedCursorTimestamp
+                | OracleAdapterError::UnsupportedCursorTieBreaker
+                | OracleAdapterError::NullCursorValue
+                | OracleAdapterError::InvalidCursorValue
+                | OracleAdapterError::InvalidCursorTimestamp
+                | OracleAdapterError::CursorTimestampPrecisionLoss { .. }
+        )
+    }
+
+    /// Discards even a session cached just as the operation deadline expired.
+    async fn discard_session(&mut self) -> Result<(), OracleAdapterError> {
+        #[cfg(test)]
+        if let Some(gate) = self.discard_gate.take() {
+            receive(gate)
+                .await
+                .map_err(|error| OracleAdapterError::Worker(error.into()))??;
+        }
+        if let Some(worker) = &self.worker {
+            let dropped = worker
+                .run(|session| drop(session.take()))
+                .map_err(|error| OracleAdapterError::Worker(error.into()))?;
+            receive(dropped)
+                .await
+                .map_err(|error| OracleAdapterError::Worker(error.into()))?;
+        }
+        Ok(())
+    }
+
+    async fn run_blocking_inner<T, F>(
         &mut self,
         query: &CompiledQuery,
         cursor: &Cursor,
@@ -193,6 +332,15 @@ impl OracleAdapter {
             result = &mut result => result,
         }
         .map_err(|error| OracleAdapterError::Worker(error.into()))?;
+        // A known contract failure can finish unwinding after cancellation.
+        // Preserve it for the outer cleanup gate; native/cancellation errors
+        // still follow cancellation precedence.
+        if result
+            .as_ref()
+            .is_err_and(Self::is_deterministic_query_error)
+        {
+            return result;
+        }
         self.cancellation.ensure_not_requested()?;
         result
     }
@@ -216,6 +364,8 @@ struct CancellationState {
     connection: Option<Weak<Connection>>,
     worker: Option<NativeWorker<()>>,
     generation: u64,
+    #[cfg(test)]
+    native_break_error: Option<(OracleErrorCodes, tokio::sync::oneshot::Sender<()>)>,
 }
 
 struct ActiveConnection {
@@ -254,6 +404,16 @@ impl Drop for ActiveConnection {
 }
 
 impl OracleCancellation {
+    /// Confirms no cancellation still holds native resources for this generation.
+    fn cleanup_ready(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.requested
+                && !state.stopped
+                && !state.cancelling
+                && state.generation == self.generation
+        })
+    }
+
     /// Checks cancellation before and after one synchronous operation on a native worker.
     fn native_call<T>(
         &self,
@@ -323,6 +483,8 @@ impl DriverCancellation for OracleCancellation {
             }
             state.cancelling = true;
             let cancellation_state = Arc::clone(&self.state);
+            #[cfg(test)]
+            let native_break_error = state.native_break_error.take();
             let queued = state
                 .worker
                 .as_ref()
@@ -336,10 +498,20 @@ impl DriverCancellation for OracleCancellation {
                             .map_err(|error| OracleAdapterError::Cancellation(error.into())),
                         None => Ok(()),
                     };
+                    // Exercise native failure after dropping the temporary
+                    // connection reference, without loading OCI in unit tests.
+                    #[cfg(test)]
+                    let result = native_break_error.as_ref().map_or(result, |(error, _)| {
+                        Err(OracleAdapterError::Cancellation(*error))
+                    });
                     cancellation_state
                         .lock()
                         .map_err(|_| OracleAdapterError::CancellationState)?
                         .cancelling = false;
+                    #[cfg(test)]
+                    if let Some((_, completed)) = native_break_error {
+                        _ = completed.send(());
+                    }
                     result
                 });
             match queued {
@@ -392,6 +564,7 @@ impl DriverAdapter for OracleAdapter {
 
     fn is_retryable(error: &Self::Error) -> bool {
         match error {
+            OracleAdapterError::QueryTimeout => true,
             OracleAdapterError::Connect(error)
             | OracleAdapterError::Configure(error)
             | OracleAdapterError::Prepare(error)
@@ -493,10 +666,12 @@ impl DriverAdapter for OracleAdapter {
             | OracleAdapterError::ResultMetadataChanged
             | OracleAdapterError::UnsupportedType
             | OracleAdapterError::UnsupportedScalarType
+            | OracleAdapterError::InvalidEventTimeColumn
             | OracleAdapterError::UnsupportedScalarCharset
             | OracleAdapterError::InvalidScalarCursor => ReceiverErrorKind::Configuration,
             OracleAdapterError::SourceQuery(_) => ReceiverErrorKind::Configuration,
             OracleAdapterError::Configure(_)
+            | OracleAdapterError::QueryTimeout
             | OracleAdapterError::Prepare(_)
             | OracleAdapterError::Query(_)
             | OracleAdapterError::Fetch(_)
@@ -504,6 +679,7 @@ impl DriverAdapter for OracleAdapter {
             | OracleAdapterError::NullCursorValue
             | OracleAdapterError::InvalidCursorValue => ReceiverErrorKind::Transport,
             OracleAdapterError::CancellationState
+            | OracleAdapterError::QueryTimeoutCleanup
             | OracleAdapterError::CancellationWorker(_)
             | OracleAdapterError::Cancellation(_)
             | OracleAdapterError::Cancelled => ReceiverErrorKind::Shutdown,
@@ -615,14 +791,29 @@ fn execute_blocking(
             return Err(OracleAdapterError::ResultMetadataChanged);
         }
         let columns = prepared.columns.clone();
+        let event_time_index = query
+            .output()
+            .timestamp_column
+            .as_deref()
+            .map(|name| {
+                columns
+                    .iter()
+                    .position(|column| column.name.eq_ignore_ascii_case(name))
+                    .ok_or(OracleAdapterError::InvalidEventTimeColumn)
+            })
+            .transpose()?;
 
         let mut rows = Vec::new();
         let mut payload_bytes = 0;
+        let mut completion = QueryCompletion::Incomplete;
         let snapshot = matches!(query.watermark(), CompiledWatermark::Snapshot);
         let committed = cursor.clone();
         for _ in 0..=query.max_rows() {
             cancellation.ensure_not_requested()?;
-            let Some(row) = result_set.next() else { break };
+            let Some(row) = result_set.next() else {
+                completion = QueryCompletion::Complete;
+                break;
+            };
             let row = row.map_err(|error| OracleAdapterError::Fetch(error.into()))?;
             cancellation.ensure_not_requested()?;
             if snapshot && rows.len() == query.max_rows() {
@@ -630,7 +821,7 @@ fn execute_blocking(
                     limit: query.max_rows(),
                 });
             }
-            let normalized = normalize_row(&row, &prepared.types, cancellation)?;
+            let normalized = normalize_row(&row, &prepared.types, event_time_index, cancellation)?;
             cancellation.ensure_not_requested()?;
             let cursor = extract_normalized_watermark(&normalized, prepared.cursor_columns)?;
             if rows.is_empty()
@@ -671,7 +862,11 @@ fn execute_blocking(
                 break;
             }
         }
-        Ok(QueryPage { columns, rows })
+        Ok(QueryPage {
+            completion,
+            columns,
+            rows,
+        })
     })()
     .inspect_err(|_| on_failure())?;
     drop(result_set);
@@ -682,7 +877,7 @@ fn execute_blocking(
     Ok((session, page))
 }
 
-/// Grows page storage geometrically while charging spare slots to the byte budget.
+/// Preserves Oracle's vector-header charge and native error classification.
 fn push_bounded_row(
     rows: &mut Vec<CursorRow>,
     payload_bytes: &mut u64,
@@ -690,64 +885,21 @@ fn push_bounded_row(
     max_rows: usize,
     limit: u64,
 ) -> Result<bool, OracleAdapterError> {
-    if let Some(previous) = rows.last()
-        && !(matches!(previous.cursor, Cursor::Snapshot) && matches!(row.cursor, Cursor::Snapshot))
-        && row
-            .cursor
-            .compare(&previous.cursor)
-            .map_err(|_| OracleAdapterError::InvalidCursorValue)?
-            != std::cmp::Ordering::Greater
-    {
-        return Err(OracleAdapterError::InvalidCursorValue);
-    }
-    if rows.len() >= max_rows {
-        return Ok(false);
-    }
-    let next_payload = payload_bytes
-        .saturating_add(
-            row.row
-                .normalized_size()
-                .saturating_sub(size_of::<Row>() as u64),
-        )
-        .saturating_add(cursor_heap_bytes(&row.cursor));
     let header = size_of::<Vec<CursorRow>>() as u64;
-    let slot = size_of::<CursorRow>() as u64;
-    let minimum = header
-        .saturating_add(next_payload)
-        .saturating_add((rows.capacity().max(rows.len() + 1) as u64).saturating_mul(slot));
-    if minimum > limit {
-        if rows.is_empty() {
-            return Err(OracleAdapterError::NormalizedByteLimit {
-                normalized_bytes: minimum,
-                limit,
-            });
-        }
-        return Ok(false);
-    }
-    if rows.len() == rows.capacity() {
-        // The first-row check proves enough room for another slot. Reserve no more
-        // than the row limit or the remaining byte budget can hold.
-        let available_slots =
-            ((limit - header - next_payload) / slot).min(max_rows as u64) as usize;
-        let target = rows
-            .capacity()
-            .saturating_mul(2)
-            .max(4)
-            .min(available_slots);
-        rows.reserve_exact(target - rows.len());
-        let allocated = header
-            .saturating_add(next_payload)
-            .saturating_add((rows.capacity() as u64).saturating_mul(slot));
-        if allocated > limit {
-            return Err(OracleAdapterError::NormalizedByteLimit {
-                normalized_bytes: allocated,
-                limit,
-            });
-        }
-    }
-    *payload_bytes = next_payload;
-    rows.push(row);
-    Ok(true)
+    otel_arrow_dfe_scraper::database::push_bounded_row(
+        rows,
+        payload_bytes,
+        row,
+        max_rows,
+        limit.saturating_sub(header),
+    )
+    .map_err(|error| match error {
+        RowAdmissionError::InvalidCursor => OracleAdapterError::InvalidCursorValue,
+        RowAdmissionError::Limit { normalized_bytes } => OracleAdapterError::NormalizedByteLimit {
+            normalized_bytes: normalized_bytes.saturating_add(header),
+            limit,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -798,6 +950,41 @@ mod source_boundary_tests {
         assert!(!push_bounded_row(&mut rows, &mut bytes, row(2), 2, limit).unwrap());
         assert_eq!(rows.len(), 1);
         assert_eq!(bytes, retained);
+    }
+
+    /// Scenario: Oracle's vector header overflows the first row's fixed accounted overhead.
+    /// Guarantees: Admission rejects the row without allocating or changing the payload counter.
+    #[test]
+    fn header_accounting_overflow_rejects_the_first_row() {
+        let mut rows = Vec::new();
+        let mut bytes = u64::MAX - size_of::<Vec<CursorRow>>() as u64 + 1;
+        let before = bytes;
+        assert!(matches!(
+            push_bounded_row(&mut rows, &mut bytes, row(1), 2, u64::MAX),
+            Err(OracleAdapterError::NormalizedByteLimit { .. })
+        ));
+        assert!(rows.is_empty());
+        assert_eq!(rows.capacity(), 0);
+        assert_eq!(bytes, before);
+    }
+
+    /// Scenario: A valid Oracle prefix has fixed overhead leaving no room for a successor.
+    /// Guarantees: Overflow defers the row while preserving both the prefix and header-free counter.
+    #[test]
+    fn overflowing_successor_preserves_oracle_payload() {
+        let header = size_of::<Vec<CursorRow>>() as u64;
+        let mut bytes = u64::MAX
+            - header
+            - size_of::<CursorRow>() as u64
+            - otel_arrow_dfe_scraper::database::row_heap_bytes(&row(1));
+        let mut rows = Vec::new();
+        assert!(push_bounded_row(&mut rows, &mut bytes, row(1), 1, u64::MAX).unwrap());
+        let before = bytes;
+        let capacity = rows.capacity();
+        assert!(!push_bounded_row(&mut rows, &mut bytes, row(2), 2, u64::MAX).unwrap());
+        assert_eq!(rows, vec![row(1)]);
+        assert_eq!(rows.capacity(), capacity);
+        assert_eq!(bytes, before);
     }
 }
 
@@ -1086,7 +1273,30 @@ fn validate_cursor_columns(
         .iter()
         .map(|column| (column.name().to_owned(), column.oracle_type().clone()))
         .collect::<Vec<_>>();
-    validate_described_watermark(&described, query.watermark())
+    let plan = validate_described_watermark(&described, query.watermark())?;
+    validate_event_time_metadata(&described, query.output().timestamp_column.as_deref())?;
+    Ok(plan)
+}
+
+fn validate_event_time_metadata(
+    columns: &[(String, OracleType)],
+    event_time_column: Option<&str>,
+) -> Result<(), OracleAdapterError> {
+    if let Some(name) = event_time_column
+        && !columns.iter().any(|(column, kind)| {
+            column.eq_ignore_ascii_case(name)
+                && matches!(
+                    kind,
+                    OracleType::Date
+                        | OracleType::Timestamp(_)
+                        | OracleType::TimestampTZ(_)
+                        | OracleType::TimestampLTZ(_)
+                )
+        })
+    {
+        return Err(OracleAdapterError::InvalidEventTimeColumn);
+    }
+    Ok(())
 }
 
 fn validate_described_watermark(
@@ -1140,17 +1350,6 @@ pub(super) fn validate_scalar_value(value: &ScalarValue) -> Result<(), OracleAda
     }
 }
 
-fn cursor_heap_bytes(cursor: &Cursor) -> u64 {
-    match cursor {
-        Cursor::Snapshot => 0,
-        Cursor::Composite(value) => value.timestamp.capacity() as u64,
-        Cursor::Scalar(ScalarValue::String(value) | ScalarValue::Timestamp(value)) => {
-            value.capacity() as u64
-        }
-        Cursor::Scalar(ScalarValue::Int64(_) | ScalarValue::UInt64(_)) => 0,
-    }
-}
-
 /// Reuses the already-normalized values, avoiding a second Oracle row decode.
 fn extract_normalized_watermark(
     row: &Row,
@@ -1183,7 +1382,11 @@ fn extract_normalized_watermark(
         (ScalarKind::String, Some(CellValue::String(value))) => ScalarValue::String(value.clone()),
         (
             ScalarKind::Timestamp,
-            Some(CellValue::Timestamp(value) | CellValue::TimestampTz(value)),
+            Some(
+                CellValue::Timestamp(value)
+                | CellValue::TimestampTz(value)
+                | CellValue::NativeTimestampBeforeEpoch(value),
+            ),
         ) => ScalarValue::Timestamp(value.clone()),
         _ => return Err(OracleAdapterError::InvalidCursorValue),
     };
@@ -1255,7 +1458,11 @@ fn extract_normalized_cursor(
     tie_breaker_index: usize,
 ) -> Result<CompositeCursor, OracleAdapterError> {
     let timestamp = match row.values.get(timestamp_index) {
-        Some(CellValue::Timestamp(value) | CellValue::TimestampTz(value)) => value.clone(),
+        Some(
+            CellValue::Timestamp(value)
+            | CellValue::TimestampTz(value)
+            | CellValue::NativeTimestampBeforeEpoch(value),
+        ) => value.clone(),
         Some(CellValue::Null) => return Err(OracleAdapterError::NullCursorValue),
         _ => return Err(OracleAdapterError::InvalidCursorValue),
     };
@@ -1522,13 +1729,16 @@ fn validate_types(types: &[OracleType]) -> Result<(), OracleAdapterError> {
 fn normalize_row(
     row: &OracleRow,
     types: &[OracleType],
+    event_time_index: Option<usize>,
     cancellation: &OracleCancellation,
 ) -> Result<Row, OracleAdapterError> {
     let values = types
         .iter()
         .enumerate()
         .map(|(index, source_type)| {
-            cancellation.native_call(|| normalize_cell(row, index, source_type))
+            cancellation.native_call(|| {
+                normalize_cell(row, index, source_type, event_time_index == Some(index))
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Row { values })
@@ -1539,6 +1749,7 @@ fn normalize_cell(
     row: &OracleRow,
     index: usize,
     source_type: &OracleType,
+    mapped_event_time: bool,
 ) -> Result<CellValue, OracleAdapterError> {
     // Driver conversion errors are propagated. Character-to-String decoding
     // can replace invalid UTF-8; this adapter does not independently reject it.
@@ -1565,13 +1776,17 @@ fn normalize_cell(
             optional!(String, CellValue::Decimal)
         }
         OracleType::Date | OracleType::Timestamp(_) => {
-            optional!(Timestamp, |value: Timestamp| CellValue::Timestamp(
-                format_oracle_timestamp(&value, false)
+            optional!(Timestamp, |value| normalize_native_timestamp(
+                value,
+                false,
+                mapped_event_time
             ))
         }
         OracleType::TimestampTZ(_) | OracleType::TimestampLTZ(_) => {
-            optional!(Timestamp, |value: Timestamp| CellValue::TimestampTz(
-                format_oracle_timestamp(&value, true)
+            optional!(Timestamp, |value| normalize_native_timestamp(
+                value,
+                true,
+                mapped_event_time
             ))
         }
         OracleType::IntervalDS(_, _) => {
@@ -1588,6 +1803,24 @@ fn normalize_cell(
         OracleType::UInt64 => optional!(u64, CellValue::UInt64),
         OracleType::Boolean => optional!(bool, CellValue::Bool),
         _ => Err(OracleAdapterError::UnsupportedType),
+    }
+}
+
+/// Marks mapped native event times before 1582 without reinterpreting their calendar or cursor text.
+fn normalize_native_timestamp(
+    value: Timestamp,
+    with_timezone: bool,
+    mapped_event_time: bool,
+) -> CellValue {
+    let text = format_oracle_timestamp(&value, with_timezone);
+    // These native values are safely before the Unix epoch; preserve their
+    // calendar fields rather than parsing them through Chrono.
+    if mapped_event_time && value.year() < 1582 {
+        CellValue::NativeTimestampBeforeEpoch(text)
+    } else if with_timezone {
+        CellValue::TimestampTz(text)
+    } else {
+        CellValue::Timestamp(text)
     }
 }
 
@@ -1681,6 +1914,12 @@ pub enum OracleAdapterError {
     /// Credential acquisition exceeded the configured query timeout.
     #[error("Oracle authentication provider acquisition timed out")]
     CredentialTimeout,
+    /// The operation deadline expired and all native work/session cleanup joined.
+    #[error("Oracle query operation timed out; cancellation and session cleanup confirmed")]
+    QueryTimeout,
+    /// Deadline cleanup is unconfirmed; shared shutdown retains source ownership.
+    #[error("Oracle query timeout cleanup could not be confirmed")]
+    QueryTimeoutCleanup,
     /// A complete snapshot has more rows than the configured row bound.
     #[error("complete snapshot exceeds query.max_rows_per_poll ({limit} rows)")]
     SnapshotRowLimit {
@@ -1700,6 +1939,9 @@ pub enum OracleAdapterError {
     /// Declared scalar type cannot be fetched without coercion from the result column.
     #[error("Oracle scalar watermark column has an incompatible type")]
     UnsupportedScalarType,
+    /// The configured output timestamp is missing or is not a native temporal column.
+    #[error("Oracle event-time result column is missing or has an incompatible type")]
+    InvalidEventTimeColumn,
     /// String ordering cannot match shared UTF-8 comparison in this database.
     #[error("Oracle string watermarks require AL32UTF8 database character set and VARCHAR2 keys")]
     UnsupportedScalarCharset,
@@ -1793,12 +2035,12 @@ pub enum OracleAdapterError {
         /// Fractional-second precision supported by the cursor column.
         precision: u8,
     },
-    /// The first row alone exceeds the normalized in-memory ceiling.
+    /// The normalized page cannot be retained within the configured resources.
     #[error(
-        "the first database row normalizes to {normalized_bytes} bytes, exceeding the {limit}-byte budget from query.max_batch_bytes"
+        "cannot retain normalized page requiring {normalized_bytes} bytes within the {limit}-byte budget from query.max_batch_bytes"
     )]
     NormalizedByteLimit {
-        /// Normalized size of the single row.
+        /// Accounted normalized storage required by the rejected page.
         normalized_bytes: u64,
         /// Configured normalized-byte ceiling.
         limit: u64,
@@ -1828,6 +2070,14 @@ impl std::fmt::Debug for OracleAdapterError {
 
 #[cfg(test)]
 oracle_module_tests!(adapter);
+
+#[cfg(test)]
+#[path = "deadline_tests.rs"]
+mod deadline_tests;
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 #[path = "scalar_adapter_tests.rs"]

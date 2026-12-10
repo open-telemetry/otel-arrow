@@ -40,7 +40,7 @@ jobs:
           sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
           sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
       - name: Install cargo-llvm-cov and nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - name: Build the test collector
@@ -91,7 +91,7 @@ jobs:
           if (Test-Path "C:\SeleniumWebDrivers") { Remove-Item -Recurse -Force "C:\SeleniumWebDrivers" }
           if (Test-Path "C:\imagemagick") { Remove-Item -Recurse -Force "C:\imagemagick" }
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Build the test collector
@@ -134,7 +134,7 @@ jobs:
           sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
           sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Build and archive tests (Complete)
@@ -201,7 +201,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Free disk space (Linux)
@@ -517,17 +517,18 @@ jobs:
           sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
           sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
           df -h /tmp "$GITHUB_WORKSPACE"
-      - name: Install nightly wasm guest target
-        run: rustup toolchain install nightly --profile minimal --target wasm32-wasip3
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
       - name: Check the reference WASM guest
         run: >
-          rustup run nightly cargo build
+          rustup run stable cargo build
           --manifest-path crates/wasm-host/plugins/severity-filter/Cargo.toml
+          --locked
           --release
           --target wasm32-wasip3
         working-directory: ./rust/otap-dataflow
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Build and archive tests
@@ -580,7 +581,7 @@ jobs:
           if (Test-Path "C:\SeleniumWebDrivers") { Remove-Item -Recurse -Force "C:\SeleniumWebDrivers" }
           if (Test-Path "C:\imagemagick") { Remove-Item -Recurse -Force "C:\imagemagick" }
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Build and archive tests
@@ -616,7 +617,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - name: Free disk space
@@ -642,8 +643,21 @@ jobs:
           df -h /tmp "$GITHUB_WORKSPACE"
       - name: Build the test collector
         run: make otelarrowcol
-      - name: Install nightly wasm guest target
-        run: rustup toolchain install nightly --profile minimal --target wasm32-wasip3
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Prebuild WASM guest plugins
+        # wasm-host tests build these guests at runtime. A cold build inside a
+        # test can exceed the nextest timeout, so build them here and leave the
+        # tests a no-op rebuild. Match the test helpers' working directory and
+        # environment so cargo reuses this output.
+        shell: bash
+        run: |
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          for plugin in severity-filter test-plugin; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
         working-directory: ./rust/otap-dataflow
       - name: Download nextest archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -677,6 +691,37 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+  # Qualify local mount-alias exclusion separately from ordinary unprivileged tests.
+  sql_checkpoint_mounts:
+    needs: build_required_linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Download nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-ubuntu-latest
+          path: ./rust/otap-dataflow
+      - name: Qualify checkpoint ownership through two real bind mounts
+        working-directory: ./rust/otap-dataflow
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/sql-mount-tests"
+          bash ../../tools/test-sql-checkpoint-mounts.sh \
+            cargo nextest run --archive-file nextest-archive.tar.zst \
+            --extract-to "$GITHUB_WORKSPACE/sql-mount-tests" \
+            --run-ignored only --no-tests=fail --retries 0 \
+            -E 'package(=otel-arrow-dfe-scraper) & test(=checkpoint::tests::same_storage_mounted_at_different_paths_has_one_owner)'
+
   # Required Windows test partitions: run immediately after the Windows build.
   test_required_windows:
     needs: build_required_windows
@@ -696,11 +741,21 @@ jobs:
       - name: Install SymCrypt # zizmor: ignore[self-repository] This job intentionally runs the checked-in CI action.
         uses: ./.github/actions/install-symcrypt
       - name: Install nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
-      - name: Install nightly wasm guest target
-        run: rustup toolchain install nightly --profile minimal --target wasm32-wasip3
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Prebuild WASM guest plugins
+        # See test_required_linux: avoid cold guest builds under the test timeout.
+        shell: bash
+        run: |
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          for plugin in severity-filter test-plugin; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
         working-directory: ./rust/otap-dataflow
       - name: Download nextest archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -797,13 +852,23 @@ jobs:
           sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
           sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
       - name: Install cargo-llvm-cov and nextest
-        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - name: Build the test collector
         run: make otelarrowcol
-      - name: Install nightly wasm guest target
-        run: rustup toolchain install nightly --profile minimal --target wasm32-wasip3
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Prebuild WASM guest plugins
+        # See test_required_linux: avoid cold guest builds under the test timeout.
+        shell: bash
+        run: |
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          for plugin in severity-filter test-plugin; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
         working-directory: ./rust/otap-dataflow
       - name: Run tests with coverage
         run: cargo llvm-cov nextest --locked --profile ci --all-features --workspace --lcov --output-path lcov.info
@@ -1267,7 +1332,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: hawkeye@7.0.1
       - run: hawkeye check
@@ -1283,6 +1348,7 @@ jobs:
       - build_required_windows
       - test_required_linux
       - test_required_windows
+      - sql_checkpoint_mounts
       - crypto_provider_tests
       - fmt_required
       - clippy_required
@@ -1327,6 +1393,10 @@ jobs:
           fi
           if [[ "${{ needs.test_required_windows.result }}" != "success" ]]; then
             echo "test_required_windows failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.sql_checkpoint_mounts.result }}" != "success" ]]; then
+            echo "sql_checkpoint_mounts failed or was cancelled"
             exit 1
           fi
           if [[ "${{ needs.crypto_provider_tests.result }}" != "success" ]]; then

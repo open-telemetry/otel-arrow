@@ -29,7 +29,7 @@ fn config(initial: Value, kind: &str) -> Value {
     })
 }
 
-fn validate(raw: &Value) -> Result<Validated, Error> {
+fn validate(raw: &Value) -> super::config::ValidationResult<Validated> {
     PostgreSqlReceiverConfig::parse(raw)?.validate()
 }
 
@@ -73,6 +73,58 @@ fn integer_scalar_configuration_uses_native_result_metadata() {
             kind: ScalarKind::Int64
         }
     );
+}
+
+/// Scenario: A PostgreSQL integer cursor query selects a separate timestamp under an alias.
+/// Guarantees: The alias must be projected with timestamp metadata and does not change paging or checkpoint identity.
+#[test]
+fn scalar_event_time_column_matches_postgresql_result_alias() {
+    let mut raw = config(json!(0), "int64");
+    raw["query"]["statement"] = json!(
+        "SELECT a.audit_id, a.last_updated AS event_time FROM public.audit_logs AS a WHERE a.audit_id > :last_value ORDER BY a.audit_id ASC"
+    );
+    let original = validate(&raw).expect("original scalar config");
+    raw["query"]["event_time_column"] = json!("EVENT_TIME");
+    let validated = validate(&raw).expect("scalar with separate event time");
+    assert_eq!(validated.fingerprint, original.fingerprint);
+    let schema = |ty| {
+        mock_schema(&[
+            ("audit_id", Type::INT8, -1, false),
+            ("event_time", ty, -1, true),
+        ])
+    };
+    let resolve =
+        |schema: &ResolvedSchema| Plan::resolve(&validated.common, &validated.source, schema);
+    assert!(matches!(resolve(&schema(Type::TEXT)), Err(Error::Metadata)));
+    let metadata = schema(Type::TIMESTAMPTZ);
+    let plan = resolve(&metadata).expect("native event time");
+    let original_plan =
+        Plan::resolve(&original.common, &original.source, &metadata).expect("original plan");
+    assert_eq!(plan.cursor, original_plan.cursor);
+    assert_eq!(plan.sql, original_plan.sql);
+}
+
+/// Scenario: PostgreSQL config selects a blank event-time alias or its integer cursor column.
+/// Guarantees: Shared compilation reports the specific configuration error instead of a PostgreSQL-only substitute.
+#[test]
+fn event_time_configuration_uses_shared_validation_errors() {
+    for (column, expected) in [
+        (" ", "query.event_time_column names must not be empty"),
+        (
+            "AUDIT_ID",
+            "query.event_time_column must differ from a non-timestamp watermark.column",
+        ),
+    ] {
+        let mut raw = config(json!(0), "int64");
+        raw["query"]["event_time_column"] = json!(column);
+        assert_eq!(
+            validate(&raw)
+                .err()
+                .expect("invalid event-time column")
+                .to_string(),
+            format!("postgresql: {expected}"),
+        );
+    }
 }
 
 /// Scenario: Equivalent initial timestamps use offsets or timezone-less UTC text.
@@ -248,4 +300,75 @@ fn scalar_parameters_and_ordering_are_exact() {
     let next = value::cursor_position(&ScalarValue::Int64(2).into()).unwrap();
     assert!(first.strictly_precedes(&next).unwrap());
     assert!(!next.strictly_precedes(&first).unwrap());
+}
+
+/// Scenario: Native signed integer extrema are decoded, persisted, and rebound to each PostgreSQL width.
+/// Guarantees: Both endpoints retain their exact wire bytes and narrower types reject adjacent overflow.
+#[test]
+fn scalar_integer_native_roundtrip_preserves_both_endpoints() {
+    let validated = validate(&config(json!(0), "int64")).unwrap();
+    for (native, minimum, maximum) in [
+        (Type::INT2, i64::from(i16::MIN), i64::from(i16::MAX)),
+        (Type::INT4, i64::from(i32::MIN), i64::from(i32::MAX)),
+        (Type::INT8, i64::MIN, i64::MAX),
+    ] {
+        let (plan, schema) = resolve(&validated, native.clone(), -1).unwrap();
+        for endpoint in [minimum, maximum] {
+            let bytes = endpoint.to_be_bytes();
+            let wire = match native {
+                Type::INT2 => &bytes[6..],
+                Type::INT4 => &bytes[4..],
+                _ => &bytes[..],
+            };
+            let cell = value::decode(&native, wire).unwrap();
+            let cursor = Cursor::Scalar(value::scalar_cell(&cell, ScalarKind::Int64).unwrap());
+            assert_eq!(cursor, ScalarValue::Int64(endpoint).into());
+            let saved = serde_json::to_vec(&cursor).unwrap();
+            let restored: Cursor = serde_json::from_slice(&saved).unwrap();
+            let parameters = value::parameters(&restored, &plan, &schema).unwrap();
+            let mut rebound = bytes::BytesMut::new();
+            assert!(matches!(
+                parameters[0].to_sql_checked(&native, &mut rebound).unwrap(),
+                tokio_postgres::types::IsNull::No
+            ));
+            assert_eq!(&rebound[..], wire);
+        }
+        for outside in [minimum.checked_sub(1), maximum.checked_add(1)]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                value::parameters(&ScalarValue::Int64(outside).into(), &plan, &schema).is_err()
+            );
+        }
+    }
+}
+
+/// Scenario: Native timestamp values straddle PostgreSQL's 2000 epoch by one microsecond.
+/// Guarantees: Zoned and unzoned scalar checkpoints rebind exact signed microseconds, not rounded seconds.
+#[test]
+fn scalar_timestamp_native_roundtrip_crosses_epoch() {
+    let validated = validate(&config(json!("1999-12-31T23:59:59Z"), "timestamp")).unwrap();
+    for native in [Type::TIMESTAMP, Type::TIMESTAMPTZ] {
+        let (plan, schema) = resolve(&validated, native.clone(), 6).unwrap();
+        for (micros, expected) in [
+            (-1i64, "1999-12-31T23:59:59.999999Z"),
+            (0, "2000-01-01T00:00:00.000000Z"),
+            (1, "2000-01-01T00:00:00.000001Z"),
+        ] {
+            let wire = micros.to_be_bytes();
+            let cell = value::decode(&native, &wire).unwrap();
+            let cursor = Cursor::Scalar(value::scalar_cell(&cell, ScalarKind::Timestamp).unwrap());
+            assert_eq!(cursor, ScalarValue::Timestamp(expected.into()).into());
+            let saved = serde_json::to_vec(&cursor).unwrap();
+            let restored: Cursor = serde_json::from_slice(&saved).unwrap();
+            let parameters = value::parameters(&restored, &plan, &schema).unwrap();
+            let mut rebound = bytes::BytesMut::new();
+            assert!(matches!(
+                parameters[0].to_sql_checked(&native, &mut rebound).unwrap(),
+                tokio_postgres::types::IsNull::No
+            ));
+            assert_eq!(&rebound[..], wire);
+        }
+    }
 }

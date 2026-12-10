@@ -5,9 +5,9 @@
 
 use super::adapter::{Error, Result};
 use otel_arrow_dfe_scraper::database::{
-    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseSystem, OnNack, OnPermanentNack,
-    OutputConfig, PollingConfig, ScalarValue, SourceQuery, TieBreakerCursorConfig,
-    TimestampCursorConfig, WatermarkConfig,
+    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseEndpoint, DatabaseSystem,
+    LogicalSourceId, OnNack, OnPermanentNack, OutputConfig, PollingConfig, QueryError, ScalarValue,
+    SourceContext, SourceQuery, TieBreakerCursorConfig, TimestampCursorConfig, WatermarkConfig,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 use std::{net::IpAddr, path::Path, time::Duration};
@@ -16,6 +16,8 @@ use std::{net::IpAddr, path::Path, time::Duration};
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostgreSqlReceiverConfig {
     pub source_id: String,
+    #[serde(default)]
+    pub source_context: Option<SourceContext>,
     pub connection: Connection,
     pub query: Query,
     pub watermark: Watermark,
@@ -36,17 +38,20 @@ pub(crate) struct Connection {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tls {
-    #[serde(default = "default_tls_enabled")]
+    #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
     ca_file: Option<String>,
+    #[serde(default = "default_true")]
+    include_system_ca_certs_pool: bool,
 }
 
 impl Default for Tls {
     fn default() -> Self {
         Self {
-            enabled: default_tls_enabled(),
+            enabled: default_true(),
             ca_file: None,
+            include_system_ca_certs_pool: true,
         }
     }
 }
@@ -59,12 +64,17 @@ impl Connection {
     pub(crate) fn ca_file(&self) -> Option<&Path> {
         self.tls.ca_file.as_deref().map(Path::new)
     }
+
+    pub(crate) const fn include_system_ca_certs_pool(&self) -> bool {
+        self.tls.include_system_ca_certs_pool
+    }
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
     pub statement: String,
+    pub event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     pub interval: Duration,
     #[serde(default = "default_fetch_size_rows")]
@@ -125,7 +135,7 @@ pub(crate) struct Checkpoint {
 const fn default_port() -> u16 {
     5432
 }
-const fn default_tls_enabled() -> bool {
+const fn default_true() -> bool {
     true
 }
 const fn default_interval() -> Duration {
@@ -165,7 +175,23 @@ pub(crate) struct Validated {
     pub common: CompiledQuery,
     pub source: SourceQuery,
     pub fingerprint: String,
+    pub logical_source_id: LogicalSourceId,
 }
+
+/// Keeps value-free shared validation separate from native adapter failures.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum ValidationError {
+    #[error(transparent)]
+    Adapter(#[from] Error),
+    // QueryError contains only fixed field names and validation rules, never
+    // SQL, paths, cursor values, or native parser diagnostics.
+    #[error("postgresql: {0}")]
+    Query(#[from] QueryError),
+    #[error("postgresql: query.interval must be whole seconds between 60s and 86400s")]
+    Interval,
+}
+
+pub(crate) type ValidationResult<T> = std::result::Result<T, ValidationError>;
 
 pub(crate) fn validate_name(value: &str, maximum: usize) -> Result<()> {
     if value.is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
@@ -175,7 +201,7 @@ pub(crate) fn validate_name(value: &str, maximum: usize) -> Result<()> {
 }
 
 impl PostgreSqlReceiverConfig {
-    pub fn parse(value: &serde_json::Value) -> Result<Self> {
+    pub fn parse(value: &serde_json::Value) -> ValidationResult<Self> {
         // Omission selects defaults; explicit null must not silently disable an
         // option. Check nested values too, before serde applies field defaults.
         fn has_null(value: &serde_json::Value) -> bool {
@@ -187,18 +213,18 @@ impl PostgreSqlReceiverConfig {
             }
         }
         if has_null(value) {
-            return Err(Error::Config);
+            return Err(Error::Config.into());
         }
-        serde_json::from_value(value.clone()).map_err(|_| Error::Config)
+        Ok(serde_json::from_value(value.clone()).map_err(|_| Error::Config)?)
     }
 
-    pub fn validate(mut self) -> Result<Validated> {
+    pub fn validate(mut self) -> ValidationResult<Validated> {
         validate_name(&self.source_id, 128)?;
         validate_name(&self.connection.database, 63)?;
         let connection = &mut self.connection;
         validate_name(&connection.host, 253)?;
         if connection.port == 0 {
-            return Err(Error::Config);
+            return Err(Error::Config.into());
         }
         if connection.host.parse::<IpAddr>().is_err() {
             if !connection.host.is_ascii()
@@ -212,7 +238,7 @@ impl PostgreSqlReceiverConfig {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
             {
-                return Err(Error::Config);
+                return Err(Error::Config.into());
             }
             connection.host.make_ascii_lowercase();
         }
@@ -222,14 +248,19 @@ impl PostgreSqlReceiverConfig {
             .as_ref()
             .is_some_and(|path| path.trim().is_empty() || path.contains('\0'))
         {
-            return Err(Error::Config);
+            return Err(Error::Config.into());
         }
-        if !connection.tls.enabled && connection.tls.ca_file.is_some() {
-            return Err(Error::Config);
+        if !connection.tls.enabled
+            && (connection.tls.ca_file.is_some() || !connection.tls.include_system_ca_certs_pool)
+        {
+            return Err(Error::Config.into());
+        }
+        if !connection.tls.include_system_ca_certs_pool && connection.tls.ca_file.is_none() {
+            return Err(Error::Config.into());
         }
         let query = &self.query;
         if !(60..=86400).contains(&query.interval.as_secs()) || query.interval.subsec_nanos() != 0 {
-            return Err(Error::Config);
+            return Err(ValidationError::Interval);
         }
         let watermark = match &mut self.watermark {
             Watermark::Snapshot {} => WatermarkConfig::Snapshot {},
@@ -246,7 +277,7 @@ impl PostgreSqlReceiverConfig {
                             super::value::normalize_cursor_time(text).map_err(|_| Error::Config)?;
                     }
                     ScalarValue::UInt64(_) | ScalarValue::String(_) => {
-                        return Err(Error::Config);
+                        return Err(Error::Config.into());
                     }
                 }
                 WatermarkConfig::Scalar {
@@ -262,7 +293,7 @@ impl PostgreSqlReceiverConfig {
                 validate_name(&timestamp.column, 63)?;
                 validate_name(&tie_breaker.column, 63)?;
                 if !timestamp.timezone.eq_ignore_ascii_case("UTC") {
-                    return Err(Error::Config);
+                    return Err(Error::Config.into());
                 }
                 timestamp.timezone = "UTC".into();
                 timestamp.initial = super::value::normalize_cursor_time(&timestamp.initial)
@@ -291,7 +322,7 @@ impl PostgreSqlReceiverConfig {
         };
         // Shared compilation validates the configured page/fetch/byte bounds
         // and catch-up settings, using the same contract as the Oracle receiver.
-        let common = CompiledQuery::compile(
+        let common = CompiledQuery::compile_receiver(
             query.statement.clone(),
             PollingConfig {
                 interval: query.interval,
@@ -304,28 +335,12 @@ impl PostgreSqlReceiverConfig {
             &watermark,
             &checkpoint,
             OutputConfig {
-                timestamp_column: match &watermark {
-                    WatermarkConfig::Composite { timestamp, .. } => Some(timestamp.column.clone()),
-                    WatermarkConfig::Scalar {
-                        column,
-                        initial: ScalarValue::Timestamp(_),
-                        ..
-                    } => Some(column.clone()),
-                    WatermarkConfig::Snapshot {}
-                    | WatermarkConfig::Scalar {
-                        initial: ScalarValue::Int64(_),
-                        ..
-                    }
-                    | WatermarkConfig::Scalar {
-                        initial: ScalarValue::UInt64(_) | ScalarValue::String(_),
-                        ..
-                    } => None,
-                },
+                timestamp_column: query.event_time_column.clone(),
                 validation_columns: vec![],
             },
-        )
-        .map_err(|_| Error::Config)?;
-        let source = SourceQuery::compile(&common, DatabaseSystem::PostgreSQL)?;
+        )?;
+        let source =
+            SourceQuery::compile(&common, DatabaseSystem::PostgreSQL).map_err(Error::from)?;
         // Hash the authored query and value contract, not the optimized SQL.
         // Scheduling, resource budgets, catch-up, and checkpoint policy are excluded
         // so operational tuning does not invalidate a durable cursor.
@@ -342,12 +357,28 @@ impl PostgreSqlReceiverConfig {
             "UTC/microseconds/native-v2",
         ))
         .map_err(|_| Error::Config)?;
-        let fingerprint = blake3::hash(&identity).to_hex().to_string();
+        let legacy = blake3::hash(&identity).to_hex().to_string();
+        let fingerprint = self.source_context.as_ref().map_or_else(
+            || legacy.clone(),
+            |context| context.checkpoint_fingerprint(&legacy),
+        );
+        let logical_source_id = LogicalSourceId::new(
+            DatabaseSystem::PostgreSQL,
+            DatabaseEndpoint::Network {
+                host: &self.connection.host,
+                port: self.connection.port,
+                database: &self.connection.database,
+            },
+            source.fingerprint_sql(),
+            common.watermark(),
+            self.source_context.as_ref(),
+        );
         Ok(Validated {
             config: self,
             common,
             source,
             fingerprint,
+            logical_source_id,
         })
     }
 }

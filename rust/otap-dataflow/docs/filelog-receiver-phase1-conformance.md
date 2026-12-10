@@ -222,25 +222,41 @@ shared source-turn buffer, not one buffer per reader.
 
 ### Batch state
 
-One open or retained receiver-wide batch is bounded by:
+Receiver-wide batch state consists of at most one open batch, a bounded ordered
+window of up to `batch.max_in_flight` retained in-flight batches (default `1`,
+range `1..=64`), and at most one carry-over record. Simultaneous open plus
+retained batches never exceed `batch.max_in_flight`. Each batch is bounded by:
 
 - `batch.max_records`;
 - `batch.max_bytes` under the shared logical-size function;
 - `min(batch.max_records, 4096)` distinct file deltas and the
   [checkpoint-format-defined](filelog-checkpoint-format.md#maximum-encoded-lengths-summary)
   `MAX_PROGRESS_TX_FRAME_BYTES`;
-- one first-record deadline;
-- one correlation tuple and retry state; and
+- one first-record deadline on the open batch;
+- one correlation tuple and fixed-size retry state per active window slot; and
 - bounded Arrow/library overhead measured separately.
 
-Retained and outgoing batch values may share Arrow buffers. The model does not claim
-that cloning has zero overhead.
+Retained and outgoing batch values may share Arrow buffers. Matching Ack
+releases a retained batch's Arrow payload buffers and per-row provenance
+immediately so an out-of-order Acked tail batch waiting behind an unresolved
+head does not pin payload memory while keeping its progress deltas and
+unresolved-delta vetoes until applied. The model does not claim that cloning
+has zero overhead.
 
-At most one carry-over may coexist with the retained batch. It adds at most one
-record's `batch.max_bytes` logical projection, exact bounded attributes/ranges,
-one progress delta, and one post-frame decoder/framer resume state. Aggregate
-admission includes this simultaneous retained-batch-plus-carry-over peak; it
-does not assume the carry-over shares mutable source or batch storage.
+At most one carry-over may coexist with the retained window (waiting only when
+sealing fills all `batch.max_in_flight` slots). It adds at most one record's
+`batch.max_bytes` logical projection, exact bounded attributes/ranges, one
+progress delta, and one post-frame decoder/framer resume state. Aggregate
+admission uses checked arithmetic for the simultaneous retained-window plus
+carry-over logical peak:
+
+```text
+batch_and_carry_over_bytes =
+  batch.max_bytes * batch.max_in_flight + maximum_record_bytes
+```
+
+This bound must fit `usize` without overflow; it does not assume the carry-over
+shares mutable source or batch storage.
 
 ### Checkpoint recovery
 
@@ -365,9 +381,9 @@ unbounded event queue or log flood.
 | `batches_nacked` | Matching aggregate downstream Nacks |
 | `batches_resent` | Retry sends |
 | `retry_attempts` | Resend attempts |
-| `retry_exhausted` | Initial attempt-budget exhaustion, once per retained batch; periodic paused failures do not increment it again |
-| `delivery_paused` | Gauge with bounded reason: aggregate Nack or pre-publication NoRoute; no per-file labels |
-| `delivery_pause_duration` | Gauge of elapsed current delivery pause; zero after recovery |
+| `retry_exhausted` | Initial attempt-budget exhaustion, once per retained batch when that batch first exhausts `retry.max_attempts`; periodic paused failures do not increment it again |
+| `delivery_paused` | Gauge active while any retained batch is in paused exhaustion, with bounded reason (aggregate Nack or pre-publication NoRoute); coalesced entry/recovery health events across the paused interval; no per-file labels |
+| `delivery_pause_duration` | Gauge of elapsed current delivery pause; zero after no retained batch remains paused |
 | `stale_completions` | Ignored stale Ack/Nack completions |
 | `ack_membership_failures` | Required publication rejected for zero/unready/unsafe Ack membership |
 | `records_dropped_on_retry_exhaustion` | Explicit `drop_and_continue` loss |
@@ -402,10 +418,10 @@ unbounded event queue or log flood.
 | `pinned_rotated_handles` | Current pinned rotated-handle count |
 | `pinned_rotated_oldest_age` | Age of the oldest pinned rotated handle |
 | `pinned_rotation_saturation` | Resident-handle saturation attributable to pinned rotation capture |
-| `carry_over_records` | Records retained across one prior in-flight batch because final projected size did not fit |
+| `carry_over_records` | Records retained across a full in-flight window because final projected size did not fit |
 | `eof_reprobes` | Scheduled EOF source probes |
 | `environmental_reprobes` | Bounded transient retries by operation and error class |
-| `read_paused_time` | Source-read pause due to backpressure/in-flight batch |
+| `read_paused_time` | Source-read pause due to backpressure, full in-flight window, or active slot retry |
 | `estimated_unread_bytes` | Gauge in source bytes: aggregate observed backlog for validated tracked source identities/epochs; subject to coverage and observation freshness below |
 | `oldest_observed_unread_age` | Gauge in seconds: oldest still-unread observation marker; not application event age or exact age of every pending byte |
 | `applied_not_durable_bytes` | Gauge in source bytes: applied progress beyond the confirmed durable frontier, counted only within the same file identity/epoch |
@@ -625,7 +641,9 @@ schedules and injected lookup failures. Operator limitations are described in
 | Configuration | `max_open_files > max_tracked_files` | Rejected |
 | Configuration | `batch.max_records` equals 1 or 65,535 | Accepted |
 | Configuration | `batch.max_records` is zero or exceeds 65,535 | Rejected |
-| Configuration | `batch.max_bytes` equals the target `usize` representability bound | Accepted if every dependent size formula is representable |
+| Configuration | `batch.max_in_flight` equals 1 or 64 | Accepted if `batch.max_bytes * batch.max_in_flight + maximum_record_bytes` fits `usize` |
+| Configuration | `batch.max_in_flight` is zero or exceeds 64 | Rejected |
+| Configuration | `batch.max_bytes` equals the target `usize` representability bound | Accepted if every dependent size formula (including `batch.max_bytes * batch.max_in_flight + maximum_record_bytes`) is representable |
 | Configuration | `batch.max_bytes` exceeds target `usize` or dependent size arithmetic overflows | Rejected |
 | Configuration | `checkpoint.id` is exactly 127 ASCII bytes | Accepted; lowercase-hex path component is exactly 254 bytes |
 | Configuration | `checkpoint.id` is 128 ASCII bytes | Rejected before namespace creation |
@@ -885,7 +903,11 @@ schedules and injected lookup failures. Operator limitations are described in
 | Batch | Configuration permits more than 4,096 records and scheduler selects a 4,097th distinct file | Current batch seals before any source read for that file |
 | Batch | Copytruncate occurs while prior batch waits | Already-framed carry-over remains exact and seeds next batch without source reread |
 | Batch | Direct shutdown with carry-over | Memory released without progress; restart depends on surviving source |
-| Ack | Matching current attempt | Atomic durable delta application |
+| Batch | `batch.max_in_flight > 1` with enough input for more than `max_in_flight` batches | Up to `batch.max_in_flight` batches publish concurrently before first Ack; further reads pause once the window is full until the head batch commits |
+| Batch | `batch.max_in_flight > 1` overflows `max_bytes` while window capacity remains vs when full | Carry-over seeds the next open batch immediately while window capacity remains; waits only when full and promotes on head release |
+| Ack | Matching current attempt | Atomic durable delta application in window order |
+| Ack | Out-of-order Ack on a tail batch while head batch is still unacked | Tail batch releases its Arrow payload buffers and per-row provenance immediately; checkpoint does not advance until head Acks, then commits contiguous Acked prefix in window order |
+| Ack | Crash or drain timeout with unresolved head and already-Acked tail (payload released) | Durable offset remains at last contiguous committed offset; restart replays both the unresolved head and the already-Acked tail from source |
 | Ack topology | Required broadcast with automatic propagation and `all` aggregation | One aggregate Ack only after every required eligible subscriber Acks |
 | Ack topology | Zero ready required subscribers | Bounded backpressure or explicit non-success; never Ack |
 | Ack topology | Subscriber becomes ready after membership snapshot | Not added retroactively to that attempt |
@@ -909,8 +931,11 @@ schedules and injected lookup failures. Operator limitations are described in
 | Nack | Exhaustion | Configured `on_retry_exhaustion` policy |
 | Nack | Proposed default retry schedule | Approximately 11.3 seconds of scheduled backoff before pause, excluding send/timeout time; subsequent retries wait max_backoff after terminal failure |
 | Nack | Transient outage outlasts the initial retry budget | Same batch retained, no source reads or checkpoint advancement, no receiver restart; periodic retries remain bounded |
-| Nack | Paused retry receives matching Ack | Ordinary checkpoint application precedes intake recovery; checkpoint failure does not resend the Acked batch |
-| Nack | Repeated paused failures and stale completion | Fixed-size state, one attempt and timer, fresh attempt identity, stale completion ignored; no repeated exhaustion-event flood |
+| Nack | Paused retry receives matching Ack | Ordinary ordered checkpoint application precedes intake recovery; checkpoint failure does not resend the Acked batch |
+| Nack | Head batch Nacks while a later batch is already Acked (`batch.max_in_flight > 1`) | New source reads and new-slot dispatch pause, head retries first (which can reorder downstream delivery), already-Acked tail is not resent, and both commit in order once head Acks |
+| Nack | Multiple in-flight slots exhaust initial retry budget under `pause` | `retry_exhausted` increments once per exhausted batch, `DeliveryPaused` entry/recovery health events coalesce across the paused interval, due retries run in window order, and intake stays paused until all retrying slots commit |
+| Nack | Drain with Acked head and Nacked tail (`batch.max_in_flight > 1`) | Contiguous Acked head prefix commits, Nacked tail is not retried during drain, drain times out cleanly, and restart replays the uncommitted tail |
+| Nack | Repeated paused failures and stale completion | Fixed-size per-slot state, fresh attempt identity, stale completion ignored; no repeated exhaustion-event flood |
 | Nack | Drain, Shutdown, or Hard pressure during pause | Lifecycle stays responsive, original drain deadline applies, Shutdown cancels retries; completion work does not reopen source intake under Hard pressure |
 | Nack | Explicit fail or drop_and_continue at exhaustion | Fail preserves progress; explicit drop uses the existing atomic authorized-loss transition |
 | Delivery | Invalid startup topology | Fail before source admission without unauthorized progress |
@@ -1528,6 +1553,28 @@ Also exercise first publication with the same process-exit window; recovery
 cannot rely on a visible but unsynced generation-zero container. These cases
 require fault modeling that distinguishes process exit from later loss of
 unsynced filesystem metadata; process restart alone does not prove durability.
+
+### Example 44: Multi-in-flight out-of-order Ack, retry reordering, and restart replay
+
+Configure `batch.max_in_flight: 3` and `batch.max_records: 1` for a file
+containing records `zero`, `one`, and `two`. The receiver dispatches batches 1,
+2, and 3 concurrently before the first Ack. Batch 1 (`zero`) Acks and commits
+durably to offset 5, leaving batches 2 (`one`) and 3 (`two`) in the window.
+
+Batch 3 (`two`) Acks out of order while batch 2 (`one`) is still unresolved.
+The receiver immediately drops batch 3's Arrow payload buffers and per-row
+provenance while retaining batch 3's progress delta and unresolved-delta veto;
+the checkpoint stays at offset 5.
+
+- If batch 2 Nacks, the receiver pauses new reads and new-slot dispatch, retries
+  batch 2 without resending batch 3 (reordering downstream delivery so `one`
+  arrives again after `two`), and once batch 2 Acks commits batch 2 then batch
+  3 in window order.
+- If the receiver instead crashes or hits `drain_timeout` while batch 2 remains
+  unresolved, the durable checkpoint remains at offset 5. On restart, the
+  receiver skips `zero` and replays both the unresolved head (`one`) and the
+  already-Acked tail (`two`) from surviving source bytes even under
+  `checkpoint.sync_interval: 0s`.
 
 ## Follow-up qualification: framing-profile migration
 

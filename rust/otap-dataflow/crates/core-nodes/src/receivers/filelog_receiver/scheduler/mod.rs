@@ -206,6 +206,7 @@ pub(crate) struct Scheduler<I: ReaderIo> {
     // prefixes. No reader is serviced until this bounded walk completes.
     selecting: Option<(usize, Option<(u64, usize)>)>,
     open_retry: Option<(Instant, u8)>,
+    source_reads_closed: bool,
     sink_stopped: bool,
     rejected: Option<Output>,
     terminal: Option<Fault>,
@@ -220,6 +221,7 @@ pub(crate) enum LifecycleRefusal {
     NotResident,
     UnvalidatedHandle,
     NoClosedHandleAbsence,
+    BindingNotInstalled,
     PendingDelivery,
     Pinned,
     Unfinished,
@@ -579,12 +581,19 @@ impl<I: ReaderIo> Scheduler<I> {
             fingerprint_offset: 0,
             selecting: None,
             open_retry: None,
+            source_reads_closed: false,
             sink_stopped: false,
             rejected: None,
             terminal: None,
             #[cfg(test)]
             partial_creations: 0,
         })
+    }
+
+    /// Freeze each reader at its current read frontier. Existing framer input can
+    /// still produce complete records while the worker drains an accepted batch.
+    pub(crate) fn stop_source_reads(&mut self) {
+        self.source_reads_closed = true;
     }
 
     /// Explicit composition notification after batch resolution. Independent
@@ -835,11 +844,13 @@ impl<I: ReaderIo> Scheduler<I> {
             Reason::Transition(Transition::Replaced | Transition::Ineligible)
                 if reader.disappearance.evicted =>
             {
-                // The old path can no longer reopen this reader. Only discovery
-                // can establish absence of the original locator.
                 drop(reader.handle.take());
                 let _ = self.resident.remove(&(reader.last_service, id));
-                reader.read_state = ReadState::AwaitingDiscovery;
+                if std::mem::take(&mut reader.disappearance.rebound_since_open) {
+                    self.ready.push_back(id);
+                } else {
+                    reader.read_state = ReadState::AwaitingDiscovery;
+                }
                 self.resources_changed();
             }
             Reason::Transition(_) | Reason::Framing(_) | Reason::Source(_) => {
@@ -864,6 +875,15 @@ impl<I: ReaderIo> Scheduler<I> {
         cancel: &mut dyn FnMut() -> bool,
         turn: &mut Turn,
     ) -> Result<Reason, Fault> {
+        if self.source_reads_closed
+            && (reader.needs_input
+                || reader.partial.is_none()
+                || reader.handle.is_none()
+                || reader.validation.is_some()
+                || reader.check_size)
+        {
+            return Ok(Reason::Idle);
+        }
         if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
             return Ok(Reason::Paused);
         }
@@ -979,11 +999,7 @@ impl<I: ReaderIo> Scheduler<I> {
                 if other.pinned || sink.unresolved(other.key, other.epoch) {
                     continue;
                 }
-                drop(other.handle.take());
-                other.disappearance.set_evicted(true);
-                other.awaiting_slot_after_open = false;
-                other.validation = Some(Validation::default());
-                let _ = self.resident.remove(&(stamp, victim));
+                self.evict_handle(stamp, victim);
             }
             if turn.steps == self.limits.steps {
                 self.selecting = Some((id, None));
@@ -1010,6 +1026,7 @@ impl<I: ReaderIo> Scheduler<I> {
                     return Ok(Reason::Probe);
                 };
                 turn.steps += 1;
+                reader.disappearance.rebound_since_open = false;
                 self.io.open(reader.key, cancel)
             };
             drop(request);
@@ -1210,6 +1227,9 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
                 reader.needs_input = true;
             }
+            if self.source_reads_closed {
+                break Ok(Reason::Idle);
+            }
             if read_once || turn.bytes == self.limits.read_bytes {
                 break Ok(Reason::Progress);
             }
@@ -1288,6 +1308,32 @@ impl<I: ReaderIo> Scheduler<I> {
         result
     }
 
+    fn evict_handle(&mut self, stamp: u64, id: usize) {
+        let reader = self.readers[id].as_mut().expect("resident reader");
+        drop(reader.handle.take());
+        reader.disappearance.set_evicted(true);
+        reader.awaiting_slot_after_open = false;
+        reader.validation = Some(Validation::default());
+        let _ = self.resident.remove(&(stamp, id));
+    }
+
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(crate) fn evict_for_test(
+        &mut self,
+        key: ReaderKey,
+        sink: &impl BatchSink,
+    ) -> Result<(), LifecycleRefusal> {
+        let reader = self.removable_reader(key)?;
+        if reader.handle.is_none() {
+            return Err(LifecycleRefusal::NotResident);
+        }
+        if sink.unresolved(key, reader.epoch) {
+            return Err(LifecycleRefusal::PendingDelivery);
+        }
+        self.evict_handle(reader.last_service, key.0 as usize);
+        Ok(())
+    }
+
     fn access_failure(
         &mut self,
         id: usize,
@@ -1324,3 +1370,36 @@ impl<I: ReaderIo> Scheduler<I> {
 
 #[cfg(test)]
 mod tests;
+
+/// Drives the real standalone `Partial::next()` for the isolated allocation test.
+/// Each input must contain exactly one complete line.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub fn allocation_test_reader() -> impl FnMut(&[u8]) -> super::framer::LineFrame {
+    use super::{
+        decoder::{Encoding, OnDecodeError},
+        framer::{LineConfig, OversizeBehavior},
+    };
+    let cfg = FramingConfig::Line(LineConfig {
+        encoding: Encoding::Utf8,
+        on_decode_error: OnDecodeError::PreserveRaw,
+        max_line_bytes: 4096,
+        max_record_bytes: 4096,
+        oversize: OversizeBehavior::Split,
+    });
+    let mut partial = cfg
+        .create(0, false, &Window::empty(), cp::FramingResume::Clean)
+        .expect("valid standalone allocation-test reader");
+    move |input| {
+        let mut rest = input;
+        loop {
+            let step = partial.next(rest, &mut None);
+            assert!(step.advanced && step.error.is_none());
+            rest = &rest[step.consumed..];
+            if let Some(Frame::Line(frame)) = step.frame {
+                assert!(rest.is_empty());
+                return frame;
+            }
+        }
+    }
+}

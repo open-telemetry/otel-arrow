@@ -35,14 +35,14 @@ fn scalar_feedback_preserves_delivery_invariants() {
             now,
             CatchUpConfig::default(),
         );
-        state.record_sent(next.clone());
+        state.send_test_page(next.clone());
         assert_eq!(state.committed, initial);
         assert!(!state.can_poll());
         assert!(state.ack_candidate(2).is_none());
-        assert!(!state.nack(2, now));
-        assert!(state.nack(1, now));
+        assert!(state.nack(2, now, Duration::ZERO).is_none());
+        assert!(state.nack(1, now, Duration::ZERO).is_some());
         assert_eq!(state.committed, initial);
-        state.record_sent(next.clone());
+        state.send_test_page(next.clone());
         assert!(state.ack_candidate(1).is_none());
         let candidate = state.ack_candidate(2).expect("matching ACK");
         assert_eq!(state.committed, initial);
@@ -61,6 +61,7 @@ fn scalar_feedback_preserves_delivery_invariants() {
 #[test]
 fn scalar_page_order_is_strict_for_every_row() {
     let make_page = |values: Vec<ScalarValue>| QueryPage {
+        completion: crate::database::QueryCompletion::Complete,
         columns: vec![],
         rows: values
             .into_iter()
@@ -158,7 +159,11 @@ impl DriverAdapter for ScalarAdapter {
             })
             .into_iter()
             .collect();
-        Ok(QueryPage { columns, rows })
+        Ok(QueryPage {
+            completion: crate::database::QueryCompletion::Complete,
+            columns,
+            rows,
+        })
     }
 }
 
@@ -220,16 +225,25 @@ fn run_session(
         .set_receiver(wrapper)
         .run_test(|_| async {})
         .run_validation_concurrent(move |mut ctx| async move {
+            let mut original = None;
             if replay {
                 let pdata = ctx.recv().await.expect("first delivery");
+                original = pdata.payload_ref().encoded_bytes().cloned();
                 let (_, nack) =
                     next_nack(NackMsg::new("retry scalar page", pdata)).expect("NACK route");
                 ctx.send_control_msg(NodeControlMsg::Nack(nack))
                     .await
                     .expect("NACK");
             }
-            for _ in 0..pages {
+            for page in 0..pages {
                 let pdata = ctx.recv().await.expect("scalar delivery");
+                if page == 0
+                    && let Some(original) = original.as_ref()
+                {
+                    let bytes = pdata.payload_ref().encoded_bytes().expect("OTLP replay");
+                    assert_eq!(bytes.as_ref(), original.as_ref());
+                    assert_eq!(bytes.as_ptr(), original.as_ptr(), "reuse scalar encoding");
+                }
                 let (_, ack) = next_ack(AckMsg::new(pdata)).expect("ACK route");
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
                     .await
@@ -246,7 +260,7 @@ fn run_session(
 }
 
 /// Scenario: Each scalar type is polled, NACKed, replayed, ACKed, and resumed after receiver restart.
-/// Guarantees: Native binds resume from the durable typed value and never skip a rejected page.
+/// Guarantees: Replay reuses encoded bytes without another bind, and restart resumes from the durable typed value.
 #[test]
 fn scalar_runtime_replays_and_resumes_all_types() {
     for sequence in sequences() {
@@ -261,9 +275,8 @@ fn scalar_runtime_replays_and_resumes_all_types() {
         );
         let bound = run_session(&store, &sequence, true, 2);
         assert_eq!(
-            &bound[..3],
+            &bound[..2],
             &[
-                Cursor::Scalar(sequence[0].clone()),
                 Cursor::Scalar(sequence[0].clone()),
                 Cursor::Scalar(sequence[1].clone()),
             ]

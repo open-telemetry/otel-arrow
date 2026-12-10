@@ -5,6 +5,7 @@ use super::{
     adapter::{Error, PostgreSqlAdapter},
     config::PostgreSqlReceiverConfig,
     query::{CursorColumns, Plan},
+    value::{CursorPosition, DecodedRow},
     worker,
 };
 use otel_arrow_dfe_scraper::database::{
@@ -29,16 +30,19 @@ fn config(statement: &str) -> Value {
     })
 }
 
-fn validate(raw: &Value) -> Result<super::config::Validated, Error> {
+fn validate(raw: &Value) -> super::config::ValidationResult<super::config::Validated> {
     PostgreSqlReceiverConfig::parse(raw)?.validate()
 }
 
-fn row(text: &str) -> CursorRow {
-    CursorRow {
-        row: Row {
-            values: vec![CellValue::String(text.into())],
+fn row(text: &str) -> DecodedRow {
+    DecodedRow {
+        row: CursorRow {
+            row: Row {
+                values: vec![CellValue::String(text.into())],
+            },
+            cursor: Cursor::Snapshot,
         },
-        cursor: Cursor::Snapshot,
+        position: CursorPosition::Snapshot,
     }
 }
 
@@ -65,6 +69,34 @@ fn snapshot_configuration_has_no_cursor_contract() {
     assert_eq!(plan.cursor, CursorColumns::Snapshot);
     assert_eq!(plan.sql, validated.source.sql());
     assert!(validated.common.output().timestamp_column.is_none());
+}
+
+/// Scenario: A PostgreSQL snapshot maps a projected timestamp alias as event time.
+/// Guarantees: Nullable timestamps need no unique key, and the query and checkpoint identity are unchanged.
+#[test]
+fn snapshot_event_time_column_matches_postgresql_result_alias() {
+    let mut raw = config("SELECT a.created_at AS event_time FROM public.audit_logs AS a");
+    let original = validate(&raw).expect("original snapshot");
+    raw["query"]["event_time_column"] = json!("EVENT_TIME");
+    let validated = validate(&raw).expect("snapshot with event time");
+    assert_eq!(validated.fingerprint, original.fingerprint);
+
+    let resolve = |columns: &[(&str, Type, i32, bool)]| {
+        let metadata = super::tests::mock_schema(columns);
+        Plan::resolve(&validated.common, &validated.source, &metadata)
+    };
+    for (name, ty) in [
+        ("event_time", Type::TEXT),
+        ("created_at", Type::TIMESTAMPTZ),
+    ] {
+        assert!(matches!(
+            resolve(&[(name, ty, -1, true)]),
+            Err(Error::Metadata)
+        ));
+    }
+    let plan = resolve(&[("event_time", Type::TIMESTAMPTZ, -1, true)]).expect("native event time");
+    assert_eq!(plan.cursor, CursorColumns::Snapshot);
+    assert_eq!(plan.sql, original.source.sql());
 }
 
 /// Scenario: Snapshot SQL contains no ordering, direct ordering, static filters, or cursor binds.
@@ -113,20 +145,52 @@ fn snapshot_admission_is_all_or_nothing() {
     let mut rows = Vec::new();
     let mut payload = 0;
     assert!(
-        worker::admit_row(&mut rows, &mut payload, row("one"), 2, 4096, true).expect("first row")
+        worker::admit_row(
+            &mut rows,
+            &mut payload,
+            row("one"),
+            2,
+            4096,
+            &CursorPosition::Snapshot
+        )
+        .expect("first row")
+        .is_some()
     );
     assert!(
-        worker::admit_row(&mut rows, &mut payload, row("two"), 2, 4096, true).expect("second row")
+        worker::admit_row(
+            &mut rows,
+            &mut payload,
+            row("two"),
+            2,
+            4096,
+            &CursorPosition::Snapshot
+        )
+        .expect("second row")
+        .is_some()
     );
     assert_eq!(
-        worker::admit_row(&mut rows, &mut payload, row("three"), 2, 4096, true),
+        worker::admit_row(
+            &mut rows,
+            &mut payload,
+            row("three"),
+            2,
+            4096,
+            &CursorPosition::Snapshot
+        ),
         Err(Error::SnapshotRowLimit { limit: 2 })
     );
 
     let mut rows = Vec::new();
     let mut payload = 0;
     assert_eq!(
-        worker::admit_row(&mut rows, &mut payload, row("too large"), 2, 1, true),
+        worker::admit_row(
+            &mut rows,
+            &mut payload,
+            row("too large"),
+            2,
+            1,
+            &CursorPosition::Snapshot
+        ),
         Err(Error::SnapshotByteLimit { limit: 1 })
     );
     assert!(rows.is_empty());

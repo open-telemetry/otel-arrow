@@ -231,6 +231,8 @@ pub enum MessageFormat {
     Plaintext,
     /// Syslog encoding for Kafka log records.
     Syslog,
+    /// JSON-wrapped syslog/CEF interpreted by the pipeline-selected codec (logs only).
+    SyslogInJson,
     // others eventually
 }
 
@@ -401,6 +403,9 @@ pub const MSG_FORMAT_PLAINTEXT: &[u8] = b"plaintext";
 
 /// header value for Syslog format in bytes
 pub const MSG_FORMAT_SYSLOG: &[u8] = b"syslog";
+
+/// Header value for JSON-wrapped syslog/CEF decoding.
+pub const MSG_FORMAT_SYSLOG_IN_JSON: &[u8] = b"syslog_in_json";
 
 /// Maximum length of a Kafka topic name.
 ///

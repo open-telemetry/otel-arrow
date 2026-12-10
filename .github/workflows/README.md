@@ -59,6 +59,46 @@ are present, a link points to their details in the full report. The full JSON di
 and stdout are retained as a workflow artifact
 for 30 days. An issue is only resolved after a complete, passing scan.
 
+## SQL checkpoint mount qualification
+
+The required `sql_checkpoint_mounts` Linux job reuses the required-build nextest
+archive and explicitly selects the ignored
+`checkpoint::tests::same_storage_mounted_at_different_paths_has_one_owner` test.
+Ordinary test runs report it as ignored, rather than silently passing without
+mount inputs.
+
+`tools/test-sql-checkpoint-mounts.sh` creates two real bind mounts of one fresh
+backing directory inside a private mount namespace. It checks distinct mount
+IDs and matching device/inode identity, prints mount evidence, and runs the
+supplied command as the invoking user. Linux util-linux tools and root or
+passwordless sudo for namespace/mount setup are required; missing prerequisites,
+failed setup, missing test selection, and invalid mount inputs fail qualification.
+Cleanup unmounts only the fixture's two mounts and removes only its temporary
+directory. The helper propagates the supplied command's exit status; the test
+runner must enforce selection with `--no-tests=fail`.
+The local recipe assumes a standard HOME-based Rust installation; sudo does not
+preserve custom `CARGO_HOME` or `RUSTUP_HOME` settings.
+
+For local qualification, create a scraper-only nextest archive and run the
+same exact selection as CI:
+
+```bash
+cd rust/otap-dataflow
+cargo nextest archive --locked -p otel-arrow-dfe-scraper \
+  --archive-file scraper-tests.tar.zst
+mkdir -p target/sql-mount-tests
+bash ../../tools/test-sql-checkpoint-mounts.sh \
+  cargo nextest run --archive-file scraper-tests.tar.zst \
+  --extract-to "$PWD/target/sql-mount-tests" \
+  --run-ignored only --no-tests=fail --retries 0 \
+  -E 'package(=otel-arrow-dfe-scraper) & test(=checkpoint::tests::same_storage_mounted_at_different_paths_has_one_owner)'
+```
+
+The test covers process-level exclusion, durable cursor resume, orphan cleanup,
+and ownership generations through local mount aliases. It does not qualify
+distributed or NFS fencing; symlinks and independent directories are not valid
+substitutes.
+
 ## Contrib integration tests
 
 Contrib components declare platform-specific integration tests in a
