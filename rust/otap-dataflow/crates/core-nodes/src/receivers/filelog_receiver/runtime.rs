@@ -3,7 +3,7 @@
 
 use super::{
     config::{CompiledConfig, Config, literal_include_target},
-    delivery::{Correlation, send_attempt},
+    delivery::{Correlation, SendOutcome, send_attempt},
     runtime_worker::{self, Command},
     startup::{StartupError, WorkerInputs},
     workers::{self, WorkerOutcome, Workers},
@@ -25,6 +25,7 @@ use otel_arrow_dfe_engine::{
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
 use std::{
+    collections::{HashSet, VecDeque},
     num::NonZeroUsize,
     os::fd::AsFd,
     path::{Path, PathBuf},
@@ -139,12 +140,22 @@ impl local::Receiver<OtapPdata> for Receiver {
             pressure,
         } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
+        let max_in_flight = config.inputs().settings().batch.max_in_flight as usize;
         let mut workers = Workers::new(config.inputs().settings().worker_shutdown_timeout)
             .map_err(|e| error(e.to_string()))?;
         let cancel = workers.cancellation();
+        let batch_capacity =
+            NonZeroUsize::new(max_in_flight).expect("validated batch.max_in_flight >= 1");
+        let command_capacity = NonZeroUsize::new(if max_in_flight == 1 {
+            1
+        } else {
+            max_in_flight * 2
+        })
+        .expect("nonzero command capacity");
         let (observations, input, mut output) = workers::channels(
             NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
+            batch_capacity,
+            command_capacity,
             cancel.clone(),
             cancel.clone(),
         );
@@ -202,16 +213,27 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut draining = false;
         let mut send = std::pin::pin!(None);
         let mut sending: Option<Correlation> = None;
-        // One outstanding batch permits at most one matching Ack/Nack. Keep it
-        // and its send outcome here until a worker command slot becomes available.
-        let mut awaiting_reply: Option<Correlation> = None;
-        let mut pending_sent = None;
-        let mut pending_reply = None;
+        // Track up to `max_in_flight` correlations awaiting Ack/Nack. Every `Sent`
+        // outcome is forwarded strictly before its matching `Completion`.
+        let mut in_flight: HashSet<Correlation> = HashSet::with_capacity(max_in_flight);
+        let mut pending_sent: VecDeque<Command> = VecDeque::with_capacity(max_in_flight);
+        let mut pending_replies: VecDeque<(Correlation, Command)> =
+            VecDeque::with_capacity(max_in_flight);
         let mut pending_drain = false;
         let (deadline_tx, deadline_rx) = oneshot::channel();
         let mut deadline_tx = Some(deadline_tx);
         let reactor = async {
             loop {
+                // Only forward a completion once all queued `Sent` outcomes have drained
+                // and its own `send_attempt` is no longer in progress.
+                let ready_reply = pending_sent
+                    .is_empty()
+                    .then(|| {
+                        pending_replies
+                            .iter()
+                            .position(|(id, _)| sending != Some(*id))
+                    })
+                    .flatten();
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -248,13 +270,14 @@ impl local::Receiver<OtapPdata> for Receiver {
                             }
                             _ => continue,
                         };
-                        if awaiting_reply.is_some_and(|id| data == id.calldata()) {
-                            awaiting_reply = None;
-                            pending_reply = Some(Command::Completion(data, ack));
+                        if let Some(id) = Correlation::from_calldata(&data)
+                            && in_flight.remove(&id)
+                        {
+                            pending_replies.push_back((id, Command::Completion(data, ack)));
                         }
                     }
-                    permit = commands.reserve(), if pending_drain || pending_sent.is_some()
-                        || (sending.is_none() && pending_reply.is_some()) => {
+                    permit = commands.reserve(), if pending_drain || !pending_sent.is_empty()
+                        || ready_reply.is_some() => {
                         let permit = permit.map_err(|_| error(workers::ChannelError::CommandsClosed.to_string()))?;
                         if pending_drain {
                             permit.send(Command::Drain);
@@ -263,10 +286,16 @@ impl local::Receiver<OtapPdata> for Receiver {
                             if let Some(p) = super::runtime_tests::probe() {
                                 p.drain_event(super::runtime_tests::DrainEvent::Queued);
                             }
-                        } else if let Some(sent) = pending_sent.take() {
+                        } else if let Some(sent) = pending_sent.pop_front() {
                             permit.send(sent);
                         } else {
-                            permit.send(pending_reply.take().expect("pending completion"));
+                            let idx = ready_reply.expect("ready completion");
+                            permit.send(
+                                pending_replies
+                                    .remove(idx)
+                                    .expect("ready completion")
+                                    .1,
+                            );
                         }
                     }
                     ready_result = &mut ready, if starting => {
@@ -279,21 +308,25 @@ impl local::Receiver<OtapPdata> for Receiver {
                     }, if sending.is_some() => {
                         let id = sending.take().expect("pending publication");
                         send.set(None);
-                        pending_sent = Some(Command::Sent(id, outcome?));
+                        let outcome = outcome?;
+                        if outcome != SendOutcome::Accepted {
+                            let _ = in_flight.remove(&id);
+                        }
+                        pending_sent.push_back(Command::Sent(id, outcome));
                         #[cfg(test)]
                         if commands.capacity() == 0 && let Some(p) = super::runtime_tests::probe() {
                             p.drain_event(super::runtime_tests::DrainEvent::PublicationBlocked);
                         }
                     }
-                    batch = output.batch(), if !starting && sending.is_none()
-                        && pending_sent.is_none() && pending_reply.is_none() && !pending_drain => {
+                    batch = output.batch(), if !starting && sending.is_none() && !pending_drain => {
                         let attempt = match batch {
                             Ok(attempt) => attempt,
                             Err(_) if draining => break,
                             Err(e) => return Err(error(e.to_string())),
                         };
-                        sending = Some(attempt.correlation);
-                        awaiting_reply = sending;
+                        let id = attempt.correlation;
+                        sending = Some(id);
+                        let _ = in_flight.insert(id);
                         send.set(Some(send_attempt(&effects, attempt, cancel.cancelled())));
                     }
                 }
