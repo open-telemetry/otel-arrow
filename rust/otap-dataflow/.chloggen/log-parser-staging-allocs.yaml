@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: Reduce per-record memory allocations during log parsing.
+issues: [5024]
+subtext: Avoid per-record string copies when staging parsed log fields and reuse parsed results across repeated dictionary-encoded log records.

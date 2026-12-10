@@ -631,20 +631,25 @@ impl<'a> MaybeDictArrayAccessor<'a, StringArray> {
         Self::try_new(get_required_array(record_batch, column_name)?)
     }
 
-    /// Borrow the string at a row, returning `None` for a null value.
+    /// Borrow the string at a row along with its dictionary key (`None` for native arrays),
+    /// returning `None` for a null key or null dictionary value.
+    #[must_use]
+    pub fn key_and_str_at(&self, idx: usize) -> Option<(Option<usize>, &'a str)> {
+        match self {
+            Self::Dictionary16(dict) => dict
+                .key_and_str_at(idx)
+                .map(|(key, value)| (Some(key), value)),
+            Self::Dictionary8(dict) => dict
+                .key_and_str_at(idx)
+                .map(|(key, value)| (Some(key), value)),
+            Self::Native(str_arr) => str_arr.is_valid(idx).then(|| (None, str_arr.value(idx))),
+        }
+    }
+
+    /// Borrow the string at a row, returning `None` for a null key or null dictionary value.
     #[must_use]
     pub fn str_at(&self, idx: usize) -> Option<&'a str> {
-        match self {
-            Self::Dictionary16(dict) => dict.str_at(idx),
-            Self::Dictionary8(dict) => dict.str_at(idx),
-            Self::Native(str_arr) => {
-                if str_arr.is_valid(idx) {
-                    Some(str_arr.value(idx))
-                } else {
-                    None
-                }
-            }
-        }
+        self.key_and_str_at(idx).map(|(_, value)| value)
     }
 }
 
@@ -815,16 +820,11 @@ impl<'a, K> DictionaryArrayAccessor<'a, K, StringArray>
 where
     K: ArrowDictionaryKeyType,
 {
-    pub(crate) fn str_at(&self, idx: usize) -> Option<&'a str> {
-        if self.inner.is_valid(idx) {
-            let offset = self
-                .inner
-                .key(idx)
-                .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
-        } else {
-            None
-        }
+    pub(crate) fn key_and_str_at(&self, idx: usize) -> Option<(usize, &'a str)> {
+        let key = self.inner.key(idx)?;
+        self.value
+            .is_valid(key)
+            .then(|| (key, self.value.value(key)))
     }
 }
 
@@ -942,5 +942,65 @@ mod tests {
         assert_eq!("a", accessor.value_at(1).unwrap());
         assert_eq!("b", accessor.value_at(2).unwrap());
         assert_eq!("c", accessor.value_at(3).unwrap());
+    }
+
+    /// Scenario: Native and sliced u8/u16 dictionary string arrays contain valid strings, empty
+    /// strings, null keys, and keys referencing null dictionary values.
+    /// Guarantees: `key_and_str_at` and `str_at` share identical null handling and return dictionary
+    /// keys only for dictionary-encoded arrays.
+    #[test]
+    fn test_string_accessor_key_and_str_at() {
+        use arrow::array::{StringArray, UInt8Array, UInt16Array};
+        use arrow::datatypes::UInt8Type;
+
+        let native: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("skip"),
+            Some("a"),
+            None,
+            Some(""),
+            None,
+        ]));
+        let native_slice = native.slice(1, 4);
+        let native_accessor = StringArrayAccessor::try_new(&native_slice).unwrap();
+        assert_eq!(native_accessor.key_and_str_at(0), Some((None, "a")));
+        assert_eq!(native_accessor.str_at(0), Some("a"));
+        assert_eq!(native_accessor.key_and_str_at(1), None);
+        assert_eq!(native_accessor.str_at(1), None);
+        assert_eq!(native_accessor.key_and_str_at(2), Some((None, "")));
+        assert_eq!(native_accessor.str_at(2), Some(""));
+        assert_eq!(native_accessor.key_and_str_at(3), None);
+        assert_eq!(native_accessor.str_at(3), None);
+
+        let values = Arc::new(StringArray::from(vec![
+            Some("skip"),
+            Some("a"),
+            None,
+            Some(""),
+        ]));
+        let dict8: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::try_new(
+                UInt8Array::from(vec![Some(0), Some(1), None, Some(3), Some(2)]),
+                values.clone(),
+            )
+            .unwrap(),
+        );
+        let dict16: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![Some(0), Some(1), None, Some(3), Some(2)]),
+                values,
+            )
+            .unwrap(),
+        );
+        for dict in [dict8.slice(1, 4), dict16.slice(1, 4)] {
+            let accessor = StringArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(accessor.key_and_str_at(0), Some((Some(1), "a")));
+            assert_eq!(accessor.str_at(0), Some("a"));
+            assert_eq!(accessor.key_and_str_at(1), None);
+            assert_eq!(accessor.str_at(1), None);
+            assert_eq!(accessor.key_and_str_at(2), Some((Some(3), "")));
+            assert_eq!(accessor.str_at(2), Some(""));
+            assert_eq!(accessor.key_and_str_at(3), None);
+            assert_eq!(accessor.str_at(3), None);
+        }
     }
 }
