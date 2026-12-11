@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 
+	arrowpb "github.com/open-telemetry/otel-arrow/go/api/experimental/arrow/v1"
 	"github.com/open-telemetry/otel-arrow/go/pkg/config"
 	"github.com/open-telemetry/otel-arrow/go/pkg/otel/assert"
 	acommon "github.com/open-telemetry/otel-arrow/go/pkg/otel/common/arrow"
@@ -258,6 +259,64 @@ func TestMetricsBatchExceedingUint16ReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, acommon.ErrTooManyRecords)
 	require.Nil(t, batch)
+}
+
+// Scenario: A histogram data point has a non-empty bucket_counts list whose
+// values are all zero, i.e. count == 0, which is valid OTLP.
+// Guarantees: BatchArrowRecordsFromMetrics encodes the batch without
+// panicking, the same way it does for histograms with non-zero buckets, and
+// the zero bucket counts round-trip through the consumer unchanged.
+func TestZeroCountHistogramDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	stdTesting := assert.NewStdUnitTest(t)
+
+	producer := NewProducer()
+	defer func() {
+		if err := producer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	metrics := GenerateZeroCountHistogramMetrics()
+
+	var batch *arrowpb.BatchArrowRecords
+	require.NotPanics(t, func() {
+		var err error
+		batch, err = producer.BatchArrowRecordsFromMetrics(metrics)
+		require.NoError(t, err)
+	})
+
+	consumer := NewConsumer()
+	defer func() {
+		if err := consumer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	received, err := consumer.MetricsFrom(batch)
+	require.NoError(t, err)
+	require.Equal(t, 1, len(received))
+
+	assert.Equiv(
+		stdTesting,
+		[]json.Marshaler{pmetricotlp.NewExportRequestFromMetrics(metrics)},
+		[]json.Marshaler{pmetricotlp.NewExportRequestFromMetrics(received[0])},
+	)
+}
+
+func GenerateZeroCountHistogramMetrics() pmetric.Metrics {
+	metrics := pmetric.NewMetrics()
+
+	m := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("test.latency")
+
+	dp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+	dp.ExplicitBounds().FromRaw([]float64{1, 5, 10})
+	dp.BucketCounts().FromRaw([]uint64{0, 0, 0, 0})
+	dp.SetCount(0)
+
+	return metrics
 }
 
 func GenerateMetrics(initValue int, metricCount int) pmetric.Metrics {
