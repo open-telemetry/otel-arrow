@@ -18,10 +18,10 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::bitset::{BitsetBufferPool, DenseBitset};
 use crate::columnar::{
-    Int64CmpOp, byte_accessor_as_array, eval_anyval_body_exists_mask, eval_anyval_bool_pred_into,
+    Int64CmpOp, eval_anyval_body_exists_mask, eval_anyval_bool_pred_into,
     eval_anyval_bytes_eq_into, eval_anyval_double_pred_into, eval_anyval_int_pred_into,
     eval_anyval_str_eq_into, eval_anyval_type_mask, eval_f64_pred, eval_fixed_id_columnar,
-    eval_severity_number_columnar, eval_str_exists_bitmap, is_numeric_pred, maybe_dict_as_array,
+    eval_severity_number_columnar, eval_str_exists_bitmap, is_numeric_pred,
 };
 use crate::model::{NumericValue, Predicate, ScalarValue};
 use crate::otap_ops::ExtractedValue;
@@ -761,16 +761,16 @@ fn test_eval_str_exists_bitmap_all_paths() {
     assert!(bs.is_empty());
 }
 
-/// Scenario: Evaluate all `AnyValue` columnar kernels (`eval_anyval_type_mask`, `eval_anyval_int_pred_into`, `eval_anyval_double_pred_into`, `eval_anyval_bool_pred_into`, `eval_anyval_bytes_eq_into`, `eval_anyval_str_eq_into`, `eval_anyval_body_exists_mask`) plus `maybe_dict_as_array` and `byte_accessor_as_array`, including sliced `Float64Array`, multi-word (> 64 rows) sparse masks, `default_values_optional`, `FixedSizeBinary`, and CBOR `Body` existence.
+/// Scenario: Evaluate all `AnyValue` columnar kernels (`eval_anyval_type_mask`, `eval_anyval_int_pred_into`, `eval_anyval_double_pred_into`, `eval_anyval_bool_pred_into`, `eval_anyval_bytes_eq_into`, `eval_anyval_str_eq_into`, `eval_anyval_body_exists_mask`) plus `pdata`'s `as_array` handles, including sliced `Float64Array`, multi-word (> 64 rows) sparse masks, `default_values_optional`, `FixedSizeBinary`, and CBOR `Body` existence.
 /// Guarantees: Omitted/null default values (`0`, `0.0`, `""`, `&[]`), IEEE-754 `NaN`/`-0.0`, sliced array offsets, multi-word null iterator alignment across zero mask words, dictionary encodings, and `Body` `Exists` semantics (empty string/null bool/CBOR null absent; Int/Double/Bytes defaults present) all hold exactly.
 #[test]
 fn test_anyval_columnar_kernels_and_body_exists() {
     let mut pool = BitsetBufferPool::default();
 
-    // 1. maybe_dict_as_array & byte_accessor_as_array across native and dict encodings.
+    // 1. pdata MaybeDictArrayAccessor::as_array & ByteArrayAccessor::as_array across native and dict encodings.
     let raw_i64: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), None]));
     let acc_i64 = MaybeDictArrayAccessor::<Int64Array>::try_new(&raw_i64).unwrap();
-    assert_eq!(maybe_dict_as_array(&acc_i64).len(), 2);
+    assert_eq!(acc_i64.as_array().len(), 2);
 
     let dict16_bin: ArrayRef = Arc::new(
         DictionaryArray::<UInt16Type>::try_new(
@@ -780,7 +780,7 @@ fn test_anyval_columnar_kernels_and_body_exists() {
         .unwrap(),
     );
     let b_acc = ByteArrayAccessor::try_new(&dict16_bin).unwrap();
-    assert_eq!(byte_accessor_as_array(&b_acc).len(), 2);
+    assert_eq!(b_acc.as_array().len(), 2);
 
     // 2. eval_anyval_int_pred_into: native, dict, omitted column (default 0), AllTrue, AllFalse.
     let int_mask = DenseBitset::from_indices([0, 1, 2]);
@@ -1044,7 +1044,7 @@ fn test_anyval_columnar_kernels_and_body_exists() {
     let mut out_bin_dict = DenseBitset::new();
     let mask_2 = DenseBitset::full_with_pool(2, &mut pool);
     eval_anyval_bytes_eq_into(
-        Some(byte_accessor_as_array(&b_acc)),
+        Some(b_acc.as_array()),
         &[0xde, 0xad],
         &mask_2,
         &mut pool,

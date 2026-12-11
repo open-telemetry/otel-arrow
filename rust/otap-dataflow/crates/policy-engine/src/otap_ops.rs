@@ -10,16 +10,15 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use arrow_array::types::{ArrowDictionaryKeyType, UInt8Type, UInt16Type};
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, RecordBatch, StringArray, StructArray,
-    UInt16Array, UInt32Array,
-};
 #[cfg(test)]
-use arrow_array::{BinaryArray, FixedSizeBinaryArray, Int32Array, Int64Array};
-use otel_arrow_dfe_pdata::arrays::{
-    ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
+use arrow_array::types::{UInt8Type, UInt16Type};
+use arrow_array::{Array, BooleanArray, RecordBatch, StructArray, UInt16Array, UInt32Array};
+#[cfg(test)]
+use arrow_array::{
+    ArrayRef, BinaryArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
+    StringArray,
 };
+use otel_arrow_dfe_pdata::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor};
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
@@ -1374,171 +1373,6 @@ pub(crate) fn extract_bytes_from_array(col: &ArrayRef, row: usize) -> Option<&[u
     None
 }
 
-/// Pre-resolved UTF-8 string column accessor supporting native `StringArray` and
-/// `UInt8`/`UInt16` dictionary-encoded `StringArray`, checking both key validity and
-/// dictionary-value validity.
-#[derive(Clone, Copy)]
-pub(crate) enum StrColAccessor<'a> {
-    Native(&'a StringArray),
-    Dict8 {
-        arr: &'a DictionaryArray<UInt8Type>,
-        values: &'a StringArray,
-    },
-    Dict16 {
-        arr: &'a DictionaryArray<UInt16Type>,
-        values: &'a StringArray,
-    },
-}
-
-impl<'a> StrColAccessor<'a> {
-    #[must_use]
-    pub(crate) fn from_maybe_dict(acc: &MaybeDictArrayAccessor<'a, StringArray>) -> Self {
-        match acc {
-            MaybeDictArrayAccessor::Native(sa) => Self::Native(sa),
-            MaybeDictArrayAccessor::Dictionary8(d) => Self::Dict8 {
-                arr: d.inner(),
-                values: d.values(),
-            },
-            MaybeDictArrayAccessor::Dictionary16(d) => Self::Dict16 {
-                arr: d.inner(),
-                values: d.values(),
-            },
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn try_from_array(col: &'a ArrayRef) -> Option<Self> {
-        if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
-            return Some(Self::Native(sa));
-        }
-        Self::try_from_dict_array(col)
-    }
-
-    #[must_use]
-    pub(crate) fn try_from_dict_array(col: &'a ArrayRef) -> Option<Self> {
-        if let Some(arr) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>()
-            && let Some(values) = arr.values().as_any().downcast_ref::<StringArray>()
-        {
-            return Some(Self::Dict8 { arr, values });
-        }
-        if let Some(arr) = col.as_any().downcast_ref::<DictionaryArray<UInt16Type>>()
-            && let Some(values) = arr.values().as_any().downcast_ref::<StringArray>()
-        {
-            return Some(Self::Dict16 { arr, values });
-        }
-        None
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn str_at(&self, row: usize) -> Option<&'a str> {
-        match self {
-            Self::Native(sa) => (row < sa.len() && sa.is_valid(row)).then(|| sa.value(row)),
-            Self::Dict8 { values, .. } | Self::Dict16 { values, .. } => {
-                self.valid_dict_idx(row).map(|k| values.value(k))
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn dict_values(&self) -> Option<&'a StringArray> {
-        match self {
-            Self::Native(_) => None,
-            Self::Dict8 { values, .. } | Self::Dict16 { values, .. } => Some(values),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn valid_dict_idx(&self, row: usize) -> Option<usize> {
-        match self {
-            Self::Native(_) => None,
-            Self::Dict8 { arr, values } => dict_valid_key(arr, *values, row),
-            Self::Dict16 { arr, values } => dict_valid_key(arr, *values, row),
-        }
-    }
-}
-
-#[inline]
-fn dict_valid_key<K: ArrowDictionaryKeyType>(
-    arr: &DictionaryArray<K>,
-    values: &dyn Array,
-    row: usize,
-) -> Option<usize> {
-    if row >= arr.len() {
-        return None;
-    }
-    let k = arr.key(row)?;
-    (k < values.len() && values.is_valid(k)).then_some(k)
-}
-
-/// Returns the dictionary value count if `acc` is dictionary-encoded, or `None` for native arrays.
-#[inline]
-#[must_use]
-pub(crate) fn byte_dict_len(acc: &ByteArrayAccessor<'_>) -> Option<usize> {
-    match acc {
-        ByteArrayAccessor::Binary(b) => match b {
-            MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(d) => Some(d.values().len()),
-            MaybeDictArrayAccessor::Dictionary16(d) => Some(d.values().len()),
-        },
-        ByteArrayAccessor::FixedSizeBinary(b) => match b {
-            MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(d) => Some(d.values().len()),
-            MaybeDictArrayAccessor::Dictionary16(d) => Some(d.values().len()),
-        },
-    }
-}
-
-/// Returns `(dict_idx, slice)` for a dictionary-encoded [`ByteArrayAccessor`] at `row`, checking
-/// both dictionary-key validity and dictionary-value validity. Returns `None` for native arrays,
-/// out-of-bounds rows, or null keys/values.
-#[inline]
-#[must_use]
-pub(crate) fn byte_dict_valid_entry<'a>(
-    acc: &ByteArrayAccessor<'a>,
-    row: usize,
-) -> Option<(usize, &'a [u8])> {
-    match acc {
-        ByteArrayAccessor::Binary(b) => match b {
-            MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
-            }
-            MaybeDictArrayAccessor::Dictionary16(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
-            }
-        },
-        ByteArrayAccessor::FixedSizeBinary(b) => match b {
-            MaybeDictArrayAccessor::Native(_) => None,
-            MaybeDictArrayAccessor::Dictionary8(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
-            }
-            MaybeDictArrayAccessor::Dictionary16(d) => {
-                dict_valid_key(d.inner(), d.values(), row).map(|k| (k, d.values().value(k)))
-            }
-        },
-    }
-}
-
-/// Borrows the byte slice at `row` from a `pdata` [`ByteArrayAccessor`], checking both
-/// dictionary-key validity and dictionary-value validity (`pdata`'s `ByteArrayAccessor::slice_at`
-/// checks only key validity).
-#[inline]
-#[must_use]
-pub(crate) fn byte_slice_at<'a>(acc: &ByteArrayAccessor<'a>, row: usize) -> Option<&'a [u8]> {
-    match acc {
-        ByteArrayAccessor::Binary(MaybeDictArrayAccessor::Native(arr)) => {
-            (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
-        }
-        ByteArrayAccessor::FixedSizeBinary(MaybeDictArrayAccessor::Native(arr)) => {
-            (row < arr.len() && arr.is_valid(row)).then(|| arr.value(row))
-        }
-        _ => byte_dict_valid_entry(acc, row).map(|(_, slice)| slice),
-    }
-}
-
 /// Extracts a fixed-size byte slice at `row` from `FixedSizeBinaryArray` or `DictionaryArray`.
 #[cfg(test)]
 #[inline]
@@ -1592,7 +1426,7 @@ pub(crate) fn extract_anyval<'a>(
             arrays
                 .attr_str
                 .as_ref()
-                .and_then(|col| StrColAccessor::from_maybe_dict(col).str_at(row))
+                .and_then(|col| col.str_at(row))
                 .unwrap_or(""),
         ))),
         AttributeValueType::Int => Some(ExtractedValue::Int(
@@ -1617,11 +1451,11 @@ pub(crate) fn extract_anyval<'a>(
             arrays
                 .attr_bytes
                 .as_ref()
-                .and_then(|col| byte_slice_at(col, row))
+                .and_then(|col| col.slice_at(row))
                 .unwrap_or(&[]),
         ))),
         AttributeValueType::Map | AttributeValueType::Slice => {
-            let bytes = byte_slice_at(arrays.attr_ser.as_ref()?, row)?;
+            let bytes = arrays.attr_ser.as_ref()?.slice_at(row)?;
             decode_cbor_value(bytes)
         }
     }

@@ -27,10 +27,10 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 - Per-field required n-gram inverted index (`FieldStringIndex`) backed by
   `aho-corasick` (`MatchKind::Standard`) with HIR/glob n-gram extraction and
   monotonic generation-stamped scan scratch buffers (`StringScanScratch`).
-- Columnar OTAP `OtapArrowRecords` accessors (`LogsBatchView`, `StrColAccessor`,
-  `ParentIdColumn`, `byte_slice_at`, `extract_anyval`, and
-  `filter_otap_logs_by_bitmap`) plus a zero-copy streaming RFC 8949 CBOR reader
-  with depth-bounded validation and map-entry slicing.
+- Columnar OTAP `OtapArrowRecords` accessors (`LogsBatchView`, `ParentIdColumn`,
+  `extract_anyval`, and `filter_otap_logs_by_bitmap`) reusing `pdata`'s
+  `MaybeDictArrayAccessor` and `ByteArrayAccessor`, plus a zero-copy streaming
+  RFC 8949 CBOR reader with depth-bounded validation and map-entry slicing.
 - Columnar predicate kernels backed by `arrow-ord` (`arrow_ord::cmp`) for
   `AnyValue` typed scalars, `logs.body` existence, root string existence,
   `SeverityNumber` (treating `0` as absent), and fixed-size `TraceId`/`SpanId`

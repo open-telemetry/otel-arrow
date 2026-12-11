@@ -22,11 +22,11 @@ use otel_arrow_dfe_pdata::schema::consts;
 use crate::bitset::{BitsetBufferPool, DenseBitset};
 use crate::model::{AttributePath, LogFieldSelector, LogRecordField, ScalarValue, ScopeField};
 use crate::otap_ops::{
-    CborPathResult, CborReadError, ExtractedValue, LogsBatchView, MAX_CBOR_DEPTH, StrColAccessor,
-    byte_slice_at, cbor_item_depth, decode_cbor_value, extract_anyval_from_attr_batch,
-    extract_anyval_from_struct, extract_bytes_from_array, extract_cbor_path,
-    extract_cbor_path_status, extract_fixed_bytes_from_array, extract_i64_from_array,
-    extract_parent_id_u16, extract_str_from_array, filter_otap_logs_by_bitmap, format_non_zero_hex,
+    CborPathResult, CborReadError, ExtractedValue, LogsBatchView, MAX_CBOR_DEPTH, cbor_item_depth,
+    decode_cbor_value, extract_anyval_from_attr_batch, extract_anyval_from_struct,
+    extract_bytes_from_array, extract_cbor_path, extract_cbor_path_status,
+    extract_fixed_bytes_from_array, extract_i64_from_array, extract_parent_id_u16,
+    extract_str_from_array, filter_otap_logs_by_bitmap, format_non_zero_hex,
     is_valid_single_cbor_item, navigate_extracted_path, parse_cbor_map_entries,
     visit_cbor_path_status,
 };
@@ -232,16 +232,15 @@ fn test_decode_cbor_and_navigate_path() {
     );
 }
 
-/// Scenario: Exercise string, `i64`/`i32`, binary, fixed-size binary, and `parent_id` extractors plus `StrColAccessor` and `byte_slice_at` across native arrays, `UInt8`/`UInt16` dictionary arrays, nulls, null dictionary values, out-of-bounds indices, `u32 -> u16` overflow, and unsupported Arrow types.
+/// Scenario: Exercise string, `i64`/`i32`, binary, fixed-size binary, and `parent_id` extractors plus `pdata`'s `MaybeDictArrayAccessor` and `ByteArrayAccessor` across native arrays, `UInt8`/`UInt16` dictionary arrays, nulls, null dictionary values, out-of-bounds indices, `u32 -> u16` overflow, and unsupported Arrow types.
 /// Guarantees: Every extractor and accessor decodes native and dictionary-encoded values consistently, checks both key and dictionary-value validity, rejects overflowing `u32` parent IDs, and returns `None` for out-of-bounds indices or unsupported types.
 #[test]
 fn test_array_extractors_and_dictionary_encoding() {
-    // extract_str_from_array and StrColAccessor: StringArray, Dict<UInt8>, Dict<UInt16>, null, unsupported
+    // extract_str_from_array and MaybeDictArrayAccessor<StringArray>: StringArray, Dict<UInt8>, Dict<UInt16>, null, unsupported
     let str_col: ArrayRef = Arc::new(StringArray::from(vec![Some("alpha"), None]));
     assert_eq!(extract_str_from_array(&str_col, 0), Some("alpha"));
     assert_eq!(extract_str_from_array(&str_col, 1), None);
-    let native_acc = StrColAccessor::try_from_array(&str_col).unwrap();
-    assert!(StrColAccessor::try_from_dict_array(&str_col).is_none());
+    let native_acc = MaybeDictArrayAccessor::<StringArray>::try_new(&str_col).unwrap();
     assert!(native_acc.dict_values().is_none());
     assert_eq!(native_acc.valid_dict_idx(0), None);
     assert_eq!(native_acc.str_at(0), Some("alpha"));
@@ -259,7 +258,7 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_str_from_array(&dict8_str, 0), Some("d0"));
     assert_eq!(extract_str_from_array(&dict8_str, 1), None);
     assert_eq!(extract_str_from_array(&dict8_str, 2), None);
-    let dict8_acc = StrColAccessor::try_from_dict_array(&dict8_str).unwrap();
+    let dict8_acc = MaybeDictArrayAccessor::<StringArray>::try_new(&dict8_str).unwrap();
     assert_eq!(dict8_acc.dict_values().unwrap().len(), 2);
     assert_eq!(dict8_acc.valid_dict_idx(0), Some(0));
     assert_eq!(dict8_acc.valid_dict_idx(1), None);
@@ -278,8 +277,7 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_str_from_array(&dict16_str, 0), Some("d0"));
     assert_eq!(extract_str_from_array(&dict16_str, 1), None);
     assert_eq!(extract_str_from_array(&dict16_str, 2), None);
-    let maybe_d16 = MaybeDictArrayAccessor::<StringArray>::try_new(&dict16_str).unwrap();
-    let dict16_acc = StrColAccessor::from_maybe_dict(&maybe_d16);
+    let dict16_acc = MaybeDictArrayAccessor::<StringArray>::try_new(&dict16_str).unwrap();
     assert_eq!(dict16_acc.valid_dict_idx(0), Some(0));
     assert_eq!(dict16_acc.valid_dict_idx(2), None);
     assert_eq!(dict16_acc.str_at(0), Some("d0"));
@@ -289,12 +287,12 @@ fn test_array_extractors_and_dictionary_encoding() {
 
     let int_col: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), None]));
     assert_eq!(extract_str_from_array(&int_col, 0), None);
-    assert!(StrColAccessor::try_from_array(&int_col).is_none());
+    assert!(MaybeDictArrayAccessor::<StringArray>::try_new(&int_col).is_err());
     let dict8_bad_str: ArrayRef = Arc::new(
         DictionaryArray::<UInt8Type>::try_new(UInt8Array::from(vec![0]), int_col.clone()).unwrap(),
     );
     assert_eq!(extract_str_from_array(&dict8_bad_str, 0), None);
-    assert!(StrColAccessor::try_from_array(&dict8_bad_str).is_none());
+    assert!(MaybeDictArrayAccessor::<StringArray>::try_new(&dict8_bad_str).is_err());
 
     // extract_i64_from_array: Int64, Int32, Dict<UInt8, Int64|Int32>, Dict<UInt16, Int64|Int32>
     assert_eq!(extract_i64_from_array(&int_col, 0), Some(10));
@@ -345,14 +343,14 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_i64_from_array(&dict8_str, 0), None);
     assert_eq!(extract_i64_from_array(&dict16_str, 0), None);
 
-    // extract_bytes_from_array & byte_slice_at: BinaryArray, Dict<UInt8>, Dict<UInt16>, unsupported
+    // extract_bytes_from_array & ByteArrayAccessor::slice_at: BinaryArray, Dict<UInt8>, Dict<UInt16>, unsupported
     let bin_col: ArrayRef = Arc::new(BinaryArray::from_opt_vec(vec![Some(b"xyz"), None]));
     assert_eq!(extract_bytes_from_array(&bin_col, 0), Some(&b"xyz"[..]));
     assert_eq!(extract_bytes_from_array(&bin_col, 1), None);
     let bin_acc = ByteArrayAccessor::try_new(&bin_col).unwrap();
-    assert_eq!(byte_slice_at(&bin_acc, 0), Some(&b"xyz"[..]));
-    assert_eq!(byte_slice_at(&bin_acc, 1), None);
-    assert_eq!(byte_slice_at(&bin_acc, 2), None);
+    assert_eq!(bin_acc.slice_at(0), Some(&b"xyz"[..]));
+    assert_eq!(bin_acc.slice_at(1), None);
+    assert_eq!(bin_acc.slice_at(2), None);
 
     let dict8_bin: ArrayRef = Arc::new(
         DictionaryArray::<UInt8Type>::try_new(
@@ -365,10 +363,10 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_bytes_from_array(&dict8_bin, 1), None);
     assert_eq!(extract_bytes_from_array(&dict8_bin, 2), None);
     let dict8_bin_acc = ByteArrayAccessor::try_new(&dict8_bin).unwrap();
-    assert_eq!(byte_slice_at(&dict8_bin_acc, 0), Some(&b"xyz"[..]));
-    assert_eq!(byte_slice_at(&dict8_bin_acc, 1), None);
-    assert_eq!(byte_slice_at(&dict8_bin_acc, 2), None);
-    assert_eq!(byte_slice_at(&dict8_bin_acc, 3), None);
+    assert_eq!(dict8_bin_acc.slice_at(0), Some(&b"xyz"[..]));
+    assert_eq!(dict8_bin_acc.slice_at(1), None);
+    assert_eq!(dict8_bin_acc.slice_at(2), None);
+    assert_eq!(dict8_bin_acc.slice_at(3), None);
 
     let dict16_bin: ArrayRef = Arc::new(
         DictionaryArray::<UInt16Type>::try_new(
@@ -381,11 +379,11 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_bytes_from_array(&dict16_bin, 1), None);
     assert_eq!(extract_bytes_from_array(&dict16_bin, 2), None);
     let dict16_bin_acc = ByteArrayAccessor::try_new(&dict16_bin).unwrap();
-    assert_eq!(byte_slice_at(&dict16_bin_acc, 0), Some(&b"xyz"[..]));
-    assert_eq!(byte_slice_at(&dict16_bin_acc, 2), None);
+    assert_eq!(dict16_bin_acc.slice_at(0), Some(&b"xyz"[..]));
+    assert_eq!(dict16_bin_acc.slice_at(2), None);
     assert_eq!(extract_bytes_from_array(&str_col, 0), None);
 
-    // extract_fixed_bytes_from_array & byte_slice_at: FixedSizeBinaryArray, Dict<UInt8>, Dict<UInt16>
+    // extract_fixed_bytes_from_array & ByteArrayAccessor::slice_at: FixedSizeBinaryArray, Dict<UInt8>, Dict<UInt16>
     let fsb_vals = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
         vec![Some([0x11u8, 0x22, 0x33, 0x44]), None].into_iter(),
         4,
@@ -398,12 +396,9 @@ fn test_array_extractors_and_dictionary_encoding() {
     );
     assert_eq!(extract_fixed_bytes_from_array(&fsb_col, 1), None);
     let fsb_acc = ByteArrayAccessor::try_new(&fsb_col).unwrap();
-    assert_eq!(
-        byte_slice_at(&fsb_acc, 0),
-        Some(&[0x11u8, 0x22, 0x33, 0x44][..])
-    );
-    assert_eq!(byte_slice_at(&fsb_acc, 1), None);
-    assert_eq!(byte_slice_at(&fsb_acc, 2), None);
+    assert_eq!(fsb_acc.slice_at(0), Some(&[0x11u8, 0x22, 0x33, 0x44][..]));
+    assert_eq!(fsb_acc.slice_at(1), None);
+    assert_eq!(fsb_acc.slice_at(2), None);
 
     let dict8_fsb: ArrayRef = Arc::new(
         DictionaryArray::<UInt8Type>::try_new(
@@ -420,11 +415,11 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_fixed_bytes_from_array(&dict8_fsb, 2), None);
     let dict8_fsb_acc = ByteArrayAccessor::try_new(&dict8_fsb).unwrap();
     assert_eq!(
-        byte_slice_at(&dict8_fsb_acc, 0),
+        dict8_fsb_acc.slice_at(0),
         Some(&[0x11u8, 0x22, 0x33, 0x44][..])
     );
-    assert_eq!(byte_slice_at(&dict8_fsb_acc, 1), None);
-    assert_eq!(byte_slice_at(&dict8_fsb_acc, 2), None);
+    assert_eq!(dict8_fsb_acc.slice_at(1), None);
+    assert_eq!(dict8_fsb_acc.slice_at(2), None);
 
     let dict16_fsb: ArrayRef = Arc::new(
         DictionaryArray::<UInt16Type>::try_new(
@@ -441,10 +436,10 @@ fn test_array_extractors_and_dictionary_encoding() {
     assert_eq!(extract_fixed_bytes_from_array(&dict16_fsb, 2), None);
     let dict16_fsb_acc = ByteArrayAccessor::try_new(&dict16_fsb).unwrap();
     assert_eq!(
-        byte_slice_at(&dict16_fsb_acc, 0),
+        dict16_fsb_acc.slice_at(0),
         Some(&[0x11u8, 0x22, 0x33, 0x44][..])
     );
-    assert_eq!(byte_slice_at(&dict16_fsb_acc, 2), None);
+    assert_eq!(dict16_fsb_acc.slice_at(2), None);
     assert_eq!(extract_fixed_bytes_from_array(&bin_col, 0), None);
 
     // extract_parent_id_u16: missing, UInt16, UInt32 (fit & overflow), Dict<UInt8|UInt16, UInt16|UInt32>

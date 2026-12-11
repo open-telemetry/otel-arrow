@@ -16,16 +16,13 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_ord::cmp;
 use arrow_schema::DataType;
-use otel_arrow_dfe_pdata::arrays::{ByteArrayAccessor, MaybeDictArrayAccessor};
+use otel_arrow_dfe_pdata::arrays::{ByteArrayAccessor, StringArrayAccessor};
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::common::AnyValueArrays;
 
 use crate::bitset::{BitsetBufferPool, DenseBitset};
 use crate::model::{NumericValue, Predicate, ScalarValue, eq_i64_f64};
-use crate::otap_ops::{
-    CborPathResult, StrColAccessor, byte_dict_len, byte_dict_valid_entry, byte_slice_at,
-    extract_cbor_path_status,
-};
+use crate::otap_ops::{CborPathResult, extract_cbor_path_status};
 
 /// Per-dictionary-entry memo table that uses a dense `Vec` when `dict_len <= candidate_rows`
 /// and a sparse `AHashMap` when `dict_len > candidate_rows` (e.g., sliced batches from the OTAP
@@ -340,29 +337,6 @@ fn run_i32_cmp_kernel(col: &dyn Array, op: Int32CmpOp) -> Option<BooleanArray> {
     }
 }
 
-/// Borrows the underlying Arrow [`Array`] from a `pdata` [`MaybeDictArrayAccessor`].
-#[inline]
-#[must_use]
-pub(crate) fn maybe_dict_as_array<'a, V: Array + 'static>(
-    acc: &MaybeDictArrayAccessor<'a, V>,
-) -> &'a dyn Array {
-    match acc {
-        MaybeDictArrayAccessor::Native(a) => *a,
-        MaybeDictArrayAccessor::Dictionary8(d) => d.inner(),
-        MaybeDictArrayAccessor::Dictionary16(d) => d.inner(),
-    }
-}
-
-/// Borrows the underlying Arrow [`Array`] from a `pdata` [`ByteArrayAccessor`].
-#[inline]
-#[must_use]
-pub(crate) fn byte_accessor_as_array<'a>(acc: &ByteArrayAccessor<'a>) -> &'a dyn Array {
-    match acc {
-        ByteArrayAccessor::Binary(m) => maybe_dict_as_array(m),
-        ByteArrayAccessor::FixedSizeBinary(m) => maybe_dict_as_array(m),
-    }
-}
-
 /// Evaluates an IEEE-754 numeric equality or range predicate against a single `f64` value
 /// (`NaN` always returns `false`, `-0.0 == +0.0` returns `true`, `> 2^53` `i64` precision exact).
 #[inline]
@@ -657,11 +631,10 @@ pub(crate) fn eval_anyval_body_exists_mask(
     }
     let types = arrays.attr_type.values();
     let type_nulls = arrays.attr_type.nulls();
-    let str_acc = arrays
-        .attr_str
+    let ser_dict_len = arrays
+        .attr_ser
         .as_ref()
-        .map(StrColAccessor::from_maybe_dict);
-    let ser_dict_len = arrays.attr_ser.as_ref().and_then(byte_dict_len);
+        .and_then(ByteArrayAccessor::dict_len);
     let mut ser_memo: Option<DictMemo<CborBodyState>> = None;
     let mut out = DenseBitset::new();
 
@@ -687,7 +660,8 @@ pub(crate) fn eval_anyval_body_exists_mask(
                     | AttributeValueType::Double
                     | AttributeValueType::Bytes,
                 ) => true,
-                Ok(AttributeValueType::Str) => str_acc
+                Ok(AttributeValueType::Str) => arrays
+                    .attr_str
                     .as_ref()
                     .and_then(|acc| acc.str_at(row))
                     .is_some_and(|s| !s.is_empty()),
@@ -695,7 +669,7 @@ pub(crate) fn eval_anyval_body_exists_mask(
                 Ok(AttributeValueType::Map | AttributeValueType::Slice) => {
                     let state = match (&arrays.attr_ser, ser_dict_len) {
                         (Some(ser), Some(dict_len)) => {
-                            if let Some((dict_idx, raw)) = byte_dict_valid_entry(ser, row) {
+                            if let Some((dict_idx, raw)) = ser.valid_dict_entry(row) {
                                 let memo = ser_memo.get_or_insert_with(|| {
                                     let candidates =
                                         base_mask.map_or(len, |m| m.count_ones_prefix(len));
@@ -712,7 +686,8 @@ pub(crate) fn eval_anyval_body_exists_mask(
                                 CborBodyState::Absent
                             }
                         }
-                        (Some(ser), None) => byte_slice_at(ser, row)
+                        (Some(ser), None) => ser
+                            .slice_at(row)
                             .map_or(CborBodyState::Absent, classify_cbor_body),
                         (None, _) => CborBodyState::Absent,
                     };
@@ -783,7 +758,7 @@ pub(crate) fn eval_str_exists_bitmap(
         return DenseBitset::from_boolean_array(&non_empty, false, active_rows, pool);
     }
 
-    let Some(acc) = StrColAccessor::try_from_dict_array(col) else {
+    let Ok(acc) = StringArrayAccessor::try_new(col) else {
         return DenseBitset::new();
     };
     let Some(values) = acc.dict_values() else {
@@ -1080,14 +1055,15 @@ pub(crate) fn eval_fixed_id_columnar<const N: usize>(
     let mut hex_buf = [0u8; 32];
     let hex_slice = &mut hex_buf[..N * 2];
     let mut matched_pids: Vec<usize> = Vec::new();
-    let mut dict_memo: Option<DictMemo<(usize, usize)>> =
-        byte_dict_len(&byte_acc).map(|dict_len| DictMemo::new(dict_len, non_zero.len() as usize));
+    let mut dict_memo: Option<DictMemo<(usize, usize)>> = byte_acc
+        .dict_len()
+        .map(|dict_len| DictMemo::new(dict_len, non_zero.len() as usize));
     let mut prev_native_id: Option<[u8; N]> = None;
 
     for row_u32 in non_zero.iter() {
         let row = row_u32 as usize;
         let pid_slice = if let Some(memo) = dict_memo.as_mut() {
-            let Some((dict_idx, bytes)) = byte_dict_valid_entry(&byte_acc, row) else {
+            let Some((dict_idx, bytes)) = byte_acc.valid_dict_entry(row) else {
                 continue;
             };
             let (start, count) = if let Some(cached) = memo.get(dict_idx) {
@@ -1112,7 +1088,7 @@ pub(crate) fn eval_fixed_id_columnar<const N: usize>(
             };
             &matched_pids[start..start + count]
         } else {
-            let Some(bytes) = byte_slice_at(&byte_acc, row) else {
+            let Some(bytes) = byte_acc.slice_at(row) else {
                 continue;
             };
             let Ok(id_bytes) = <[u8; N]>::try_from(bytes) else {
