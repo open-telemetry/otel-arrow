@@ -297,7 +297,9 @@ func TestProducerConsumerTracesKeepsDistinctResources(t *testing.T) {
 			defer func() { require.NoError(t, producer.Close()) }()
 			batch, err := producer.BatchArrowRecordsFromTraces(traces)
 			require.NoError(t, err)
-			received, err := NewConsumer().TracesFrom(batch)
+			consumer := NewConsumer()
+			t.Cleanup(func() { require.NoError(t, consumer.Close()) })
+			received, err := consumer.TracesFrom(batch)
 			require.NoError(t, err)
 			require.Len(t, received, 1)
 

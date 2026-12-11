@@ -25,7 +25,7 @@ func TestIDsSeparateDifferentAttributes(t *testing.T) {
 		{"string vs int", func(m pcommon.Map) { m.PutStr("k", "1") }, func(m pcommon.Map) { m.PutInt("k", 1) }},
 		{"bool vs string", func(m pcommon.Map) { m.PutBool("k", true) }, func(m pcommon.Map) { m.PutStr("k", "true") }},
 		{"int vs double", func(m pcommon.Map) { m.PutInt("k", 1) }, func(m pcommon.Map) { m.PutDouble("k", 1) }},
-		{"string vs bytes", func(m pcommon.Map) { m.PutStr("k", "ab") }, func(m pcommon.Map) { m.PutEmptyBytes("k").FromRaw([]byte("ab")) }},
+		{"string vs bytes", func(m pcommon.Map) { m.PutStr("k", "6162") }, func(m pcommon.Map) { m.PutEmptyBytes("k").FromRaw([]byte("ab")) }},
 		{"empty string vs empty value", func(m pcommon.Map) { m.PutStr("k", "") }, func(m pcommon.Map) { m.PutEmpty("k") }},
 		{"empty value vs no attribute", func(m pcommon.Map) { m.PutEmpty("k") }, func(pcommon.Map) {}},
 		{
