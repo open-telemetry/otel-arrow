@@ -6,7 +6,7 @@
 package otlp
 
 import (
-	"encoding/hex"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +16,10 @@ import (
 	"github.com/open-telemetry/otel-arrow/go/pkg/otel/common"
 )
 
+// ResourceID and ScopeID return the keys used to group resources and scopes:
+// two resources (or scopes) with the same key are encoded as one. Keys and
+// string values are written with their length and every value with a type
+// tag, so different inputs never share a key. Attribute order is ignored.
 func ResourceID(r pcommon.Resource, schemaUrl string) string {
 	var b strings.Builder
 	AttributesId(r.Attributes(), &b)
@@ -38,45 +42,50 @@ func AttributesId(attrs pcommon.Map, b *strings.Builder) {
 	sort.Stable(tmp)
 
 	b.WriteString("{")
-	for i, e := range tmp {
-		if i > 0 {
-			b.WriteString(",")
-		}
-		b.WriteString(e.Key)
-		b.WriteString(":")
+	for _, e := range tmp {
+		writeString(b, e.Key)
 		ValueID(e.Value, b)
 	}
 	b.WriteString("}")
 }
 
+// ValueID writes a value prefixed by a tag that identifies its type. Maps start
+// with '{' and slices with '[', which no other tag uses.
 func ValueID(v pcommon.Value, b *strings.Builder) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
-		b.WriteString(v.Str())
+		b.WriteString("s")
+		writeString(b, v.Str())
 	case pcommon.ValueTypeInt:
+		b.WriteString("i")
 		b.WriteString(strconv.FormatInt(v.Int(), 10))
+		b.WriteString(";")
 	case pcommon.ValueTypeDouble:
-		b.WriteString(strconv.FormatFloat(v.Double(), 'E', -1, 64))
+		b.WriteString("d")
+		writeUint(b, math.Float64bits(v.Double()))
 	case pcommon.ValueTypeBool:
-		b.WriteString(strconv.FormatBool(v.Bool()))
+		if v.Bool() {
+			b.WriteString("t")
+		} else {
+			b.WriteString("f")
+		}
 	case pcommon.ValueTypeMap:
 		AttributesId(v.Map(), b)
 	case pcommon.ValueTypeBytes:
-		b.WriteString(hex.EncodeToString(v.Bytes().AsRaw()))
+		raw := v.Bytes().AsRaw()
+		b.WriteString("y")
+		writeUint(b, uint64(len(raw)))
+		b.Write(raw)
 	case pcommon.ValueTypeSlice:
 		values := v.Slice()
 		b.WriteString("[")
 		for i := 0; i < values.Len(); i++ {
-			if i > 0 {
-				b.WriteString(",")
-			}
 			ValueID(values.At(i), b)
 		}
 		b.WriteString("]")
 	case pcommon.ValueTypeEmpty:
-		return
+		b.WriteString("e")
 	default:
-		// includes pcommon.ValueTypeEmpty
 		panic("unsupported value type")
 	}
 }
@@ -84,9 +93,9 @@ func ValueID(v pcommon.Value, b *strings.Builder) {
 func ScopeID(is pcommon.InstrumentationScope, schemaUrl string) string {
 	var b strings.Builder
 	b.WriteString("name:")
-	b.WriteString(is.Name())
+	writeString(&b, is.Name())
 	b.WriteString("|version:")
-	b.WriteString(is.Version())
+	writeString(&b, is.Version())
 	b.WriteString("|")
 	AttributesId(is.Attributes(), &b)
 	b.WriteString("|")
@@ -94,4 +103,16 @@ func ScopeID(is pcommon.InstrumentationScope, schemaUrl string) string {
 	b.WriteString("|")
 	b.WriteString(schemaUrl)
 	return b.String()
+}
+
+// writeUint writes n followed by ';'.
+func writeUint(b *strings.Builder, n uint64) {
+	b.WriteString(strconv.FormatUint(n, 10))
+	b.WriteString(";")
+}
+
+// writeString writes the length of s, then s.
+func writeString(b *strings.Builder, s string) {
+	writeUint(b, uint64(len(s)))
+	b.WriteString(s)
 }
