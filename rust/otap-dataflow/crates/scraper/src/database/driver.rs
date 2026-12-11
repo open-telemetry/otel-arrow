@@ -19,6 +19,8 @@ pub enum DatabaseSystem {
     SqlServer,
     /// PostgreSQL.
     PostgreSQL,
+    /// MySQL.
+    MySql,
 }
 
 impl DatabaseSystem {
@@ -29,6 +31,7 @@ impl DatabaseSystem {
             Self::Oracle => "oracle.db",
             Self::SqlServer => "microsoft.sql_server",
             Self::PostgreSQL => "postgresql",
+            Self::MySql => "mysql",
         }
     }
 }
