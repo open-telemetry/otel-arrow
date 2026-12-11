@@ -6,20 +6,23 @@
 //! Each physical line in a CRI container log has the format:
 //! `<RFC3339-timestamp> <stdout|stderr> <P|F[:ext]> <payload>`.
 //!
-//! This framer parses the CRI header on each bounded physical line and
+//! This framer parses the CRI header on each bounded physical line,
 //! reassembles consecutive same-stream `P` chunks followed by the terminating
-//! `F` chunk into one logical line, preserving the first chunk's timestamp and
-//! stream header and flipping `P` to `F` upon completion.
+//! `F` chunk into one logical line (preserving the first chunk's timestamp and
+//! stream header and flipping `P` to `F` upon completion), and optionally runs
+//! multiline boundary matching against the reassembled CRI message body.
 
-use super::decoder::{DecodeError, Encoding, SourceRange};
+use super::decoder::{DecodeError, Encoding, OnDecodeError, SourceRange};
 use super::framer::{
     LineBody, LineConfig, LineContinuation, LineEnding, LineError, LineFrame, LineFramer,
     LineStart, OversizeBehavior, PartialCompletion,
 };
 use super::multiline::{
-    RecordCompletion, RecordContinuation, RecordEnding, RecordFragment, RecordFrame, RecordStart,
-    RecordStep,
+    GroupingMode, RecordCompletion, RecordContinuation, RecordEnding, RecordFragment, RecordFrame,
+    RecordStart, RecordStep,
 };
+use super::multiline_pattern::PatternMode;
+use super::multiline_pattern::{BoundaryMatcher, BoundaryPattern, PatternError, PatternInput};
 use thiserror::Error;
 
 const INITIAL_BUF_CAPACITY: usize = 64;
@@ -145,11 +148,22 @@ fn is_cri_timestamp(ts: &[u8]) -> bool {
     }
 }
 
+/// Optional post-CRI multiline grouping configuration evaluated on the CRI body.
+#[derive(Clone, Copy, Debug)]
+pub struct CriMultilineConfig {
+    /// Maximum number of reassembled CRI logical lines combined into one record.
+    pub max_lines: u32,
+    /// Whether the boundary pattern marks record starts or ends.
+    pub mode: GroupingMode,
+}
+
 /// Primitive CRI framing configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct CriConfig {
     /// Physical-line encoding, decode policy, bounds, and oversize behavior.
     pub line: LineConfig,
+    /// Optional post-CRI multiline grouping configuration.
+    pub multiline: Option<CriMultilineConfig>,
 }
 
 impl CriConfig {
@@ -158,11 +172,15 @@ impl CriConfig {
         if !matches!(self.line.encoding, Encoding::Utf8 | Encoding::Ascii) {
             return Err(CriError::InvalidConfig);
         }
+        if self.multiline.is_some_and(|ml| ml.max_lines == 0) {
+            return Err(CriError::InvalidConfig);
+        }
         self.line.validate().map_err(|_| CriError::InvalidConfig)
     }
 
     /// Conservative heap payload peak, including `Box<CriFramer>` inline storage,
-    /// inner `LineFramer`, the CRI accumulator, returned output, and a carry-over line.
+    /// inner `LineFramer`, active accumulators, returned output, carry-over line,
+    /// and bounded lossy match scratch when combining `PreserveRaw` with multiline.
     pub fn payload_peak_bytes(&self) -> Result<usize, CriError> {
         self.validate()?;
         let line_peak = self
@@ -170,10 +188,22 @@ impl CriConfig {
             .payload_peak_bytes()
             .map_err(|_| CriError::InvalidConfig)?;
         let line_limit = self.line.max_line_bytes.min(self.line.max_record_bytes);
+        let record_buffers = if self.multiline.is_some() { 3 } else { 2 };
+        let match_scratch = if self.multiline.is_some()
+            && self.line.on_decode_error == OnDecodeError::PreserveRaw
+        {
+            self.line
+                .max_record_bytes
+                .checked_mul(3)
+                .ok_or(CriError::InvalidConfig)?
+        } else {
+            0
+        };
         line_peak
             .checked_add(size_of::<CriFramer>())
-            .and_then(|n| n.checked_add(self.line.max_record_bytes.checked_mul(2)?))
+            .and_then(|n| n.checked_add(self.line.max_record_bytes.checked_mul(record_buffers)?))
             .and_then(|n| n.checked_add(line_limit.checked_mul(2)?))
+            .and_then(|n| n.checked_add(match_scratch))
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or(CriError::InvalidConfig)
     }
@@ -182,15 +212,21 @@ impl CriConfig {
 /// Configuration, caller-contract, or terminal CRI framing failure.
 #[derive(Clone, Debug, Error)]
 pub enum CriError {
-    /// Invalid bounds, encoding, or continuation coordinates.
+    /// Invalid bounds, encoding, multiline wiring, or continuation coordinates.
     #[error("invalid CRI framing configuration or continuation")]
     InvalidConfig,
+    /// Caller omitted the matcher or passed one compiled for a different pattern.
+    #[error("CRI multiline matcher does not match configured pattern")]
+    WrongMatcher,
     /// Caller must finish the active partial completion with its original reason.
     #[error("CRI completion is already in progress")]
     CompletionInProgress,
     /// Physical-line framing error.
     #[error(transparent)]
     Line(#[from] LineError),
+    /// Multiline boundary pattern execution failure.
+    #[error(transparent)]
+    Pattern(#[from] PatternError),
     /// Bounded buffer allocation failed.
     #[error("CRI framing buffer allocation failed")]
     Allocation,
@@ -464,13 +500,18 @@ impl FrameMeta {
         }
     }
 
-    fn into_frame(self, buf: PayloadBuf, ending: RecordEnding) -> RecordFrame {
+    fn into_frame(
+        self,
+        buf: PayloadBuf,
+        ending: RecordEnding,
+        pattern_not_matched: bool,
+    ) -> RecordFrame {
         RecordFrame {
             body: buf.into_line_body(),
             body_range: self.body_range,
             frame_range: self.frame_range,
             ending,
-            pattern_not_matched: false,
+            pattern_not_matched,
             fragment: None,
             continuation: None,
             truncated: self.truncated,
@@ -491,19 +532,85 @@ struct CriAccum {
     buf: PayloadBuf,
     stream: CriStream,
     flag_offset: usize,
+    body_offset: usize,
     has_space_after_tag: bool,
     chunks: usize,
     meta: FrameMeta,
 }
 
-/// Incremental containerd CRI partial-line framer.
+impl CriAccum {
+    fn into_ready(self, ending: Option<RecordEnding>) -> ReadyCriLine {
+        ReadyCriLine::new(
+            self.buf,
+            Some((self.stream, self.body_offset)),
+            ending,
+            self.meta,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ReadyCriLine {
+    buf: PayloadBuf,
+    cri: Option<(CriStream, usize)>,
+    ending: Option<RecordEnding>,
+    meta: FrameMeta,
+    cached_match: Option<bool>,
+    split_continuation: bool,
+}
+
+impl ReadyCriLine {
+    fn new(
+        buf: PayloadBuf,
+        cri: Option<(CriStream, usize)>,
+        ending: Option<RecordEnding>,
+        meta: FrameMeta,
+    ) -> Self {
+        Self {
+            buf,
+            cri,
+            ending,
+            meta,
+            cached_match: None,
+            split_continuation: false,
+        }
+    }
+
+    const fn stream(&self) -> Option<CriStream> {
+        match self.cri {
+            Some((stream, _)) => Some(stream),
+            None => None,
+        }
+    }
+
+    const fn body_offset(&self) -> usize {
+        match self.cri {
+            Some((_, offset)) => offset,
+            None => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RecordAccum {
+    buf: PayloadBuf,
+    stream: Option<CriStream>,
+    lines: u32,
+    meta: FrameMeta,
+}
+
+/// Incremental containerd CRI partial-line and optional post-CRI multiline framer.
 #[derive(Debug)]
 pub struct CriFramer {
     config: CriConfig,
+    pattern: Option<BoundaryPattern>,
     line_framer: LineFramer,
     recent: RecentBytes,
     pending_line: Option<PendingLine>,
     cri_accum: Option<CriAccum>,
+    ready_cri: Option<ReadyCriLine>,
+    record_accum: Option<RecordAccum>,
+    match_scratch: String,
     last_emitted_window: Option<FrontierWindow>,
     completing: Option<PartialCompletion>,
     line_completed: bool,
@@ -514,10 +621,16 @@ impl CriFramer {
     /// Construct a CRI framer at a validated stream boundary.
     pub fn new(
         config: CriConfig,
+        pattern: Option<BoundaryPattern>,
         start: RecordStart,
         initial_window: &[u8],
     ) -> Result<Self, CriError> {
         let _ = config.payload_peak_bytes()?;
+        match (config.multiline.is_some(), &pattern) {
+            (true, Some(p)) if p.mode() == PatternMode::Text => {}
+            (false, None) => {}
+            _ => return Err(CriError::InvalidConfig),
+        }
         let (offset, line_start) = match start {
             RecordStart::NewStream => (0, LineStart::NewStream),
             RecordStart::ResumeAt(offset) => (offset, LineStart::ResumeAt(offset)),
@@ -543,10 +656,14 @@ impl CriFramer {
             LineFramer::new(config.line, line_start).map_err(|_| CriError::InvalidConfig)?;
         Ok(Self {
             config,
+            pattern,
             line_framer,
             recent: RecentBytes::new(offset, initial_window),
             pending_line: None,
             cri_accum: None,
+            ready_cri: None,
+            record_accum: None,
+            match_scratch: String::new(),
             last_emitted_window: None,
             completing: None,
             line_completed: false,
@@ -555,8 +672,14 @@ impl CriFramer {
     }
 
     /// Process at most one bounded framing step, returning at most one record.
-    pub fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, CriFailure> {
+    pub fn next(
+        &mut self,
+        offset: u64,
+        input: &[u8],
+        matcher: Option<&mut BoundaryMatcher>,
+    ) -> Result<RecordStep, CriFailure> {
         self.check_terminal()?;
+        self.validate_matcher(matcher.as_deref())?;
         if self.completing.is_some() {
             return Err(contract(CriError::CompletionInProgress));
         }
@@ -569,21 +692,23 @@ impl CriFramer {
                 },
             ))));
         }
-        self.advance(input)
+        self.advance(input, matcher)
     }
 
     /// Complete buffered CRI partial state on caller-authorized idle or permanent EOF.
     pub fn complete_partial(
         &mut self,
         reason: PartialCompletion,
+        mut matcher: Option<&mut BoundaryMatcher>,
     ) -> Result<RecordCompletion, CriFailure> {
         self.check_terminal()?;
+        self.validate_matcher(matcher.as_deref())?;
         if self.completing.is_some_and(|r| r != reason) {
             return Err(contract(CriError::CompletionInProgress));
         }
         self.completing = Some(reason);
-        if self.pending_line.is_some() {
-            let step = self.advance(&[])?;
+        if self.ready_cri.is_some() || self.pending_line.is_some() {
+            let step = self.advance(&[], matcher.as_deref_mut())?;
             if step.advanced {
                 return Ok(RecordCompletion {
                     frame: step.frame,
@@ -616,12 +741,24 @@ impl CriFramer {
                 });
             }
         }
+        if let Some(acc) = self.cri_accum.take() {
+            // Keep the original 'P' flag because no terminating 'F' chunk arrived.
+            let frame = self
+                .finish_ready(acc.into_ready(Some(partial_ending(reason))), matcher)
+                .map_err(|e| self.fail(e, 0))?;
+            let complete = self.ready_cri.is_none() && self.record_accum.is_none();
+            if complete {
+                self.completing = None;
+                self.line_completed = false;
+            }
+            return Ok(RecordCompletion { frame, complete });
+        }
         self.completing = None;
         self.line_completed = false;
-        let frame = self.cri_accum.take().map(|acc| {
-            // Keep the original 'P' flag because no terminating 'F' chunk arrived.
-            self.emit_meta(acc.buf, acc.meta, partial_ending(reason))
-        });
+        let frame = self
+            .record_accum
+            .take()
+            .map(|rec| self.emit_meta(rec.buf, rec.meta, partial_ending(reason), false));
         Ok(RecordCompletion {
             frame,
             complete: true,
@@ -637,9 +774,11 @@ impl CriFramer {
     /// Earliest consumed source byte not yet owned by returned output.
     #[must_use]
     pub fn pending_source_start(&self) -> Option<u64> {
-        self.cri_accum
+        self.record_accum
             .as_ref()
-            .map(|c| c.meta.frame_range.start)
+            .map(|r| r.meta.frame_range.start)
+            .or_else(|| self.ready_cri.as_ref().map(|r| r.meta.frame_range.start))
+            .or_else(|| self.cri_accum.as_ref().map(|c| c.meta.frame_range.start))
             .or_else(|| {
                 self.pending_line
                     .as_ref()
@@ -662,6 +801,9 @@ impl CriFramer {
             + self.line_framer.retained_capacity()
             + pending
             + self.cri_accum.as_ref().map_or(0, |c| c.buf.capacity())
+            + self.ready_cri.as_ref().map_or(0, |r| r.buf.capacity())
+            + self.record_accum.as_ref().map_or(0, |r| r.buf.capacity())
+            + self.match_scratch.capacity()
     }
 
     /// Exact 64-byte frontier window for the most recently emitted frame, if `offset` matches.
@@ -695,10 +837,34 @@ impl CriFramer {
         CriFailure { consumed, error }
     }
 
-    fn emit_meta(&mut self, buf: PayloadBuf, meta: FrameMeta, ending: RecordEnding) -> RecordFrame {
+    fn validate_matcher(&self, matcher: Option<&BoundaryMatcher>) -> Result<(), CriFailure> {
+        if let Some(pattern) = &self.pattern
+            && !matcher.is_some_and(|m| m.is_for(pattern))
+        {
+            return Err(contract(CriError::WrongMatcher));
+        }
+        Ok(())
+    }
+
+    fn emit_meta(
+        &mut self,
+        buf: PayloadBuf,
+        meta: FrameMeta,
+        ending: RecordEnding,
+        pattern_not_matched: bool,
+    ) -> RecordFrame {
         debug_assert_eq!(meta.frame_range.end, meta.end_window.end);
         self.last_emitted_window = Some(meta.end_window);
-        meta.into_frame(buf, ending)
+        meta.into_frame(buf, ending, pattern_not_matched)
+    }
+
+    fn finish_ready(
+        &mut self,
+        ready: ReadyCriLine,
+        matcher: Option<&mut BoundaryMatcher>,
+    ) -> Result<Option<RecordFrame>, CriError> {
+        self.ready_cri = Some(ready);
+        self.step_ready_cri(matcher)
     }
 
     fn stash_pending(&mut self, frame: LineFrame, body: PayloadBuf, window: FrontierWindow) {
@@ -712,9 +878,23 @@ impl CriFramer {
         });
     }
 
-    fn advance(&mut self, input: &[u8]) -> Result<RecordStep, CriFailure> {
+    fn advance(
+        &mut self,
+        input: &[u8],
+        matcher: Option<&mut BoundaryMatcher>,
+    ) -> Result<RecordStep, CriFailure> {
+        if self.ready_cri.is_some() {
+            let frame = self.step_ready_cri(matcher).map_err(|e| self.fail(e, 0))?;
+            return Ok(RecordStep {
+                consumed: 0,
+                frame,
+                advanced: true,
+            });
+        }
         if self.pending_line.is_some() {
-            let frame = self.step_pending_line().map_err(|e| self.fail(e, 0))?;
+            let frame = self
+                .step_pending_line(matcher)
+                .map_err(|e| self.fail(e, 0))?;
             return Ok(RecordStep {
                 consumed: 0,
                 frame,
@@ -739,7 +919,7 @@ impl CriFramer {
                 frame: line_frame,
                 window,
             });
-            self.step_pending_line()
+            self.step_pending_line(matcher)
                 .map_err(|e| self.fail(e, step.consumed))?
         } else {
             None
@@ -751,7 +931,10 @@ impl CriFramer {
         })
     }
 
-    fn step_pending_line(&mut self) -> Result<Option<RecordFrame>, CriError> {
+    fn step_pending_line(
+        &mut self,
+        matcher: Option<&mut BoundaryMatcher>,
+    ) -> Result<Option<RecordFrame>, CriError> {
         if self
             .pending_line
             .as_ref()
@@ -760,11 +943,20 @@ impl CriFramer {
             .fragment
             .is_some()
         {
+            if let Some(rec) = self.record_accum.take() {
+                return Ok(Some(self.emit_meta(
+                    rec.buf,
+                    rec.meta,
+                    RecordEnding::OversizeLineBoundary,
+                    false,
+                )));
+            }
             if let Some(acc) = self.cri_accum.take() {
                 return Ok(Some(self.emit_meta(
                     acc.buf,
                     acc.meta,
                     RecordEnding::OversizeLineBoundary,
+                    false,
                 )));
             }
             let pending = self.pending_line.take().expect("pending fragment");
@@ -786,27 +978,17 @@ impl CriFramer {
         let Some(header) = parse_cri_header(line_buf.as_bytes()) else {
             if let Some(acc) = self.cri_accum.take() {
                 self.stash_pending(frame_stub, line_buf, pending.window);
-                return Ok(Some(self.emit_meta(
-                    acc.buf,
-                    acc.meta,
-                    RecordEnding::CriBoundary,
-                )));
+                return self.finish_ready(acc.into_ready(Some(RecordEnding::CriBoundary)), matcher);
             }
-            let ending = line_partial_ending
-                .or(meta.truncated.then_some(RecordEnding::ByteLimit))
-                .unwrap_or(RecordEnding::CriComplete);
-            return Ok(Some(self.emit_meta(line_buf, meta, ending)));
+            let ending = line_partial_ending.or(meta.truncated.then_some(RecordEnding::ByteLimit));
+            return self.finish_ready(ReadyCriLine::new(line_buf, None, ending, meta), matcher);
         };
 
         let is_truncate = self.config.line.oversize == OversizeBehavior::Truncate;
         if let Some(mut acc) = self.cri_accum.take() {
             if acc.stream != header.stream {
                 self.stash_pending(frame_stub, line_buf, pending.window);
-                return Ok(Some(self.emit_meta(
-                    acc.buf,
-                    acc.meta,
-                    RecordEnding::CriBoundary,
-                )));
+                return self.finish_ready(acc.into_ready(Some(RecordEnding::CriBoundary)), matcher);
             }
             let payload_len = line_buf.len() - header.payload_offset;
             let extra_space = usize::from(!acc.has_space_after_tag && payload_len > 0);
@@ -822,11 +1004,7 @@ impl CriFramer {
 
             if (!fits_bytes || !fits_chunks) && !is_truncate {
                 self.stash_pending(frame_stub, line_buf, pending.window);
-                return Ok(Some(self.emit_meta(
-                    acc.buf,
-                    acc.meta,
-                    RecordEnding::ByteLimit,
-                )));
+                return self.finish_ready(acc.into_ready(Some(RecordEnding::ByteLimit)), matcher);
             }
 
             let mut new_body_end = None;
@@ -834,6 +1012,7 @@ impl CriFramer {
                 if extra_space == 1 && acc.buf.len() < max_record {
                     acc.buf.try_push_str(" ", max_record)?;
                     acc.has_space_after_tag = true;
+                    acc.body_offset += 1;
                 }
                 let avail = max_record - acc.buf.len();
                 let keep = safe_prefix_len(
@@ -862,9 +1041,8 @@ impl CriFramer {
                     acc.buf.set_flag_full(acc.flag_offset);
                 }
                 let ending = line_partial_ending
-                    .or((acc.meta.truncated || !fits_chunks).then_some(RecordEnding::ByteLimit))
-                    .unwrap_or(RecordEnding::CriComplete);
-                return Ok(Some(self.emit_meta(acc.buf, acc.meta, ending)));
+                    .or((acc.meta.truncated || !fits_chunks).then_some(RecordEnding::ByteLimit));
+                return self.finish_ready(acc.into_ready(ending), matcher);
             }
             self.cri_accum = Some(acc);
             return Ok(None);
@@ -877,16 +1055,168 @@ impl CriFramer {
                 buf: line_buf,
                 stream: header.stream,
                 flag_offset: header.flag_offset,
+                body_offset: header.payload_offset,
                 has_space_after_tag: header.has_space_after_tag,
                 chunks: 1,
                 meta,
             });
             return Ok(None);
         }
-        let ending = line_partial_ending
-            .or(meta.truncated.then_some(RecordEnding::ByteLimit))
-            .unwrap_or(RecordEnding::CriComplete);
-        Ok(Some(self.emit_meta(line_buf, meta, ending)))
+        let ending = line_partial_ending.or(meta.truncated.then_some(RecordEnding::ByteLimit));
+        self.finish_ready(
+            ReadyCriLine::new(
+                line_buf,
+                Some((header.stream, header.payload_offset)),
+                ending,
+                meta,
+            ),
+            matcher,
+        )
+    }
+
+    fn step_ready_cri(
+        &mut self,
+        matcher: Option<&mut BoundaryMatcher>,
+    ) -> Result<Option<RecordFrame>, CriError> {
+        let mut ready = self.ready_cri.take().expect("ready CRI line");
+        let Some(ml_cfg) = self.config.multiline else {
+            let ending = ready.ending.unwrap_or(RecordEnding::CriComplete);
+            return Ok(Some(self.emit_meta(ready.buf, ready.meta, ending, false)));
+        };
+        let matcher = matcher.ok_or(CriError::WrongMatcher)?;
+        let max_record = self.config.line.max_record_bytes;
+        let encoding = self.config.line.encoding;
+        let scratch_limit = max_record.saturating_mul(3);
+
+        if let Some(mut rec) = self.record_accum.take() {
+            if rec.stream != ready.stream() || ready.meta.truncated {
+                let ending = if ready.meta.truncated {
+                    RecordEnding::OversizeLineBoundary
+                } else {
+                    RecordEnding::CriBoundary
+                };
+                self.ready_cri = Some(ready);
+                return Ok(Some(self.emit_meta(rec.buf, rec.meta, ending, false)));
+            }
+            if ml_cfg.mode == GroupingMode::Start
+                && match_cri_body(
+                    &mut ready,
+                    matcher,
+                    encoding,
+                    &mut self.match_scratch,
+                    scratch_limit,
+                )?
+            {
+                self.ready_cri = Some(ready);
+                return Ok(Some(self.emit_meta(
+                    rec.buf,
+                    rec.meta,
+                    RecordEnding::StartPattern,
+                    false,
+                )));
+            }
+            let body_offset = ready.body_offset();
+            let body_len = ready.buf.len() - body_offset;
+            let fits = rec
+                .buf
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(body_len))
+                .is_some_and(|n| n <= max_record);
+            if !fits {
+                if self.config.line.oversize == OversizeBehavior::Split {
+                    // Mark overflowed lines so Start mode does not report a false mismatch.
+                    ready.split_continuation = true;
+                    self.ready_cri = Some(ready);
+                    return Ok(Some(self.emit_meta(
+                        rec.buf,
+                        rec.meta,
+                        RecordEnding::ByteLimit,
+                        false,
+                    )));
+                }
+                debug_assert!(rec.buf.len() < max_record);
+                let avail = max_record - rec.buf.len() - 1;
+                let keep = safe_prefix_len(&ready.buf, body_offset, avail, encoding);
+                let new_body_end = if keep > 0 {
+                    rec.buf.try_push_str("\n", max_record)?;
+                    rec.buf
+                        .try_push_range(&ready.buf, body_offset, keep, max_record)?;
+                    Some(ready.meta.retained_body_end(body_offset, keep, body_len))
+                } else {
+                    None
+                };
+                rec.meta.discarded_source_bytes += (body_len - keep) as u64;
+                rec.meta.truncated = true;
+                rec.meta.extend(&ready.meta, new_body_end);
+                let ending = ready.ending.unwrap_or(RecordEnding::ByteLimit);
+                return Ok(Some(self.emit_meta(rec.buf, rec.meta, ending, false)));
+            }
+            // Join with LF and drop the redundant CRI header on continuation lines.
+            rec.buf.try_push_str("\n", max_record)?;
+            rec.buf
+                .try_push_range(&ready.buf, body_offset, body_len, max_record)?;
+            rec.meta
+                .extend(&ready.meta, Some(ready.meta.body_range.end));
+            rec.lines += 1;
+            let end_match = ml_cfg.mode == GroupingMode::End
+                && match_cri_body(
+                    &mut ready,
+                    matcher,
+                    encoding,
+                    &mut self.match_scratch,
+                    scratch_limit,
+                )?;
+            let finish = ready.ending.or_else(|| {
+                if end_match {
+                    Some(RecordEnding::EndPattern)
+                } else if rec.buf.len() == max_record {
+                    Some(RecordEnding::ByteLimit)
+                } else if rec.lines >= ml_cfg.max_lines {
+                    Some(RecordEnding::LineLimit)
+                } else {
+                    None
+                }
+            });
+            if let Some(ending) = finish {
+                return Ok(Some(self.emit_meta(rec.buf, rec.meta, ending, false)));
+            }
+            self.record_accum = Some(rec);
+            return Ok(None);
+        }
+
+        if ready.meta.truncated || ready.ending.is_some() {
+            let ending = ready.ending.unwrap_or(RecordEnding::ByteLimit);
+            return Ok(Some(self.emit_meta(ready.buf, ready.meta, ending, false)));
+        }
+        let matched = match_cri_body(
+            &mut ready,
+            matcher,
+            encoding,
+            &mut self.match_scratch,
+            scratch_limit,
+        )?;
+        let immediate = match ml_cfg.mode {
+            GroupingMode::Start if !matched && !ready.split_continuation => {
+                Some((RecordEnding::PatternNotMatched, true))
+            }
+            GroupingMode::End if matched => Some((RecordEnding::EndPattern, false)),
+            _ if ready.buf.len() == max_record => Some((RecordEnding::ByteLimit, false)),
+            _ if ml_cfg.max_lines == 1 => Some((RecordEnding::LineLimit, false)),
+            _ => None,
+        };
+        if let Some((ending, unmatched)) = immediate {
+            return Ok(Some(
+                self.emit_meta(ready.buf, ready.meta, ending, unmatched),
+            ));
+        }
+        self.record_accum = Some(RecordAccum {
+            stream: ready.stream(),
+            buf: ready.buf,
+            lines: 1,
+            meta: ready.meta,
+        });
+        Ok(None)
     }
 
     fn emit_fragment(&mut self, pending: PendingLine) -> RecordFrame {
@@ -922,6 +1252,68 @@ impl CriFramer {
         self.last_emitted_window = Some(pending.window);
         frame
     }
+}
+
+fn match_cri_body(
+    ready: &mut ReadyCriLine,
+    matcher: &mut BoundaryMatcher,
+    encoding: Encoding,
+    scratch: &mut String,
+    scratch_limit: usize,
+) -> Result<bool, CriError> {
+    if let Some(cached) = ready.cached_match {
+        return Ok(cached);
+    }
+    let offset = ready.body_offset();
+    let matched = match &ready.buf {
+        PayloadBuf::Text(s) => matcher.is_match(PatternInput::Text(&s[offset..]))?,
+        PayloadBuf::Bytes(b) => {
+            decode_lossy_into(&b[offset..], encoding, scratch, scratch_limit)?;
+            matcher.is_match(PatternInput::Text(scratch.as_str()))?
+        }
+    };
+    ready.cached_match = Some(matched);
+    Ok(matched)
+}
+
+fn decode_lossy_into(
+    bytes: &[u8],
+    encoding: Encoding,
+    out: &mut String,
+    limit: usize,
+) -> Result<(), CriError> {
+    out.clear();
+    if encoding == Encoding::Ascii {
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii() {
+                i += 1;
+            }
+            if i > start {
+                let ascii = std::str::from_utf8(&bytes[start..i]).expect("ASCII is UTF-8");
+                reserve_text(out, ascii.len(), limit)?;
+                out.push_str(ascii);
+            }
+            while i < bytes.len() && !bytes[i].is_ascii() {
+                reserve_text(out, '\u{FFFD}'.len_utf8(), limit)?;
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+        }
+        return Ok(());
+    }
+    for chunk in bytes.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            reserve_text(out, chunk.valid().len(), limit)?;
+            out.push_str(chunk.valid());
+        }
+        if !chunk.invalid().is_empty() {
+            reserve_text(out, '\u{FFFD}'.len_utf8(), limit)?;
+            out.push('\u{FFFD}');
+        }
+    }
+    Ok(())
 }
 
 const fn contract(error: CriError) -> CriFailure {
