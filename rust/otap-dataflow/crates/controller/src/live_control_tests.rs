@@ -7651,12 +7651,26 @@ fn replace_rollback_fails_when_undesired_instance_remains_active() {
 }
 
 /// Scenario: an added core misses the rollback drain deadline and exits later.
-/// Guarantees: it is visible while draining but never counts against the committed core's readiness.
+/// Guarantees: it never counts against committed readiness, and a delayed drain
+/// notification cannot recreate its status after the exited core is removed.
 #[test]
 fn replace_rollback_does_not_count_draining_added_core_as_serving() {
+    assert_rollback_compacts_late_exit(RuntimeInstanceExit::Success);
+}
+
+/// Scenario: a retired rollback candidate reports a runtime error after its drain deadline.
+/// Guarantees: delivering the error after compaction does not recreate a pending instance.
+#[test]
+fn replace_rollback_compacts_draining_added_core_on_error_exit() {
+    assert_rollback_compacts_late_exit(RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+        "drain failed".to_owned(),
+    )));
+}
+
+fn assert_rollback_compacts_late_exit(exit: RuntimeInstanceExit) {
     let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
     let runtime = test_runtime(&config);
-    let _runner = ObservedStateRunner::start(&runtime);
+    let runner = ObservedStateRunner::start(&runtime);
     register_existing_pipeline(&runtime, &config);
     let _existing =
         register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
@@ -7672,12 +7686,14 @@ fn replace_rollback_does_not_count_draining_added_core_as_serving() {
         "rollback cleanup",
     );
     report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
-    runtime
-        .engine_event_reporter
-        .report(EngineEvent::admitted(key.clone(), None));
-    let _ = wait_for_observed_status(&runtime, &plan.pipeline_key, |s| {
-        s.per_instance().len() == 2
-    });
+    for event in [
+        EngineEvent::admitted(key.clone(), None),
+        EngineEvent::shutdown_requested(key.clone(), None),
+        EngineEvent::ready(key.clone(), None),
+    ] {
+        runtime.engine_event_reporter.report(event);
+    }
+    drop(runner);
     let result = runtime.rollback_replace_rollout(
         &plan,
         &[],
@@ -7696,14 +7712,26 @@ fn replace_rollback_does_not_count_draining_added_core_as_serving() {
         .observed_state_handle
         .pipeline_status(&plan.pipeline_key)
         .expect("pipeline status should remain available");
-    assert!(status.instance_status(core_id, target_generation).is_some());
+    let draining = status.instance_status(core_id, target_generation).unwrap();
+    assert_eq!(draining.phase(), PipelinePhase::Draining);
+    assert_eq!(draining.ready_condition().status, ConditionStatus::False);
     assert_eq!(status.total_cores(), 1);
     assert!(status.readiness());
-    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
-    let status = wait_for_observed_status(&runtime, &plan.pipeline_key, |s| {
-        s.instance_status(core_id, target_generation)
-            .is_none_or(|instance| matches!(instance.phase(), PipelinePhase::Stopped))
-    });
+    for event in [
+        EngineEvent::ingress_drain_started(key.clone(), None),
+        EngineEvent::receivers_drained(key.clone(), None),
+        EngineEvent::downstream_shutdown_started(key.clone(), None),
+    ] {
+        runtime.engine_event_reporter.report(event);
+    }
+    runtime.note_instance_exit(key, exit);
+    // Deliver the drain milestones and completion after exit compacts the instance.
+    drop(ObservedStateRunner::start(&runtime));
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&plan.pipeline_key)
+        .unwrap();
+    assert!(status.instance_status(core_id, target_generation).is_none());
     assert_eq!(status.total_cores(), 1);
     assert!(status.readiness());
 }
@@ -12359,6 +12387,37 @@ fn explicit_shutdown_retains_initiator_in_status() {
     );
 }
 
+/// Scenario: a worker has closed its shutdown receiver but has not reported its exit.
+/// Guarantees: a failed operator stop does not persist stop intent, and cleanup
+/// reports an exit timeout rather than treating channel closure as termination.
+#[test]
+fn closed_shutdown_receiver_is_neither_delivery_nor_exit() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    drop(register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        0,
+        0,
+        RuntimeInstanceLifecycle::Active,
+    ));
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 1).unwrap();
+    let failed = wait_for_shutdown_state(&runtime, &stop.shutdown_id, "failed");
+    assert_eq!(
+        failed.failure_reason,
+        Some(EngineError::ShutdownChannelClosed.to_string())
+    );
+    let pipeline = PipelineKey::new("g1".into(), "p1".into());
+    assert!(!runtime.state.lock().unwrap().logical_pipelines[&pipeline].operator_stopped);
+
+    let key = deployed_key("g1", "p1", 0, 0);
+    let error = runtime.cleanup_instance(&key, 1, "cleanup").unwrap_err();
+    assert!(error.contains("timed out waiting"), "{error}");
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+}
+
 /// Scenario: an instance can only finish after the engine reaches its graceful
 /// drain deadline and force-stops unresolved node work.
 /// Guarantees: the controller allows bounded post-deadline completion time and
@@ -14548,34 +14607,24 @@ fn runtime_recovery_exhaustion_fails_process_after_bounded_attempts() {
         )),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let failed = {
-            let state = runtime
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.global_shutdown_requested && state.first_error.is_some()
-        };
-        if failed {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "runtime recovery did not exhaust within the test deadline"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    let state = runtime
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (state, _) = runtime
+        .state_changed
+        .wait_timeout_while(
+            runtime.state.lock().unwrap(),
+            Duration::from_secs(30),
+            |s| !s.global_shutdown_requested || s.first_error.is_none(),
+        )
+        .unwrap();
+    assert!(
+        state.global_shutdown_requested,
+        "recovery did not request shutdown: {:?}",
+        state.first_error
+    );
     let recovery = state
         .runtime_recoveries
         .get(&(PipelineKey::new("g1".into(), "p1".into()), 0))
         .expect("recovery streak should remain available");
-    assert_eq!(recovery.restart_count, 2);
+    assert_eq!(recovery.restart_count, 2, "{:?}", state.first_error);
     assert!(recovery.worker_id.is_none());
     assert_eq!(
         state
@@ -14583,12 +14632,10 @@ fn runtime_recovery_exhaustion_fails_process_after_bounded_attempts() {
             .get(&PipelineKey::new("g1".into(), "p1".into())),
         Some(&3)
     );
-    assert!(
-        state
-            .first_error
-            .as_deref()
-            .is_some_and(|error| error.contains("after 2 restart attempt(s)"))
-    );
+    let error = state.first_error.as_deref().unwrap();
+    assert!(error.contains("after 2 restart attempt(s)"), "{error}");
+    assert!(!error.contains("failed to retire"), "{error}");
+    assert_eq!(state.active_instances, 0);
 }
 
 /// Scenario: a regular pipeline disables in-process runtime recovery and its

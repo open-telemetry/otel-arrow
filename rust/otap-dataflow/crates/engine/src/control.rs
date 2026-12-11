@@ -769,10 +769,12 @@ where
     fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), Error> {
         let shutdown_msg = RuntimeControlMsg::Shutdown { deadline, reason };
 
-        self.try_send(shutdown_msg)
-            .map_err(|e| Error::RuntimeMsgError {
+        self.try_send(shutdown_msg).map_err(|e| match e {
+            SendError::Closed(_) => Error::ShutdownChannelClosed,
+            SendError::Full(_) => Error::RuntimeMsgError {
                 error: format!("Failed to send shutdown message: {}", e),
-            })
+            },
+        })
     }
 }
 

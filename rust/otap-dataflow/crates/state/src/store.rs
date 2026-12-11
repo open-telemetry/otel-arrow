@@ -12,7 +12,8 @@ use otel_arrow_dfe_config::PipelineKey;
 use otel_arrow_dfe_config::health::HealthPolicy;
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_telemetry::event::{
-    EngineEvent, EventType, ObservedEvent, ObservedEventReporter,
+    EngineEvent, ErrorEvent, EventType, ObservedEvent, ObservedEventReporter, RequestEvent,
+    SuccessEvent,
 };
 use otel_arrow_dfe_telemetry::log_tap::InternalLogTapHandle;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
@@ -455,6 +456,36 @@ impl ObservedStateStore {
             poisoned.into_inner()
         });
         let pipeline_key = PipelineKey::new(key.pipeline_group_id.clone(), key.pipeline_id.clone());
+        let instance_key = RuntimeInstanceKey {
+            core_id: key.core_id,
+            deployment_generation: key.deployment_generation,
+        };
+        // These notifications describe an existing instance. They can still
+        // be queued after retirement; an exit error is logged above either way.
+        if matches!(
+            observed_event.r#type,
+            EventType::Request(RequestEvent::ShutdownRequested)
+                | EventType::Success(
+                    SuccessEvent::Ready
+                        | SuccessEvent::IngressDrainStarted
+                        | SuccessEvent::ReceiversDrained
+                        | SuccessEvent::DownstreamShutdownStarted
+                        | SuccessEvent::Drained
+                )
+                | EventType::Error(
+                    ErrorEvent::DrainDeadlineReached
+                        | ErrorEvent::DrainError(_)
+                        | ErrorEvent::RuntimeError(_)
+                )
+        ) {
+            return match pipelines
+                .get_mut(&pipeline_key)
+                .and_then(|ps| ps.instances.get_mut(&instance_key))
+            {
+                Some(instance) => instance.apply_event(observed_event),
+                None => Ok(ApplyOutcome::NoChange),
+            };
+        }
 
         let health_policy = self
             .health_policies
@@ -472,10 +503,7 @@ impl ObservedStateStore {
         // Upsert the runtime-instance record and its condition snapshot
         let cs = ps
             .instances
-            .entry(RuntimeInstanceKey {
-                core_id: key.core_id,
-                deployment_generation: key.deployment_generation,
-            })
+            .entry(instance_key)
             .or_insert_with(|| PipelineRuntimeStatus {
                 phase: PipelinePhase::Pending,
                 last_heartbeat_time: observed_event.time,
@@ -747,8 +775,8 @@ mod tests {
                         source: None,
                     },
                 ))
-                .expect_err("runtime error from Pending should be rejected after logging");
-            assert!(matches!(result, Error::InvalidTransition { .. }));
+                .expect("an exit without a tracked instance should still be logged");
+            assert!(matches!(result, ApplyOutcome::NoChange));
         });
 
         let rendered_pipeline = receiver

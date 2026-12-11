@@ -1339,8 +1339,8 @@ impl<
                 if self.instance_exit(key).is_some() {
                     return Ok(false);
                 }
-                match self.request_instance_shutdown_until(key, drain_deadline, reason) {
-                    Ok(()) => Ok(true),
+                match self.dispatch_instance_shutdown(key, drain_deadline, reason) {
+                    Ok(_) => Ok(true),
                     Err(_) if self.instance_exit(key).is_some() => Ok(false),
                     Err(error) => Err(error),
                 }

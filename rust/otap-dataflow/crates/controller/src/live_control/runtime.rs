@@ -18,6 +18,11 @@ enum RecoveryReadyError {
     Failed(String),
 }
 
+pub(super) enum ShutdownDispatch {
+    RequestedOrExited,
+    ReceiverClosed,
+}
+
 struct RuntimeRecoveryAttempt {
     attempt: usize,
     target_key: DeployedPipelineKey,
@@ -1356,6 +1361,18 @@ impl<
         drain_deadline: Instant,
         reason: &str,
     ) -> Result<(), String> {
+        match self.dispatch_instance_shutdown(deployed_key, drain_deadline, reason)? {
+            ShutdownDispatch::RequestedOrExited => Ok(()),
+            ShutdownDispatch::ReceiverClosed => Err(EngineError::ShutdownChannelClosed.to_string()),
+        }
+    }
+
+    pub(super) fn dispatch_instance_shutdown(
+        &self,
+        deployed_key: &DeployedPipelineKey,
+        drain_deadline: Instant,
+        reason: &str,
+    ) -> Result<ShutdownDispatch, String> {
         let sender = {
             let state = self
                 .state
@@ -1372,7 +1389,9 @@ impl<
             };
 
             match &instance.lifecycle {
-                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => return Ok(()),
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => {
+                    return Ok(ShutdownDispatch::RequestedOrExited);
+                }
                 RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(error)) => {
                     return Err(error.message.clone());
                 }
@@ -1382,20 +1401,26 @@ impl<
             let Some(sender) = instance.control_sender.clone() else {
                 // Shutdown is already pending. Callers still wait for exit
                 // under their completion deadline; do not send a second stop.
-                return Ok(());
+                return Ok(ShutdownDispatch::RequestedOrExited);
             };
             sender
         };
 
         if let Err(err) = sender.try_send_shutdown(drain_deadline, reason.to_owned()) {
             return match self.instance_exit(deployed_key) {
-                Some(RuntimeInstanceExit::Success) => Ok(()),
+                Some(RuntimeInstanceExit::Success) => Ok(ShutdownDispatch::RequestedOrExited),
                 Some(RuntimeInstanceExit::Error(error)) => Err(error.message),
+                // The runtime drops its receiver before publishing its exit (and
+                // may still be capturing a panic). No further send is possible;
+                // completion still requires the terminal record by the deadline.
+                None if matches!(err, EngineError::ShutdownChannelClosed) => {
+                    Ok(ShutdownDispatch::ReceiverClosed)
+                }
                 None => Err(err.to_string()),
             };
         }
         self.release_instance_control_sender(deployed_key);
-        Ok(())
+        Ok(ShutdownDispatch::RequestedOrExited)
     }
 
     /// Waits until a specific deployed instance exits or the deadline expires.
@@ -1493,7 +1518,7 @@ impl<
         reason: &str,
     ) -> Result<(), String> {
         let drain_deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-        self.request_instance_shutdown_until(deployed_key, drain_deadline, reason)?;
+        let _ = self.dispatch_instance_shutdown(deployed_key, drain_deadline, reason)?;
         self.wait_for_instance_exit(
             deployed_key,
             pipeline_shutdown_completion_deadline(drain_deadline),
