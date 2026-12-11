@@ -5,11 +5,79 @@
 //! Tokio local runtime, plus a shutdown signal.
 
 use std::future::Future;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Instant;
 use tokio::runtime::{Builder as RtBuilder, LocalOptions};
 use tokio_util::sync::CancellationToken;
 
 use otel_arrow_dfe_telemetry::TracingSetup;
+
+/// Tracks actual completion of detached controller workers, not lifecycle notifications.
+///
+/// The mutex and condition variable coordinate OS threads with controller teardown.
+/// Only spawn/completion touches this state; pipeline data paths do not.
+#[derive(Clone, Default)]
+pub(crate) struct ThreadTracker {
+    shared: Arc<(Mutex<TrackedThreads>, Condvar)>,
+}
+
+#[derive(Default)]
+struct TrackedThreads {
+    active: usize,
+    closed: bool,
+}
+
+struct ThreadCompletion(ThreadTracker);
+
+impl Drop for ThreadCompletion {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.0.shared;
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active -= 1;
+        changed.notify_all();
+    }
+}
+
+impl ThreadTracker {
+    /// Registers before spawning, including workers spawned by another tracked worker.
+    pub(crate) fn spawn(
+        &self,
+        builder: thread::Builder,
+        task: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Err(std::io::Error::other("controller workers have stopped"));
+        }
+        state.active += 1;
+        drop(state);
+        let completion = ThreadCompletion(self.clone());
+        builder.spawn(move || {
+            task();
+            drop(completion);
+        })
+    }
+
+    /// Waits for worker closures (including captured-value drops) within the console budget.
+    /// Closes admission atomically with observing completion or exhausting the budget.
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let (state, changed) = &*self.shared;
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        while state.active != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.closed = true;
+                return false;
+            }
+            (state, _) = changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        state.closed = true;
+        true
+    }
+}
 
 /// Handle to a task running on a dedicated thread.  This represents
 /// OS thread and single-threaded async runtime, without thread
@@ -143,4 +211,107 @@ where
         join_handle: Some(join_handle),
         name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_telemetry::output_service::{
+        Frame, OutputSink, OutputStream, StreamHandle, StreamId,
+    };
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct CaptureSink(Arc<Mutex<Vec<u8>>>);
+
+    impl OutputSink for CaptureSink {
+        fn write_frame(&mut self, frame: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().extend_from_slice(frame);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct LogOnDrop {
+        handle: StreamHandle,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Drop for LogOnDrop {
+        fn drop(&mut self) {
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release late worker cleanup");
+            self.handle
+                .try_submit(Frame::line("late worker cleanup"))
+                .expect("writers must still accept cleanup diagnostics");
+        }
+    }
+
+    /// Scenario: a worker reports its lifecycle exit while a child still has cleanup to log.
+    /// Guarantees: teardown retains the writer through both closures' final drops,
+    /// drains their output, and fences new worker admission after completion.
+    #[test]
+    fn tracked_workers_finish_logging_before_console_shutdown() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = OutputStream::start(
+            StreamId::Stderr,
+            4,
+            1024,
+            true,
+            Box::new(CaptureSink(Arc::clone(&output))),
+        )
+        .unwrap();
+        let workers = ThreadTracker::default();
+        let children = workers.clone();
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cleanup = LogOnDrop {
+            handle: stream.handle(),
+            release: release_rx,
+        };
+        let parent = workers
+            .spawn(thread::Builder::new(), move || {
+                let child = children
+                    .spawn(thread::Builder::new(), move || drop(cleanup))
+                    .unwrap();
+                exited_tx.send(child).unwrap();
+            })
+            .unwrap();
+        let child = exited_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        parent.join().unwrap();
+        // The lifecycle notification and parent exit cannot stand in for the
+        // child closure finishing its cleanup.
+        assert_eq!(workers.shared.0.lock().unwrap().active, 1);
+        release_tx.send(()).unwrap();
+        assert!(workers.wait_until(Instant::now() + Duration::from_secs(10)));
+        assert!(stream.shutdown(Duration::from_secs(10)).drained);
+        child.join().unwrap();
+        assert_eq!(*output.lock().unwrap(), b"late worker cleanup\n");
+        assert!(workers.spawn(thread::Builder::new(), || {}).is_err());
+    }
+
+    /// Scenario: a worker is still blocked when the existing console deadline is exhausted.
+    /// Guarantees: waiting reports failure without joining indefinitely, fences new work,
+    /// and still permits the outstanding worker to finish and release its registration.
+    #[test]
+    fn tracked_worker_timeout_does_not_wait_indefinitely() {
+        let workers = ThreadTracker::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = workers
+            .spawn(thread::Builder::new(), move || {
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            })
+            .unwrap();
+        let completed = workers.wait_until(Instant::now());
+        let refused = workers.spawn(thread::Builder::new(), || {}).is_err();
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!completed);
+        assert!(refused);
+        assert!(workers.wait_until(Instant::now()));
+    }
 }

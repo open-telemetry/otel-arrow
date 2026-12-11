@@ -2805,37 +2805,40 @@ impl<
             pipeline_key.pipeline_group_id().as_ref(),
             pipeline_key.pipeline_id().as_ref()
         );
-        let _rollout_handle = thread::Builder::new()
-            .name(worker_thread_name.clone())
-            .spawn(move || {
-                if let Err(panic) =
-                    catch_unwind(AssertUnwindSafe(|| rollout_runtime.run_rollout(plan)))
-                {
-                    rollout_cleanup_runtime.handle_rollout_worker_panic(
-                        &worker_pipeline_key,
-                        &worker_rollout_id,
-                        worker_thread_name,
-                        panic,
-                    );
-                }
-                if reconcile {
-                    let state = rollout_cleanup_runtime
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let result = state
-                        .rollouts
-                        .get(&worker_rollout_id)
-                        .map(RolloutRecord::status)
-                        .ok_or_else(|| ControlPlaneError::Internal {
-                            message: format!(
-                                "rollout {worker_rollout_id} disappeared before completion"
-                            ),
-                        });
-                    drop(state);
-                    on_complete(result);
-                }
-            })
+        let _rollout_handle = self
+            .workers
+            .spawn(
+                thread::Builder::new().name(worker_thread_name.clone()),
+                move || {
+                    if let Err(panic) =
+                        catch_unwind(AssertUnwindSafe(|| rollout_runtime.run_rollout(plan)))
+                    {
+                        rollout_cleanup_runtime.handle_rollout_worker_panic(
+                            &worker_pipeline_key,
+                            &worker_rollout_id,
+                            worker_thread_name,
+                            panic,
+                        );
+                    }
+                    if reconcile {
+                        let state = rollout_cleanup_runtime
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let result = state
+                            .rollouts
+                            .get(&worker_rollout_id)
+                            .map(RolloutRecord::status)
+                            .ok_or_else(|| ControlPlaneError::Internal {
+                                message: format!(
+                                    "rollout {worker_rollout_id} disappeared before completion"
+                                ),
+                            });
+                        drop(state);
+                        on_complete(result);
+                    }
+                },
+            )
             .map_err(|err| {
                 runtime.finish_rollout(&pipeline_key, &rollout_id);
                 ControlPlaneError::Internal {
@@ -2868,20 +2871,23 @@ impl<
             pipeline_key.pipeline_group_id().as_ref(),
             pipeline_key.pipeline_id().as_ref()
         );
-        let _shutdown_handle = thread::Builder::new()
-            .name(worker_thread_name.clone())
-            .spawn(move || {
-                if let Err(panic) =
-                    catch_unwind(AssertUnwindSafe(|| shutdown_runtime.run_shutdown(plan)))
-                {
-                    shutdown_cleanup_runtime.handle_shutdown_worker_panic(
-                        &worker_pipeline_key,
-                        &worker_shutdown_id,
-                        worker_thread_name,
-                        panic,
-                    );
-                }
-            })
+        let _shutdown_handle = self
+            .workers
+            .spawn(
+                thread::Builder::new().name(worker_thread_name.clone()),
+                move || {
+                    if let Err(panic) =
+                        catch_unwind(AssertUnwindSafe(|| shutdown_runtime.run_shutdown(plan)))
+                    {
+                        shutdown_cleanup_runtime.handle_shutdown_worker_panic(
+                            &worker_pipeline_key,
+                            &worker_shutdown_id,
+                            worker_thread_name,
+                            panic,
+                        );
+                    }
+                },
+            )
             .map_err(|err| {
                 runtime.update_shutdown(&pipeline_key, &shutdown_id, |shutdown| {
                     shutdown.state = ShutdownLifecycleState::Failed;
