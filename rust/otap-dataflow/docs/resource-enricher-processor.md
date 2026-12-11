@@ -4,14 +4,14 @@
 
 **Status:** Draft
 
-**Tracking issue:** [#3094](https://github.com/open-telemetry/otel-arrow/issues/3094)
+**Tracking issues:** [#5106](https://github.com/open-telemetry/otel-arrow/issues/5106) (addresses [#3094](https://github.com/open-telemetry/otel-arrow/issues/3094))
 
 **Processor URN:** `urn:otel:processor:resource_enricher`
 **Extension URN (first provider):** `urn:otel:extension:k8s_metadata`
+**Capability name:** `metadata_lookup` (sealed in `crates/engine/src/capability/metadata/`)
 
-**Target crate:** `crates/contrib-nodes`
-**Target processor module:** `crates/contrib-nodes/src/processors/resource_enricher_processor/`
-**Target extension module (first provider):** `crates/contrib-nodes/src/extensions/k8s_metadata_extension/`
+**Target processor crate / module:** `crates/contrib-nodes` (`crates/contrib-nodes/src/processors/resource_enricher_processor/`)
+**Target extension crate / module (first provider):** `crates/contrib-extensions` (`crates/contrib-extensions/src/k8s_metadata/`)
 
 This design follows
 [Reference-Informed OTAP-Native Capability Design](ai/reference-informed-otap-native-capability-design.md).
@@ -72,42 +72,53 @@ framework provides pipeline-group-scoped and engine-scoped extensions.
 Available today (Phase 1 of the extension system; see
 [Extension System Architecture](extension-system-architecture.md)):
 
-- typed capability binding via `require_shared()` from a processor;
+- typed capability binding via `require_shared()` from a processor,
+  resolved eagerly inside `PipelineFactory::build()` before extension
+  `start()` completes (with `#[capability]` already supporting
+  synchronous `&self` methods, method-level lifetimes, and default method
+  bodies);
 - per-pipeline shared extensions whose state is `Arc`-wrapped and
   `Clone + Send`, so per-core processor replicas can share the same
-  inner state via cheap handle clones;
+  inner state via cheap handle clones (note `EngineControllerConfig.extensions`
+  is separate, bootstrap-only, and not exposed to pipeline nodes as
+  capabilities);
 - `Active + Shared` extensions with a `start()`-driven background task,
-  shut down after every consumer in scope has drained;
+  shut down after every consumer in scope has drained on the normal drain
+  path;
 - `ExtensionControlMsg` for engine-driven extension lifecycle, and
-  `NodeControlMsg::Config` for processor live reconfiguration.
+  `NodeControlMsg::Config` for processor live reconfiguration;
+- `peer_addr: Option<SocketAddr>` capture and unanimous merge via
+  `PeerAddrMerger` inside `pdata_context::Metadata` (currently
+  `pub(crate)`).
 
 Framework work this design depends on (called out in
 [Extension System Architecture](extension-system-architecture.md) as
 future work):
 
 - **Broader extension scopes -- pipeline-group scope and engine scope.**
-  Today the only available scope is *pipeline* scope, which the
-  framework documents as per-core. Running the extension at pipeline
+  Today `OtelDataflowSpec` uses top-level `groups:` (not
+  `pipeline_groups:`) and only supports *pipeline* capability extensions,
+  which are constructed per core. Running the extension at pipeline
   scope would mean one discovery loop and one cache *per core* -- N
-  watches and N cache copies on an N-core collector -- which violates the
+  watches/polls and N cache copies on an N-core collector -- which violates the
   "per-core duplication is unacceptable" constraint that motivates the
-  extension split. The design therefore requires group-scoped or
-  engine-scoped extensions so exactly one discovery loop and cache runs
-  per group (or per process); pipeline scope is rejected at config
-  validation (see [Config rules](#config-rules)), not offered as a
-  degraded mode. The processor itself does not name a scope -- it just
-  binds a shared capability -- so no processor change is needed once
-  group/engine scope ships.
-- **Runtime isolation for shared extensions.** Today `start()`,
-  capability methods, and the data path all run on the same per-core
-  async runtime, so blocking I/O or CPU-heavy work inside an extension
-  stalls the data path on that core unless the extension manually
-  offloads (`spawn_blocking`, a worker thread, a Rayon pool). The
-  Kubernetes provider extension will need to do that until the
-  framework gains a dedicated extension runtime; the synchronous,
-  non-blocking capability surface means the data-path contract does
-  not change when that lands -- it just removes the manual offload
-  burden inside the extension.
+  extension split. The design therefore adds `extensions` to
+  `OtelDataflowSpec` and `PipelineGroupConfig` (mirroring `topics`, with
+  credential redaction in `redacted_for_snapshot()`), so exactly one
+  discovery loop and cache runs per group or per process; pipeline scope
+  is rejected at config validation (see [Config rules](#config-rules)),
+  not offered as a degraded mode. The processor itself does not name a
+  scope -- it just binds a shared capability -- so no processor change is
+  needed once group/engine scope ships.
+- **Runtime isolation for shared extensions.** Today pipeline extensions
+  share the pipeline thread's `LocalRuntime`. Hosting engine- and
+  group-scoped `Shared` extensions on a dedicated controller-owned Tokio
+  runtime isolates network I/O and snapshot rebuilds from data-path cores
+  from the start.
+- **Public read-only `peer_addr()` accessor.** Expose a narrow read-only
+  `peer_addr(&self) -> Option<SocketAddr>` surface on `OtapPdata` (backed
+  by `pdata_context::Metadata::peer_addr()`) for `{from: connection}`
+  rules.
 
 ## Goals
 
@@ -121,15 +132,19 @@ The v1 capability must:
   resource, with optional explicit renaming of individual attributes;
 - support a configurable **conflict policy** for destination attributes
   that already exist;
-- ship a first provider (`k8s_metadata_extension`) that enriches from
-  Kubernetes objects (pods, namespaces, nodes, and optionally
-  deployments / statefulsets / daemonsets / jobs / replicasets /
-  cronjobs);
+- ship a first provider (`urn:otel:extension:k8s_metadata` in
+  `crates/contrib-extensions`) behind a tagged `source` config, starting
+  with node-local kubelet `/pods` polling (`source.type: kubelet`,
+  covering pod, container, node name, and owner / inferred Deployment
+  fields), followed by API server watch/reflector discovery
+  (`source.type: apiserver`, adding namespace/node labels and annotations
+  plus full workload kinds);
 - support associating by a connection peer address for socket-backed
   receivers, expressed generically (no provider vocabulary);
 - operate correctly without ever blocking the per-core async runtime on
   provider API I/O;
-- emit self-observability metrics through `MetricSet`.
+- emit self-observability metrics through `MeasurementMetricSet`
+  registered in the repository's Weaver v2 semconv registry.
 
 ## Non-Goals
 
@@ -138,8 +153,15 @@ The v1 capability does not include:
 - a second concrete provider extension (the capability is
   provider-neutral by design, but only the Kubernetes provider ships in
   v1; other providers are future work);
-- record-level (non-resource) attribute enrichment; v1 projects onto
-  resource attributes only;
+- non-resource (scope- or record-level) attribute enrichment in v1.
+  The `MetadataLookup` capability itself is level-agnostic, while v1 of
+  `resource_enricher_processor` reads and projects onto resource
+  attributes only (`resource -> resource` and `connection -> resource`).
+  Tagged `from: resource_attribute` entries leave room for a future
+  additive `target: resource | scope | record` setting without breaking
+  existing configs. Cross-level enrichment that partitions rows into new
+  `resource.id` / `scope.id` groups and log-file path parsing stay
+  outside the processor (see [Validation Expectations](#validation-expectations));
 - OTTL-based key extraction; lookup keys are built from named resource
   attributes, not arbitrary expressions;
 - `wait_for_metadata`-style startup blocking. The architecture cannot
@@ -159,19 +181,19 @@ contract must say so.
 
 | Decision | Choice |
 | --- | --- |
-| Component shape | Provider extension (e.g. `k8s_metadata_extension`) + generic processor (`resource_enricher_processor`) |
-| Capability surface | Provider-neutral `MetadataLookup`: `snapshot()`, `lookup()`, `validate_index_spec(spec)`, `set_index_spec(registrant, spec)`, `clear_index_spec(registrant)`, plus `as_connection_lookup()` to optionally downcast to the `ConnectionLookup` companion trait (`lookup_by_connection(snapshot, peer)`). No provider vocabulary. |
-| Extension scope | Per-provider operator choice between **engine scope** (one instance per collector) and **pipeline-group scope** (one instance per named group). Per-pipeline scope is rejected because the framework's pipeline-scoped extensions are themselves per-core, so it would mean per-core duplication. See [Extension scope is a per-provider choice](#extension-scope-is-a-per-provider-choice). |
-| Sharing model | `Active + Shared` extension. Exactly one instance per scope unit. Per-pipeline processors bind via `require_shared` and hold a `Send + Sync` capability handle that exposes a cheap, non-blocking `snapshot()` returning an immutable view. How the provider backs that snapshot is private to the extension. |
-| Lookup key | Composite: an AND of `(resource_attribute_name, value)` pairs (`LookupKey<'_>`, a borrowed slice). |
+| Component shape | Provider extension in `crates/contrib-extensions` (first: `urn:otel:extension:k8s_metadata`) + generic processor in `crates/contrib-nodes` (`urn:otel:processor:resource_enricher`) |
+| Capability surface | Provider-neutral, level-agnostic `MetadataLookup` (registered as `metadata_lookup` in `crates/engine/src/capability/metadata/`): `snapshot()`, `lookup()`, `validate_index_spec(spec)`, `set_index_spec(registrant, spec)`, `clear_index_spec(registrant)`, plus `as_connection_lookup()` returning `Option<&dyn ConnectionLookup>`. `MetadataSnapshot` wraps an opaque `Arc<dyn Any + Send + Sync>`. |
+| Extension scope | Per-provider operator choice between **engine scope** (`OtelDataflowSpec.extensions`) and **pipeline-group scope** (`groups.<id>.extensions`). Per-pipeline scope is rejected for metadata providers because pipeline-scoped extensions are per-core. Inner scopes may not shadow an enclosing scope's extension ID (see [Config rules](#config-rules)). |
+| Sharing model | `Active + Shared` extension. Exactly one instance per scope unit, hosted on a dedicated controller Tokio runtime. Per-pipeline processors bind via `require_shared` and hold a `Send + Sync` capability handle that exposes a cheap, non-blocking `snapshot()` returning an immutable view. |
+| Lookup key | Composite, level-agnostic AND of `(attribute_name, value)` pairs (`LookupKey<'_>`, a borrowed slice); populated from resource attributes in v1. |
 | Returned record | Provider-neutral flat `EnrichmentRecord` (dotted field name -> `EnrichmentValue`). |
 | Hot-path contract | Capability lookups are constant-time, synchronous, and never block. |
 | Index spec | Processors declare `key_shapes` + `record_fields` via `set_index_spec(registrant, spec)`. The extension stores one spec per registrant (`(pipeline_group_id, pipeline_id, node_id)`) and uses the **union** as its effective spec; `clear_index_spec` happens automatically when the last per-core handle for a registrant is dropped. See [Index spec registration](#index-spec-registration). |
-| Connection peer | `OtapPdata::peer_addr()` from socket-backed receivers, expressed as a typed source (`{from: connection}`) . Looked up via the `ConnectionLookup` companion capability. IP-keyed providers (e.g. K8s pods by `status.podIP`) implement it; others leave it unimplemented and `validate_index_spec` rejects `{from: connection}` at config time (`IndexSpecError::ConnectionSourceUnsupported`). See [Connection-Peer Association](#connection-peer-association). |
+| Connection peer | Read-only `OtapPdata::peer_addr()` backed by `pdata_context::Metadata::peer_addr()`, expressed as a typed source (`{from: connection}`). Looked up via the `ConnectionLookup` companion capability. IP-keyed providers (e.g. K8s pods by `status.podIP`) implement it; others leave it unimplemented and `validate_index_spec` rejects `{from: connection}` at config time (`IndexSpecError::ConnectionSourceUnsupported`). See [Connection-Peer Association](#connection-peer-association). |
 | Conflict policy | `keep_existing` (default) / `overwrite`. |
 | Live reconfiguration | Receives `NodeControlMsg::Config { config }`. Extension and processor reloads are independent. See [Live Reconfiguration](#live-reconfiguration). |
 | Startup readiness | Processor is always ready; cache fill is asynchronous and reported via metrics. |
-| Telemetry | `MetricSet`-backed counters and gauges for cache size, discovery events, lookup hit/miss, and back-fill progress. |
+| Telemetry | `MeasurementMetricSet`-backed instruments with bounded outcome attributes registered in the Weaver v2 semconv registry. |
 
 ## Architecture
 
@@ -211,8 +233,8 @@ Flow on the data path:
    sources are all present on the resource is used. Each rule's source
    values are joined into a `LookupKey`.
 3. On a hit, the processor reads the returned `EnrichmentRecord` and produces a new resource-attribute array with the enrichment merged in -- see [Attribute writes](#attribute-writes) for the cost model.
-4. On a miss, the processor records `lookup.miss` and forwards the
-   resource unchanged.
+4. On a miss, the processor increments the lookup counter with outcome
+   `miss` and forwards the resource unchanged.
 5. The processor never awaits provider I/O on the hot path.
 
 Flow on the control path:
@@ -262,19 +284,26 @@ state or vocabulary.
 
 ## `MetadataLookup` capability
 
-The capability is intentionally narrow and provider-neutral: a generic
-composite-key lookup, a per-batch snapshot accessor that gives the
-processor one stable view across an entire `process()` call, and a
-config-time `set_index_spec()` / `clear_index_spec()` pair that
-processors use to declare -- per registrant -- what to index by and what
-fields to materialize (see [Index spec registration](#index-spec-registration)
-for why this lives on the capability surface rather than inside
-extension config, and why it is multi-registrant).
+The capability is defined with `#[capability(name = "metadata_lookup")]`
+inside `crates/engine/src/capability/metadata/` and re-exported solely
+through the repository's canonical `{local,shared}::capability::metadata::metadata_lookup`
+paths (with data types and the registration handle under
+`capability::metadata`). It is intentionally narrow, provider-neutral,
+and level-agnostic (keys and returned records carry no resource vs. scope
+assumption): a generic composite-key lookup, a per-batch snapshot accessor
+that gives the processor one stable view across an entire `process()`
+call, and a config-time `set_index_spec()` / `clear_index_spec()` pair
+that processors use to declare -- per registrant -- what to index by and
+what fields to materialize (see
+[Index spec registration](#index-spec-registration) for why this lives on
+the capability surface rather than inside extension config, and why it is
+multi-registrant).
 
 ```rust
-// A single lookup key: an AND of (resource_attribute_name, value)
-// pairs. Borrowed (&str) so the hot path never copies: names come from
-// config, values from the Arrow batch.
+// A single lookup key: a level-agnostic AND of (attribute_name, value)
+// pairs (populated from resource attributes in v1). Borrowed (&str) so
+// the hot path never copies: names come from config, values from the
+// Arrow batch.
 type LookupKey<'a> = &'a [(&'a str, &'a str)];
 
 // The field names a key is built from -- names only, no values. Owned
@@ -308,15 +337,16 @@ enum EnrichmentValue {
 // A flat map of catalog attribute-path names to values (see Provider
 // catalog). Example fields the Kubernetes provider produces:
 //   "k8s.pod.uid"             -> "abc-123"
-//   "k8s.pod.labels.app"      -> "checkout"
+//   "k8s.pod.label.app"       -> "checkout"
 //   "k8s.namespace.name"      -> "shop"
 //   "k8s.deployment.name"     -> "foo"
 //   "k8s.node.name"           -> "node-1"
 type EnrichmentRecord = HashMap<String, EnrichmentValue>;
 
-// Opaque Arc<...> over the extension's immutable MetadataTables; held
-// for one process() call.
-struct MetadataSnapshot { /* extension-private */ }
+// Opaque `Arc<dyn Any + Send + Sync>` wrapping the extension's immutable
+// `MetadataTables`; held for one `process()` call. Downcast privately by
+// the provider so `lookup()` returns `&'a EnrichmentRecord` without cloning.
+struct MetadataSnapshot(Arc<dyn Any + Send + Sync>);
 
 trait MetadataLookup {
     /// Take a snapshot once per process() call. Cheap atomic load.
@@ -441,10 +471,12 @@ How the provider backs that snapshot is private to the extension (see
 
 ### Cache structure
 
-The provider extension keeps its own object cache (for the Kubernetes
-provider, one `kube_runtime::reflector::Store<K>` per watched kind). That
-cache is the writer-side source of truth; the lookup snapshot is a
-projection derived from it.
+The provider extension keeps its own writer-side object cache (for the
+Kubernetes provider, the latest decoded pod list under
+`source.type: kubelet`, and one `kube_runtime::reflector::Store<K>` per
+watched kind once `source.type: apiserver` is added). That cache is the
+writer-side source of truth; the lookup snapshot is a projection derived
+from it.
 
 The lookup snapshot is one struct published as a single immutable
 snapshot:
@@ -579,9 +611,9 @@ example's attribute names would change accordingly.
 ```yaml
 nodes:
   enrich_resource:
-    type: processor:resource_enricher
+    type: urn:otel:processor:resource_enricher
     capabilities:
-      metadata: k8s_metadata            # binds the group-scoped extension
+      metadata_lookup: k8s_metadata     # binds the group-scoped extension
     config:
       # ----- Association rules -----
       # Each rule is a composite AND of typed sources, walked in order;
@@ -629,8 +661,8 @@ nodes:
         - k8s.namespace.name
         - k8s.deployment.name
         - k8s.node.name
-        - { from: k8s.pod.labels.app,             to: service.name }
-        - { from: k8s.pod.annotations.git-commit, to: git.commit }
+        - { from: k8s.pod.label.app,              to: service.name }
+        - { from: k8s.pod.annotation.git-commit,  to: git.commit }
 
       # ----- Conflict policy -----
       # What to do when the destination resource attribute already exists.
@@ -662,48 +694,79 @@ start are derived from the processor's `IndexSpec` (`record_fields` +
 `key_shapes`), so the extension config has no attribute list to keep in
 sync with the processor's `attributes:` block.
 
+Discovery configuration sits under a tagged `source:` block. The initial
+implementation ships `source.type: kubelet` (node-local kubelet `/pods`
+JSON polling over `reqwest` with `rustls-no-provider`, avoiding API server
+watch load and reusing the hardened polling, TLS bundle, rotated token,
+and bounded-response mechanics from closed
+[#5066](https://github.com/open-telemetry/otel-arrow/pull/5066)). API
+server list/watch discovery (`source.type: apiserver`, using `kube` and
+`kube-runtime`) is planned as a follow-up behind the same extension URN
+and snapshot store.
+
 ```yaml
-pipeline_groups:
+groups:
   agent_node_local:
     # Group-scoped extension. Instantiated once per group; bound by name
     # from any pipeline in this group.
     extensions:
       k8s_metadata:
-        type: extension:k8s_metadata
+        type: urn:otel:extension:k8s_metadata
         config:
-          # ----- Discovery / authentication / watch behavior -----
-          auth_type: service_account            # service_account | kube_config
-          kube_config:
-            path: ~                              # optional
-            context: ~                           # optional
-          api:
-            qps: 5
-            burst: 10
+          # Initial backend: node-local kubelet `/pods` polling.
+          source:
+            type: kubelet
+            endpoint: ~                 # optional; defaults to https://<HOST_IP>:10250 (IPv6 bracketed)
+            poll_interval: 10s
+            connect_timeout: 5s
+            request_timeout: 5s
+            max_response_bytes: 33554432 # 32 MiB cap
+            ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            insecure_skip_verify: false  # mutually exclusive with ca_file
+            auth:
+              type: service_account      # service_account | none
+              token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
           filter:
-            node_from_env_var: KUBE_NODE_NAME    # OR filter.node
-            namespace: ~                          # optional single-namespace narrowing
-          pod_delete_grace_period: 120s
-          watch_sync_period: 0s                  # 0s disables resync; default
+            namespace: ~                 # optional single-namespace narrowing
           exclude:
             pods:
               - name: jaeger-agent
               - name: jaeger-collector
 
-          # ----- Provider behavior toggles (not a field list) -----
-          # K8s-specific behavior that cannot be derived from the
-          # processor's `attributes:` paths. Stays here because it
-          # changes HOW the record is built, not WHICH fields it
-          # contains.
-          otel_annotations: true
+          # Follow-up backend under the same URN:
+          # source:
+          #   type: apiserver
+          #   auth_type: service_account # service_account | kube_config
+          #   kube_config:
+          #     path: ~
+          #     context: ~
+          #   api:
+          #     qps: 5
+          #     burst: 10
+          #   filter:
+          #     node_from_env_var: KUBE_NODE_NAME # OR filter.node
+          #     namespace: ~
+          #   pod_delete_grace_period: 120s
+          #   watch_sync_period: 0s
+          #   otel_annotations: true
 ```
+
+In `source.type: kubelet` mode, the provider exposes only fields
+derivable from kubelet `/pods` (pod UID, name, IP, host IP, start time,
+labels, annotations, namespace name, node name, container ID/name/image,
+direct owner reference, and `pod-template-hash`-first ReplicaSet to
+Deployment inference). Calling `validate_index_spec` with apiserver-only
+paths (such as `k8s.namespace.label.*` or `k8s.node.label.*`) fails at
+config time instead of returning silent runtime misses.
 
 A second group declares its own extension instance with its own config
 (e.g. different namespace narrowing or `ServiceAccount`); pipelines in
 that group bind by the local name and see a different cache.
 
-Because the Kubernetes provider has a **live writer** -- the
-watch/reflector streams apply/delete deltas concurrently with hot-path
-reads -- it backs its `snapshot()` with an `Arc<ArcSwap<MetadataTables>>`:
+Because the Kubernetes provider has a **live writer** (either the kubelet
+poller or, in `apiserver` mode, watch/reflector streams updating
+concurrently with hot-path reads), it backs its `snapshot()` with an
+`Arc<ArcSwap<MetadataTables>>`:
 the writer builds a new immutable `MetadataTables` and atomically swaps it
 in, and each `snapshot()` is a single lock-free atomic pointer load. This
 is the provider's implementation of the generic snapshot contract (see
@@ -717,9 +780,12 @@ So `k8s.pod.uid`, `k8s.pod.ip`, `k8s.pod.name`, `k8s.namespace.name`,
 `k8s.deployment.name`, `k8s.node.name`, `container.id`, etc. are the
 valid names that may appear in a processor's `associations:` and
 `attributes:` blocks when binding this provider. Per-key label and
-annotation paths are exposed as `k8s.pod.labels.<key>` and
-`k8s.pod.annotations.<key>` -- one path per label or annotation key; v1
-has no wildcard or glob form (see
+annotation paths are exposed using the current singular semantic
+convention prefixes `k8s.pod.label.<key>` and
+`k8s.pod.annotation.<key>` (matching vendored semconv in
+`rust/otap-dataflow/vendor/semconv/model/k8s/registry.yaml`, without
+deprecated plural aliases). Each entry names one label or annotation key;
+v1 has no wildcard or glob form (see
 [Open Questions](#open-questions)). Provider-internal value
 normalization (for example, stripping `docker://`, `containerd://`,
 `cri-o://` runtime prefixes from `container.id` on both the indexed
@@ -765,8 +831,21 @@ processor does not see it.
   visible to its pipeline -- either an engine-scoped extension or a
   group-scoped extension declared in the same group. Cross-group bindings
   to another group's group-scoped extension are rejected.
-- Within a scope unit, an extension `name:` is unique; two declarations
-  with the same name at the same scope unit are rejected.
+- Within a scope unit, an extension ID is unique; two declarations with
+  the same name at the same scope unit are rejected.
+- Shadowing across visible enclosing scopes is rejected (matching
+  `validate_context_entry_shadowing` in `crates/config`). A group may not
+  redeclare an engine-scoped extension ID, and a pipeline may not
+  redeclare an ID from its enclosing group or the engine; sibling groups
+  and sibling pipelines remain independent. This prevents silent
+  retargeting between engine, group, and per-core instances and keeps
+  reload equivalence (`ResolvedPipelineConfig::runtime_matches`)
+  unambiguous. The trade-off is that template overlays cannot override an
+  enclosing extension by reusing the same ID (operators must assign a
+  distinct ID and update the node binding), and colliding inner names
+  must be renamed before introducing a new engine-wide extension.
+  Starting strict keeps relaxing to nearest-scope shadowing
+  backwards-compatible later.
 
 ## Association
 
@@ -792,10 +871,10 @@ to an `EnrichmentRecord` in the extension's cache. The semantics are:
   [Provider catalog](#provider-catalog)). A generic predicate syntax is
   possible future work, not a v1 feature.
 
-The processor reads each rule's referenced attribute names from the Arrow
-resource attribute batch via
-[`otel_arrow_dfe_pdata::otap::transform::apply_attribute_transform`](https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/crates/pdata/src/otap/transform.rs)-style
-helpers, batched across resources to avoid per-row dispatch. Per-rule
+The processor reads each rule's referenced attribute names directly from
+the Arrow resource attribute batch using `otel_arrow_dfe_pdata::arrays`
+batch-scoped accessors, batched across resources to avoid per-row
+dispatch and owned-string allocations. Per-rule
 attribute name sets are precomputed at `Config` time into a single
 rule-scan plan so the hot path performs at most one O(R) pass per resource
 (R = referenced attribute names).
@@ -833,19 +912,21 @@ contract:
   leaf key is created by the workload and is therefore *not* knowable
   ahead of time -- Kubernetes labels and annotations being the canonical
   case. The provider publishes these as **prefixes**, not enumerated
-  keys: e.g. `k8s.pod.labels.` and `k8s.pod.annotations.` (and the
-  namespace/node equivalents). `validate_index_spec` accepts any path
-  that either exactly matches a fixed entry **or** begins with a declared
-  open-namespace prefix and has a non-empty leaf (`k8s.pod.labels.app`
-  passes because it sits under `k8s.pod.labels.`). This is what lets a
-  processor declare `k8s.pod.labels.app` without that key already
-  existing in any cached object -- validation checks the *shape* of the
-  name against the catalog, never the live cache. If the workload turns
-  out not to carry that label, the field is simply absent from the
-  record and the write is skipped (a normal miss for that field), exactly
-  as for any other field that an object happens not to have. Validation
-  rejects only a malformed open-namespace path (empty leaf, e.g.
-  `k8s.pod.labels.`) or a path under no declared prefix.
+  keys: e.g. `k8s.pod.label.` and `k8s.pod.annotation.` (and the
+  namespace/node equivalents when `source.type: apiserver` is active).
+  `validate_index_spec` accepts any path that either exactly matches a
+  fixed entry **or** begins with a declared open-namespace prefix and has
+  a non-empty leaf (`k8s.pod.label.app` passes because it sits under
+  `k8s.pod.label.`). This is what lets a processor declare
+  `k8s.pod.label.app` without that key already existing in any cached
+  object -- validation checks the *shape* of the name against the catalog,
+  never the live cache. If the workload turns out not to carry that label,
+  the field is simply absent from the record and the write is skipped (a
+  normal miss for that field), exactly as for any other field that an
+  object happens not to have. Validation rejects only a malformed
+  open-namespace path (empty leaf, e.g. `k8s.pod.label.`) or a path under
+  no declared prefix (including apiserver-only prefixes in `kubelet`
+  mode).
 - **Value normalization is a catalog concern.** Some fields need
   pre-lookup normalization before two surface forms can match (the
   Kubernetes provider, for example, strips runtime-engine prefixes from
@@ -914,14 +995,16 @@ index-spec declaration lives on the trait. The flow:
 
 #### Consequence: ordering and first-lookup misses
 
-Because `set_index_spec()` is a capability call from the processor, the
-spec reaches the extension **after** its `start()` and after initial
-discovery has begun. Lookups using a newly-declared shape or field miss
-until the back-fill completes and are counted in `lookup.miss`;
-steady state is "all declared shapes hit." The processor cannot wait
-for extension start -- the framework already guarantees that ordering --
-and cannot wait for the cache to be warm without coupling pipeline
-readiness to provider-API latency (reported as telemetry instead).
+Because `PipelineFactory::build()` resolves `require_shared()` eagerly
+before extension `start()` completes, initial specs passed to
+`set_index_spec()` against the extension's `Arc`-backed state can be
+observed before the first poll/list completes (while specs added later on
+reload or dynamic pipeline start trigger asynchronous back-fill). Lookups
+using a not-yet-populated shape or field miss until discovery or
+back-fill finishes and increment the lookup counter with outcome `miss`;
+steady state is "all declared shapes hit." The processor cannot wait for
+the cache to be warm without coupling pipeline readiness to provider-API
+latency (reported as telemetry instead).
 
 #### Per-core fan-in and per-pipeline independence
 
@@ -956,11 +1039,16 @@ design optimizes around it:
 - **Batched, not per-row.** The processor computes, for the whole batch,
   the set of `(resource_index, attribute_name -> value)` edits implied by
   the matched records and the conflict policy, then materializes the
-  updated resource-attribute array(s) once per `process()` call using the
-  same
-  [`apply_attribute_transform`](https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/crates/pdata/src/otap/transform.rs)-style
-  builder path the rest of the pipeline uses. There is no per-resource
-  array rebuild.
+  updated resource-attribute array(s) once per `process()` call through a
+  dedicated batched per-resource `ResourceAttrs` builder. Because
+  `otel_arrow_dfe_pdata::otap::transform::apply_attribute_transform`
+  applies uniform batch-wide transforms rather than per-resource lookup
+  projections, the builder decodes delta-encoded IDs, handles dictionary
+  columns, preserves OTAP default attribute values, and rebuilds
+  partial-null parent `resource` `StructArray` validity masks directly
+  (reusing the Arrow rebuild helpers from closed
+  [#5066](https://github.com/open-telemetry/otel-arrow/pull/5066)). There
+  is no per-resource array rebuild.
 - **Only the resource attribute structure is rebuilt.** Record-, scope-,
   and signal-level columns are shared by reference (`Arc`) and never
   copied; only the resource attribute array and its parent struct/offsets
@@ -1156,29 +1244,38 @@ a transient miss window during a restart or a union-growing
 
 ### Binding rules (any scope)
 
-- The extension's `start()` runs before any consumer in its scope unit
-  resolves the capability.
+- Scoped extension state is constructed before consumers in its scope
+  resolve `require_shared()` during `PipelineFactory::build()`, and the
+  extension's background task starts on the dedicated controller runtime
+  before pipeline traffic is admitted.
 - Exactly one instance per scope unit.
-- Pipelines in the scope unit drain before the extension shuts down.
-- A processor may bind any shared extension visible to its pipeline --
-  its group's own group-scoped extensions plus all engine-scoped
-  extensions. Cross-group binding to another group's group-scoped
-  extension is rejected.
+- Pipelines in the scope unit drain before the extension shuts down on
+  the normal drain path.
+- A processor may bind any shared extension visible to its pipeline: its
+  group's own group-scoped extensions plus all engine-scoped extensions.
+  Cross-group bindings and shadowing an enclosing scope's extension ID
+  are rejected (see [Config rules](#config-rules)).
 
 A provider may support both scopes; the operator picks at config time.
 
 ## Telemetry
 
 The processor is a single concrete component, so its metrics are fixed.
+Following repository telemetry guidelines (`docs/telemetry/metrics-guide.md`)
+and Weaver v2 registry checks (`semconv/registry/`,
+`semconv-codegen/metric-sets.yaml`, and regenerated
+`semconv/entity-signal-graph.svg`), outcomes are modeled as bounded
+attributes on `MeasurementMetricSet` counters rather than separate flat
+counters per outcome.
 
-| Metric | Type | Notes |
-| --- | --- | --- |
-| `lookup.attempts` | Counter | Incremented once per resource the processor inspects. |
-| `lookup.hits` | Counter | Resources whose first-match lookup hit. |
-| `lookup.miss` | Counter | Resources whose first-match lookup missed. |
-| `attribute.written` | Counter | Writes applied to a previously-absent destination attribute. |
-| `attribute.kept` | Counter | Writes skipped because the attribute existed and `conflict_policy` is `keep_existing`. |
-| `attribute.overwritten` | Counter | Writes that replaced an existing attribute under `overwrite`. |
+| Instrument | Type | Bounded attribute | Notes |
+| --- | --- | --- | --- |
+| Lookup outcomes | Counter | `hit`, `miss`, `unmatched` | Incremented once per resource inspected (`unmatched` when no rule's sources are present). |
+| Attribute write outcomes | Counter | `written`, `kept`, `overwritten` | Counts absent destination writes, skips under `keep_existing`, and replacements under `overwrite`. |
+| Config reload outcomes | Counter | `ok`, `error` | Tracks `NodeControlMsg::Config` reload attempts. |
+
+Exact semconv metric and attribute IDs are registered alongside the
+processor and extension PRs.
 
 The capability does not mandate any extension metrics. Each provider
 extension defines and documents its own metrics under its own
@@ -1192,20 +1289,20 @@ set here.
 
 ### Startup
 
-1. The engine starts each provider extension once per scope unit. The
-   extension builds its provider client and starts default discovery
-   sources; sources off by default are deferred until
-   `set_index_spec()` requires them.
-2. The engine starts pipelines. Each per-core processor resolves the
-   capability via `require_shared`, compiles its plans, derives its
-   `IndexSpec`, calls `validate_index_spec()` (a failure aborts
-   pipeline start with a config error), and then calls
-   `set_index_spec()`. The set call returns immediately; back-fill
-   runs on the extension's runtime and lookups for newly-declared
-   shapes may miss until it completes (see
+1. The controller constructs each scoped provider extension once per
+   scope unit (before consumer pipelines run `PipelineFactory::build()`).
+2. Each per-core processor resolves `metadata_lookup` eagerly via
+   `require_shared()`, compiles its plans, derives its `IndexSpec`, calls
+   `validate_index_spec()` (a failure aborts build/start with the
+   provider's reported reason; see [Provider catalog](#provider-catalog)),
+   and calls `set_index_spec()`.
+3. The controller spawns the scoped extension task on its dedicated Tokio
+   runtime before admitting pipeline traffic. The extension initializes
+   its client and runs discovery using the registered union spec; later
+   additions trigger asynchronous back-fill on that runtime (see
    [Consequence: ordering and first-lookup misses](#consequence-ordering-and-first-lookup-misses)).
-3. The pipeline reaches Ready. Telemetry flows immediately;
-   `lookup.miss` rises until cache fill completes.
+4. The pipeline reaches Ready. Telemetry flows immediately; lookup misses
+   increment until cache fill completes.
 
 The pipeline is deliberately not blocked on cache fill: coupling
 readiness to provider-API responsiveness mixes two failure domains.
@@ -1263,18 +1360,22 @@ validation focuses on user-facing scenarios.
 First useful end-to-end scenario (Kubernetes provider):
 
 - DaemonSet collector on a Kubernetes node;
-- filelog receiver tailing `/var/log/pods/*` and producing resource
-  attributes including `k8s.pod.uid`, `k8s.pod.name`, `k8s.namespace.name`,
-  `container.id`;
-- the `k8s_metadata` extension scoped to the local node only;
-- `resource_enricher_processor` associating by the default shapes and
-  writing the default metadata attribute set plus container-level fields;
+- filelog receiver tailing `/var/log/pods/*`, paired with an upstream
+  bridge supplying per-file `resource.id` grouping and resource
+  attributes `k8s.pod.uid`, `k8s.pod.name`, `k8s.namespace.name`, and
+  `container.id` (today `filelog_receiver` attaches `log.file.path` as a
+  log attribute and writes resource ID `0` for every row in a batch; see
+  [Implementation Plan](#implementation-plan));
+- the `k8s_metadata` extension scoped to the local node (initially via
+  `source.type: kubelet`);
+- `resource_enricher_processor` associating by explicit rules and writing
+  selected pod and container attributes;
 - an exporter (debug or OTLP) verifies the enrichment.
 
 Additional scenario coverage:
 
 - per-key label and annotation writes via `{from, to}` entries (e.g.
-  `from: k8s.pod.labels.app, to: service.name`);
+  `from: k8s.pod.label.app, to: service.name`);
 - writes onto an existing attribute under each `conflict_policy`
   (`keep_existing` / `overwrite`);
 - live reconfiguration of `associations` / `attributes` does not require
@@ -1292,17 +1393,43 @@ Additional scenario coverage:
   pipeline using one association shape against a provider with many
   existing objects; add a second pipeline at runtime whose `associations`
   references a new shape. Verify the extension's back-fill-progress
-  metric rises then falls, `lookup.miss` is non-zero during back-fill,
+  metric rises then falls, lookup misses are non-zero during back-fill,
   and subsequent lookups using the new shape hit. Verify another group's
   extension is unaffected.
 
+## Implementation Plan
+
+Tracked in [#5106](https://github.com/open-telemetry/otel-arrow/issues/5106):
+
+- PR 0: this design-doc sync aligning paths, config keys, scoping rules,
+  telemetry, and kubelet-first rollout with current `main`.
+- PR 1: pipeline-group and engine-scoped `Shared` capability extensions
+  hosted on a dedicated controller Tokio runtime, with snapshot redaction
+  and strict no-shadowing validation.
+- PR 2: sealed, provider-neutral, level-agnostic `MetadataLookup`
+  capability (and companion `ConnectionLookup` trait) in
+  `crates/engine/src/capability/metadata/`.
+- PR 3: read-only `OtapPdata::peer_addr()` accessor and feature-gated
+  `urn:otel:processor:resource_enricher` in `crates/contrib-nodes`
+  (resource-only v1, reusing per-resource Arrow upsert helpers from
+  [#5066](https://github.com/open-telemetry/otel-arrow/pull/5066)).
+- PR 4: feature-gated `urn:otel:extension:k8s_metadata` (`Active + Shared`)
+  in `crates/contrib-extensions`, shipping `source.type: kubelet` first
+  (reusing the hardened kubelet poller from
+  [#5066](https://github.com/open-telemetry/otel-arrow/pull/5066)).
+- PR 5: upstream `filelog_receiver` bridge assigning per-file
+  `resource.id` values and populating pod resource attributes from
+  `/var/log/pods/*` paths.
+- PR 6: `source.type: apiserver` list/watch discovery (`kube` +
+  `kube-runtime`) behind `urn:otel:extension:k8s_metadata`, adding
+  namespace/node attributes, workload kinds, and lazy per-kind reflectors.
+
 ## Open Questions
 
-1. **Lookup return type.** `Option<&EnrichmentRecord>` borrows from the
-   snapshot -- the cleanest hot-path shape, but means the snapshot guard
-   must outlive every lookup. The alternative `Option<Arc<EnrichmentRecord>>`
-   always clones an `Arc` but is simpler ownership-wise. Worth picking one
-   before the trait stabilizes.
+1. **Lookup return type (resolved).** Use `Option<&'a EnrichmentRecord>`
+   borrowing from `MetadataSnapshot(Arc<dyn Any + Send + Sync>)`. The
+   `#[capability]` proc macro already accepts method-level lifetimes and
+   synchronous `&self` methods, avoiding a per-lookup `Arc` clone.
 2. **Provider-default attribute set as a `{default: true}` entry.** v1
    requires `attributes:` to be a non-empty explicit list -- operators
    copy the recommended set from the provider's docs. An alternative
