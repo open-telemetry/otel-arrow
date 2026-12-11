@@ -103,6 +103,7 @@ impl<
             deployment_generation,
         };
         let thread_id = if matches!(launch, PipelineLaunch::Observability(..)) {
+            // Logical thread ID 0 is reserved for observability; CPU affinity uses core_id.
             0
         } else {
             self.next_thread_id()
@@ -1317,30 +1318,31 @@ impl<
         }
     }
 
-    /// Cancels and joins every active runtime recovery worker.
-    ///
-    /// Global shutdown uses this barrier before collecting instances so no new
-    /// recovery candidate can appear after the shutdown snapshot.
-    fn cancel_all_runtime_recoveries(&self) {
-        let mut state = self
+    /// Waits for fenced recovery workers without delaying shutdown dispatch to healthy producers.
+    fn wait_for_cancelled_recoveries(&self, deadline: Instant) {
+        let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for recovery in state.runtime_recoveries.values_mut() {
-            if recovery.worker_id.is_some() {
-                recovery.cancel_requested = true;
-            }
-        }
-        self.state_changed.notify_all();
-        while state
-            .runtime_recoveries
-            .values()
-            .any(|recovery| recovery.worker_id.is_some())
-        {
-            state = self
-                .state_changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut state, wait) = self
+            .state_changed
+            .wait_timeout_while(
+                state,
+                deadline.saturating_duration_since(Instant::now()),
+                |state| {
+                    state
+                        .runtime_recoveries
+                        .values()
+                        .any(|r| r.worker_id.is_some())
+                },
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if wait.timed_out() {
+            let _ = state.first_error.get_or_insert_with(|| {
+                "timed out waiting for cancelled runtime recovery".to_owned()
+            });
+            state.instance_wait_released = true;
+            self.state_changed.notify_all();
         }
     }
 
@@ -1822,9 +1824,8 @@ impl<
         self: &Arc<Self>,
         timeout_secs: u64,
     ) -> Result<(), ControlPlaneError> {
-        self.cancel_all_runtime_recoveries();
         let shutdown_timeout = Duration::from_secs(timeout_secs.max(1));
-        let deadline = Instant::now() + shutdown_timeout;
+        let requested_deadline = Instant::now() + shutdown_timeout;
 
         // Snapshot under the state lock, then send outside the lock so runtime
         // callbacks can report exits while shutdown dispatch is in progress.
@@ -1836,6 +1837,7 @@ impl<
             mut producer_senders,
             mut observability_senders,
             coordinator_reserved,
+            deadline,
         ) = {
             let mut state = self
                 .state
@@ -1869,8 +1871,14 @@ impl<
                 && (!producer_keys.is_empty() || !observability_senders.is_empty());
             state.global_shutdown_requested = true;
             state.deferred_runtime_recoveries.clear();
-            if state.global_shutdown_deadline.is_none() {
-                state.global_shutdown_deadline = Some(deadline);
+            let deadline = *state
+                .global_shutdown_deadline
+                .get_or_insert(requested_deadline);
+            // Close admission and cancel the existing workers in one critical section.
+            for recovery in state.runtime_recoveries.values_mut() {
+                if recovery.worker_id.is_some() {
+                    recovery.cancel_requested = true;
+                }
             }
             if coordinator_reserved {
                 state.global_shutdown_coordinators += 1;
@@ -1882,6 +1890,7 @@ impl<
                 producer_senders,
                 observability_senders,
                 coordinator_reserved,
+                deadline,
             )
         };
 
@@ -1929,6 +1938,7 @@ impl<
             };
 
         dispatch(producer_senders, &mut failures);
+        self.wait_for_cancelled_recoveries(deadline);
 
         if coordinator_reserved {
             let restore_senders = observability_senders.clone();
@@ -2394,16 +2404,17 @@ impl<
         self.state_changed.notify_all();
     }
 
-    /// Blocks until all non-observability instances and recovery workers finish.
+    /// Blocks until non-observability instances and recovery workers finish. After a fatal
+    /// release, retries shutdown and bounds the remaining wait by the original completion deadline.
     ///
     /// The system observability pipeline is deliberately excluded because it
     /// must remain alive to consume terminal telemetry from those producers.
-    pub(crate) fn wait_until_all_producer_instances_exit(&self) {
+    pub(crate) fn wait_until_all_producer_instances_exit(self: &Arc<Self>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.has_pending_producer_work() {
+        while state.has_pending_producer_work() && !state.instance_wait_released {
             #[cfg(test)]
             if let Some(started) = state.producer_drain_wait_started.take() {
                 let _ = started.send(());
@@ -2411,6 +2422,28 @@ impl<
             state = self
                 .state_changed
                 .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.has_pending_producer_work() {
+            // A full control queue may have rejected the initial fatal shutdown.
+            drop(state);
+            let _ = self.request_shutdown_all(10);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = pipeline_shutdown_completion_deadline(
+                state
+                    .global_shutdown_deadline
+                    .expect("shutdown established the producer deadline"),
+            );
+            let (_state, _) = self
+                .state_changed
+                .wait_timeout_while(
+                    state,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |state| state.has_pending_producer_work(),
+                )
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }

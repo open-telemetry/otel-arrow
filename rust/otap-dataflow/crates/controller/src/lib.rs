@@ -2081,6 +2081,8 @@ impl<
         if run_mode == RunMode::ParkMainThread {
             runtime.wait_until_global_shutdown_drains_or_released();
         }
+        // A failure that initiated shutdown takes precedence over errors from teardown.
+        let initiating_pipeline_error = runtime.take_runtime_error();
 
         // Stop controller-owned metric producers before waiting for the phased
         // runtime shutdown to finish. The system observability pipeline remains
@@ -2108,18 +2110,21 @@ impl<
         }
         drop(controller_telemetry_guard);
 
+        let mut shutdown_error = None;
         if run_mode == RunMode::ShutdownWhenDone {
             // request_shutdown_all skips observability until a timed-out coordinator returns.
             let _ = runtime.wait_for_global_shutdown_completion();
             if let Err(error) = control_plane.shutdown_all(10) {
-                return Err(Error::PipelineRuntimeError {
+                shutdown_error = Some(Error::PipelineRuntimeError {
                     source: Box::new(std::io::Error::other(format!(
-                        "failed to stop system observability after producers exited: {error:?}"
+                        "failed to dispatch final pipeline shutdown: {error:?}"
                     ))),
                 });
             }
             let _ = runtime.wait_for_global_shutdown_completion();
-            runtime.wait_until_all_instances_exit();
+            if shutdown_error.is_none() {
+                runtime.wait_until_all_instances_exit();
+            }
         }
 
         if run_mode == RunMode::ParkMainThread {
@@ -2159,7 +2164,10 @@ impl<
             .map(|listener| listener.shutdown_and_join())
             .transpose();
 
-        if let Some(err) = memory_limiter_error {
+        if let Some(err) = initiating_pipeline_error
+            .or(shutdown_error)
+            .or(memory_limiter_error)
+        {
             return Err(err);
         }
         let _ = admin_server_result?;
@@ -3279,7 +3287,18 @@ groups: {{}}
         }
     }
 
-    fn assert_bootstrap_failure_stops_launches_and_preserves_error(run_mode: RunMode) {
+    fn assert_bootstrap_failure_preserves_error(
+        run_mode: RunMode,
+        fail_after_extension_start: bool,
+    ) {
+        // Each case runs in its own child process. The receiver factory is a function pointer.
+        static EXTENSION_STARTED: std::sync::OnceLock<std::sync::Barrier> =
+            std::sync::OnceLock::new();
+        if fail_after_extension_start {
+            EXTENSION_STARTED
+                .set(std::sync::Barrier::new(2))
+                .expect("child owns its handoff");
+        }
         fn fail_receiver_build(
             _pipeline_ctx: PipelineContext,
             _node: otel_arrow_dfe_engine::node::NodeId,
@@ -3287,6 +3306,9 @@ groups: {{}}
             _receiver_config: &ReceiverConfig,
             _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
         ) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+            if let Some(started) = EXTENSION_STARTED.get() {
+                let _ = started.wait();
+            }
             Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                 error: "bootstrap receiver build failed".to_owned(),
             })
@@ -3313,12 +3335,17 @@ groups: {{}}
             TEST_OBSERVABILITY_EXPORTERS,
             &[],
         );
-        // A post-cancellation admin startup would overwrite the pipeline error with a bind error.
+        // Keep the address occupied through teardown so any attempted admin bind fails.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve admin address");
         let address = listener.local_addr().expect("admin address");
         let cores = core_affinity::get_core_ids().expect("process affinity");
         let core =
             Controller::<()>::process_visible_core_ids(&cores, &NumaTopology::detect())[0].id;
+        let next_pipeline = if fail_after_extension_start {
+            ""
+        } else {
+            "      second: *pipeline"
+        };
         let config = OtelDataflowSpec::from_yaml(&format!(
             r#"
 version: otel_dataflow/v1
@@ -3360,7 +3387,7 @@ groups:
         connections:
           - from: receiver
             to: exporter
-      second: *pipeline
+{next_pipeline}
 "#,
         ))
         .expect("bootstrap failure config");
@@ -3375,6 +3402,9 @@ groups:
                 Ok(Box::new(move |_| {
                     Box::pin(async move {
                         started_tx.send(()).expect("record extension startup");
+                        if let Some(started) = EXTENSION_STARTED.get() {
+                            let _ = started.wait();
+                        }
                         Ok(())
                     })
                 }))
@@ -3384,8 +3414,10 @@ groups:
         let mut controller = Controller::new(&FACTORY);
         // Observe the fatal shutdown before bootstrap can attempt its next launch.
         // The subprocess deadline bounds this real controller lifecycle wait.
-        controller.after_bootstrap_launch =
-            Some(ControllerRuntime::wait_until_global_shutdown_drains_or_released);
+        if !fail_after_extension_start {
+            controller.after_bootstrap_launch =
+                Some(ControllerRuntime::wait_until_global_shutdown_drains_or_released);
+        }
         let error = controller
             .run_with_mode(config, run_mode, options)
             .expect_err("the original bootstrap failure must reach the caller");
@@ -3396,12 +3428,14 @@ groups:
                     .contains("bootstrap receiver build failed"),
             "shutdown must preserve the original failure: {error}"
         );
-        assert!(
-            matches!(
-                started_rx.try_recv(),
+        assert_eq!(
+            started_rx.try_recv(),
+            if fail_after_extension_start {
+                Ok(())
+            } else {
                 Err(std_mpsc::TryRecvError::Disconnected)
-            ),
-            "bootstrap cancellation must drop prepared extensions without starting them"
+            },
+            "extension starts only when failure follows the bootstrap cancellation check"
         );
         let context = context_rx
             .recv_timeout(Duration::from_secs(5))
@@ -3448,7 +3482,7 @@ groups:
             );
             return;
         }
-        assert_bootstrap_failure_stops_launches_and_preserves_error(RunMode::ShutdownWhenDone);
+        assert_bootstrap_failure_preserves_error(RunMode::ShutdownWhenDone, false);
     }
 
     /// Scenario: a parked controller encounters a fatal bootstrap failure with an unavailable admin address.
@@ -3461,7 +3495,20 @@ groups:
             );
             return;
         }
-        assert_bootstrap_failure_stops_launches_and_preserves_error(RunMode::ParkMainThread);
+        assert_bootstrap_failure_preserves_error(RunMode::ParkMainThread, false);
+    }
+
+    /// Scenario: the final bootstrap receiver fails after controller extensions start and the admin port is occupied.
+    /// Guarantees: teardown reports the initiating receiver build failure, not the concurrent admin bind error.
+    #[test]
+    fn late_bootstrap_failure_is_not_masked_by_admin_bind_error() {
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::late_bootstrap_failure_is_not_masked_by_admin_bind_error",
+            );
+            return;
+        }
+        assert_bootstrap_failure_preserves_error(RunMode::ShutdownWhenDone, true);
     }
 
     /// Scenario: an unread stdout pipe times out during the final drain, and the warning

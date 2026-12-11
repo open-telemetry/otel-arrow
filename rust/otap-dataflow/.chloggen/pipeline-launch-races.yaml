@@ -18,4 +18,4 @@ issues: [4490]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Automatic shutdown waits for recovery; explicit shutdown can cancel it. Rollback restores readiness without inheriting earlier failures. Delete waits for recovery or returns a conflict during launch or failed exit. Startup preserves pipeline errors and rejects placements with no visible CPUs.
+subtext: Automatic shutdown waits for recovery; explicit shutdown bounds cancellation. Fatal startup errors no longer hang shutdown or get masked by admin errors. Rollback restores readiness. Delete waits for recovery or conflicts during launch or failed exit. Startup rejects placements with no visible CPUs.

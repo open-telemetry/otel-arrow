@@ -11987,6 +11987,161 @@ fn rollout_reservation_preserves_cancelled_recovery_work() {
     );
 }
 
+/// Scenario: a second core fails while shutdown is cancelling a worker that still owns core 0.
+/// Guarantees: cancellation fences further recoveries and the healthy producer receives the
+/// deadline established before cancellation, not a fresh timeout after the worker leaves.
+#[test]
+fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
+    let config = engine_config_with_pipeline(&format!(
+        "        policies:\n          runtime_recovery:\n            enabled: true\n            initial_backoff: 60s\n            max_backoff: 60s\n{}",
+        simple_pipeline_yaml()
+    ));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let pipeline = PipelineKey::new("g1".into(), "p1".into());
+    let worker_key = (pipeline.clone(), 0);
+    {
+        let mut state = runtime.state.lock().expect("state");
+        let context_bindings = Arc::clone(&state.latest_context_bindings);
+        _ = state.runtime_recoveries.insert(
+            worker_key.clone(),
+            RuntimeRecoveryState {
+                serving_generation: 0,
+                context_bindings,
+                restart_count: 0,
+                ready_since: None,
+                worker_id: Some(0),
+                candidate_generation: None,
+                cancel_requested: false,
+            },
+        );
+    }
+    let _failing =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let (healthy, received) = deadline_notifying_admin_sender();
+    let healthy_key = deployed_key("g1", "p1", 2, 0);
+    register_runtime_instance_with_sender(
+        &runtime,
+        healthy_key.clone(),
+        healthy,
+        RuntimeInstanceLifecycle::Active,
+    );
+
+    let (admission_closed, deadline, new_workers) = thread::scope(|scope| {
+        let shutdown = scope.spawn(|| runtime.request_shutdown_all(30));
+        let (state, _) = runtime
+            .state_changed
+            .wait_timeout_while(
+                runtime.state.lock().expect("state"),
+                Duration::from_secs(30),
+                |state| !state.runtime_recoveries[&worker_key].cancel_requested,
+            )
+            .expect("wait for core 0 cancellation");
+        let admission_closed = state.global_shutdown_requested;
+        let deadline = state.global_shutdown_deadline;
+        drop(state);
+        runtime.note_instance_exit(
+            deployed_key("g1", "p1", 1, 0),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("second core failed".into())),
+        );
+        let workers = std::mem::take(&mut *runtime.recovery_workers.lock().expect("workers"));
+        let new_workers = workers.len();
+        {
+            let mut state = runtime.state.lock().expect("state");
+            state
+                .runtime_recoveries
+                .get_mut(&worker_key)
+                .expect("held worker")
+                .worker_id = None;
+            // Clean up any worker the regression admitted before asserting.
+            if let Some(worker) = state.runtime_recoveries.get_mut(&(pipeline, 1)) {
+                worker.cancel_requested = true;
+            }
+            runtime.state_changed.notify_all();
+        }
+        for worker in workers {
+            worker.join().expect("join unexpected recovery");
+        }
+        shutdown
+            .join()
+            .expect("shutdown thread")
+            .expect("healthy producer accepts shutdown");
+        (admission_closed, deadline, new_workers)
+    });
+    let (_, dispatched_deadline) = received
+        .try_recv()
+        .expect("healthy producer received shutdown");
+    runtime.note_instance_exit(healthy_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert_eq!(
+        new_workers, 0,
+        "core 1 started a new recovery after core 0 was marked for cancellation"
+    );
+    assert!(admission_closed);
+    assert_eq!(deadline, Some(dispatched_deadline));
+}
+
+/// Scenario: a fatal build failure releases automatic shutdown while a peer's full control
+/// queue has rejected shutdown and the peer never reports an exit.
+/// Guarantees: shutdown retries once the queue has room, bounds the drain, and retains the build error.
+#[test]
+fn fatal_shutdown_does_not_wait_forever_for_a_stalled_producer() {
+    let config = engine_config_with_pipeline(&format!(
+        "        policies:\n          runtime_recovery:\n            enabled: false\n{}",
+        simple_pipeline_yaml()
+    ));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _failing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill control queue");
+    let peer = deployed_key("g1", "p1", 1, 0);
+    register_runtime_instance_with_sender(
+        &runtime,
+        peer.clone(),
+        Arc::new(sender),
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 0, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("peer build failure".into())),
+    );
+    assert!(runtime.state.lock().expect("state").instance_wait_released);
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+
+    let (done_tx, done_rx) = std_mpsc::channel();
+    let drained = thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            runtime.wait_until_all_producer_instances_exit();
+            done_tx.send(()).expect("report drain completion");
+        });
+        let drained = done_rx.recv_timeout(Duration::from_secs(30));
+        // Release the blocked waiter on the broken implementation before reporting the failure.
+        runtime.note_instance_exit(peer, RuntimeInstanceExit::Success);
+        waiter.join().expect("producer drain waiter");
+        drained
+    });
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(
+        matches!(queue.try_recv(), Ok(RuntimeControlMsg::Shutdown { .. })),
+        "the retained sender must receive the shutdown retry"
+    );
+    assert!(
+        runtime
+            .take_runtime_error()
+            .expect("fatal error")
+            .to_string()
+            .contains("peer build failure")
+    );
+    drained.expect("fatal release must bound the wait even when the producer never exits");
+}
+
 /// Scenario: global shutdown arrives while a rollout holds the last producer's failed exit.
 /// Guarantees: explicit shutdown drains without waiting for the rollout or starting a replacement on release.
 #[test]
