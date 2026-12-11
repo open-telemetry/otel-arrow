@@ -99,6 +99,13 @@ impl<'a> StyledBufWriter<'a> {
         self.buf.position() as usize
     }
 
+    /// Remaining content bytes before the reserved trailing newline.
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.cap.saturating_sub(self.position())
+    }
+
     /// Check if the buffer is full (position >= content capacity).
     #[inline]
     #[must_use]
@@ -119,8 +126,7 @@ impl<'a> StyledBufWriter<'a> {
 impl Write for StyledBufWriter<'_> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let pos = self.buf.position() as usize;
-        let remaining = self.cap.saturating_sub(pos);
+        let remaining = self.remaining();
         let n = buf.len().min(remaining);
         self.buf.write(&buf[..n])
     }
@@ -352,7 +358,7 @@ impl StyledBufWriter<'_> {
                     let _ = self.write_all(b", ");
                 }
                 first = false;
-                let _ = self.write_all(attr.key());
+                self.write_escaped_text(attr.key());
                 let _ = self.write_all(b"=");
                 match attr.value() {
                     Some(v) => self.write_any_value(&v),
@@ -365,12 +371,59 @@ impl StyledBufWriter<'_> {
         }
     }
 
+    /// Write untrusted text while escaping control characters so console output
+    /// stays single-line and free of terminal control sequences.
+    fn write_escaped_text(&mut self, bytes: &[u8]) {
+        let remaining = self.remaining();
+        if remaining == 0 || bytes.is_empty() {
+            return;
+        }
+        // Every input byte emits at least one output byte, so at most `remaining`
+        // input bytes can contribute output; keep up to 3 extra bytes when scanning
+        // UTF-8 so a scalar straddling `remaining` is not misread as invalid.
+        let prefix = &bytes[..bytes.len().min(remaining)];
+        if prefix.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+            let _ = self.write_all(prefix);
+            return;
+        }
+        let scan = &bytes[..bytes.len().min(remaining.saturating_add(3))];
+        for chunk in scan.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if self.is_full() {
+                    return;
+                }
+                if c.is_control() {
+                    for escaped in c.escape_debug() {
+                        if self.is_full() {
+                            return;
+                        }
+                        let mut buf = [0u8; 4];
+                        let _ = self.write_all(escaped.encode_utf8(&mut buf).as_bytes());
+                    }
+                } else {
+                    let mut buf = [0u8; 4];
+                    let encoded = c.encode_utf8(&mut buf).as_bytes();
+                    if encoded.len() > self.remaining() {
+                        return;
+                    }
+                    let _ = self.write_all(encoded);
+                }
+            }
+            for &b in chunk.invalid() {
+                if self.is_full() {
+                    return;
+                }
+                let _ = write!(self, "\\x{b:02x}");
+            }
+        }
+    }
+
     /// Write an AnyValue to buffer (strings unquoted).
     fn write_any_value<'b>(&mut self, value: &impl AnyValueView<'b>) {
         match value.value_type() {
             ValueType::String => {
                 if let Some(s) = value.as_string() {
-                    let _ = self.write_all(s);
+                    self.write_escaped_text(s);
                 }
             }
             ValueType::Int64 => {
@@ -423,7 +476,7 @@ impl StyledBufWriter<'_> {
                             let _ = self.write_all(b", ");
                         }
                         first = false;
-                        let _ = self.write_all(kv.key());
+                        self.write_escaped_text(kv.key());
                         if let Some(val) = kv.value() {
                             let _ = self.write_all(b"=");
                             self.write_any_value(&val);
@@ -473,7 +526,7 @@ impl StyledBufWriter<'_> {
             },
         };
         self.write_styled(code, |w| {
-            let _ = w.write_all(text);
+            w.write_escaped_text(text);
         });
         let _ = self.write_all(b" ");
     }
@@ -977,6 +1030,85 @@ mod tests {
         ] {
             assert_eq!(ConsoleWriter::target_stream(&level), StreamId::Stderr);
         }
+    }
+
+    /// Scenario: Log body, attributes, keys, and nested map/array strings contain newlines and terminal escapes.
+    /// Guarantees: Console formatting keeps output single-line and escapes control characters across nested values.
+    #[test]
+    fn console_formatter_escapes_control_chars_in_nested_values() {
+        let proto_record = ProtoLogRecord {
+            body: Some(AnyValue::new_string(
+                "line1\nINFO fake\x1b[31mred\r\"quoted\"",
+            )),
+            attributes: vec![
+                KeyValue::new("k\ne", AnyValue::new_string("v\x1b[0m")),
+                KeyValue::new(
+                    "episode.start_event",
+                    AnyValue::new_kvlist(vec![
+                        KeyValue::new("body", AnyValue::new_string("nested\nbody\x1b[32m")),
+                        KeyValue::new(
+                            "nested\rkey",
+                            AnyValue::new_array(vec![AnyValue::new_string("item\t1\n2")]),
+                        ),
+                    ]),
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let record = LogRecord {
+            callsite_id: tracing::callsite::Identifier(&TEST_CALLSITE),
+            body_attrs_bytes: Bytes::from(proto_record.encode_to_vec()),
+            dropped_attributes_count: 0,
+            context: LogContext::new(),
+        };
+
+        let output = format_log_record_to_string(None, &record);
+        assert!(output.ends_with('\n'));
+        let line = &output[..output.len() - 1];
+        assert!(
+            !line.chars().any(char::is_control),
+            "unexpected control char in console line: {line:?}"
+        );
+        assert!(line.contains(r#"line1\nINFO fake\u{1b}[31mred\r"quoted""#));
+        assert!(line.contains(r#"k\ne=v\u{1b}[0m"#));
+        assert!(line.contains(r#"body=nested\nbody\u{1b}[32m"#));
+        assert!(line.contains(r#"nested\rkey=[item\t1\n2]"#));
+    }
+
+    #[test]
+    fn write_escaped_text_respects_utf8_boundary_and_large_prefix_cap() {
+        // 5 content bytes + reserved '\n': "abc" (3 bytes) leaves 2 bytes, so the
+        // 4-byte emoji straddling the boundary must be skipped rather than split
+        // or misclassified as invalid UTF-8.
+        let mut buf = [0u8; 6];
+        let mut w = StyledBufWriter::new(&mut buf, ColorMode::NoColor);
+        w.write_escaped_text("abc\u{1F600}xyz".as_bytes());
+        w.finish_line();
+        let pos = w.position();
+        assert_eq!(&buf[..pos], b"abc\n");
+
+        // Large printable and UTF-8/control inputs truncate cleanly at valid UTF-8.
+        let big_ascii = vec![b'a'; 1 << 20];
+        let mut small = [0u8; 64];
+        let mut w = StyledBufWriter::new(&mut small, ColorMode::NoColor);
+        w.write_escaped_text(&big_ascii);
+        w.finish_line();
+        let pos = w.position();
+        let line = std::str::from_utf8(&small[..pos]).expect("valid UTF-8");
+        assert_eq!(line.len(), 64);
+        assert!(line.ends_with('\n'));
+
+        let mut big_utf8 = String::from("\n");
+        big_utf8.push_str(&"\u{00E9}".repeat(512 * 1024));
+        let mut small = [0u8; 64];
+        let mut w = StyledBufWriter::new(&mut small, ColorMode::NoColor);
+        w.write_escaped_text(big_utf8.as_bytes());
+        w.finish_line();
+        let pos = w.position();
+        let line = std::str::from_utf8(&small[..pos]).expect("valid UTF-8");
+        assert!(line.starts_with(r"\n"));
+        assert!(line.ends_with('\n'));
     }
 
     static TEST_CALLSITE: TestCallsite = TestCallsite;
