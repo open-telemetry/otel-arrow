@@ -892,11 +892,356 @@ where
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for observed status predicate on {}:{}",
+            "timed out waiting for observed status predicate on {}:{}\n{}",
             pipeline_key.pipeline_group_id(),
-            pipeline_key.pipeline_id()
+            pipeline_key.pipeline_id(),
+            describe_pipeline_recovery_state(runtime, pipeline_key)
         );
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Renders a bounded snapshot of observed status and controller recovery
+/// bookkeeping for one logical pipeline, for use in timeout messages.
+///
+/// The observed-state snapshot is cloned and released before the controller
+/// lock is taken, so this never nests the two locks and cannot deadlock with
+/// recovery workers. Output size is bounded by the pipeline's instances,
+/// assigned cores, and deferred exits.
+fn describe_pipeline_recovery_state(
+    runtime: &ControllerRuntime<()>,
+    pipeline_key: &PipelineKey,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match runtime.observed_state_handle.pipeline_status(pipeline_key) {
+        Some(status) => {
+            let mut serving: Vec<_> = status
+                .serving_generations()
+                .iter()
+                .map(|(core, generation)| (*core, *generation))
+                .collect();
+            serving.sort_unstable();
+            let _ = writeln!(
+                out,
+                "observed: total_cores={} running_cores={} readiness={} active_generation={:?} serving_generations={serving:?}",
+                status.total_cores(),
+                status.running_cores(),
+                status.readiness(),
+                status.active_generation(),
+            );
+            let mut instances: Vec<_> = status.per_instance().iter().collect();
+            instances.sort_by_key(|(key, _)| (key.core_id, key.deployment_generation));
+            for (key, instance) in instances {
+                let _ = writeln!(
+                    out,
+                    "  observed instance core={} generation={} phase={:?} accepted={:?} ready={:?}",
+                    key.core_id,
+                    key.deployment_generation,
+                    instance.phase(),
+                    instance.accepted_condition().status,
+                    instance.ready_condition().status,
+                );
+            }
+        }
+        None => {
+            let _ = writeln!(out, "observed: no pipeline status");
+        }
+    }
+
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let same_pipeline = |key: &DeployedPipelineKey| {
+        key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+            && key.pipeline_id == *pipeline_key.pipeline_id()
+    };
+    let _ = writeln!(
+        out,
+        "controller: active_rollout={:?} reservation={:?} active_shutdown={} generation_counter={:?} active_instances={} first_error={:?}",
+        state.active_rollouts.get(pipeline_key),
+        state
+            .pipeline_operation_reservations
+            .get(pipeline_key)
+            .map(|reservation| (reservation.reservation_id, reservation.kind)),
+        state.active_shutdowns.contains_key(pipeline_key),
+        state.generation_counters.get(pipeline_key),
+        state.active_instances,
+        state.first_error,
+    );
+    let mut instances: Vec<_> = state
+        .runtime_instances
+        .iter()
+        .filter(|(key, _)| same_pipeline(key))
+        .collect();
+    instances.sort_by_key(|(key, _)| (key.core_id, key.deployment_generation));
+    for (key, instance) in instances {
+        let lifecycle = match &instance.lifecycle {
+            RuntimeInstanceLifecycle::Active => "active".to_owned(),
+            RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => {
+                "exited(success)".to_owned()
+            }
+            RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(error)) => {
+                format!("exited(error: {})", error.message)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  runtime instance core={} generation={} lifecycle={lifecycle} control_sender={}",
+            key.core_id,
+            key.deployment_generation,
+            instance.control_sender.is_some(),
+        );
+    }
+    let mut recoveries: Vec<_> = state
+        .runtime_recoveries
+        .iter()
+        .filter(|((key, _), _)| key == pipeline_key)
+        .collect();
+    recoveries.sort_by_key(|((_, core_id), _)| *core_id);
+    for ((_, core_id), recovery) in recoveries {
+        let _ = writeln!(
+            out,
+            "  recovery core={core_id} serving_generation={} candidate_generation={:?} worker_id={:?} restart_count={} cancel_requested={} ready={}",
+            recovery.serving_generation,
+            recovery.candidate_generation,
+            recovery.worker_id,
+            recovery.restart_count,
+            recovery.cancel_requested,
+            recovery.ready_since.is_some(),
+        );
+    }
+    let mut deferred: Vec<_> = state
+        .deferred_runtime_recoveries
+        .iter()
+        .filter(|(key, _)| same_pipeline(key))
+        .collect();
+    deferred.sort_by_key(|(key, _)| (key.core_id, key.deployment_generation));
+    for (key, (_, error)) in deferred {
+        let _ = writeln!(
+            out,
+            "  deferred recovery core={} generation={} error={}",
+            key.core_id, key.deployment_generation, error.message
+        );
+    }
+    let mut pending: Vec<_> = state
+        .pending_instance_exits
+        .keys()
+        .filter(|key| same_pipeline(key))
+        .collect();
+    pending.sort_by_key(|key| (key.core_id, key.deployment_generation));
+    for key in pending {
+        let _ = writeln!(
+            out,
+            "  pending exit core={} generation={}",
+            key.core_id, key.deployment_generation
+        );
+    }
+    out
+}
+
+/// Returns the observed phase for one `(core, generation)` runtime instance.
+fn observed_phase(
+    status: &PipelineStatus,
+    core_id: usize,
+    deployment_generation: u64,
+) -> Option<PipelinePhase> {
+    status
+        .instance_status(core_id, deployment_generation)
+        .map(|instance| instance.phase())
+}
+
+/// Waits for an actual successful terminal exit. Cleanup keeps shutdown
+/// ownership, so pruning cannot erase the result before it is inspected.
+fn try_wait_for_runtime_instance_stopped(
+    runtime: &ControllerRuntime<()>,
+    deployed_key: &DeployedPipelineKey,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        match state.runtime_instances.get(deployed_key) {
+            Some(instance) => match &instance.lifecycle {
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => return Ok(()),
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(error)) => {
+                    return Err(format!(
+                        "core {} generation {} exited with error: {}",
+                        deployed_key.core_id, deployed_key.deployment_generation, error.message
+                    ));
+                }
+                RuntimeInstanceLifecycle::Active => {}
+            },
+            None => {
+                return Err(format!(
+                    "core {} generation {} lost its terminal result before cleanup",
+                    deployed_key.core_id, deployed_key.deployment_generation
+                ));
+            }
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!(
+                "timed out waiting for core {} generation {} to stop",
+                deployed_key.core_id, deployed_key.deployment_generation
+            ));
+        };
+        state = runtime
+            .state_changed
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+}
+
+/// Stops the background work a recovery test caused for one pipeline and
+/// waits for it to complete.
+///
+/// Recovery workers and replacement runtime threads are detached by the
+/// controller, so completion is observed through the controller's own
+/// barriers instead of join handles: workers are cancelled and must release
+/// their fencing tokens, then every active instance backed by a runtime thread
+/// is sent shutdown and must report its terminal exit. Instances the test
+/// registered without a thread are skipped. The sequence repeats until neither
+/// remains, so a replacement that fails while stopping cannot leave a new
+/// worker behind. Every wait is bounded; failures are returned, not swallowed.
+fn stop_pipeline_background_work(
+    runtime: &ControllerRuntime<()>,
+    pipeline_key: &PipelineKey,
+    test_registered: &[DeployedPipelineKey],
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut errors = Vec::new();
+
+    // Mark this pipeline as shutting down *before* inspecting or cancelling
+    // workers. This is the same ownership gate schedule_runtime_recovery checks,
+    // including after an exit callback drops the mutex. Leave it in place until
+    // the test runtime is destroyed so even late exit callbacks cannot restart.
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = state
+            .active_shutdowns
+            .entry(pipeline_key.clone())
+            .or_insert_with(|| "recovery-test-cleanup".to_owned());
+    }
+    runtime.state_changed.notify_all();
+
+    loop {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((key, _), recovery) in &mut state.runtime_recoveries {
+            if key == pipeline_key && recovery.worker_id.is_some() {
+                recovery.cancel_requested = true;
+            }
+        }
+        runtime.state_changed.notify_all();
+        while state
+            .runtime_recoveries
+            .iter()
+            .any(|((key, _), recovery)| key == pipeline_key && recovery.worker_id.is_some())
+        {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                errors.push("recovery workers did not release ownership".to_owned());
+                return errors;
+            };
+            state = runtime
+                .state_changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+
+        // Keep terminal results until they have been checked. An error is not
+        // evidence of successful cleanup, even if the instance has stopped.
+        let same_pipeline = |key: &DeployedPipelineKey| {
+            key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                && key.pipeline_id == *pipeline_key.pipeline_id()
+                && !test_registered.contains(key)
+        };
+        let active: Vec<_> = state
+            .runtime_instances
+            .iter()
+            .filter(|(key, instance)| {
+                same_pipeline(key) && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+            })
+            .map(|(key, instance)| (key.clone(), instance.control_sender.is_some()))
+            .collect();
+        if active.is_empty() {
+            for (key, instance) in &state.runtime_instances {
+                if same_pipeline(key)
+                    && let RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(error)) =
+                        &instance.lifecycle
+                {
+                    errors.push(format!(
+                        "core {} generation {} exited with error: {}",
+                        key.core_id, key.deployment_generation, error.message
+                    ));
+                }
+            }
+            errors.sort();
+            errors.dedup();
+            return errors;
+        }
+        drop(state);
+        for (key, needs_signal) in &active {
+            if *needs_signal
+                && let Err(error) =
+                    runtime.request_instance_shutdown(key, 2, "recovery test cleanup")
+            {
+                errors.push(format!(
+                    "core {} generation {} rejected shutdown: {error}",
+                    key.core_id, key.deployment_generation
+                ));
+            }
+        }
+        for (key, _) in &active {
+            if let Err(error) = try_wait_for_runtime_instance_stopped(runtime, key, deadline) {
+                errors.push(error);
+                if Instant::now() >= deadline {
+                    return errors;
+                }
+            }
+        }
+    }
+}
+
+/// Runs [`stop_pipeline_background_work`] when a recovery test ends, on both
+/// the success path and while unwinding from a failed assertion.
+///
+/// Cleanup failures fail the test on the success path. While unwinding they
+/// are written to stderr with a state snapshot, because a second panic would
+/// abort the test process.
+struct RecoveryTestCleanup<'a> {
+    runtime: &'a ControllerRuntime<()>,
+    pipeline_key: PipelineKey,
+    test_registered: Vec<DeployedPipelineKey>,
+}
+
+impl Drop for RecoveryTestCleanup<'_> {
+    fn drop(&mut self) {
+        let errors =
+            stop_pipeline_background_work(self.runtime, &self.pipeline_key, &self.test_registered);
+        if errors.is_empty() {
+            return;
+        }
+        let report = format!(
+            "recovery test cleanup failed: {}\n{}",
+            errors.join("; "),
+            describe_pipeline_recovery_state(self.runtime, &self.pipeline_key)
+        );
+        if thread::panicking() {
+            eprintln!("{report}");
+        } else {
+            panic!("{report}");
+        }
     }
 }
 
@@ -11026,9 +11371,11 @@ fn runtime_error_recovers_failed_core_on_new_generation() {
 }
 
 /// Scenario: one serving core fails during rollout reservation and another
-/// fails after active rollout insertion, with backoff shorter than both gaps.
-/// Guarantees: both recoveries remain deferred through explicit ownership and
-/// start only after the rollout releases the pipeline.
+/// fails after active rollout insertion, with recovery backoff far shorter
+/// than either ownership window.
+/// Guarantees: both recoveries remain deferred through reservation and active
+/// rollout ownership, start only after the rollout releases the pipeline, and
+/// leave both cores observed running on distinct replacement generations.
 #[test]
 fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
     let config = engine_config_with_pipeline(
@@ -11058,6 +11405,17 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
     );
     let runtime = test_runtime_with_factory(&config, &RECOVERY_TEST_PIPELINE_FACTORY);
     let _runner = ObservedStateRunner::start(&runtime);
+    // Declared after the runner so it drops first: it stops recovery workers
+    // and replacement runtimes, on success and failure paths, while observed
+    // state is still being consumed.
+    let _cleanup = RecoveryTestCleanup {
+        runtime: &runtime,
+        pipeline_key: PipelineKey::new("g1".into(), "p1".into()),
+        test_registered: vec![
+            deployed_key("g1", "p1", 0, 0),
+            deployed_key("g1", "p1", 1, 0),
+        ],
+    };
     register_existing_pipeline(&runtime, &config);
     let _core0_rx =
         register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
@@ -11067,20 +11425,35 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
     report_ready(&runtime, deployed_key("g1", "p1", 1, 0));
 
     let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
+    // Start the failure scenario only after both generation-0 instances are
+    // observed running, so later observed transitions are attributable to it.
+    let _ = wait_for_observed_status(&runtime, &pipeline_key, |status| {
+        status.total_cores() == 2
+            && status.running_cores() == 2
+            && observed_phase(status, 0, 0) == Some(PipelinePhase::Running)
+            && observed_phase(status, 1, 0) == Some(PipelinePhase::Running)
+    });
+
     let reservation = runtime
         .begin_pipeline_operation_reservation(pipeline_key.clone(), PipelineOperationKind::Rollout)
         .expect("rollout ownership should be reserved");
+    // note_instance_exit applies the exit and runs schedule_runtime_recovery on
+    // this thread, so ownership-based deferral is complete when it returns.
     runtime.note_instance_exit(
         deployed_key("g1", "p1", 0, 0),
         RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("boom".to_owned())),
     );
-    thread::sleep(Duration::from_millis(25));
 
     {
         let mut state = runtime
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            state
+                .pipeline_operation_reservations
+                .contains_key(&pipeline_key)
+        );
         assert!(
             state
                 .deferred_runtime_recoveries
@@ -11096,12 +11469,39 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
             .active_rollouts
             .insert(pipeline_key.clone(), "rollout-handoff".to_owned());
     }
+    // Releasing the reservation resumes deferred work synchronously, but the
+    // active rollout inserted above must keep the core-0 failure deferred.
     drop(reservation);
+    {
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !state
+                .pipeline_operation_reservations
+                .contains_key(&pipeline_key)
+        );
+        assert_eq!(
+            state.active_rollouts.get(&pipeline_key).map(String::as_str),
+            Some("rollout-handoff")
+        );
+        assert!(
+            state
+                .deferred_runtime_recoveries
+                .contains_key(&deployed_key("g1", "p1", 0, 0))
+        );
+        assert!(
+            !state
+                .runtime_recoveries
+                .contains_key(&(pipeline_key.clone(), 0))
+        );
+        assert_eq!(state.generation_counters.get(&pipeline_key), Some(&1));
+    }
     runtime.note_instance_exit(
         deployed_key("g1", "p1", 1, 0),
         RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("boom sibling".to_owned())),
     );
-    thread::sleep(Duration::from_millis(25));
 
     {
         let state = runtime
@@ -11130,10 +11530,29 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
         );
         assert_eq!(state.generation_counters.get(&pipeline_key), Some(&1));
     }
+    // Both failures are observed before ownership is released, so the final
+    // readiness wait cannot be satisfied by stale generation-0 running state,
+    // and no replacement generation was launched while the rollout owned the
+    // pipeline.
+    let _ = wait_for_observed_status(&runtime, &pipeline_key, |status| {
+        matches!(observed_phase(status, 0, 0), Some(PipelinePhase::Failed(_)))
+            && matches!(observed_phase(status, 1, 0), Some(PipelinePhase::Failed(_)))
+            && status
+                .per_instance()
+                .keys()
+                .all(|key| key.deployment_generation == 0)
+    });
 
     runtime.finish_rollout(&pipeline_key, "rollout-handoff");
     let status = wait_for_observed_status(&runtime, &pipeline_key, |status| {
-        status.total_cores() == 2 && status.running_cores() == 2
+        status.total_cores() == 2
+            && status.running_cores() == 2
+            && status
+                .serving_generations()
+                .values()
+                .filter(|generation| **generation != 0)
+                .count()
+                == 2
     });
     assert_eq!(status.total_cores(), 2);
     assert_eq!(status.running_cores(), 2);
@@ -11144,36 +11563,109 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(state.deferred_runtime_recoveries.is_empty());
-        let core0_generation = state
+        let core0 = state
             .runtime_recoveries
             .get(&(pipeline_key.clone(), 0))
-            .expect("core 0 recovery should remain tracked")
-            .serving_generation;
-        let core1_generation = state
+            .expect("core 0 recovery should remain tracked");
+        let core1 = state
             .runtime_recoveries
             .get(&(pipeline_key.clone(), 1))
-            .expect("core 1 recovery should remain tracked")
-            .serving_generation;
-        (core0_generation, core1_generation)
+            .expect("core 1 recovery should remain tracked");
+        for recovery in [core0, core1] {
+            assert_eq!(recovery.restart_count, 1);
+            assert!(recovery.worker_id.is_none());
+            assert!(recovery.candidate_generation.is_none());
+            assert!(recovery.ready_since.is_some());
+        }
+        (core0.serving_generation, core1.serving_generation)
     };
     let mut generations = [core0_generation, core1_generation];
     generations.sort_unstable();
     assert_eq!(generations, [1, 2]);
+    assert_eq!(
+        status.serving_generations().get(&0),
+        Some(&core0_generation)
+    );
+    assert_eq!(
+        status.serving_generations().get(&1),
+        Some(&core1_generation)
+    );
 
-    runtime
-        .request_instance_shutdown(
-            &deployed_key("g1", "p1", 0, core0_generation),
-            2,
-            "runtime recovery handoff test cleanup",
+    // RecoveryTestCleanup holds shutdown ownership and verifies that both
+    // replacement runtimes exit successfully, including on test failure.
+}
+
+/// Scenario: recovery-test cleanup finishes before an exit callback reports a
+/// runtime failure, and an already-stopped replacement has an error exit.
+/// Guarantees: shutdown ownership prevents a late recovery worker, and cleanup
+/// reports the replacement failure instead of counting it as success.
+#[test]
+fn recovery_cleanup_reports_errors_and_fences_late_exits() {
+    let config = engine_config_with_pipeline(
+        r#"
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#,
+    );
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
+    let original = deployed_key("g1", "p1", 0, 0);
+    let _original_rx =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+
+    // The original is a threadless fixture. No replacements are running yet.
+    assert!(
+        stop_pipeline_background_work(&runtime, &pipeline_key, std::slice::from_ref(&original))
+            .is_empty()
+    );
+    let replacement = deployed_key("g1", "p1", 0, 1);
+    let _replacement_rx =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 1, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(
+        replacement.clone(),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+            "injected replacement failure".to_owned(),
+        )),
+    );
+    let errors =
+        stop_pipeline_background_work(&runtime, &pipeline_key, std::slice::from_ref(&original));
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("injected replacement failure")),
+        "replacement error was lost: {errors:?}"
+    );
+    assert!(
+        try_wait_for_runtime_instance_stopped(
+            &runtime,
+            &replacement,
+            Instant::now() + Duration::from_secs(1)
         )
-        .expect("recovered runtime should accept shutdown");
-    runtime
-        .request_instance_shutdown(
-            &deployed_key("g1", "p1", 1, core1_generation),
-            2,
-            "runtime recovery handoff test cleanup",
-        )
-        .expect("recovered sibling runtime should accept shutdown");
+        .is_err()
+    );
+
+    // This exit arrives after cleanup found no active worker. A new recovery
+    // must still be fenced by shutdown ownership until the runtime is dropped.
+    runtime.note_instance_exit(
+        original,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("late exit".to_owned())),
+    );
+    let state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(state.active_shutdowns.contains_key(&pipeline_key));
+    assert!(state.runtime_recoveries.is_empty());
+    assert!(state.deferred_runtime_recoveries.is_empty());
 }
 
 /// Scenario: a failed core already has a recovery worker in long backoff when
@@ -11937,4 +12429,135 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
         .unwrap_err();
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
+}
+
+/// Scenario: after a rollout releases a pipeline, both deferred recoveries
+/// promote their replacements at almost the same time, because the two
+/// workers poll for readiness on the same cadence. Core 1 releases recovery
+/// ownership first, but core 0 publishes its serving generation and prunes
+/// before core 1 publishes. This is the interleaving behind #4411; it was
+/// observed without any injected delay in instrumented runs of
+/// `runtime_error_during_rollout_handoff_is_deferred_until_finish`.
+/// Guarantees: core 0's prune keeps core 1's ready replacement, so once both
+/// generations are published, status reports both cores running.
+#[test]
+fn concurrent_recovery_promotion_keeps_unpublished_sibling_replacement() {
+    let config = engine_config_with_pipeline(
+        r#"
+        policies:
+          resources:
+            core_allocation:
+              type: core_count
+              count: 2
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#,
+    );
+    let runtime = test_runtime(&config);
+    let _runner = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
+
+    // Generation 0 failed on both cores. Replacements 1 (core 0) and 2
+    // (core 1) are active and ready, each still owned by its recovery worker.
+    let replacements = [(0, 1, 11), (1, 2, 12)];
+    let mut _replacement_rxs = Vec::new();
+    for (core_id, generation, _) in replacements {
+        let failed = deployed_key("g1", "p1", core_id, 0);
+        report_ready(&runtime, failed.clone());
+        runtime
+            .engine_event_reporter
+            .report(EngineEvent::pipeline_runtime_error(
+                failed,
+                "Pipeline encountered a runtime error.",
+                RuntimeInstanceError::runtime("boom".to_owned()).error_summary(),
+            ));
+        _replacement_rxs.push(register_runtime_instance(
+            &runtime,
+            "g1",
+            "p1",
+            core_id,
+            generation,
+            RuntimeInstanceLifecycle::Active,
+        ));
+        report_ready(&runtime, deployed_key("g1", "p1", core_id, generation));
+    }
+    {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context_bindings = Arc::clone(&state.latest_context_bindings);
+        for (core_id, generation, worker_id) in replacements {
+            let _ = state.runtime_recoveries.insert(
+                (pipeline_key.clone(), core_id),
+                RuntimeRecoveryState {
+                    serving_generation: 0,
+                    context_bindings: Arc::clone(&context_bindings),
+                    restart_count: 1,
+                    ready_since: None,
+                    worker_id: Some(worker_id),
+                    candidate_generation: Some(generation),
+                    cancel_requested: false,
+                },
+            );
+        }
+        let _ = state.generation_counters.insert(pipeline_key.clone(), 3);
+    }
+    let _ = wait_for_observed_status(&runtime, &pipeline_key, |status| {
+        replacements.iter().all(|(core_id, generation, _)| {
+            status
+                .instance_status(*core_id, *generation)
+                .is_some_and(|instance| instance.phase() == PipelinePhase::Running)
+        })
+    });
+
+    // Each step below is the corresponding step of `run_runtime_recovery`:
+    // promotion releases worker ownership under the controller lock, then the
+    // worker publishes its serving generation and prunes.
+    let promote = |core_id: usize, generation: u64| {
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recovery = state
+            .runtime_recoveries
+            .get_mut(&(pipeline_key.clone(), core_id))
+            .expect("recovery should be tracked");
+        recovery.serving_generation = generation;
+        recovery.ready_since = Some(Instant::now());
+        recovery.worker_id = None;
+        recovery.candidate_generation = None;
+    };
+    let publish_and_prune = |core_id: usize, generation: u64| {
+        runtime
+            .observed_state_store
+            .set_pipeline_serving_generation(pipeline_key.clone(), core_id, generation);
+        runtime.prune_pipeline_runtime_and_history(&pipeline_key);
+    };
+    promote(1, 2);
+    promote(0, 1);
+    publish_and_prune(0, 1);
+    publish_and_prune(1, 2);
+
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&pipeline_key)
+        .expect("observed status should exist");
+    let report = describe_pipeline_recovery_state(&runtime, &pipeline_key);
+    assert!(
+        status.instance_status(1, 2).is_some(),
+        "core 1's ready replacement was discarded before its generation was published\n{report}"
+    );
+    assert_eq!(status.total_cores(), 2, "{report}");
+    assert_eq!(status.running_cores(), 2, "{report}");
+    assert!(status.readiness(), "{report}");
 }
