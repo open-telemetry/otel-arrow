@@ -1002,6 +1002,7 @@ mod tests {
     use otel_arrow_dfe_engine::local::processor::Processor;
     use otel_arrow_dfe_engine::message::Message;
     use otel_arrow_dfe_engine::message::Sender;
+    use otel_arrow_dfe_engine::testing::context::{peer as context_peer, peer_metadata};
     use otel_arrow_dfe_engine::testing::node::test_node;
     use otel_arrow_dfe_engine::testing::processor::TestRuntime;
     use otel_arrow_dfe_otap::pdata::Context;
@@ -1408,7 +1409,8 @@ mod tests {
                     let original_bytes = original_payload.encoded_bytes().cloned();
                     let (context, _) = tracked_input().into_parts();
                     let address = "127.0.0.1:4317".parse().unwrap();
-                    let input = OtapPdata::new(context, original_payload).with_peer_addr(address);
+                    let input = OtapPdata::new(context, original_payload)
+                        .with_metadata(peer_metadata(address));
                     h.processor
                         .dispatch_outputs(
                             input.into_delivery(),
@@ -1422,7 +1424,7 @@ mod tests {
                     assert!(h.completions.try_recv().is_err());
                     let mut child = h.outputs.get_mut("a").unwrap().try_recv().unwrap();
                     assert_eq!(child.take_flow_compute(), Some(11));
-                    assert_eq!(child.peer_addr(), Some(address));
+                    assert_eq!(context_peer(child.metadata()), Some(address));
                     assert_eq!(
                         child.payload_ref().otap_ref().unwrap(),
                         &build_logs_batch(&["ERROR"])
@@ -1447,7 +1449,7 @@ mod tests {
                             *nack.refused
                         }
                     };
-                    assert_eq!(original.peer_addr(), Some(address));
+                    assert_eq!(context_peer(original.metadata()), Some(address));
                     if let Some(bytes) = original_bytes {
                         let recovered = original.payload_ref().encoded_bytes().unwrap();
                         assert_eq!(recovered, &bytes);
@@ -1628,7 +1630,8 @@ mod tests {
     async fn direct_shutdown_control_preserves_retained_context_without_ack() {
         let mut h = output_harness(&["a"], None);
         let address = "127.0.0.1:1234".parse().unwrap();
-        let input = input_with_interests(Interests::NODE_INPUT_METRICS).with_peer_addr(address);
+        let input = input_with_interests(Interests::NODE_INPUT_METRICS)
+            .with_metadata(peer_metadata(address));
         h.processor
             .dispatch_outputs(
                 input.into_delivery(),
@@ -1653,7 +1656,7 @@ mod tests {
         assert!(!h.processor.accept_pdata());
         for _ in 0..2 {
             let child = h.outputs.get_mut("a").unwrap().try_recv().unwrap();
-            assert_eq!(child.peer_addr(), Some(address));
+            assert_eq!(context_peer(child.metadata()), Some(address));
             h.processor
                 .process(
                     Message::Control(NodeControlMsg::Ack(ack_output(child))),
@@ -1666,7 +1669,7 @@ mod tests {
             panic!("metrics completion")
         };
         assert!(ack.accepted.has_context_frames());
-        assert_eq!(ack.accepted.peer_addr(), Some(address));
+        assert_eq!(context_peer(ack.accepted.metadata()), Some(address));
         assert!(h.processor.accept_pdata());
     }
 

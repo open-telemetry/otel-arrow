@@ -18,6 +18,7 @@ use otel_arrow_dfe_config::{SignalType, node::NodeUserConfig};
 use otel_arrow_dfe_engine::context::ControllerContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
 use otel_arrow_dfe_engine::message::Message;
+use otel_arrow_dfe_engine::testing::context::{peer as context_peer, peer_metadata};
 use otel_arrow_dfe_engine::testing::{node::test_node, processor::TestRuntime};
 use otel_arrow_dfe_engine::{
     Interests, ProducerEffectHandlerExtension,
@@ -834,14 +835,15 @@ async fn wasm_runner_traces_fanout_recovery() {
     let payload: OtapPayload = otlp_message_to_bytes(&traces.clone().into()).into();
     let original = payload.encoded_bytes().unwrap().clone();
     let address = "127.0.0.1:4317".parse().unwrap();
-    let mut input = OtapPdata::new(Context::default(), payload).with_peer_addr(address);
+    let mut input =
+        OtapPdata::new(Context::default(), payload).with_metadata(peer_metadata(address));
     subscribe_upstream(&mut input, 33);
     h.input.send(input).unwrap();
     let mut outputs = Vec::new();
     for port in [1, 0, 1] {
         let child = next_output(&mut h).await;
         assert_eq!(child.signal_type(), SignalType::Traces);
-        assert_eq!(child.peer_addr(), Some(address));
+        assert_eq!(context_peer(child.metadata()), Some(address));
         let route = child.source_route().unwrap();
         assert_eq!(child.get_source_node(), Some(0));
         assert_eq!(route.output_port_index, port);
@@ -859,7 +861,7 @@ async fn wasm_runner_traces_fanout_recovery() {
     };
     assert!(nack.permanent);
     assert_eq!(u64::from(nack.unwind.route.calldata[0]), 33);
-    assert_eq!(nack.refused.peer_addr(), Some(address));
+    assert_eq!(context_peer(nack.refused.metadata()), Some(address));
     assert_eq!(nack.refused.signal_type(), SignalType::Traces);
     let recovered = nack.refused.payload_ref().encoded_bytes().unwrap();
     assert_eq!(recovered, &original);
