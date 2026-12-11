@@ -35,7 +35,7 @@ enum DirectoryRule {
 }
 
 impl PathPolicy {
-    pub(super) fn compile(
+    pub(crate) fn compile(
         include: &[String],
         exclude: &[String],
         base: &Path,

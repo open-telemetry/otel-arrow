@@ -149,6 +149,41 @@ fn batch_preflight_precedes_every_durable_effect() {
     ));
 }
 
+/// Scenario: a durable quarantine is preflighted as an inactive, nonresident identity.
+/// Guarantees: success consumes tracked capacity and releases its offer without claiming a live binding or enabling a reader.
+#[test]
+fn committed_quarantine_tracks_capacity_without_live_binding() {
+    let mut r = reconciler(2);
+    begin(&mut r, 1);
+    observe(&mut r, 1, "/blocked", false);
+    assert!(finish(&mut r).complete);
+    let mut quarantined = file(1, 1, "/blocked", false);
+    quarantined.active = false;
+    quarantined.role = BindingRole::Unverified;
+    assert!(
+        r.admit_batch(
+            vec![AdmissionChange {
+                token: token(&r, 1),
+                file: quarantined,
+                replace_id: None,
+            }],
+            success,
+        )
+        .unwrap()
+    );
+    let tracked = r.tracked(TrackedId(1)).unwrap();
+    assert!(!tracked.active && !tracked.resident);
+    assert_eq!(tracked.role, BindingRole::Unverified);
+    assert_eq!(r.stats(Duration::from_secs(12)).pending, 0);
+    assert!(r.binding_proposal(1, TrackedId(1)).is_err());
+    r.track(file(2, 2, "/blocked", true)).unwrap();
+    assert!(matches!(
+        r.track(file(3, 3, "/healthy", true)),
+        Err(ReconcileError::Capacity)
+    ));
+    assert!(r.tracked(TrackedId(1)).is_some());
+}
+
 /// Scenario: A full tracked table replaces one same-locator identity with a fresh runtime ID.
 /// Guarantees: Deferral and commit error preserve the old view; success uses no spare slot and preserves the directory baseline.
 #[test]
