@@ -49,6 +49,9 @@ const GUID_DYNAMIC_EVENT_NAME: &str = "E2eGuidDynamicEvent";
 /// [`emit_static_event`] -- the `tracelogging::write_event!` macro requires
 /// the event name to be a compile-time string literal.
 const STATIC_EVENT_NAME: &str = "E2eStaticEvent";
+/// Name hashed into the dynamic event's `MyGuid` payload value; shared by
+/// [`emit_dynamic_event`] and the assertion on its decoded string.
+const MY_GUID_NAME: &str = "OtapEtwE2E.NestedGuid";
 
 /// Scenario: Named and GUID-only TraceLogging subscriptions capture dynamic
 /// and static events through the same real Windows ETW session, with
@@ -304,8 +307,8 @@ fn emit_dynamic_event(provider: &Pin<Box<tld::Provider>>, event_name: &str) {
             tld::OutType::Default,
             0,
         )
-        // FILETIME and GUID -- opaque scalar types with dedicated decoder
-        // paths (filetime -> unix-epoch ns; guid -> hex string).
+        // FILETIME and GUID -- scalar types with dedicated decoder paths
+        // (filetime -> unix-epoch ns; guid -> dashed GUID string).
         .add_filetime(
             "MyFiletime",
             // 2024-01-01 00:00:00 UTC, as 100-ns ticks since 1601-01-01 UTC.
@@ -315,7 +318,7 @@ fn emit_dynamic_event(provider: &Pin<Box<tld::Provider>>, event_name: &str) {
         )
         .add_guid(
             "MyGuid",
-            &tld::Guid::from_name("OtapEtwE2E.NestedGuid"),
+            &tld::Guid::from_name(MY_GUID_NAME),
             tld::OutType::Default,
             0,
         )
@@ -682,18 +685,12 @@ fn assert_dynamic_user_attrs(records: &OtapArrowRecords, row: usize) {
     assert_attr_str(&attrs, "MyWideMessage", "wide\u{2603}");
     // FILETIME 2024-01-01 00:00:00 UTC -> Unix-epoch ns.
     assert_attr_int(&attrs, "MyFiletime", 1_704_067_200_000_000_000);
-    // GUID is opaque to the TDH decoder -> rendered by the encoder as a
-    // lowercase hex string (no dashes), length 2*16 = 32.
-    let guid_hex = attr_str(&attrs, "MyGuid");
-    assert_eq!(
-        guid_hex.len(),
-        32,
-        "MyGuid hex render should have 32 chars, got {guid_hex:?}"
-    );
-    assert!(
-        guid_hex.chars().all(|c| c.is_ascii_hexdigit()),
-        "MyGuid hex render contains non-hex characters: {guid_hex:?}"
-    );
+    // GUID -> the standard lowercase dashed string, with Data1/Data2/Data3
+    // swapped from in-memory order into display order. The producer crate
+    // renders the expected text, independently of the receiver's decoder.
+    let expected_guid = tld::Guid::from_name(MY_GUID_NAME).to_utf8_bytes();
+    let expected_guid = std::str::from_utf8(&expected_guid).expect("GUID text is ASCII");
+    assert_attr_str(&attrs, "MyGuid", expected_guid);
     // Nested-struct children are surfaced as flat `parent.child` keys.
     assert_attr_int(&attrs, "MyNested.NestedAnswer", 99);
     assert_attr_str(&attrs, "MyNested.NestedMessage", "nested-from-dynamic");
