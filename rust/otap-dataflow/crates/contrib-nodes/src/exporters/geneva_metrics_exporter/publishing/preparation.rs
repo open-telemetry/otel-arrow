@@ -4,10 +4,11 @@
 use super::super::encoder;
 use super::super::otlp_to_geneva::{self, Config};
 use otel_arrow_dfe_config::SignalType;
+#[cfg(test)]
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_pdata::views::otap::OtapMetricsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
-use otel_arrow_dfe_pdata_codec::PdataEncoding;
+use otel_arrow_dfe_pdata_codec::{OtapPayload, PdataEncoding};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Cap publications at 20 MB to leave headroom below the 20 MiB limit.
@@ -20,8 +21,8 @@ pub(crate) struct PublicationPreparation {
     pub(crate) cardinality_overflows: usize,
 }
 
-pub(crate) fn prepare_publication(
-    data: &OtapPdata,
+pub(crate) async fn prepare_publication(
+    payload: &OtapPayload,
     config: &Config,
 ) -> Result<PublicationPreparation, PrepareError> {
     let receive_time = SystemTime::now()
@@ -29,38 +30,37 @@ pub(crate) fn prepare_publication(
         .map_err(|_| PrepareError::SystemTime)?
         .as_nanos();
     let receive_time = u64::try_from(receive_time).map_err(|_| PrepareError::SystemTime)?;
-    prepare_publication_at(data, config, receive_time)
+    prepare_publication_at(payload, config, receive_time).await
 }
 
-fn prepare_publication_at(
-    data: &OtapPdata,
+async fn prepare_publication_at(
+    payload: &OtapPayload,
     config: &Config,
     receive_time: u64,
 ) -> Result<PublicationPreparation, PrepareError> {
-    if data.signal_type() != SignalType::Metrics {
+    if payload.signal_type() != SignalType::Metrics {
         return Err(PrepareError::UnsupportedPayload);
     }
-    let payload = data.payload_ref();
     let mapped = if let Some(records) = payload.otap_ref() {
         let mut records = records.clone();
         records
             .decode_transport_optimized_ids()
             .map_err(PrepareError::Decode)?;
         let metrics = OtapMetricsView::try_from(&records).map_err(PrepareError::Decode)?;
-        otlp_to_geneva::map_metrics(&metrics, config, receive_time)?
+        otlp_to_geneva::map_metrics(&metrics, config, receive_time).await?
     } else if let Some(view) = payload
         .encoded_view()
         .filter(|view| view.encoding() == &PdataEncoding::OTLP)
     {
         // Keep the existing best-effort policy for malformed nested input (#4029).
         _ = RawMetricsData::try_new(view.bytes()).map_err(PrepareError::Decode)?;
-        otlp_to_geneva::map_otlp_bytes(view.bytes(), config, receive_time)?
+        otlp_to_geneva::map_otlp_bytes(view.bytes(), config, receive_time).await?
     } else {
         return Err(PrepareError::UnsupportedPayload);
     };
     let rejected_data_points = mapped.rejected_data_points;
     let cardinality_overflows = mapped.cardinality_overflows.len();
-    let publications = encoder::partition_bounded(mapped.packet, MAX_PUBLICATION_BYTES)?;
+    let publications = encoder::partition_bounded(mapped.packet, MAX_PUBLICATION_BYTES).await?;
     Ok(PublicationPreparation {
         publications,
         rejected_data_points,
@@ -80,6 +80,9 @@ pub(crate) enum PrepareError {
     Mapping(#[from] otlp_to_geneva::MappingError),
     #[error(transparent)]
     Encoding(#[from] encoder::EncodeError),
+    /// Shares the publication timeout's reason, since one timeout bounds the whole input.
+    #[error("{}", super::PublishError::DeadlineExceeded)]
+    DeadlineExceeded,
 }
 
 /// Fixtures shared by the preparation and export loop tests.
@@ -212,15 +215,20 @@ mod tests {
         oversized_request, single_point_request,
     };
     use super::*;
+    use crate::exporters::geneva_metrics_exporter::test_support::{
+        assert_yields_for_many, count_polls,
+    };
     use bytes::Bytes;
     use otel_arrow_dfe_pdata::OtlpProtoBytes;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue, any_value};
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
-        Gauge, Metric, NumberDataPoint, metric, number_data_point,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
     };
     use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
-    use otel_arrow_dfe_pdata_codec::OtapPayload;
+
+    const RECEIVE_TIME: u64 = 1_700_000_000_000_000_000;
 
     fn raw_otlp(bytes: &[u8]) -> OtapPdata {
         OtapPdata::new_default(
@@ -228,10 +236,22 @@ mod tests {
         )
     }
 
+    /// Prepares `data` with the test mapping config at the current time.
+    async fn prepare(data: &OtapPdata) -> Result<PublicationPreparation, PrepareError> {
+        prepare_publication(data.payload_ref(), &mapping_config()).await
+    }
+
+    /// Prepares `data` with the test mapping config at a fixed receive time.
+    async fn prepare_at_fixed_time(
+        data: &OtapPdata,
+    ) -> Result<PublicationPreparation, PrepareError> {
+        prepare_publication_at(data.payload_ref(), &mapping_config(), RECEIVE_TIME).await
+    }
+
     /// Scenario: Preparation receives OTLP bytes for a non-metrics signal.
     /// Guarantees: Unsupported payloads are rejected before their content is interpreted as OTLP metrics.
-    #[test]
-    fn rejects_unsupported_payloads() {
+    #[tokio::test]
+    async fn rejects_unsupported_payloads() {
         for payload in [
             OtlpProtoBytes::ExportLogsRequest(Bytes::new()).into(),
             OtlpProtoBytes::ExportTracesRequest(Bytes::new()).into(),
@@ -239,7 +259,7 @@ mod tests {
             let data = OtapPdata::new_default(payload);
 
             assert!(matches!(
-                prepare_publication(&data, &mapping_config()),
+                prepare(&data).await,
                 Err(PrepareError::UnsupportedPayload)
             ));
         }
@@ -247,11 +267,12 @@ mod tests {
 
     /// Scenario: An OTLP request contains a data point marked with no recorded value.
     /// Guarantees: Runtime preparation reports the rejected point and produces no empty publication.
-    #[test]
-    fn reports_rejected_data_points_during_preparation() {
+    #[tokio::test]
+    async fn reports_rejected_data_points_during_preparation() {
         let data = otlp_pdata(gauge_request(vec![gauge_point(Vec::new(), 1)]));
 
-        let prepared = prepare_publication(&data, &mapping_config())
+        let prepared = prepare(&data)
+            .await
             .expect("invalid points should not reject the request");
 
         assert!(prepared.publications.is_empty());
@@ -261,8 +282,8 @@ mod tests {
 
     /// Scenario: One metric's gauge is split across two valid protobuf messages with distinct points.
     /// Guarantees: Preparation publishes both points without rejection, exactly matching a canonical single-gauge request.
-    #[test]
-    fn merges_repeated_gauge_messages_before_publication() {
+    #[tokio::test]
+    async fn merges_repeated_gauge_messages_before_publication() {
         let first = gauge_point(Vec::new(), 0);
         let second = NumberDataPoint {
             value: Some(number_data_point::Value::AsInt(20)),
@@ -277,11 +298,11 @@ mod tests {
                 data_points: vec![second],
             }),
         ]);
-        let receive_time = 1_700_000_000_000_000_000;
-        let expected =
-            prepare_publication_at(&otlp_pdata(request), &mapping_config(), receive_time)
-                .expect("canonical request should prepare");
-        let actual = prepare_publication_at(&raw_otlp(&bytes), &mapping_config(), receive_time)
+        let expected = prepare_at_fixed_time(&otlp_pdata(request))
+            .await
+            .expect("canonical request should prepare");
+        let actual = prepare_at_fixed_time(&raw_otlp(&bytes))
+            .await
             .expect("fragmented gauge should prepare");
 
         assert_eq!(actual, expected);
@@ -291,10 +312,11 @@ mod tests {
 
     /// Scenario: OTLP metrics bytes have a truncated length, a length past the end, or an unsupported wire type at the top level.
     /// Guarantees: Preparation rejects malformed framing as a decode error instead of acknowledging it without publication.
-    #[test]
-    fn rejects_malformed_otlp_framing() {
+    #[tokio::test]
+    async fn rejects_malformed_otlp_framing() {
         for malformed in [&[0x0a][..], &[0x0a, 0x05, 0x01][..], &[0x0b][..]] {
-            let error = prepare_publication(&raw_otlp(malformed), &mapping_config())
+            let error = prepare(&raw_otlp(malformed))
+                .await
                 .expect_err("malformed framing should be rejected");
 
             assert!(matches!(error, PrepareError::Decode(_)));
@@ -303,8 +325,8 @@ mod tests {
 
     /// Scenario: Ordinary and split-gauge resources precede a resource whose nested scope length runs past its message.
     /// Guarantees: Normalization preserves all three valid points and the existing best-effort handling of the malformed resource (#4029).
-    #[test]
-    fn skips_malformed_nested_otlp_content() {
+    #[tokio::test]
+    async fn skips_malformed_nested_otlp_content() {
         let mut bytes = Vec::new();
         OtlpProtoMessage::Metrics(single_point_request().into())
             .encode(&mut bytes)
@@ -316,13 +338,15 @@ mod tests {
         // ResourceMetrics whose scope_metrics field claims five bytes but contains one.
         bytes.extend_from_slice(&[0x0a, 0x03, 0x12, 0x05, 0x01]);
 
-        let prepared = prepare_publication(&raw_otlp(&bytes), &mapping_config())
+        let prepared = prepare(&raw_otlp(&bytes))
+            .await
             .expect("well-formed top-level framing should be accepted");
 
         assert_eq!(prepared.publications.len(), 1);
         assert_eq!(prepared.publications[0].metrics.len(), 3);
         assert!(
             !encoder::encode(&prepared.publications[0])
+                .await
                 .expect("packet should encode")
                 .is_empty()
         );
@@ -331,8 +355,8 @@ mod tests {
 
     /// Scenario: A well-formed gauge is followed by a metric whose name is the invalid UTF-8 byte 0xff.
     /// Guarantees: Like protobuf decoding, invalid UTF-8 rejects the whole request instead of publishing part of it.
-    #[test]
-    fn rejects_invalid_utf8_strings() {
+    #[tokio::test]
+    async fn rejects_invalid_utf8_strings() {
         let mut bytes = Vec::new();
         OtlpProtoMessage::Metrics(single_point_request().into())
             .encode(&mut bytes)
@@ -340,7 +364,8 @@ mod tests {
         // ResourceMetrics > ScopeMetrics > Metric whose name is the single byte 0xff.
         bytes.extend_from_slice(&[0x0a, 0x07, 0x12, 0x05, 0x12, 0x03, 0x0a, 0x01, 0xff]);
 
-        let error = prepare_publication(&raw_otlp(&bytes), &mapping_config())
+        let error = prepare(&raw_otlp(&bytes))
+            .await
             .expect_err("invalid UTF-8 should reject the request");
 
         assert!(matches!(
@@ -351,10 +376,11 @@ mod tests {
 
     /// Scenario: The resource_metrics field, or the resource field nested inside it, uses a varint instead of a length-delimited wire type.
     /// Guarantees: Until strict validation exists (#4029), preparation ignores the mistyped fields instead of rejecting the request, so nothing is published.
-    #[test]
-    fn ignores_otlp_fields_with_unexpected_wire_types() {
+    #[tokio::test]
+    async fn ignores_otlp_fields_with_unexpected_wire_types() {
         for mistyped in [&[0x08, 0x01][..], &[0x0a, 0x02, 0x08, 0x01][..]] {
-            let prepared = prepare_publication(&raw_otlp(mistyped), &mapping_config())
+            let prepared = prepare(&raw_otlp(mistyped))
+                .await
                 .expect("well-formed top-level framing should be accepted");
 
             assert!(prepared.publications.is_empty());
@@ -364,8 +390,8 @@ mod tests {
 
     /// Scenario: Native OTAP contains three gauges with transport-encoded IDs and distinct point attributes.
     /// Guarantees: Normalization preserves metric/value/attribute associations, matches OTLP publication bytes, and leaves the original payload unchanged.
-    #[test]
-    fn normalizes_transport_encoded_metrics_before_mapping() {
+    #[tokio::test]
+    async fn normalizes_transport_encoded_metrics_before_mapping() {
         let mut request = gauge_request(Vec::new());
         request.resource_metrics[0].scope_metrics[0].metrics = (0..3)
             .map(|index| Metric {
@@ -394,10 +420,11 @@ mod tests {
         let original_root = optimized.root_record_batch().cloned();
         let native = OtapPdata::new_default(OtapPayload::from_otap(optimized));
         let encoded = otlp_pdata(request);
-        let receive_time = 1_700_000_000_000_000_000;
-        let expected = prepare_publication_at(&encoded, &mapping_config(), receive_time)
+        let expected = prepare_at_fixed_time(&encoded)
+            .await
             .expect("OTLP metrics should prepare");
-        let actual = prepare_publication_at(&native, &mapping_config(), receive_time)
+        let actual = prepare_at_fixed_time(&native)
+            .await
             .expect("transport-encoded native metrics should prepare");
         assert_eq!(actual, expected);
         assert_eq!(actual.publications[0].metrics.len(), 3);
@@ -413,11 +440,12 @@ mod tests {
 
     /// Scenario: OTLP and native OTAP batches contain 70,000 attribute-free gauge points using the default mapping budget.
     /// Guarantees: Preparation preserves every point without rejection instead of refusing a compact batch under default configuration.
-    #[test]
-    fn prepares_large_attribute_free_gauge_with_default_budget() {
+    #[tokio::test]
+    async fn prepares_large_attribute_free_gauge_with_default_budget() {
         let request = gauge_request(vec![gauge_point(Vec::new(), 0); 70_000]);
         for data in [otlp_pdata(request.clone()), otap_pdata(request)] {
-            let prepared = prepare_publication(&data, &mapping_config())
+            let prepared = prepare(&data)
+                .await
                 .expect("compact gauge batch should fit the default budget");
 
             assert_eq!(prepared.rejected_data_points, 0);
@@ -433,11 +461,57 @@ mod tests {
         }
     }
 
+    /// Scenario: OTLP and native OTAP inputs hold 1 or 1,000 gauge points.
+    /// Guarantees: Small inputs prepare in one poll; large ones yield between data points and still succeed.
+    #[tokio::test]
+    async fn cooperative_preparation_yields_between_data_points() {
+        for points in [1, 1_000] {
+            let request = gauge_request(vec![gauge_point(Vec::new(), 0); points]);
+            for data in [otlp_pdata(request.clone()), otap_pdata(request)] {
+                let (prepared, polls) = count_polls(prepare_at_fixed_time(&data)).await;
+                _ = prepared.expect("cooperative preparation should succeed");
+                assert_yields_for_many(points, polls, "preparation", "between data points");
+            }
+        }
+    }
+
+    /// Scenario: OTLP inputs hold 1,000 resources, scopes, or metrics without data points.
+    /// Guarantees: Mapping yields between them, not only between data points.
+    #[tokio::test]
+    async fn cooperative_preparation_yields_without_data_points() {
+        let metric = Metric {
+            name: "temperature".to_string(),
+            data: Some(metric::Data::Gauge(Gauge::default())),
+            ..Default::default()
+        };
+        let scope = ScopeMetrics {
+            metrics: vec![metric; 1_000],
+            ..Default::default()
+        };
+        for resource_metrics in [
+            vec![ResourceMetrics::default(); 1_000],
+            vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics::default(); 1_000],
+                ..Default::default()
+            }],
+            vec![ResourceMetrics {
+                scope_metrics: vec![scope],
+                ..Default::default()
+            }],
+        ] {
+            let data = otlp_pdata(ExportMetricsServiceRequest { resource_metrics });
+            let (prepared, polls) = count_polls(prepare_at_fixed_time(&data)).await;
+            _ = prepared.expect("empty elements should prepare");
+            assert!(polls > 1, "mapping should yield between elements");
+        }
+    }
+
     /// Scenario: A valid OTLP request contains over 20 MiB of distinct dimension values.
     /// Guarantees: Every point is preserved in independently checksummed packets of at most 20 MB.
-    #[test]
-    fn splits_large_otlp_request_below_publication_limit() {
-        let prepared = prepare_publication(&otlp_pdata(oversized_request()), &mapping_config())
+    #[tokio::test]
+    async fn splits_large_otlp_request_below_publication_limit() {
+        let prepared = prepare(&otlp_pdata(oversized_request()))
+            .await
             .expect("large request should be split, not rejected");
         assert!(prepared.publications.len() > 1);
         assert_eq!(prepared.rejected_data_points, 0);
@@ -450,7 +524,9 @@ mod tests {
             21_000,
         );
         for packet in prepared.publications {
-            let bytes = encoder::encode(&packet).expect("packet should encode");
+            let bytes = encoder::encode(&packet)
+                .await
+                .expect("packet should encode");
             assert!(bytes.len() <= MAX_PUBLICATION_BYTES);
             let crc = u32::from_le_bytes(bytes[2..6].try_into().expect("CRC field"));
             assert_eq!(crc, crc32fast::hash(&bytes[6..]));

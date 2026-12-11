@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use otel_arrow_dfe_pdata::arrays::sanitize::CooperativeBudget;
+
 use super::exemplar::{validate_exemplars, write_exemplars};
 use super::histogram::{validate_histogram_encoding, write_histogram};
 use super::model::*;
@@ -19,17 +21,19 @@ const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
 const TICKS_PER_MILLISECOND: u64 = 10_000;
 const TICKS_PER_SECOND: u64 = 1_000 * TICKS_PER_MILLISECOND;
 const MAX_TIME_BUCKET: u64 = u64::MAX / TICKS_PER_SECOND;
+const CRC_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Encodes a packet using Geneva Metrics ingestion protocol version 6.
-pub fn encode(packet: &Packet) -> Result<Vec<u8>, EncodeError> {
-    encode_metrics(packet.current_time_bucket, &packet.metrics)
+pub async fn encode(packet: &Packet) -> Result<Vec<u8>, EncodeError> {
+    encode_metrics(packet.current_time_bucket, &packet.metrics).await
 }
 
 /// Validates and partitions metrics without retaining encoded packet buffers.
-pub(crate) fn partition_bounded(
+pub(crate) async fn partition_bounded(
     packet: Packet,
     maximum: usize,
 ) -> Result<Vec<Packet>, EncodeError> {
+    let mut budget = CooperativeBudget::default();
     let mut counts = Vec::new();
     let mut remaining = packet.metrics.as_slice();
     while !remaining.is_empty() {
@@ -38,9 +42,15 @@ pub(crate) fn partition_bounded(
             packet.current_time_bucket,
             remaining,
             Some(maximum),
-        )?;
+            &mut budget,
+        )
+        .await?;
         counts.push(count);
         remaining = &remaining[count..];
+    }
+    if counts.len() == 1 {
+        // Avoid moving every metric when they all fit one packet.
+        return Ok(vec![packet]);
     }
     let mut metrics = packet.metrics.into_iter();
     Ok(counts
@@ -52,17 +62,28 @@ pub(crate) fn partition_bounded(
         .collect())
 }
 
-fn encode_metrics(current_time_bucket: u64, metrics: &[Metric]) -> Result<Vec<u8>, EncodeError> {
+async fn encode_metrics(
+    current_time_bucket: u64,
+    metrics: &[Metric],
+) -> Result<Vec<u8>, EncodeError> {
     let mut writer = Writer::default();
-    _ = write_metrics(&mut writer, current_time_bucket, metrics, None)?;
+    _ = write_metrics(
+        &mut writer,
+        current_time_bucket,
+        metrics,
+        None,
+        &mut CooperativeBudget::default(),
+    )
+    .await?;
     Ok(writer.finish())
 }
 
-fn write_metrics(
+async fn write_metrics(
     writer: &mut Writer,
     current_time_bucket: u64,
     metrics: &[Metric],
     maximum: Option<usize>,
+    budget: &mut CooperativeBudget,
 ) -> Result<usize, EncodeError> {
     validate_timestamp("packet", current_time_bucket, 0)?;
     let metric_count = u32::try_from(metrics.len())
@@ -82,6 +103,7 @@ fn write_metrics(
     writer.write_u32(metric_count);
 
     for (metric_index, metric) in metrics.iter().enumerate() {
+        budget.consume(1, metric_work_bytes(metric)).await;
         validate_metric_for_packet(metric_index, metric, current_time_bucket)?;
         let namespace_index = string_table.intern_borrowed(&metric.namespace, &mut string_bytes)?;
         let name_index = string_table.intern_borrowed(&metric.name, &mut string_bytes)?;
@@ -157,6 +179,7 @@ fn write_metrics(
     writer.write_unsigned_base128(metadata_values.len() as u64);
 
     for metadata in &metadata_values {
+        budget.consume(1, 0).await;
         write_metadata(writer, metadata);
     }
 
@@ -166,13 +189,41 @@ fn write_metrics(
     let string_values = string_table.into_values();
     writer.write_unsigned_base128(string_values.len() as u64);
     for value in &string_values {
+        budget.consume(1, value.len()).await;
         writer.write_unsigned_base128(value.len() as u64);
         writer.write_bytes(value.as_bytes());
     }
 
-    let crc = crc32fast::hash(&writer.bytes()[CRC_INPUT_OFFSET..]);
-    writer.write_u32_at(crc_position, crc);
+    let mut crc = crc32fast::Hasher::new();
+    for chunk in writer.bytes()[CRC_INPUT_OFFSET..].chunks(CRC_CHUNK_BYTES) {
+        budget.consume(0, chunk.len()).await;
+        crc.update(chunk);
+    }
+    writer.write_u32_at(crc_position, crc.finalize());
     Ok(metrics.len())
+}
+
+/// Bytes of strings and histogram buckets that mapping and encoding scan for one metric.
+/// Charged to the cooperative budget so a few large metrics cannot defer yielding.
+pub(crate) fn metric_work_bytes(metric: &Metric) -> usize {
+    let histogram_bytes = match metric.values.histogram() {
+        Some(MetricHistogram::Raw(buckets)) => size_of_val(buckets.as_slice()),
+        Some(MetricHistogram::Explicit(buckets)) => size_of_val(buckets.as_slice()),
+        Some(MetricHistogram::Exponential(histogram)) => {
+            size_of_val(histogram.negative.as_slice()) + size_of_val(histogram.positive.as_slice())
+        }
+        None => 0,
+    };
+    metric.dimensions.iter().fold(
+        histogram_bytes
+            .saturating_add(metric.namespace.len())
+            .saturating_add(metric.name.len()),
+        |bytes, dimension| {
+            bytes
+                .saturating_add(dimension.name.len())
+                .saturating_add(dimension.value.len())
+        },
+    )
 }
 
 fn write_metadata(writer: &mut Writer, metadata: &MetadataKey) {
@@ -669,6 +720,9 @@ impl HistogramValues for MetricValues {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::exporters::geneva_metrics_exporter::test_support::{
+        assert_yields_for_many, count_polls,
+    };
 
     fn read_unsigned_base128_at(bytes: &[u8], position: &mut usize) -> u64 {
         let mut value = 0;
@@ -706,10 +760,30 @@ mod tests {
             .collect()
     }
 
+    /// Scenario: Every metric in a packet fits within one publication.
+    /// Guarantees: Partitioning returns the packet's own metrics allocation instead of moving every metric into a new one.
+    #[tokio::test]
+    async fn single_partition_keeps_metrics_allocation() {
+        let packet = Packet {
+            current_time_bucket: DEFAULT_TIME_BUCKET,
+            metrics: vec![standard_metric(unsigned_values(1, 1), SUM | COUNT); 4],
+        };
+        let allocation = packet.metrics.as_ptr();
+        let packets = partition_bounded(packet, usize::MAX)
+            .await
+            .expect("packet should partition");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(
+            packets[0].metrics.as_ptr(),
+            allocation,
+            "a single partition must not re-collect its metrics"
+        );
+    }
+
     /// Scenario: A packet's full wire size is exactly at or just beyond its publication limit.
     /// Guarantees: Splitting accounts for tables and CRC, preserves order and counts, and rejects an indivisible oversized metric.
-    #[test]
-    fn bounds_complete_packets_without_losing_metrics() {
+    #[tokio::test]
+    async fn bounds_complete_packets_without_losing_metrics() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: (0..16)
@@ -720,21 +794,27 @@ mod tests {
                 })
                 .collect(),
         };
-        let complete = encode(&packet).expect("packet should encode");
-        let exact =
-            partition_bounded(packet.clone(), complete.len()).expect("exact limit should fit");
+        let complete = encode(&packet).await.expect("packet should encode");
+        let exact = partition_bounded(packet.clone(), complete.len())
+            .await
+            .expect("exact limit should fit");
         assert_eq!(exact.len(), 1);
-        assert_eq!(encode(&exact[0]).expect("packet should encode"), complete);
+        assert_eq!(
+            encode(&exact[0]).await.expect("packet should encode"),
+            complete
+        );
 
-        let split =
-            partition_bounded(packet.clone(), complete.len() - 1).expect("packet should split");
+        let split = partition_bounded(packet.clone(), complete.len() - 1)
+            .await
+            .expect("packet should split");
         assert!(split.len() > 1);
         let mut offset = 0;
         for partition in split {
-            let bytes = encode(&partition).expect("packet should encode");
+            let bytes = encode(&partition).await.expect("packet should encode");
             assert!(bytes.len() < complete.len());
             let end = offset + partition.metrics.len();
             let expected = encode_metrics(packet.current_time_bucket, &packet.metrics[offset..end])
+                .await
                 .expect("independent packet should encode");
             assert_eq!(bytes, expected);
             offset = end;
@@ -745,9 +825,14 @@ mod tests {
             current_time_bucket: packet.current_time_bucket,
             metrics: vec![packet.metrics[0].clone()],
         };
-        let size = encode(&single).expect("single metric should encode").len();
+        let size = encode(&single)
+            .await
+            .expect("single metric should encode")
+            .len();
         assert_eq!(
-            partition_bounded(single, size - 1).expect_err("indivisible metric must be rejected"),
+            partition_bounded(single, size - 1)
+                .await
+                .expect_err("indivisible metric must be rejected"),
             EncodeError::PacketSizeOverflow {
                 size,
                 maximum: size - 1
@@ -761,6 +846,7 @@ mod tests {
                 },
                 size,
             )
+            .await
             .expect("empty input should succeed")
             .is_empty()
         );
@@ -768,8 +854,8 @@ mod tests {
 
     /// Scenario: A large inherited namespace is repeated across many independently bounded packets.
     /// Guarantees: Pending packets share the namespace allocation and preserve every point without retaining encoded copies.
-    #[test]
-    fn shares_large_namespace_across_pending_packets() {
+    #[tokio::test]
+    async fn shares_large_namespace_across_pending_packets() {
         let namespace: std::rc::Rc<str> = "n".repeat(16_384).into();
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
@@ -783,9 +869,12 @@ mod tests {
                 .collect(),
         };
         let maximum = encode_metrics(packet.current_time_bucket, &packet.metrics[..1])
+            .await
             .expect("one point should encode")
             .len();
-        let packets = partition_bounded(packet, maximum).expect("points should be partitioned");
+        let packets = partition_bounded(packet, maximum)
+            .await
+            .expect("points should be partitioned");
         assert_eq!(packets.len(), 64);
         for packet in packets {
             assert_eq!(packet.metrics.len(), 1);
@@ -793,17 +882,20 @@ mod tests {
                 &packet.metrics[0].namespace,
                 &namespace
             ));
-            let bytes = encode(&packet).expect("encode only the current packet");
+            let bytes = encode(&packet)
+                .await
+                .expect("encode only the current packet");
             assert_eq!(bytes.len(), maximum);
         }
     }
 
     /// Scenario: A later point is invalid after an earlier point fills a packet.
     /// Guarantees: Partitioning rejects the entire input before any packet can be published.
-    #[test]
-    fn preflights_invalid_later_packet() {
+    #[tokio::test]
+    async fn preflights_invalid_later_packet() {
         let metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         let maximum = encode_metrics(DEFAULT_TIME_BUCKET, std::slice::from_ref(&metric))
+            .await
             .expect("valid point should encode")
             .len();
         let mut invalid = metric.clone();
@@ -815,15 +907,16 @@ mod tests {
                     metrics: vec![metric, invalid],
                 },
                 maximum,
-            ),
+            )
+            .await,
             Err(EncodeError::NegativeTimeBucket(-1)),
         );
     }
 
     /// Scenario: A single histogram with exemplars exceeds the publication limit.
     /// Guarantees: Preflight reports the exact full packet size without allocating a packet buffer.
-    #[test]
-    fn preflights_oversized_metric_without_packet_allocation() {
+    #[tokio::test]
+    async fn preflights_oversized_metric_without_packet_allocation() {
         let mut metric = standard_metric(
             double_values(1.0, 1),
             SUM | COUNT | HISTOGRAM | EXEMPLAR | METRIC_TYPE_DELTA_HISTOGRAM,
@@ -841,20 +934,128 @@ mod tests {
         });
         let metrics = [metric];
         let size = encode_metrics(DEFAULT_TIME_BUCKET, &metrics)
+            .await
             .expect("reference packet")
             .len();
         let mut writer = Writer::counting();
         assert_eq!(
-            write_metrics(&mut writer, DEFAULT_TIME_BUCKET, &metrics, Some(256)),
+            write_metrics(
+                &mut writer,
+                DEFAULT_TIME_BUCKET,
+                &metrics,
+                Some(256),
+                &mut CooperativeBudget::default(),
+            )
+            .await,
             Err(EncodeError::PacketSizeOverflow { size, maximum: 256 })
         );
         assert_eq!(writer.finish().capacity(), 0);
     }
 
+    /// Scenario: Packets hold 1 or 1,000 metrics.
+    /// Guarantees: Small packets partition and encode in one poll; large ones yield between metrics and still succeed.
+    #[tokio::test]
+    async fn cooperative_encoding_yields_between_metrics() {
+        for count in [1_usize, 1_000] {
+            let packet = Packet {
+                current_time_bucket: DEFAULT_TIME_BUCKET,
+                metrics: (0..)
+                    .take(count)
+                    .map(|index| standard_metric(unsigned_values(index, 1), SUM | COUNT))
+                    .collect(),
+            };
+            let (bytes, encode_polls) = count_polls(encode(&packet)).await;
+            let (packets, partition_polls) =
+                count_polls(partition_bounded(packet, usize::MAX)).await;
+
+            _ = bytes.expect("packet should encode");
+            _ = packets.expect("packet should partition");
+            assert_yields_for_many(count, encode_polls, "encoding", "between metrics");
+            assert_yields_for_many(count, partition_polls, "partitioning", "between metrics");
+        }
+    }
+
+    /// A metric with the maximum number of maximum-length dimensions, with values unique to `id`.
+    fn maximal_dimensions_metric(id: usize) -> Metric {
+        let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
+        metric.dimensions = (0..MAX_DIMENSIONS)
+            .map(|index| {
+                dimension(
+                    &format!("{index:02}{}", "n".repeat(MAX_DIMENSION_NAME_LENGTH - 2)),
+                    &format!(
+                        "{id:02}{index:02}{}",
+                        "v".repeat(MAX_DIMENSION_VALUE_LENGTH - 4)
+                    ),
+                )
+            })
+            .collect();
+        metric
+    }
+
+    /// A metric with an explicit histogram of `buckets` distinct bounds.
+    fn explicit_histogram_metric(buckets: u32) -> Metric {
+        let values = MetricValues::Double(NumericValues {
+            min: None,
+            max: None,
+            sum: Some(1.0),
+            count: Some(1),
+            milliseconds: None,
+            histogram: Some(MetricHistogram::Explicit(
+                (0..buckets).map(|bucket| (f64::from(bucket), 1)).collect(),
+            )),
+        });
+        standard_metric(
+            values,
+            SUM | COUNT | HISTOGRAM | DOUBLE_VALUE_TYPE | METRIC_TYPE_DELTA_HISTOGRAM,
+        )
+    }
+
+    /// Scenario: Packets hold 1 or 3 metrics, each with maximal dimensions or a 10,000-bucket explicit histogram.
+    /// Guarantees: Partitioning yields once string or bucket bytes exceed the cooperative byte quantum, well before the item quantum.
+    #[tokio::test]
+    async fn cooperative_partitioning_yields_on_large_metrics() {
+        for metric in [
+            maximal_dimensions_metric(0),
+            explicit_histogram_metric(10_000),
+        ] {
+            for count in [1, 3] {
+                let packet = Packet {
+                    current_time_bucket: DEFAULT_TIME_BUCKET,
+                    metrics: vec![metric.clone(); count],
+                };
+                let (packets, polls) = count_polls(partition_bounded(packet, usize::MAX)).await;
+
+                _ = packets.expect("packet should partition");
+                assert_yields_for_many(count, polls, "partitioning", "on metric bytes");
+            }
+        }
+    }
+
+    /// Scenario: A packet holds 2 maximal-dimension metrics whose strings stay below the byte quantum while partitioning.
+    /// Guarantees: Encoding still yields while writing the string table and checksum, so the packet tail is not one unbounded step.
+    #[tokio::test]
+    async fn cooperative_encoding_yields_while_writing_packet_tail() {
+        let packet = Packet {
+            current_time_bucket: DEFAULT_TIME_BUCKET,
+            metrics: vec![maximal_dimensions_metric(0), maximal_dimensions_metric(1)],
+        };
+        let (packets, partition_polls) =
+            count_polls(partition_bounded(packet.clone(), usize::MAX)).await;
+        let (bytes, encode_polls) = count_polls(encode(&packet)).await;
+
+        _ = packets.expect("packet should partition");
+        _ = bytes.expect("packet should encode");
+        assert_eq!(
+            partition_polls, 1,
+            "metric loop should stay within one quantum"
+        );
+        assert!(encode_polls > 1, "encoding should yield in the packet tail");
+    }
+
     /// Scenario: String and metadata dictionaries cross base-128 count, index, and string-length boundaries.
     /// Guarantees: Preflight packs the exact fitting prefix and preserves every packet's complete wire bytes and point order.
-    #[test]
-    fn bounds_packets_across_dictionary_boundaries() {
+    #[tokio::test]
+    async fn bounds_packets_across_dictionary_boundaries() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: (0..256)
@@ -867,19 +1068,23 @@ mod tests {
                 .collect(),
         };
         let limit = encode_metrics(packet.current_time_bucket, &packet.metrics[..160])
+            .await
             .expect("reference packet")
             .len();
-        let packets = partition_bounded(packet.clone(), limit).expect("bounded packets");
+        let packets = partition_bounded(packet.clone(), limit)
+            .await
+            .expect("bounded packets");
         assert_eq!(packets.len(), 2);
         assert_eq!(packets[0].metrics.len(), 160);
         let mut offset = 0;
         for partition in packets {
-            let bytes = encode(&partition).expect("packet should encode");
+            let bytes = encode(&partition).await.expect("packet should encode");
             assert!(bytes.len() <= limit);
             let end = offset + partition.metrics.len();
             assert_eq!(
                 bytes,
                 encode_metrics(packet.current_time_bucket, &packet.metrics[offset..end])
+                    .await
                     .expect("reference packet")
             );
             offset = end;
@@ -889,8 +1094,8 @@ mod tests {
 
     /// Scenario: Core OTLP gauge and sum metric types are encoded as raw protocol v6 entries.
     /// Guarantees: Sampling flags, value encodings, metadata interning, string interning, offsets, and CRC match the C++ packet.
-    #[test]
-    fn matches_core_metric_types_fixture() {
+    #[tokio::test]
+    async fn matches_core_metric_types_fixture() {
         let dimensions = vec![dimension("region", "eastus")];
         let metric = |name: &str, sampling_type: u32, values: MetricValues| Metric {
             time_bucket: DEFAULT_TIME_BUCKET as i64,
@@ -945,25 +1150,26 @@ mod tests {
         assert_fixture(
             packet,
             include_bytes!("fixtures/CompatibilityFixtureCoreMetricTypes.bin"),
-        );
+        )
+        .await;
     }
 
     /// Scenario: An unsigned metric contains two dimensions.
     /// Guarantees: Dimension values precede metadata strings in the intern table and match the C++ packet byte-for-byte.
-    #[test]
-    fn matches_dimension_fixture() {
+    #[tokio::test]
+    async fn matches_dimension_fixture() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![standard_metric(unsigned_values(100, 1), SUM | COUNT)],
         };
 
-        assert_fixture(packet, include_bytes!("fixtures/MetricWithDimsULong.bin"));
+        assert_fixture(packet, include_bytes!("fixtures/MetricWithDimsULong.bin")).await;
     }
 
     /// Scenario: A metric timestamp is twelve seconds after the packet serialization timestamp.
     /// Guarantees: The negative signed base-128 time difference and complete packet match the C++ protocol v6 fixture.
-    #[test]
-    fn matches_timestamp_fixture() {
+    #[tokio::test]
+    async fn matches_timestamp_fixture() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![Metric {
@@ -980,13 +1186,14 @@ mod tests {
         assert_fixture(
             packet,
             include_bytes!("fixtures/MetricTimeStampProtocol6.bin"),
-        );
+        )
+        .await;
     }
 
     /// Scenario: Raw double metrics use high-resolution timestamps from the C++ DeserializeRawTypedMetricsWithMilliseconds inputs, excluding its unsupported legacy raw histogram entry, with a supplied count of 1, 7, or none.
     /// Guarantees: Each metric writes a fixed count of 1 followed by its millisecond component, independent of the supplied count, and the packet matches the C++ protocol v6 fixture.
-    #[test]
-    fn matches_high_resolution_timestamp_fixture() {
+    #[tokio::test]
+    async fn matches_high_resolution_timestamp_fixture() {
         let expected =
             include_bytes!("fixtures/CompatibilityFixtureRawTypedMetricsWithMilliseconds.bin");
         let metric = |values: [&str; 2], seconds: i64, sum: f64, milliseconds: u32| Metric {
@@ -1032,7 +1239,7 @@ mod tests {
                 };
                 values.count = count;
             }
-            assert_fixture(packet, expected);
+            assert_fixture(packet, expected).await;
         }
     }
 
@@ -1060,8 +1267,8 @@ mod tests {
 
     /// Scenario: A metric carries the protocol-defined legacy raw histogram with or without buckets and the histogram flag.
     /// Guarantees: Validation and encoding return the unsupported-variant error instead of encoding or silently dropping the histogram.
-    #[test]
-    fn rejects_unsupported_raw_histogram() {
+    #[tokio::test]
+    async fn rejects_unsupported_raw_histogram() {
         let raw_metric = |buckets: Vec<(u64, u32)>, sampling_type: u32| {
             standard_metric(
                 MetricValues::Unsigned(NumericValues {
@@ -1097,7 +1304,8 @@ mod tests {
                 encode(&Packet {
                     current_time_bucket: DEFAULT_TIME_BUCKET,
                     metrics: vec![metric],
-                }),
+                })
+                .await,
                 Err(EncodeError::UnsupportedRawHistogram),
                 "{case}"
             );
@@ -1349,8 +1557,8 @@ mod tests {
 
     /// Scenario: A sampling flag selects a scalar value that is absent.
     /// Guarantees: Encoding fails explicitly instead of producing a malformed packet.
-    #[test]
-    fn rejects_missing_required_value() {
+    #[tokio::test]
+    async fn rejects_missing_required_value() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![Metric {
@@ -1372,7 +1580,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::MissingValue {
                 flag: SUM,
                 field: "sum"
@@ -1401,8 +1609,8 @@ mod tests {
 
     /// Scenario: A metric sets the HyperLogLog sketch flag without a supported sketch body model.
     /// Guarantees: Encoding rejects the unsupported flag instead of emitting a truncated metric payload.
-    #[test]
-    fn rejects_unsupported_hyper_log_log_sketch() {
+    #[tokio::test]
+    async fn rejects_unsupported_hyper_log_log_sketch() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![standard_metric(
@@ -1412,7 +1620,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::UnsupportedSamplingFlag {
                 flag: HYPER_LOG_LOG_SKETCH,
             })
@@ -1421,8 +1629,8 @@ mod tests {
 
     /// Scenario: A high-resolution timestamp metric omits the count sampling flag required by the protocol.
     /// Guarantees: Encoding rejects the invalid flag combination before count and milliseconds lose alignment.
-    #[test]
-    fn rejects_high_resolution_timestamp_without_count() {
+    #[tokio::test]
+    async fn rejects_high_resolution_timestamp_without_count() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![standard_metric(
@@ -1439,7 +1647,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::MissingRequiredSamplingFlag {
                 flag: HIGH_RESOLUTION_TIMESTAMP,
                 required_flag: COUNT,
@@ -1449,8 +1657,8 @@ mod tests {
 
     /// Scenario: An OTLP-sized sample count exceeds Geneva's unsigned 32-bit count field.
     /// Guarantees: Encoding reports the exact protocol limit instead of truncating the count.
-    #[test]
-    fn rejects_unrepresentable_count() {
+    #[tokio::test]
+    async fn rejects_unrepresentable_count() {
         let count = u64::from(u32::MAX) + 1;
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
@@ -1458,7 +1666,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::ValueOverflow {
                 field: "count",
                 value: count,
@@ -1469,8 +1677,8 @@ mod tests {
 
     /// Scenario: A high-resolution metric supplies a millisecond component outside one second.
     /// Guarantees: Encoding rejects the invalid component rather than publishing an ambiguous timestamp.
-    #[test]
-    fn rejects_invalid_millisecond_component() {
+    #[tokio::test]
+    async fn rejects_invalid_millisecond_component() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![standard_metric(
@@ -1487,7 +1695,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::ValueOverflow {
                 field: "milliseconds",
                 value: 1_000,
@@ -1498,8 +1706,8 @@ mod tests {
 
     /// Scenario: Callers validate representative valid and invalid metrics before packet construction.
     /// Guarantees: The public metric validator returns the same result as encoding a one-metric packet.
-    #[test]
-    fn validate_metric_matches_single_metric_packet_encoding() {
+    #[tokio::test]
+    async fn validate_metric_matches_single_metric_packet_encoding() {
         let valid = standard_metric(unsigned_values(1, 1), SUM | COUNT);
 
         let mut missing_sum = valid.clone();
@@ -1551,6 +1759,7 @@ mod tests {
                 current_time_bucket,
                 metrics: vec![metric],
             })
+            .await
             .map(|_| ());
 
             assert_eq!(validation, encoding, "{case}");
@@ -1559,19 +1768,21 @@ mod tests {
 
     /// Scenario: Packet and metric whole-second buckets reach and exceed the protocol's maximum u64 tick value.
     /// Guarantees: The largest reconstructable bucket is accepted and either field rejects one additional second.
-    #[test]
-    fn validates_whole_second_tick_boundary() {
+    #[tokio::test]
+    async fn validates_whole_second_tick_boundary() {
         let _ = encode(&Packet {
             current_time_bucket: MAX_TIME_BUCKET,
             metrics: Vec::new(),
         })
+        .await
         .expect("maximum packet time bucket should encode");
 
         assert_eq!(
             encode(&Packet {
                 current_time_bucket: MAX_TIME_BUCKET + 1,
                 metrics: Vec::new(),
-            }),
+            })
+            .await,
             Err(EncodeError::TimestampOutOfRange {
                 field: "packet",
                 time_bucket: MAX_TIME_BUCKET + 1,
@@ -1593,7 +1804,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::TimestampOutOfRange {
                 field: "metric",
                 time_bucket: MAX_TIME_BUCKET + 1,
@@ -1604,8 +1815,8 @@ mod tests {
 
     /// Scenario: A metric at the maximum whole-second bucket uses the last valid and first invalid millisecond.
     /// Guarantees: Tick reconstruction accepts 955 milliseconds and rejects 956 before u64 overflow.
-    #[test]
-    fn validates_high_resolution_tick_boundary() {
+    #[tokio::test]
+    async fn validates_high_resolution_tick_boundary() {
         let maximum_milliseconds = ((u64::MAX % TICKS_PER_SECOND) / TICKS_PER_MILLISECOND) as u32;
         assert_eq!(maximum_milliseconds, 955);
 
@@ -1630,13 +1841,15 @@ mod tests {
             current_time_bucket: MAX_TIME_BUCKET,
             metrics: vec![metric(maximum_milliseconds)],
         })
+        .await
         .expect("last reconstructable millisecond should encode");
 
         assert_eq!(
             encode(&Packet {
                 current_time_bucket: MAX_TIME_BUCKET,
                 metrics: vec![metric(maximum_milliseconds + 1)],
-            }),
+            })
+            .await,
             Err(EncodeError::TimestampOutOfRange {
                 field: "metric",
                 time_bucket: MAX_TIME_BUCKET,
@@ -1647,8 +1860,8 @@ mod tests {
 
     /// Scenario: A metric time bucket predates the .NET epoch used by Geneva timestamps.
     /// Guarantees: Encoding rejects the negative bucket instead of producing a timestamp that wraps on decode.
-    #[test]
-    fn rejects_negative_metric_time_bucket() {
+    #[tokio::test]
+    async fn rejects_negative_metric_time_bucket() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![Metric {
@@ -1662,13 +1875,16 @@ mod tests {
             }],
         };
 
-        assert_eq!(encode(&packet), Err(EncodeError::NegativeTimeBucket(-1)));
+        assert_eq!(
+            encode(&packet).await,
+            Err(EncodeError::NegativeTimeBucket(-1))
+        );
     }
 
     /// Scenario: A metric dimension value contains an embedded NUL character.
     /// Guarantees: Encoding rejects the invalid aggregation key instead of silently skipping the value.
-    #[test]
-    fn rejects_nul_in_dimension_value() {
+    #[tokio::test]
+    async fn rejects_nul_in_dimension_value() {
         let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         metric.dimensions[1].value = "invalid\0value".into();
         let packet = Packet {
@@ -1677,7 +1893,7 @@ mod tests {
         };
 
         assert_eq!(
-            encode(&packet),
+            encode(&packet).await,
             Err(EncodeError::InvalidDimensionValue {
                 metric_index: 0,
                 dimension_index: 1,
@@ -1687,8 +1903,8 @@ mod tests {
 
     /// Scenario: Metrics contain 74 and 75 original dimensions that would all be trimmed from the wire.
     /// Guarantees: The Geneva maximum is accepted, while one extra original dimension is rejected before trimming.
-    #[test]
-    fn validates_original_dimension_count_limit() {
+    #[tokio::test]
+    async fn validates_original_dimension_count_limit() {
         let dimensions = |count| {
             (0..count)
                 .map(|index| dimension("", &format!("ignored-{index}")))
@@ -1700,6 +1916,7 @@ mod tests {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![accepted],
         })
+        .await
         .expect("74 dimensions should encode");
 
         let mut rejected = standard_metric(unsigned_values(1, 1), SUM | COUNT);
@@ -1708,7 +1925,8 @@ mod tests {
             encode(&Packet {
                 current_time_bucket: DEFAULT_TIME_BUCKET,
                 metrics: vec![rejected],
-            }),
+            })
+            .await,
             Err(EncodeError::DimensionCountOverflow {
                 metric_index: 0,
                 count: MAX_DIMENSIONS + 1,
@@ -1719,9 +1937,9 @@ mod tests {
 
     /// Scenario: Metric and dimension strings are exactly at and one character beyond protocol limits.
     /// Guarantees: Every maximum is accepted and oversized strings are rejected before interning.
-    #[test]
-    fn validates_string_length_limits() {
-        fn assert_limit(
+    #[tokio::test]
+    async fn validates_string_length_limits() {
+        async fn assert_limit(
             field: &'static str,
             maximum: usize,
             set_value: impl Fn(&mut Metric, String),
@@ -1732,6 +1950,7 @@ mod tests {
                 current_time_bucket: DEFAULT_TIME_BUCKET,
                 metrics: vec![accepted],
             })
+            .await
             .expect("maximum string length should encode");
 
             let mut rejected = standard_metric(unsigned_values(1, 1), SUM | COUNT);
@@ -1740,7 +1959,8 @@ mod tests {
                 encode(&Packet {
                     current_time_bucket: DEFAULT_TIME_BUCKET,
                     metrics: vec![rejected],
-                }),
+                })
+                .await,
                 Err(EncodeError::StringLengthOverflow {
                     field,
                     length: maximum + 1,
@@ -1751,27 +1971,30 @@ mod tests {
 
         assert_limit("metric name", MAX_METRIC_NAME_LENGTH, |metric, value| {
             metric.name = value;
-        });
+        })
+        .await;
         assert_limit(
             "dimension name",
             MAX_DIMENSION_NAME_LENGTH,
             |metric, value| {
                 metric.dimensions[0].name = value.into();
             },
-        );
+        )
+        .await;
         assert_limit(
             "dimension value",
             MAX_DIMENSION_VALUE_LENGTH,
             |metric, value| {
                 metric.dimensions[0].value = value.into();
             },
-        );
+        )
+        .await;
     }
 
     /// Scenario: A metric name contains non-BMP characters that occupy two UTF-16 code units each.
     /// Guarantees: String limits count UTF-16 code units rather than Unicode scalar values.
-    #[test]
-    fn counts_string_limits_in_utf16_code_units() {
+    #[tokio::test]
+    async fn counts_string_limits_in_utf16_code_units() {
         let supplementary_character = "\u{1f600}";
         let mut accepted = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         accepted.name = supplementary_character.repeat(MAX_METRIC_NAME_LENGTH / 2);
@@ -1779,6 +2002,7 @@ mod tests {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![accepted],
         })
+        .await
         .expect("512 UTF-16 code units should encode");
 
         let mut rejected = standard_metric(unsigned_values(1, 1), SUM | COUNT);
@@ -1787,7 +2011,8 @@ mod tests {
             encode(&Packet {
                 current_time_bucket: DEFAULT_TIME_BUCKET,
                 metrics: vec![rejected],
-            }),
+            })
+            .await,
             Err(EncodeError::StringLengthOverflow {
                 field: "metric name",
                 length: MAX_METRIC_NAME_LENGTH + 2,
@@ -1798,13 +2023,13 @@ mod tests {
 
     /// Scenario: A packet is encoded with a protocol header and checksum.
     /// Guarantees: Version, serializer flags, and CRC32 match the documented Geneva packet layout.
-    #[test]
-    fn writes_version_flags_and_crc() {
+    #[tokio::test]
+    async fn writes_version_flags_and_crc() {
         let packet = Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![standard_metric(unsigned_values(1, 1), SUM | COUNT)],
         };
-        let bytes = encode(&packet).expect("packet should encode");
+        let bytes = encode(&packet).await.expect("packet should encode");
 
         assert_eq!(
             u16::from_le_bytes(bytes[0..2].try_into().expect("version field")),
@@ -1850,8 +2075,8 @@ mod tests {
 
     /// Scenario: Two metrics have identical namespace, name, and dimension names but different values.
     /// Guarantees: Metadata is interned once while each distinct dimension value remains in the string table.
-    #[test]
-    fn interns_shared_metadata_and_distinct_values() {
+    #[tokio::test]
+    async fn interns_shared_metadata_and_distinct_values() {
         let metric = |value: &str| Metric {
             time_bucket: DEFAULT_TIME_BUCKET as i64,
             namespace: "namespace".into(),
@@ -1865,6 +2090,7 @@ mod tests {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![metric("east"), metric("west")],
         })
+        .await
         .expect("packet should encode");
 
         let mut metadata_position = read_u64(&bytes, 10) as usize;
@@ -1880,8 +2106,8 @@ mod tests {
 
     /// Scenario: Two metrics emit the same non-empty dimension names but have different original name lists.
     /// Guarantees: Empty-name trimming does not collapse distinct metadata identities into one index.
-    #[test]
-    fn preserves_original_dimension_names_for_metadata_identity() {
+    #[tokio::test]
+    async fn preserves_original_dimension_names_for_metadata_identity() {
         let mut with_empty_name = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         with_empty_name.dimensions = vec![dimension("", "ignored"), dimension("region", "east")];
         let mut without_empty_name = standard_metric(unsigned_values(1, 1), SUM | COUNT);
@@ -1891,6 +2117,7 @@ mod tests {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![with_empty_name, without_empty_name],
         })
+        .await
         .expect("packet should encode");
 
         let mut metadata_position = read_u64(&bytes, 10) as usize;
@@ -1904,14 +2131,15 @@ mod tests {
 
     /// Scenario: A metric contains a dimension with an empty name.
     /// Guarantees: The invalid dimension name and its value are omitted from metadata and string tables.
-    #[test]
-    fn omits_empty_dimension_names_and_values() {
+    #[tokio::test]
+    async fn omits_empty_dimension_names_and_values() {
         let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         metric.dimensions = vec![dimension("", "ignored")];
         let bytes = encode(&Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![metric],
         })
+        .await
         .expect("packet should encode");
 
         let mut metadata_position = read_u64(&bytes, 10) as usize;
@@ -1930,14 +2158,15 @@ mod tests {
 
     /// Scenario: A metric name contains a non-ASCII character represented by an ASCII Rust escape.
     /// Guarantees: String-table lengths count UTF-8 bytes rather than Unicode scalar values.
-    #[test]
-    fn writes_utf8_string_lengths_in_bytes() {
+    #[tokio::test]
+    async fn writes_utf8_string_lengths_in_bytes() {
         let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT);
         metric.name = "m\u{00e9}tric".to_string();
         let bytes = encode(&Packet {
             current_time_bucket: DEFAULT_TIME_BUCKET,
             metrics: vec![metric],
         })
+        .await
         .expect("packet should encode");
 
         let (_, name) = &read_string_table(&bytes)[1];

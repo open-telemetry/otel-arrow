@@ -1760,6 +1760,9 @@ events:
   brief: Emitted by OTAP Dataflow as `geneva_metrics_exporter.shutdown.deadline_exceeded`.
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
