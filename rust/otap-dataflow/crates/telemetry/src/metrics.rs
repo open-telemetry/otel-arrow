@@ -1482,13 +1482,57 @@ impl MetricSetRegistry {
             MetricsIterator<'a>,
         ),
     {
+        let Ok(()) = self
+            .try_collect_admin_metrics_and_reset::<_, _, std::convert::Infallible, _, _>(
+                entities,
+                (),
+                |(), desc, attrs, item_attributes, iter| {
+                    f(desc, attrs, item_attributes, iter);
+                    Ok(())
+                },
+                |()| Ok(()),
+                keep_all_zeroes,
+            );
+    }
+
+    /// Visits the admin accumulator into `state`, runs `finalize(state)`, and
+    /// resets visited buckets only if both visiting and `finalize` succeed,
+    /// without consuming export data.
+    pub(crate) fn try_collect_admin_metrics_and_reset<S, T, E, F, C>(
+        &mut self,
+        entities: &EntityRegistry,
+        mut state: S,
+        mut visit: F,
+        finalize: C,
+        keep_all_zeroes: bool,
+    ) -> Result<T, E>
+    where
+        for<'a> F: FnMut(
+            &mut S,
+            &'static MetricsDescriptor,
+            &'a dyn AttributeSetHandler,
+            &'a [(&'a str, &'a str)],
+            MetricsIterator<'a>,
+        ) -> Result<(), E>,
+        C: FnOnce(S) -> Result<T, E>,
+    {
+        // Visit all eligible buckets and run post-visit validation before
+        // mutating any state so an error in `visit` or `finalize` leaves the
+        // admin accumulator untouched.
+        self.try_visit_current_with_item_attrs(
+            entities,
+            |desc, attrs, dp, iter| visit(&mut state, desc, attrs, dp, iter),
+            keep_all_zeroes,
+        )?;
+        let result = finalize(state)?;
+
+        // Every visitor call and post-visit check succeeded under the same
+        // exclusive borrow; commit the reset for the same set of eligible buckets.
         for entry in self.metrics.values_mut() {
-            let Some(attrs) = entities.get(entry.entity_key) else {
+            if entities.get(entry.entity_key).is_none() {
                 continue;
-            };
-            let desc = entry.metrics_descriptor;
-            let fields_len = desc.metrics.len();
-            let mut item_attributes = Vec::new();
+            }
+            let fields_len = entry.metrics_descriptor.metrics.len();
             for bucket in 0..entry.bucket_count {
                 let start = bucket * fields_len;
                 let values = &mut entry.admin_metric_values[start..start + fields_len];
@@ -1496,23 +1540,12 @@ impl MetricSetRegistry {
                     || entry.admin_observed[bucket]
                     || values.iter().any(|value| !value.is_zero())
                 {
-                    decode_bucket_item_attrs(
-                        entry.measurement_attributes,
-                        &entry.registration_attributes,
-                        bucket,
-                        &mut item_attributes,
-                    );
-                    f(
-                        desc,
-                        attrs,
-                        &item_attributes,
-                        MetricsIterator::new(desc.metrics, values),
-                    );
                     values.iter_mut().for_each(MetricValue::reset);
                     entry.admin_observed[bucket] = false;
                 }
             }
         }
+        Ok(result)
     }
 
     /// Read-only variant of [`Self::visit_and_reset_with_item_attrs`] that
@@ -1529,6 +1562,32 @@ impl MetricSetRegistry {
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ),
+    {
+        let Ok(()) = self.try_visit_current_with_item_attrs::<_, std::convert::Infallible>(
+            entities,
+            |desc, attrs, dp, iter| {
+                f(desc, attrs, dp, iter);
+                Ok(())
+            },
+            keep_all_zeroes,
+        );
+    }
+
+    /// Fallible read-only variant of [`Self::visit_current_with_item_attrs`]
+    /// that stops immediately on the first visitor error.
+    pub(crate) fn try_visit_current_with_item_attrs<F, E>(
+        &self,
+        entities: &EntityRegistry,
+        mut f: F,
+        keep_all_zeroes: bool,
+    ) -> Result<(), E>
+    where
+        for<'a> F: FnMut(
+            &'static MetricsDescriptor,
+            &'a dyn AttributeSetHandler,
+            &'a [(&'a str, &'a str)],
+            MetricsIterator<'a>,
+        ) -> Result<(), E>,
     {
         for entry in self.metrics.values() {
             let Some(attrs) = entities.get(entry.entity_key) else {
@@ -1550,10 +1609,11 @@ impl MetricSetRegistry {
                         bucket,
                         &mut dp,
                     );
-                    f(desc, attrs, &dp, MetricsIterator::new(desc.metrics, slice));
+                    f(desc, attrs, &dp, MetricsIterator::new(desc.metrics, slice))?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Generates a SemConvRegistry from the current MetricSetRegistry.
