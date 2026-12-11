@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796950144707,
+  "lastUpdate": 1796960459990,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -109463,6 +109463,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a5929b2d1794607957d2b44c6cdee30265f93312",
+          "message": "fix(pdata): check dictionary value validity in borrowed byte and string accessors (#5046)\n\n# Change summary\n\nI updated `DictionaryArrayAccessor::slice_at` (for `BinaryArray` and\n`FixedSizeBinaryArray`) and `DictionaryArrayAccessor::str_at` (for\n`StringArray`) in `crates/pdata/src/arrays.rs` to check\n`self.value.is_valid(offset)` in addition to `self.inner.is_valid(idx)`,\nmatching `DictionaryArrayAccessor::value_at`.\n\nPreviously, a valid dictionary key pointing to a null dictionary entry\nwith nonempty backing bytes returned those stale backing bytes, allowing\nOTLP attribute encoding (`ResolvedAnyValue::resolve`) to emit them\ninstead of treating the entry as null. Once this PR and #5028 land, I\nwill update `otel-arrow-dfe-policy-engine` to reuse these accessors\ndirectly.\n\n## Related issue\n\n* Related to #4726 and #5028 (raised in\nhttps://github.com/open-telemetry/otel-arrow/pull/5028#discussion_r4806926949)\n\n## Validation\n\n* `cargo test --locked -p otel-arrow-dfe-pdata --lib -- arrays::tests\notlp::attributes::test` (6 passed, 0 failed), including new regression\ntests with valid `UInt8`/`UInt16` dictionary keys pointing to null\nentries backed by nonempty bytes (`BinaryArray`, `FixedSizeBinaryArray`,\n`StringArray`) and OTLP `encode_any_value_field` verification for\n`Bytes`, `Str`, and `Map` (`ser`).\n* `clippy-driver` (`-D warnings`) on `otel-arrow-dfe-pdata --lib` (0\nwarnings; 0 warnings in modified test files).\n* `rustfmt --edition 2024 --check` on modified files.\n* `python3 tools/sanitycheck.py` (passed).\n\n## User-facing changes\n\nBorrowed `pdata` dictionary byte and string accessors and OTLP encoding\nno longer return nonempty backing bytes from null dictionary value\nentries. Changelog entry added (`bug_fix`, `pdata`).\n\n---------\n\nCo-authored-by: albertlockett <a.lockett@f5.com>",
+          "timestamp": "2026-12-11T02:58:08Z",
+          "tree_id": "53b9a31fa43af2409d0af3340e808c00d08cad96",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/a5929b2d1794607957d2b44c6cdee30265f93312"
+        },
+        "date": 1796960429379,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.92,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.46,
             "unit": "MB"
           }
         ]
