@@ -255,6 +255,18 @@ config:
   role_name: "df-engine"
   role_instance: "instance-001"
 
+  # Optional extra identity components (default: none). Each one is appended,
+  # in order, as "/name=value" after Tenant, Role, and RoleInstance in the
+  # upload's source identity and blob metadata, and Geneva exposes it as a
+  # scoping field. They are not added to rows as columns. Names are
+  # case-sensitive and must not repeat or reuse a name the uploader or Geneva
+  # already writes (for example Tenant, namespace, or d); names and values must
+  # not contain "/", "=", or control characters. Invalid components stop the
+  # exporter from starting.
+  extra_identity_components:
+    - name: Region
+      value: westus2
+
   # Authentication method. Other default-build values are
   # "usermanagedidentity", "usermanagedidentitybyarmresourceid",
   # "workloadidentity", "externaltoken", and "agentfed". "certificate" requires the

@@ -79,17 +79,14 @@ impl<'a> ProtobufReader<'a> {
         if length == 0 {
             Ok(&[])
         } else {
-            if self.data.len() < length {
-                return Err(SerializerError::UnexpectedEndOfBuffer);
-            }
+            let (result, rest) = self
+                .data
+                .split_at_checked(length)
+                .ok_or(SerializerError::UnexpectedEndOfBuffer)?;
 
-            unsafe {
-                let result = self.data.get_unchecked(0..length);
+            self.data = rest;
 
-                self.data = &self.data[length..];
-
-                Ok(result)
-            }
+            Ok(result)
         }
     }
 
@@ -206,5 +203,45 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
             u64::MAX,
         );
+    }
+
+    /// Scenario: a length-delimited field with length 0 is read.
+    /// Guarantees: read_bytes returns an empty slice, consumes only the length
+    /// prefix, and leaves the following bytes for the next read.
+    #[test]
+    fn test_read_bytes_empty() {
+        let mut reader = ProtobufReader::new(&[0x00, 0xAA]);
+
+        assert_eq!(reader.read_bytes().unwrap(), &[] as &[u8]);
+        assert_eq!(reader.len(), 1);
+        assert!(reader.read_bool().unwrap());
+    }
+
+    /// Scenario: a length-delimited field is followed by more data, and the
+    /// field ends exactly at the end of the buffer.
+    /// Guarantees: read_bytes returns exactly `length` bytes and advances the
+    /// reader past them, so the next read starts on the following field.
+    #[test]
+    fn test_read_bytes_valid() {
+        let mut reader = ProtobufReader::new(&[0x03, 0x01, 0x02, 0x03, 0x02, 0x04, 0x05]);
+
+        assert_eq!(reader.read_bytes().unwrap(), &[0x01, 0x02, 0x03]);
+        assert_eq!(reader.len(), 3);
+        assert_eq!(reader.read_bytes().unwrap(), &[0x04, 0x05]);
+        assert_eq!(reader.len(), 0);
+    }
+
+    /// Scenario: the length prefix asks for more bytes than remain in the buffer.
+    /// Guarantees: read_bytes fails with UnexpectedEndOfBuffer after consuming
+    /// only the length prefix; the remaining bytes are not consumed.
+    #[test]
+    fn test_read_bytes_truncated() {
+        let mut reader = ProtobufReader::new(&[0x04, 0x01, 0x02, 0x03]);
+
+        assert!(matches!(
+            reader.read_bytes(),
+            Err(SerializerError::UnexpectedEndOfBuffer)
+        ));
+        assert_eq!(reader.len(), 3);
     }
 }

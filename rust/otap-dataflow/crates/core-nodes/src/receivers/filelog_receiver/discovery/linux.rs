@@ -166,6 +166,18 @@ impl<P: MatchPolicy> Scanner<P> {
         self.capability.check()
     }
 
+    /// Independent worker-local policy and validation scratch.
+    /// This instance is used for read opens, never concurrent traversal.
+    #[cfg(feature = "experimental-filelog")]
+    pub(crate) fn reader_validator(&self, matcher: P) -> Result<Self, InvalidScanConfig> {
+        Self::with_probe(self.config.clone(), matcher, VerificationProbe::default())
+    }
+
+    #[cfg(feature = "experimental-filelog")]
+    pub(crate) fn literal_target(&self, pattern: &str) -> Option<PathBuf> {
+        super::super::config::literal_include_target(&self.config.include_roots[0], pattern)
+    }
+
     fn refresh_exclusions(
         &mut self,
         cancelled: &mut impl FnMut() -> bool,

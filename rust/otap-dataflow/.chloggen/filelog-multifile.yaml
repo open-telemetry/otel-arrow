@@ -8,15 +8,14 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "Decode syslog and CEF messages selected from JSON objects or arrays with Kafka logs encoding: syslog_in_json."
+note: Experimental Linux Filelog supports multiple files, ongoing discovery, fair reading turns, and restart from each file's acknowledged source-byte offset.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4635]
+issues: [2844]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: |
-  Bind syslog-in-json to otel.syslog_cef_json and configure records_path and message_path for nested or root arrays; single message objects work by default. Selected logs preserve Kafka delivery ownership and the original receipt timestamp and local year.
+subtext: Supports absolute includes/globs on one core and one direct destination, with one in-flight batch. Admission-time quarantine and profile mismatches isolate files. Drain finishes processable buffered records. Rotation and automatic history retention remain unsupported.

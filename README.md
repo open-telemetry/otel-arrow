@@ -130,7 +130,10 @@ definition][project] for the original goals and project history.
 
 Use the [benchmark methodology and scenarios][benchmarks] to interpret the
 results. Batch size, signal mix, transformations, and latency budgets can
-change which pipeline is a good fit.
+change which pipeline is a good fit. The [OTel-Arrow Blog][blog] explains
+individual experiments and the evidence behind engine changes.
+
+[blog]: https://open-telemetry.github.io/otel-arrow/blog/
 
 - **Rethinking Telemetry Pipelines**, Laurent Qu&eacute;rel and Joshua MacDonald,
   KubeCon + CloudNativeCon North America Observability Day 2026.
@@ -208,8 +211,11 @@ See the [contribution guide's project team][team] for the roster and the
 
 ### Triagers
 
-Triagers review new issues and help contributors find work. The
-[issue triage guide][triage] explains how to get involved.
+- [Ben Du](https://github.com/bendu), Microsoft
+- [Chanly Ly](https://github.com/c1ly), F5
+- [Dipanshu Singh](https://github.com/Dipanshusinghh)
+- [Maksat Maratov](https://github.com/maksmara), Microsoft
+- [Pierre Mariani](https://github.com/pmariani), Microsoft
 
 ### Emeritus
 
@@ -290,7 +296,6 @@ See the [full list of contributors][contributors] on GitHub.
 [slack]: https://cloud-native.slack.com/archives/C07S4Q67LTF
 [slack-dev]: https://cloud-native.slack.com/archives/C08RRSJR7FD
 [team]: CONTRIBUTING.md#project-team
-[triage]: ISSUE_TRIAGE.md#triagers
 [validation]: docs/validation_process.md
 [wasm]: rust/otap-dataflow/crates/wasm-host/README.md
 [zoom-thursday]:

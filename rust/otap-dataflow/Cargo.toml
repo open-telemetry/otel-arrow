@@ -13,7 +13,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.68.0"
+version = "0.69.0"
 authors = ["OpenTelemetry"]
 edition = "2024"
 repository = "https://github.com/open-telemetry/otel-arrow"
@@ -23,7 +23,7 @@ rust-version = "1.96.1"
 
 [package]
 name = "otel-arrow-dfe"
-version = "0.68.0"
+version = "0.69.0"
 description = "OTel-Arrow Dataflow Engine supporting natively OTLP and OTAP Data Formats"
 edition.workspace = true
 repository.workspace = true
@@ -55,31 +55,31 @@ dhat = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [workspace.dependencies]
-otel-arrow-dfe-admin-api = { version = "0.68.0", path = "crates/admin-api" }
-otel-arrow-dfe-admin-types = { version = "0.68.0", path = "crates/admin-types" }
-otel-arrow-dfe-pdata-otlp-macros = { version = "0.68.0", path = "./crates/pdata/src/otlp/macros"}
-otel-arrow-dfe-pdata-otlp-model = { version = "0.68.0", path = "./crates/pdata/src/otlp/model"}
-otel-arrow-dfe-config = { version = "0.68.0", path = "crates/config" }
-otel-arrow-dfe-contrib-extensions = { version = "0.68.0", path = "crates/contrib-extensions" }
-otel-arrow-dfe-contrib-nodes = { version = "0.68.0", path = "crates/contrib-nodes" }
+otel-arrow-dfe-admin-api = { version = "0.69.0", path = "crates/admin-api" }
+otel-arrow-dfe-admin-types = { version = "0.69.0", path = "crates/admin-types" }
+otel-arrow-dfe-pdata-otlp-macros = { version = "0.69.0", path = "./crates/pdata/src/otlp/macros"}
+otel-arrow-dfe-pdata-otlp-model = { version = "0.69.0", path = "./crates/pdata/src/otlp/model"}
+otel-arrow-dfe-config = { version = "0.69.0", path = "crates/config" }
+otel-arrow-dfe-contrib-extensions = { version = "0.69.0", path = "crates/contrib-extensions" }
+otel-arrow-dfe-contrib-nodes = { version = "0.69.0", path = "crates/contrib-nodes" }
 otel-arrow-dfe-control-channel = { path = "crates/control-channel" }
-otel-arrow-dfe-controller = { version = "0.68.0", path = "crates/controller" }
-otel-arrow-dfe-core-nodes = { version = "0.68.0", path = "crates/core-nodes", default-features = false }
+otel-arrow-dfe-controller = { version = "0.69.0", path = "crates/controller" }
+otel-arrow-dfe-core-nodes = { version = "0.69.0", path = "crates/core-nodes", default-features = false }
 otel-arrow-dfe-dev-nodes = { path = "crates/dev-nodes" }
-otel-arrow-dfe-engine = { version = "0.68.0", path = "crates/engine" }
-otel-arrow-dfe-expohisto = { version = "0.68.0", path = "crates/expohisto" }
-otel-arrow-dfe-filelog-checkpoint = { version = "0.68.0", path = "crates/filelog-checkpoint" }
-otel-arrow-dfe-otap = { version = "0.68.0", path = "crates/otap" }
+otel-arrow-dfe-engine = { version = "0.69.0", path = "crates/engine" }
+otel-arrow-dfe-expohisto = { version = "0.69.0", path = "crates/expohisto" }
+otel-arrow-dfe-filelog-checkpoint = { version = "0.69.0", path = "crates/filelog-checkpoint" }
+otel-arrow-dfe-otap = { version = "0.69.0", path = "crates/otap" }
 otel-arrow-dfe-wasm-guest-sdk = { path = "crates/wasm-guest-sdk", default-features = false }
-otel-arrow-dfe-scraper = { version = "0.68.0", path = "crates/scraper" }
+otel-arrow-dfe-scraper = { version = "0.69.0", path = "crates/scraper" }
 otel-arrow-dfe-wasm-host = { path = "crates/wasm-host" }
 otel-arrow-dfe-test-tls-certs = { path = "crates/otap-test-tls-certs" }
 otel-arrow-dfe-test-net = { path = "crates/otap-test-net" }
-otel-arrow-dfe-pdata = { version = "0.68.0", path = "crates/pdata" }
-otel-arrow-dfe-pdata-codec = { version = "0.68.0", path = "crates/pdata-codec" }
+otel-arrow-dfe-pdata = { version = "0.69.0", path = "crates/pdata" }
+otel-arrow-dfe-pdata-codec = { version = "0.69.0", path = "crates/pdata-codec" }
 otel-arrow-dfe-pdata-views = { version = "0.54.1", path = "crates/pdata-views" }
-otel-arrow-dfe-telemetry = { version = "0.68.0", path = "crates/telemetry" }
-otel-arrow-dfe-quiver = { version = "0.68.0", path = "crates/quiver" }
+otel-arrow-dfe-telemetry = { version = "0.69.0", path = "crates/telemetry" }
+otel-arrow-dfe-quiver = { version = "0.69.0", path = "crates/quiver" }
 otel-arrow-contrib-data-engine-expressions = "0.1.1"
 otel-arrow-contrib-data-engine-kql-parser = "0.1.1"
 otel-arrow-contrib-data-engine-parser-abstractions = "0.1.1"
@@ -99,8 +99,8 @@ arrow-cast = { version = "59.3" }
 arrow-ord = { version = "59.3" }
 arrow-select = { version = "59.3" }
 prometheus-expfmt = { version = "0.1.0", default-features = false, features = ["arrow"] }
-wasmtime = { version = "49.0.3", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
-wasmtime-wasi = { version = "49.0.3", default-features = false, features = ["p3"] }
+wasmtime = { version = "48.0.11", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
+wasmtime-wasi = { version = "48.0.11", default-features = false, features = ["p3"] }
 wat = "1.262.0"
 async-stream = "0.3.6"
 async-trait = "0.1.88"
@@ -111,6 +111,7 @@ bitflags = "2.10"
 bytes = "1.11.1"
 bytemuck = "1.24"
 blake3 = "1.5.5"
+caseless = "0.2.2"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10" }
 ciborium = "0.2.2"
@@ -148,7 +149,7 @@ kube = { version = "5.2.0", default-features = false, features = ["client", "der
 linkme = "0.3.35"
 local-sync = "0.1.1"
 miette = { version="7.6.0", features = ["fancy"] }
-mimalloc = { version = "0.1.52", features = ["extended", "debug"] }
+mimalloc = { version = "0.1.52", features = ["extended"] }
 # Published dependency scaffold only; the receiver's metadata-bound APIs need a later release.
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "tls12"] }
 # Match the driver's mysql_common version range for shared codec error types.
@@ -204,7 +205,7 @@ ring = "0.17"
 roaring = "0.11.2"
 ryu = "1"
 rustix = { version = "1.1.5", features = ["fs"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = { version = "1.11", features = ["std"] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
@@ -217,7 +218,7 @@ semver = "1"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_cbor = "0.11.2"
 serde_path_to_error = "0.1.20"
-serde_json = { version = "1.0.149" }
+serde_json = { version = "1.0.157" }
 serde-transcode = "1.1.1"
 serde_yaml = "0.9.34-deprecated"        # Deprecated, but no good alternative yet
 crc = "3.3.0"
@@ -303,14 +304,14 @@ eventheader_dynamic = "0.5.0"
 include_dir = "0.7.4"
 mime_guess = "2.0.5"
 minijinja = "2"
-otel-arrow-dfe-admin = { version = "0.68.0", path = 'crates/admin' }
-otel-arrow-dfe-channel = { version = "0.68.0", path = 'crates/channel' }
-otel-arrow-dfe-engine-macros = { version = "0.68.0", path = 'crates/engine-macros' }
-otel-arrow-dfe-component-inventory-syntax = { version = "0.68.0", path = 'crates/component-inventory-syntax' }
-otel-arrow-dfe-query-engine-languages = { version = "0.68.0", path = 'crates/query-engine-languages' }
-otel-arrow-dfe-query-engine = { version = "0.68.0", path = 'crates/query-engine' }
-otel-arrow-dfe-state = { version = "0.68.0", path = 'crates/state' }
-otel-arrow-dfe-telemetry-macros = { version = "0.68.0", path = 'crates/telemetry-macros' }
+otel-arrow-dfe-admin = { version = "0.69.0", path = 'crates/admin' }
+otel-arrow-dfe-channel = { version = "0.69.0", path = 'crates/channel' }
+otel-arrow-dfe-engine-macros = { version = "0.69.0", path = 'crates/engine-macros' }
+otel-arrow-dfe-component-inventory-syntax = { version = "0.69.0", path = 'crates/component-inventory-syntax' }
+otel-arrow-dfe-query-engine-languages = { version = "0.69.0", path = 'crates/query-engine-languages' }
+otel-arrow-dfe-query-engine = { version = "0.69.0", path = 'crates/query-engine' }
+otel-arrow-dfe-state = { version = "0.69.0", path = 'crates/state' }
+otel-arrow-dfe-telemetry-macros = { version = "0.69.0", path = 'crates/telemetry-macros' }
 prost-build = "0.14"
 ratatui = "0.30"
 testcontainers = "0.28"
@@ -321,7 +322,7 @@ tracepoint_decode = "0.5.0"
 tracelogging = "1.2.4"
 tracelogging_dynamic = "1.2.4"
 urlencoding = "2"
-geneva-uploader = { version = "0.9.0", default-features = false, features = ["tls-rustls"] }
+geneva-uploader = { version = "0.10.0", default-features = false, features = ["tls-rustls"] }
 opentelemetry-resource-detectors = "0.13.0"
 
 [patch.crates-io]
@@ -510,7 +511,7 @@ restriction = { level = "allow", priority = -1 }
 unwrap_used = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
-must-use-candidate = "warn"
+must_use_candidate = "warn"
 await_holding_lock = "warn"
 manual_async_fn = "warn"
 dbg_macro = "warn"

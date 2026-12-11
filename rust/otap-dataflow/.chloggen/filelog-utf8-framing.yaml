@@ -8,14 +8,14 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: SQL receivers accept explicit login/schema context to reject incompatible saved progress while identifying configured database sources independently of checkpoint paths.
+note: Improve experimental Linux Filelog receiver throughput for long ASCII and valid UTF-8 lines while preserving bounded scheduling and source-byte fidelity.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4001]
+issues: [2844]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Existing checkpoints remain compatible without source_context. Adding or changing context requires an explicit replay plan. Storage leases still do not coordinate equivalent sources on different paths or collectors.
+subtext:
