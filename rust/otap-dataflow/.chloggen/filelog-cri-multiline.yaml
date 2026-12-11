@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: Evaluate framing.multiline boundary patterns against the reassembled CRI message body when framing.cri.enabled is set.
+issues: [2844, 4896]
+subtext: Allows combining framing.cri.enabled with line_start_pattern or line_end_pattern, matching bodies after the CRI header, stripping continuation headers when joining lines, and flushing on stream switches.

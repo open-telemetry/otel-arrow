@@ -3096,7 +3096,13 @@ fn idle_flush_pause_drain_and_empty_continuation_invariants() {
 #[test]
 fn idle_flush_flushes_incomplete_cri_partial_record() {
     use super::super::{cri::CriConfig, multiline::RecordEnding};
-    let cfg = FramingConfig::Cri(CriConfig { line: line() });
+    let cfg = FramingConfig::Cri(
+        CriConfig {
+            line: line(),
+            multiline: None,
+        },
+        None,
+    );
     let line_bytes = b"2026-01-02T03:04:05Z stdout P half-line\n";
     let eof_interval = Duration::from_millis(30);
     let flush_period = Duration::from_millis(80);
@@ -3158,4 +3164,64 @@ fn idle_flush_flushes_incomplete_cri_partial_record() {
         s.next_deadline(permission(), &sink),
         Some(t1 + eof_interval)
     );
+}
+
+/// Scenario: multi-step CRI multiline idle completion pauses mid-flush and enters source drain, with and without handle eviction.
+/// Guarantees: an open handle drains the remaining frame and releases its slot with Reason::Idle, while an evicted handle returns Reason::Idle without reopening.
+#[test]
+fn idle_flush_cri_multiline_drain_without_reopening_evicted_handle() {
+    use super::super::cri::{CriConfig, CriMultilineConfig};
+    let pat = BoundaryPattern::compile("^START ", PatternMode::Text).unwrap();
+    let cfg = FramingConfig::Cri(
+        CriConfig {
+            line: line(),
+            multiline: Some(CriMultilineConfig {
+                max_lines: 10,
+                mode: GroupingMode::Start,
+            }),
+        },
+        Some(pat),
+    );
+    let data = b"2026-01-02T03:04:05Z stdout F START first\n2026-01-02T03:04:06Z stderr P half";
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let t0 = Instant::now();
+    let t1 = t0 + flush_period;
+
+    for evict in [false, true] {
+        let mut s = scheduler_with_timers(
+            &[data],
+            128,
+            32,
+            1,
+            1,
+            cfg.clone(),
+            eof_interval,
+            flush_period,
+        );
+        let mut sink = Sink {
+            stop_at: Some(1),
+            ..Sink::default()
+        };
+        while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+        assert!(matches!(tick(&mut s, &mut sink, t1).reason, Reason::Paused));
+        assert_eq!(sink.frames.len(), 1);
+        assert!(s.readers[0].as_ref().unwrap().idle_completing);
+        if evict {
+            s.evict_handle(s.readers[0].as_ref().unwrap().last_service, 0);
+            assert_eq!(s.io.opens.get(), 0);
+        }
+        sink.blocked = false;
+        sink.stop_at = None;
+        s.resume_sink();
+        s.stop_source_reads();
+        assert!(matches!(tick(&mut s, &mut sink, t1).reason, Reason::Idle));
+        if evict {
+            assert_eq!(sink.frames.len(), 1);
+            assert_eq!(s.io.opens.get(), 0);
+        } else {
+            assert_eq!(sink.frames.len(), 2);
+            assert_eq!(s.slots, 0);
+        }
+    }
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::{
-    cri::CriConfig,
+    cri::{CriConfig, CriMultilineConfig},
     discovery_memory,
     framer::LineConfig,
     multiline::{GroupingMode, MultilineConfig},
@@ -222,12 +222,6 @@ impl Config {
             ),
             (None, None) => (None, None, "framing.multiline"),
         };
-        if self.framing.cri.enabled && grouping.is_some() {
-            return Err(ConfigError::new(
-                "framing.cri.enabled",
-                "CRI framing with framing.multiline is not yet supported",
-            ));
-        }
         let boundary = pattern
             .map(|p| {
                 if p.is_empty() {
@@ -629,9 +623,15 @@ impl Config {
         .map_err(|e| ConfigError::new("checkpoint", format!("{e}; {checkpoint_inputs}")))?;
         let snapshot = checkpoint.snapshot_bytes;
         let payload = if self.framing.cri.enabled {
-            CriConfig { line }
-                .payload_peak_bytes()
-                .map_err(|e| ConfigError::new("framing", e.to_string()))?
+            CriConfig {
+                line,
+                multiline: grouping.map(|mode| CriMultilineConfig {
+                    max_lines: self.framing.max_multiline_lines,
+                    mode,
+                }),
+            }
+            .payload_peak_bytes()
+            .map_err(|e| ConfigError::new("framing", e.to_string()))?
         } else if let Some(mode) = grouping {
             MultilineConfig {
                 line,

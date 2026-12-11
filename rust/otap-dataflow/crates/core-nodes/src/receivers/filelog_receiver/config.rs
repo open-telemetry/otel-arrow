@@ -301,11 +301,13 @@ impl Default for Framing {
     }
 }
 
-/// Opt-in containerd CRI `P`/`F` header parsing and partial-line reassembly.
+/// Opt-in containerd CRI `P`/`F` header parsing, partial-line reassembly, and
+/// optional post-CRI body multiline grouping.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cri {
-    /// Enable containerd CRI partial-line reassembly for UTF-8 and ASCII logs.
+    /// Enable containerd CRI partial-line reassembly (and body-level multiline
+    /// evaluation when `framing.multiline` is also set) for UTF-8 and ASCII logs.
     pub enabled: bool,
 }
 

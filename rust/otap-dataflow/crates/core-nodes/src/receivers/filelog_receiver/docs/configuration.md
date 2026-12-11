@@ -58,8 +58,10 @@ experimental receiver:
   joined onto the terminating `F` chunk while preserving the first chunk's
   header and flipping `P` to `F`. Only one active `P` accumulator is kept per
   file, so an interleaved `stdout`/`stderr` line or non-CRI line flushes the
-  buffered `P` chunk early. Combining `framing.cri.enabled` with
-  `framing.multiline` is currently rejected.
+  buffered `P` chunk early. When combined with `framing.multiline`, the
+  boundary pattern matches the reassembled message body after the CRI header,
+  continuation lines omit their repeated CRI header when joined with `\n`, and
+  switching streams flushes the in-progress record.
 
 ### Startup and readiness
 

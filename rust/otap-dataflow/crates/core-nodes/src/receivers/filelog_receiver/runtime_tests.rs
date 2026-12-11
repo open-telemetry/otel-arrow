@@ -1472,3 +1472,149 @@ fn cri_max_record_limit_and_restart_recovery_across_partial_boundary() {
     second.join();
     assert_eq!(fixture.saved_offset(), total);
 }
+
+/// Scenario: Go, Java, and Python stack traces are written with per-line CRI headers.
+/// Guarantees: post-CRI multiline evaluates line_start_pattern against the CRI body and emits each stack trace as one joined record.
+#[test]
+fn cri_post_body_multiline_joins_go_java_python_traces() {
+    let go_trace = "\
+2026-01-02T03:04:05.100Z stderr F panic: runtime error: invalid memory address\n\
+2026-01-02T03:04:05.101Z stderr F goroutine 1 [running]:\n\
+2026-01-02T03:04:05.102Z stderr F main.serve()\n\
+2026-01-02T03:04:05.103Z stderr F \t/app/main.go:42 +0x1a\n";
+    let java_trace = "\
+2026-01-02T03:04:06.100Z stderr F java.lang.IllegalStateException: closed\n\
+2026-01-02T03:04:06.101Z stderr F \tat com.example.Pool.acquire(Pool.java:51)\n\
+2026-01-02T03:04:06.102Z stderr F \tat com.example.App.main(App.java:14)\n";
+    let python_trace = "\
+2026-01-02T03:04:07.100Z stderr F Traceback (most recent call last):\n\
+2026-01-02T03:04:07.101Z stderr F   File \"/app/run.py\", line 18, in main\n\
+2026-01-02T03:04:07.102Z stderr F     load_config()\n\
+2026-01-02T03:04:07.103Z stderr F KeyError: 'endpoint'\n";
+    let all = format!("{go_trace}{java_trace}{python_trace}");
+
+    let start = Instant::now();
+    let (time, now) = tokio::sync::watch::channel(start);
+    let (synced, _barriers) = flume::bounded(16);
+    let mut fixture = Fixture::new(all.as_bytes());
+    fixture.sync_clock = Some(SyncClock { now, synced });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "200ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "force_flush_period": "50ms",
+        "cri": {"enabled": true},
+        "multiline": {"line_start_pattern": "^(panic:|java\\.lang\\.|Traceback )"},
+    });
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .next(concat!(
+            "2026-01-02T03:04:05.100Z stderr F panic: runtime error: invalid memory address\n",
+            "goroutine 1 [running]:\n",
+            "main.serve()\n",
+            "\t/app/main.go:42 +0x1a",
+        ))
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).unwrap(),
+        go_trace.len() as u64
+    );
+
+    pipeline
+        .next(concat!(
+            "2026-01-02T03:04:06.100Z stderr F java.lang.IllegalStateException: closed\n",
+            "\tat com.example.Pool.acquire(Pool.java:51)\n",
+            "\tat com.example.App.main(App.java:14)",
+        ))
+        .reply
+        .send(true)
+        .unwrap();
+    let after_java = (go_trace.len() + java_trace.len()) as u64;
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), after_java);
+
+    pipeline.eof.recv_timeout(LIMIT).expect("observed EOF");
+    assert_eq!(pipeline.snapshot(), (after_java, 2));
+    time.send(start + Duration::from_millis(49)).unwrap();
+    assert_eq!(pipeline.snapshot(), (after_java, 2));
+    time.send(start + Duration::from_millis(50)).unwrap();
+
+    let py_rec = pipeline.next(concat!(
+        "2026-01-02T03:04:07.100Z stderr F Traceback (most recent call last):\n",
+        "  File \"/app/run.py\", line 18, in main\n",
+        "    load_config()\n",
+        "KeyError: 'endpoint'",
+    ));
+    assert_eq!(pipeline.snapshot(), (after_java, 3));
+    py_rec.reply.send(true).unwrap();
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).unwrap(),
+        all.len() as u64
+    );
+    pipeline.shutdown();
+    pipeline.join();
+    drop(time);
+    assert_eq!(fixture.saved_offset(), all.len() as u64);
+}
+
+/// Scenario: the receiver restarts while a second post-CRI multiline stack trace is still buffered after the first trace was Acked.
+/// Guarantees: the first trace is not duplicated on restart, and the second trace resumes cleanly and emits once completed.
+#[test]
+fn cri_multiline_restart_recovery_across_trace_boundary() {
+    let trace1 = concat!(
+        "2026-01-02T03:04:05.100Z stderr F panic: first failure\n",
+        "2026-01-02T03:04:05.101Z stderr F goroutine 1 [running]:\n",
+    );
+    let trace2_start = concat!(
+        "2026-01-02T03:04:06.100Z stderr F panic: second failure\n",
+        "2026-01-02T03:04:06.101Z stderr F goroutine 2 [running]:\n",
+    );
+    let trace2_tail = "2026-01-02T03:04:06.102Z stderr F \t/app/worker.go:77\n";
+    let trace3_start = "2026-01-02T03:04:07.000Z stderr F panic: third\n";
+    let initial = format!("{trace1}{trace2_start}");
+
+    let mut fixture = Fixture::new(initial.as_bytes());
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "10ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "cri": {"enabled": true},
+        "multiline": {"line_start_pattern": "^panic:"},
+    });
+
+    let first = Pipeline::start(&fixture, None);
+    first
+        .next("2026-01-02T03:04:05.100Z stderr F panic: first failure\ngoroutine 1 [running]:")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(
+        first.applied.recv_timeout(LIMIT).unwrap(),
+        trace1.len() as u64
+    );
+    first
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("trace2 buffered at EOF");
+    assert_eq!(first.snapshot(), (trace1.len() as u64, 1));
+    assert!(first.received.is_empty());
+    first.shutdown();
+    first.join();
+    assert_eq!(fixture.saved_offset(), trace1.len() as u64);
+
+    fixture.append(trace2_tail.as_bytes());
+    fixture.append(trace3_start.as_bytes());
+    let second = Pipeline::start(&fixture, None);
+    second
+        .next(concat!(
+            "2026-01-02T03:04:06.100Z stderr F panic: second failure\n",
+            "goroutine 2 [running]:\n",
+            "\t/app/worker.go:77",
+        ))
+        .reply
+        .send(true)
+        .unwrap();
+    let after_trace2 = (trace1.len() + trace2_start.len() + trace2_tail.len()) as u64;
+    assert_eq!(second.applied.recv_timeout(LIMIT).unwrap(), after_trace2);
+    second.shutdown();
+    second.join();
+    assert_eq!(fixture.saved_offset(), after_trace2);
+}

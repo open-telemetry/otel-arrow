@@ -262,9 +262,23 @@ impl<I: ReaderIo> Scheduler<I> {
     ) -> Result<Self, Fault> {
         let config = inputs.settings();
         let framing = if config.framing.cri.enabled {
-            FramingConfig::Cri(super::cri::CriConfig {
-                line: inputs.line(),
-            })
+            let (multiline, pattern) = match inputs.grouping() {
+                Some(mode) => (
+                    Some(super::cri::CriMultilineConfig {
+                        max_lines: config.framing.max_multiline_lines,
+                        mode,
+                    }),
+                    Some(inputs.boundary().ok_or(Fault::Configuration)?.clone()),
+                ),
+                None => (None, None),
+            };
+            FramingConfig::Cri(
+                super::cri::CriConfig {
+                    line: inputs.line(),
+                    multiline,
+                },
+                pattern,
+            )
         } else {
             match inputs.grouping() {
                 Some(mode) => FramingConfig::Multiline(

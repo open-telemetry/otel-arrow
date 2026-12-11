@@ -335,9 +335,16 @@ fn multiline_validation() {
         assert_eq!(err.setting, "framing.cri.enabled", "{bad_enc}");
     }
     assert!(compiled("encoding: ascii\nframing: {cri: {enabled: true}}").is_ok());
-    let err = compiled("framing: {cri: {enabled: true}, multiline: {line_start_pattern: '^x'}}")
-        .unwrap_err();
-    assert_eq!(err.setting, "framing.cri.enabled");
+    let cri_ml =
+        compiled("framing: {cri: {enabled: true}, multiline: {line_start_pattern: '^panic:'}}")
+            .unwrap();
+    let non_cri_ml =
+        compiled("framing: {cri: {enabled: false}, multiline: {line_start_pattern: '^panic:'}}")
+            .unwrap();
+    assert_ne!(
+        cri_ml.inputs().profile().digest().unwrap(),
+        non_cri_ml.inputs().profile().digest().unwrap()
+    );
 }
 
 /// Scenario: Logical IDs have ambiguous concatenations and explicit IDs vary by case.

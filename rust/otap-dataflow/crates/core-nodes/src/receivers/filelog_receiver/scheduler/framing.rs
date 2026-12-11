@@ -15,7 +15,7 @@ use crate::receivers::filelog_receiver::{
 pub(crate) enum FramingConfig {
     Line(LineConfig),
     Multiline(MultilineConfig, BoundaryPattern),
-    Cri(CriConfig),
+    Cri(CriConfig, Option<BoundaryPattern>),
 }
 
 impl FramingConfig {
@@ -25,7 +25,7 @@ impl FramingConfig {
 
     fn lookahead_bytes(&self) -> usize {
         match self {
-            Self::Line(_) | Self::Cri(_) => 0,
+            Self::Line(_) | Self::Cri(_, _) => 0,
             Self::Multiline(c, _) => c.line.max_line_bytes,
         }
     }
@@ -34,7 +34,7 @@ impl FramingConfig {
         let payload = match self {
             Self::Line(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
-            Self::Cri(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
+            Self::Cri(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
         };
         partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes())
             .ok_or(Fault::Configuration)
@@ -74,9 +74,14 @@ impl FramingConfig {
                 MultilineFramer::new(*c, pattern.clone(), record_start(offset, initial, resume))
                     .map_err(|_| Fault::Configuration)?,
             ),
-            Self::Cri(c) => Framing::Cri(Box::new(
-                CriFramer::new(*c, record_start(offset, initial, resume), window.bytes())
-                    .map_err(|_| Fault::Configuration)?,
+            Self::Cri(c, pattern) => Framing::Cri(Box::new(
+                CriFramer::new(
+                    *c,
+                    pattern.clone(),
+                    record_start(offset, initial, resume),
+                    window.bytes(),
+                )
+                .map_err(|_| Fault::Configuration)?,
             )),
         };
         let history_limit = self.history_bytes()?;
@@ -95,8 +100,9 @@ impl FramingConfig {
 
     pub(crate) fn matcher(&self) -> Option<BoundaryMatcher> {
         match self {
-            Self::Line(_) | Self::Cri(_) => None,
+            Self::Line(_) => None,
             Self::Multiline(_, p) => Some(p.matcher()),
+            Self::Cri(_, p) => p.as_ref().map(BoundaryPattern::matcher),
         }
     }
 }
@@ -175,20 +181,22 @@ impl Partial {
                     },
                 }
             }
-            Framing::Cri(f) => match f.next(f.next_expected_input_offset(), input) {
-                Ok(s) => Step {
-                    consumed: s.consumed,
-                    advanced: s.advanced,
-                    frame: s.frame.map(Frame::Multiline),
-                    error: None,
-                },
-                Err(e) => Step {
-                    consumed: e.consumed,
-                    advanced: false,
-                    frame: None,
-                    error: Some(FramingFailure::Cri(e.error)),
-                },
-            },
+            Framing::Cri(f) => {
+                match f.next(f.next_expected_input_offset(), input, matcher.as_mut()) {
+                    Ok(s) => Step {
+                        consumed: s.consumed,
+                        advanced: s.advanced,
+                        frame: s.frame.map(Frame::Multiline),
+                        error: None,
+                    },
+                    Err(e) => Step {
+                        consumed: e.consumed,
+                        advanced: false,
+                        frame: None,
+                        error: Some(FramingFailure::Cri(e.error)),
+                    },
+                }
+            }
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
@@ -240,7 +248,7 @@ impl Partial {
                     },
                 }
             }
-            Framing::Cri(f) => match f.complete_partial(reason) {
+            Framing::Cri(f) => match f.complete_partial(reason, matcher.as_mut()) {
                 Ok(s) => Completion {
                     frame: s.frame.map(Frame::Multiline),
                     complete: s.complete,
