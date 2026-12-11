@@ -25,7 +25,7 @@ humantime-serde = { workspace = true }
 testcontainers = { workspace = true, features = ["http_wait_plain"] }
 minijinja = { workspace = true }
 
-otel-arrow-dfe-admin-api = { workspace = true }
+otel-arrow-dfe-admin-api = { workspace = true, features = ["http-client"] }
 otel-arrow-dfe-engine = { workspace = true }
 otel-arrow-dfe-config = { workspace = true }
 otel-arrow-dfe-core-nodes = { workspace = true, features = ["core-nodes"] }
@@ -47,6 +47,7 @@ akv-database-bindings = [
     "otel-arrow-dfe-contrib-nodes/postgresql",
     "otel-arrow-dfe-contrib-nodes/sql-server",
 ]
+crypto-default = ["crypto-ring"]
 crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
 crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
 crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
