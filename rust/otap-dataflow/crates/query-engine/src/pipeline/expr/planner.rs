@@ -2318,9 +2318,19 @@ fn is_literal_eval(plan: &PlannedOp) -> bool {
 fn is_null_tolerant_scoped_df_expr(expr: &ScopedExpr) -> bool {
     match expr {
         ScopedExpr::Eval {
-            eval: LeafEval::DatafusionExpr { logical_expr, .. },
+            eval:
+                LeafEval::DatafusionExpr {
+                    logical_expr,
+                    projection_opts,
+                    ..
+                },
             ..
-        } => is_null_tolerant_df_expr(logical_expr),
+        } => {
+            // If the leaf's own planner already declared it null-safe (e.g. `coalesce`, `concat`,
+            // `is <type>`, which select a fallback or evaluate missing input to `false`), the
+            // `Null` placeholder is handled; no split needed.
+            projection_opts.default_null_columns || is_null_tolerant_df_expr(logical_expr)
+        }
         _ => false,
     }
 }
@@ -2339,9 +2349,9 @@ fn is_null_tolerant_df_expr(expr: &Expr) -> bool {
             if !references_column(expr) {
                 return true;
             }
-            // A `Null` could flow in, so only functions that handle a `Null` argument are
-            // tolerant. Today just struct field access; null-handling functions like
-            // coalesce/concat belong here when we check by function.
+            // A `Null` could flow in, so only struct field access is tolerant here. Functions that
+            // handle a `Null` argument themselves set `default_null_columns` on their leaf and are
+            // caught by `is_null_tolerant_scoped_df_expr` before reaching this check.
             scalar_fn.func.as_ref().inner().is::<GetFieldFunc>()
                 && scalar_fn.args.iter().all(is_null_tolerant_df_expr)
         }
