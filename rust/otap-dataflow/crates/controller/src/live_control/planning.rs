@@ -1651,6 +1651,7 @@ impl<
                     deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
                         || deployed_key.pipeline_id != *pipeline_key.pipeline_id()
                 });
+                self.state_changed.notify_all();
                 true
             } else {
                 false
@@ -1997,8 +1998,18 @@ impl<
             if state.config_revision != expected_config_revision {
                 return Err(ControlPlaneError::RolloutConflict);
             }
+            // Removing the generation counter would let a recreated pipeline reuse a key
+            // still owned by an unregistered thread or by failure bookkeeping.
             if state.active_rollouts.contains_key(pipeline_key)
                 || state.active_shutdowns.contains_key(pipeline_key)
+                || state
+                    .launching_instances
+                    .keys()
+                    .chain(&state.pending_instance_failures)
+                    .any(|key| {
+                        key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                            && key.pipeline_id == *pipeline_key.pipeline_id()
+                    })
             {
                 return Err(ControlPlaneError::RolloutConflict);
             }
@@ -2044,6 +2055,7 @@ impl<
                 deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
                     || deployed_key.pipeline_id != *pipeline_key.pipeline_id()
             });
+            self.state_changed.notify_all();
             let _ = state.pipeline_operation_reservations.remove(pipeline_key);
             state.runtime_instances.retain(|deployed_key, _| {
                 deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
@@ -2313,7 +2325,7 @@ impl<
         };
         let candidate_context_bindings =
             self.compile_context_bindings(&candidate_config.resolve())?;
-        let (has_active_runtime, candidate_context_bindings) = {
+        let (needs_shutdown, candidate_context_bindings) = {
             let state = self
                 .state
                 .lock()
@@ -2345,9 +2357,14 @@ impl<
                             && deployed_key.pipeline_id == pipeline_id
                             && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
                     });
-            (has_active_runtime, candidate_context_bindings)
+            // Cancellation joins the worker even if its candidate has not registered yet.
+            let recovering = state
+                .runtime_recoveries
+                .iter()
+                .any(|((key, _), recovery)| key == &pipeline_key && recovery.worker_id.is_some());
+            (has_active_runtime || recovering, candidate_context_bindings)
         };
-        let shutdown = if has_active_runtime {
+        let shutdown = if needs_shutdown {
             match self.request_shutdown_pipeline_for_engine_operation(
                 &pipeline_group_id,
                 &pipeline_id,
@@ -2377,9 +2394,7 @@ impl<
                     }
                     Some(terminal_shutdown)
                 }
-                // The pipeline may have stopped between the has_active_runtime
-                // check and the shutdown request. Treat this as already-stopped
-                // and proceed directly to record removal.
+                // Cancelling recovery or a concurrent exit can leave nothing to drain.
                 Err(ControlPlaneError::InvalidRequest { ref message })
                     if message.contains("already stopped") =>
                 {

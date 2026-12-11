@@ -85,17 +85,22 @@ all active instances.
 - Terminal rollout and shutdown records are retained in memory with both a
   per-logical-pipeline cap and a TTL. This keeps recent admin lookups useful
   without unbounded history growth.
-- Runtime exit reporting is race-tolerant. A pipeline thread can exit before
-  `register_launched_instance()` publishes it as active; such exits are parked
-  in `pending_instance_exits` and reconciled during registration.
+- A launch counts as active before the pipeline thread starts. Registration
+  publishes its control sender without reviving an already-exited thread.
+  Rollback uses the current launch's readiness, not a previous thread's
+  terminal observation for the same core and generation.
 - Unexpected runtime errors are recovered per logical core. A ready replacement
   uses a newer generation and becomes the serving generation only for that
   core, so healthy siblings do not restart.
 - Recovery is bounded by the resolved `runtime_recovery` policy. Exhaustion or
   disabled recovery records a fatal controller error and starts coordinated
-  engine shutdown. Clean exits are never recovered.
+  engine shutdown. Automatic producer drain waits for recovery even while it
+  is deferred to a rollout. Clean exits are never recovered.
 - Explicit rollout, shutdown, and engine-level operations cancel active
-  recovery workers before they take lifecycle ownership.
+  recovery workers before they take lifecycle ownership. A same-key relaunch
+  supersedes the predecessor's deferred failure only after the new thread
+  exists. Delete cannot remove a pipeline while registration or failed-exit
+  bookkeeping still owns its generation.
 - Forward replacement limits old/new instance overlap to one core at a time
   within a logical pipeline. The controller starts the desired instance,
   waits for readiness, and confirms

@@ -1,5 +1,26 @@
 file_format: definition/2
 events:
+- name: controller.bootstrap.shutdown_requested
+  brief: The controller skipped this and all remaining pipeline launches because global shutdown began during startup.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pipeline_group_id
+    requirement_level: required
+  - ref: pipeline_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - info
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
 - name: controller.console_output_drain_timeout
   brief: Emitted by OTAP Dataflow as `controller.console_output_drain_timeout`.
   stability: development

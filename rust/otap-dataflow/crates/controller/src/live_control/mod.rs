@@ -75,6 +75,16 @@ fn pipeline_shutdown_completion_deadline(drain_deadline: Instant) -> Instant {
     drain_deadline + PIPELINE_SHUTDOWN_COMPLETION_GRACE
 }
 
+/// Startup-only work to perform once the controller has admitted the launch.
+pub(super) enum PipelineLaunch {
+    FirstBootstrapCore,
+    Regular,
+    Observability(
+        InternalTelemetrySettings,
+        std_mpsc::SyncSender<Result<(), EngineError>>,
+    ),
+}
+
 /// Shared live-control runtime used by the admin control plane and workers.
 ///
 /// `ControllerRuntime` is the synchronization point for logical pipeline
@@ -116,6 +126,21 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    /// One-shot test handoff after recording an exit but before publishing its failure.
+    #[cfg(test)]
+    after_instance_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test observation after ownership release but before claiming a deferred failure.
+    #[cfg(test)]
+    before_deferred_recovery_claim: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test handoff while a recovery worker owns a pending replacement.
+    #[cfg(test)]
+    before_recovery_backoff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test handoff before publishing a fatal recovery error.
+    #[cfg(test)]
+    before_recovery_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Retains recovery thread handles so tests can join all background work.
+    #[cfg(test)]
+    recovery_workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -218,6 +243,8 @@ impl<
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
                 runtime_instances: HashMap::new(),
+                launching_instances: HashMap::new(),
+                pending_instance_failures: HashSet::new(),
                 runtime_recoveries: HashMap::new(),
                 deferred_runtime_recoveries: HashMap::new(),
                 pipeline_operation_reservations: HashMap::new(),
@@ -240,12 +267,28 @@ impl<
                 next_pipeline_operation_reservation_id: 0,
                 first_error: None,
                 instance_wait_released: false,
+                #[cfg(test)]
+                backoff_wait_started: None,
+                #[cfg(test)]
+                producer_drain_wait_started: None,
+                #[cfg(test)]
+                shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
                 global_shutdown_deadline: None,
                 global_shutdown_coordinators: 0,
                 controller_telemetry_pending: false,
             }),
             state_changed: Condvar::new(),
+            #[cfg(test)]
+            after_instance_exit: Mutex::new(None),
+            #[cfg(test)]
+            before_deferred_recovery_claim: Mutex::new(None),
+            #[cfg(test)]
+            before_recovery_backoff: Mutex::new(None),
+            #[cfg(test)]
+            before_recovery_failure: Mutex::new(None),
+            #[cfg(test)]
+            recovery_workers: Mutex::new(Vec::new()),
         }
     }
 
@@ -324,9 +367,13 @@ impl<
         pipeline_key: &DeployedPipelineKey,
         exit: &RuntimeInstanceExit,
     ) -> bool {
-        if let Some(instance) = state.runtime_instances.get_mut(pipeline_key) {
-            instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
+        let Some(instance) = state.runtime_instances.get_mut(pipeline_key) else {
+            return false;
+        };
+        if !matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active) {
+            return false;
         }
+        instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
         state.active_instances = state.active_instances.saturating_sub(1);
         let logical_pipeline_key = PipelineKey::new(
             pipeline_key.pipeline_group_id.clone(),

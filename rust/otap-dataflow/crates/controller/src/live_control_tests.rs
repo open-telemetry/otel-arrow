@@ -4776,8 +4776,8 @@ fn replace_rollback_preserves_incumbent_when_unready_candidate_cleanup_fails() {
     );
 }
 
-/// Scenario: replace rollback restores the predecessor but its candidate cannot
-/// be stopped.
+/// Scenario: replace rollback relaunches a predecessor observed as Stopped but
+/// its candidate cannot be stopped.
 /// Guarantees: finishing the rollout keeps both generations visible while the
 /// restored predecessor, not the stuck candidate, determines readiness.
 #[test]
@@ -4789,7 +4789,17 @@ fn replace_rollback_retains_stuck_candidate_after_restoring_predecessor() {
     let _incumbent =
         register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
     let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, true), 1, 1);
-    runtime.note_instance_exit(deployed_key("g1", "p1", 0, 0), RuntimeInstanceExit::Success);
+    let predecessor = deployed_key("g1", "p1", 0, 0);
+    report_ready(&runtime, predecessor.clone());
+    runtime
+        .engine_event_reporter
+        .report(EngineEvent::shutdown_requested(predecessor.clone(), None));
+    runtime.note_instance_exit(predecessor, RuntimeInstanceExit::Success);
+    let stopped = wait_for_observed_status(&runtime, &plan.pipeline_key, |s| {
+        s.instance_status(0, 0)
+            .is_some_and(|instance| instance.phase() == PipelinePhase::Stopped)
+    });
+    assert!(!stopped.readiness());
     let target_generation = plan.target_deployment.baseline_generation;
     let key = deployed_key("g1", "p1", 0, target_generation);
     let harness = install_undesired_instance(
@@ -6446,6 +6456,17 @@ fn reconfigure_accepts_supported_context_runtime_requirements() {
 /// Guarantees: recovery reuses that generation's binding snapshot.
 #[test]
 fn runtime_recovery_reuses_context_bindings_snapshot() {
+    assert_runtime_recovery_reuses_context_bindings_snapshot(false);
+}
+
+/// Scenario: a reserved pipeline fails before registration after the latest context bindings change.
+/// Guarantees: recovery uses the failed launch's binding snapshot, not the controller's latest snapshot.
+#[test]
+fn launch_failure_before_registration_reuses_context_bindings_snapshot() {
+    assert_runtime_recovery_reuses_context_bindings_snapshot(true);
+}
+
+fn assert_runtime_recovery_reuses_context_bindings_snapshot(exit_before_registration: bool) {
     let _capture_guard = CONTEXT_BINDINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6482,14 +6503,49 @@ fn runtime_recovery_reuses_context_bindings_snapshot() {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(&state.latest_context_bindings)
     };
-    let _runtime_control =
-        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+    let mut reserved_launch = None;
+    let _runtime_control = if exit_before_registration {
+        runtime
+            .reserve_instance_launch(
+                &launched.pipeline_key,
+                Arc::clone(&launched.context_bindings),
+                Arc::clone(&launched.startup_ready),
+            )
+            .expect("launch should reserve its context snapshot");
+        reserved_launch = Some(launched);
+        None
+    } else {
+        Some(register_runtime_instance(
+            &runtime,
+            "g1",
+            "p1",
+            0,
+            0,
+            RuntimeInstanceLifecycle::Active,
+        ))
+    };
     report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
+
+    let latest_bindings = runtime
+        .pipeline_factory
+        .compile_initial_context(&empty_engine_config().resolve())
+        .expect("new context snapshot should compile")
+        .bindings;
+    assert!(!Arc::ptr_eq(&expected_bindings, &latest_bindings));
+    runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .latest_context_bindings = latest_bindings;
 
     runtime.note_instance_exit(
         deployed_key("g1", "p1", 0, 0),
         RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("boom".to_owned())),
     );
+    if let Some(launched) = reserved_launch {
+        runtime.register_launched_instance(launched);
+    }
 
     let recovered_bindings = wait_for_context_bindings_test_capture()
         .upgrade()
@@ -6502,6 +6558,11 @@ fn runtime_recovery_reuses_context_bindings_snapshot() {
             .instance_status(0, 1)
             .is_some_and(|instance| matches!(instance.phase(), PipelinePhase::Running))
     });
+    // Running is published by the pipeline thread and can precede control-sender registration.
+    let workers = std::mem::take(&mut *runtime.recovery_workers.lock().expect("recovery workers"));
+    for worker in workers {
+        worker.join().expect("recovery should finish promotion");
+    }
     runtime
         .request_instance_shutdown(
             &deployed_key("g1", "p1", 0, 1),
@@ -6509,6 +6570,10 @@ fn runtime_recovery_reuses_context_bindings_snapshot() {
             "context binding recovery test cleanup",
         )
         .expect("recovered runtime should accept shutdown");
+    assert!(
+        runtime.wait_until_all_instances_exit_for(Duration::from_secs(5)),
+        "recovered runtime should finish cleanup"
+    );
 }
 
 /// Scenario: a control-plane caller deletes a pipeline that cannot be found.
@@ -6560,6 +6625,126 @@ fn delete_pipeline_rejects_active_operation_conflict() {
         .expect_err("active shutdown should block delete");
 
     assert_eq!(err, ControlPlaneError::RolloutConflict);
+}
+
+/// Scenario: delete races a reserved launch, then the same instance's failed-exit callback.
+/// Guarantees: neither transition lets delete forget the deployment or expose its key for recreation.
+#[test]
+fn delete_pipeline_rejects_unfinished_launch_and_exit() {
+    let config = engine_config_with_pipeline(&format!(
+        "        policies:\n          runtime_recovery:\n            enabled: false\n{}",
+        simple_pipeline_yaml()
+    ));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+    let key = launched.pipeline_key.clone();
+    runtime
+        .reserve_instance_launch(
+            &key,
+            Arc::clone(&launched.context_bindings),
+            Arc::clone(&launched.startup_ready),
+        )
+        .expect("reserve launch");
+    let during_launch = runtime.request_delete_pipeline("g1", "p1", 5);
+    runtime.register_launched_instance(launched);
+    let (tx, rx) = std_mpsc::channel();
+    let deleting = Arc::downgrade(&runtime);
+    *runtime.after_instance_exit.lock().expect("exit hook") = Some(Box::new(move || {
+        tx.send(
+            deleting
+                .upgrade()
+                .expect("live controller")
+                .request_delete_pipeline("g1", "p1", 5),
+        )
+        .expect("report delete result");
+    }));
+    runtime.note_instance_exit(
+        key,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    );
+    assert!(
+        matches!(during_launch, Err(ControlPlaneError::RolloutConflict)),
+        "delete during launch: {during_launch:?}"
+    );
+    let during_exit = rx.try_recv().expect("exit callback finished");
+    assert!(
+        matches!(during_exit, Err(ControlPlaneError::RolloutConflict)),
+        "delete during failed exit: {during_exit:?}"
+    );
+    assert_eq!(
+        runtime
+            .request_delete_pipeline("g1", "p1", 5)
+            .expect("delete after bookkeeping")
+            .state,
+        "succeeded"
+    );
+}
+
+/// Scenario: deletion begins while the only remaining producer is a recovery worker in backoff.
+/// Guarantees: delete cancels and waits for that worker before removing the pipeline and its generation counter.
+#[test]
+fn delete_pipeline_joins_recovery_without_a_registered_candidate() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _rx =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let (paused_tx, paused_rx) = std_mpsc::channel();
+    let (resume_tx, resume_rx) = std_mpsc::channel();
+    *runtime
+        .before_recovery_backoff
+        .lock()
+        .expect("backoff hook") = Some(Box::new(move || {
+        paused_tx.send(()).expect("announce backoff");
+        resume_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("resume worker");
+    }));
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 0, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    );
+    paused_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("worker entered backoff");
+    let (joined_before_removal, result) = thread::scope(|scope| {
+        let delete = scope.spawn(|| runtime.request_delete_pipeline("g1", "p1", 5));
+        let pipeline = PipelineKey::new("g1".into(), "p1".into());
+        let recovery_key = (pipeline.clone(), 0);
+        let (state, _) = runtime
+            .state_changed
+            .wait_timeout_while(
+                runtime.state.lock().expect("state"),
+                Duration::from_secs(30),
+                |state| {
+                    state
+                        .runtime_recoveries
+                        .get(&recovery_key)
+                        .is_some_and(|r| !r.cancel_requested)
+                },
+            )
+            .expect("wait for cancellation");
+        let cancelling = state
+            .runtime_recoveries
+            .get(&recovery_key)
+            .is_some_and(|r| r.cancel_requested)
+            && state.logical_pipelines.contains_key(&pipeline);
+        drop(state);
+        resume_tx.send(()).expect("release recovery");
+        (cancelling, delete.join().expect("delete worker"))
+    });
+    for worker in std::mem::take(&mut *runtime.recovery_workers.lock().expect("workers")) {
+        worker.join().expect("recovery worker");
+    }
+    assert!(
+        joined_before_removal,
+        "delete removed the pipeline before its worker acknowledged cancellation"
+    );
+    assert_eq!(
+        result.expect("delete after cancellation").state,
+        "succeeded"
+    );
 }
 
 /// Scenario: deletion drains an active pipeline before removing it.
@@ -10450,6 +10635,549 @@ fn exited_runtime_instances_without_active_operation_are_pruned_immediately() {
     assert!(!state.runtime_instances.contains_key(&deployed_key));
 }
 
+/// Scenario: a pipeline thread is reserved before spawning but OS-thread creation fails.
+/// Guarantees: launch liveness is visible immediately and repeated rollback releases it only once.
+#[test]
+fn launch_reservation_counts_liveness_and_rolls_back_once() {
+    let runtime = test_runtime(&empty_engine_config());
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    runtime
+        .reserve_instance_launch(
+            &launched.pipeline_key,
+            Arc::clone(&launched.context_bindings),
+            Arc::clone(&launched.startup_ready),
+        )
+        .expect("launch reservation should succeed");
+    assert!(!runtime.all_instances_exited());
+    assert!(!runtime.wait_until_all_instances_exit_for(Duration::ZERO));
+
+    runtime.abort_instance_launch(&launched.pipeline_key);
+    runtime.abort_instance_launch(&launched.pipeline_key);
+    assert!(runtime.all_instances_exited());
+    assert!(runtime.wait_until_all_instances_exit_for(Duration::ZERO));
+    assert!(
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .launching_instances
+            .is_empty()
+    );
+}
+
+/// Scenario: a deployed key is reserved twice, both before and after publishing its control sender.
+/// Guarantees: duplicate launches are rejected without double-counting or replacing the live instance.
+#[test]
+fn launch_reservation_rejects_pending_and_active_duplicates() {
+    let runtime = test_runtime(&empty_engine_config());
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    let key = launched.pipeline_key.clone();
+    let bindings = Arc::clone(&launched.context_bindings);
+    let startup_ready = Arc::clone(&launched.startup_ready);
+    runtime
+        .reserve_instance_launch(&key, Arc::clone(&bindings), Arc::clone(&startup_ready))
+        .expect("first launch should reserve");
+    for registered in [false, true] {
+        let error = runtime
+            .reserve_instance_launch(&key, Arc::clone(&bindings), Arc::clone(&startup_ready))
+            .expect_err("duplicate launch should fail");
+        assert!(error.to_string().contains("already launching or active"));
+        assert_eq!(
+            runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .active_instances,
+            1
+        );
+        if !registered {
+            let (sender, _calls) = recording_admin_sender(None);
+            runtime.register_launched_instance(LaunchedPipelineThread {
+                pipeline_key: key.clone(),
+                control_sender: sender,
+                context_bindings: Arc::clone(&bindings),
+                startup_ready: Arc::clone(&startup_ready),
+                _marker: std::marker::PhantomData,
+            });
+        }
+    }
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(runtime.all_instances_exited());
+}
+
+/// Scenario: context bindings change after reservation and readiness is published before registration.
+/// Guarantees: registration retains the reserved snapshot and the runtime's shared readiness marker.
+#[test]
+fn launch_registration_retains_context_and_startup_readiness() {
+    let config = empty_engine_config();
+    let runtime = test_runtime(&config);
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    let key = launched.pipeline_key.clone();
+    let bindings = Arc::clone(&launched.context_bindings);
+    let startup_ready = Arc::clone(&launched.startup_ready);
+    runtime
+        .reserve_instance_launch(&key, Arc::clone(&bindings), Arc::clone(&startup_ready))
+        .expect("launch should reserve");
+    let latest_bindings = runtime
+        .pipeline_factory
+        .compile_initial_context(&config.resolve())
+        .expect("new snapshot should compile")
+        .bindings;
+    assert!(!Arc::ptr_eq(&bindings, &latest_bindings));
+    runtime
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .latest_context_bindings = latest_bindings;
+    startup_ready.store(true, Ordering::Release);
+    runtime
+        .wait_for_pipeline_ready(&key, Instant::now())
+        .expect("readiness published before registration must remain visible");
+
+    runtime.register_launched_instance(launched);
+    {
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let instance = state
+            .runtime_instances
+            .get(&key)
+            .expect("registered runtime");
+        assert!(Arc::ptr_eq(&bindings, &instance.context_bindings));
+        assert!(Arc::ptr_eq(&startup_ready, &instance.startup_ready));
+        assert!(instance.startup_ready.load(Ordering::Acquire));
+        assert_eq!(state.active_instances, 1);
+        assert!(state.launching_instances.is_empty());
+    }
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(runtime.all_instances_exited());
+}
+
+/// Scenario: a stopped or failed runtime key is reused for a reserved launch that activates or aborts.
+/// Guarantees: exit queries and exit waits ignore the old result while launching; rollback restores it.
+#[test]
+fn launch_reservation_hides_previous_exit_until_registration_or_abort() {
+    for failed in [false, true] {
+        for abort in [false, true] {
+            let runtime = test_runtime(&empty_engine_config());
+            let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+            let key = launched.pipeline_key.clone();
+            let previous_exit = if failed {
+                RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("previous failure".into()))
+            } else {
+                RuntimeInstanceExit::Success
+            };
+            let _control = register_runtime_instance(
+                &runtime,
+                "g1",
+                "p1",
+                0,
+                7,
+                RuntimeInstanceLifecycle::Exited(previous_exit),
+            );
+            runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .runtime_instances
+                .get(&key)
+                .expect("previous runtime")
+                .startup_ready
+                .store(true, Ordering::Release);
+            runtime
+                .reserve_instance_launch(
+                    &key,
+                    Arc::clone(&launched.context_bindings),
+                    Arc::clone(&launched.startup_ready),
+                )
+                .expect("relaunch should reserve");
+            assert!(runtime.instance_exit(&key).is_none());
+            let error = runtime
+                .wait_for_instance_exit(&key, Instant::now())
+                .expect_err("the prior exit must not finish the new launch's wait");
+            assert!(error.contains("timed out waiting"));
+            let error = runtime
+                .wait_for_pipeline_ready(&key, Instant::now())
+                .expect_err("the prior readiness must not finish the new launch's wait");
+            assert!(error.contains("timed out waiting for admitted+ready"));
+            if abort {
+                runtime.abort_instance_launch(&key);
+                match runtime
+                    .instance_exit(&key)
+                    .expect("prior exit is preserved")
+                {
+                    RuntimeInstanceExit::Success => assert!(!failed),
+                    RuntimeInstanceExit::Error(error) => {
+                        assert!(failed);
+                        assert_eq!(error.message, "previous failure");
+                    }
+                }
+            } else {
+                runtime.register_launched_instance(launched);
+                assert!(runtime.instance_exit(&key).is_none());
+                runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+            }
+            assert!(runtime.all_instances_exited());
+        }
+    }
+}
+
+/// Scenario: rollback relaunches a stopped instance with the same core and generation.
+/// Guarantees: the retained Stopped observation cannot fail the readiness wait for the new launch.
+#[test]
+fn launch_rollback_readiness_ignores_stopped_predecessor() {
+    let runtime = test_runtime(&empty_engine_config());
+    let _runner = ObservedStateRunner::start(&runtime);
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    let key = launched.pipeline_key.clone();
+    let ready = Arc::clone(&launched.startup_ready);
+    report_stopped(&runtime, key.clone());
+    let _ = wait_for_observed_status(&runtime, &PipelineKey::new("g1".into(), "p1".into()), |s| {
+        s.instance_status(0, 7)
+            .is_some_and(|i| i.phase() == PipelinePhase::Stopped)
+    });
+    runtime
+        .reserve_instance_launch(
+            &key,
+            Arc::clone(&launched.context_bindings),
+            Arc::clone(&ready),
+        )
+        .expect("reserve rollback launch");
+    runtime.register_launched_instance(launched);
+
+    let error = runtime
+        .wait_for_pipeline_ready(&key, Instant::now())
+        .expect_err("the replacement has not reported ready yet");
+    assert!(
+        error.contains("timed out waiting for admitted+ready"),
+        "{error}"
+    );
+    ready.store(true, Ordering::Release);
+    runtime
+        .wait_for_pipeline_ready(&key, Instant::now())
+        .expect("the replacement is ready");
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+}
+
+/// Scenario: a reserved thread reports success or failure, then a duplicate exit, before registration.
+/// Guarantees: the first exit releases liveness once and late registration cannot resurrect the thread.
+#[test]
+fn launch_exit_before_registration_completes_once_without_resurrection() {
+    for failed in [false, true] {
+        let runtime = test_runtime(&empty_engine_config());
+        let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+        let key = launched.pipeline_key.clone();
+        runtime
+            .reserve_instance_launch(
+                &key,
+                Arc::clone(&launched.context_bindings),
+                Arc::clone(&launched.startup_ready),
+            )
+            .expect("launch should reserve");
+        let exit = if failed {
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("first failure".into()))
+        } else {
+            RuntimeInstanceExit::Success
+        };
+        runtime.note_instance_exit(key.clone(), exit);
+        runtime.note_instance_exit(
+            key.clone(),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("duplicate failure".into())),
+        );
+        assert!(runtime.all_instances_exited());
+        match runtime
+            .instance_exit(&key)
+            .expect("reserved exit is retained")
+        {
+            RuntimeInstanceExit::Success => assert!(!failed),
+            RuntimeInstanceExit::Error(error) => {
+                assert!(failed);
+                assert_eq!(error.message, "first failure");
+            }
+        }
+        runtime.register_launched_instance(launched);
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.active_instances, 0);
+        assert!(state.launching_instances.is_empty());
+        assert!(!state.runtime_instances.contains_key(&key));
+        assert_eq!(
+            state.first_error.as_deref(),
+            failed.then_some("first failure")
+        );
+    }
+}
+
+/// Scenario: a failed exit pauses before error bookkeeping while registration or global shutdown proceeds.
+/// Guarantees: failure processing fences drain completion and key reuse until the error is published.
+#[test]
+fn launch_failure_processing_blocks_drain_until_error_is_recorded() {
+    for (register_before_exit, shutdown_while_paused) in
+        [(false, false), (true, false), (false, true)]
+    {
+        let runtime = test_runtime(&empty_engine_config());
+        let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+        let key = launched.pipeline_key.clone();
+        let bindings = Arc::clone(&launched.context_bindings);
+        let startup_ready = Arc::clone(&launched.startup_ready);
+        runtime
+            .reserve_instance_launch(&key, Arc::clone(&bindings), Arc::clone(&startup_ready))
+            .expect("launch should reserve");
+        let mut unregistered = Some(launched);
+        if register_before_exit {
+            runtime.register_launched_instance(unregistered.take().expect("reserved launch"));
+        }
+
+        let (paused_tx, paused_rx) = std_mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std_mpsc::sync_channel(1);
+        *runtime
+            .after_instance_exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
+            paused_tx
+                .send(())
+                .expect("announce failure callback boundary");
+            resume_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("release failure callback");
+        }));
+
+        thread::scope(|scope| {
+            let exit = scope.spawn(|| {
+                runtime.note_instance_exit(
+                    key.clone(),
+                    RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                        "paused bootstrap failure".into(),
+                    )),
+                );
+            });
+            paused_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("failure callback should pause before error publication");
+            if let Some(launched) = unregistered.take() {
+                runtime.register_launched_instance(launched);
+            }
+            if shutdown_while_paused {
+                runtime
+                    .request_shutdown_all(30)
+                    .expect("shutdown should account for the paused failure callback");
+            }
+            let all_exited = runtime.all_instances_exited();
+            let drain_completed = runtime.wait_until_all_instances_exit_for(Duration::ZERO);
+            let error_before_resume = runtime.take_runtime_error();
+            let duplicate_launch = runtime.reserve_instance_launch(&key, bindings, startup_ready);
+            if duplicate_launch.is_ok() {
+                runtime.abort_instance_launch(&key);
+            }
+            let (active_producers, pending_lifecycle_work, shutdown_coordinators) = {
+                let state = runtime
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    state.active_producer_keys().cloned().collect::<Vec<_>>(),
+                    state.has_pending_lifecycle_work(),
+                    state.global_shutdown_coordinators,
+                )
+            };
+            resume_tx.send(()).expect("resume failure bookkeeping");
+            exit.join().expect("exit callback should finish");
+            runtime.wait_until_all_producer_instances_exit();
+            let shutdown_completed = runtime.wait_for_global_shutdown_completion();
+
+            assert_eq!(shutdown_completed, shutdown_while_paused);
+            assert_eq!(shutdown_coordinators, usize::from(shutdown_while_paused));
+            assert!(
+                !all_exited,
+                "unfinished failure processing must retain liveness"
+            );
+            assert!(!drain_completed, "drain must wait for failure bookkeeping");
+            assert!(
+                error_before_resume.is_none(),
+                "the pause must precede error publication"
+            );
+            if shutdown_while_paused {
+                assert!(matches!(
+                    duplicate_launch,
+                    Err(Error::PipelineLaunchCancelled)
+                ));
+            } else {
+                assert!(
+                    matches!(duplicate_launch, Err(Error::PipelineRuntimeError { source })
+                    if source.to_string().contains("already launching or active")),
+                    "the unfinished failure must fence key reuse without a shutdown request"
+                );
+            }
+            assert_eq!(active_producers, vec![key.clone()]);
+            assert!(pending_lifecycle_work);
+            assert!(runtime.all_instances_exited());
+            assert!(
+                runtime
+                    .take_runtime_error()
+                    .expect("failure must be recorded before drain completes")
+                    .to_string()
+                    .contains("paused bootstrap failure")
+            );
+        });
+    }
+}
+
+/// Scenario: an already-exited instance reports a duplicate exit while another instance remains active.
+/// Guarantees: the original exit is retained and the unrelated instance keeps its liveness count.
+#[test]
+fn launch_duplicate_exit_does_not_consume_another_instances_liveness() {
+    let runtime = test_runtime(&empty_engine_config());
+    let old_key = deployed_key("g1", "p1", 0, 7);
+    let _old_control = register_runtime_instance(
+        &runtime,
+        "g1",
+        "p1",
+        0,
+        7,
+        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(
+            RuntimeInstanceError::runtime("original failure".into()),
+        )),
+    );
+    let _active_control =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 8, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(old_key.clone(), RuntimeInstanceExit::Success);
+    assert!(!runtime.all_instances_exited());
+    match runtime.instance_exit(&old_key).expect("original exit") {
+        RuntimeInstanceExit::Error(error) => assert_eq!(error.message, "original failure"),
+        RuntimeInstanceExit::Success => panic!("duplicate exit replaced the original error"),
+    }
+    runtime.note_instance_exit(deployed_key("g1", "p1", 0, 8), RuntimeInstanceExit::Success);
+    assert!(runtime.all_instances_exited());
+}
+
+/// Scenario: global shutdown starts while a producer is reserved but has no published control sender.
+/// Guarantees: shutdown tracks the pending launch and registration inherits shutdown.
+#[test]
+fn launch_registration_during_global_shutdown_inherits_shutdown() {
+    let runtime = test_runtime(&empty_engine_config());
+    let mut launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    let key = launched.pipeline_key.clone();
+    let (sender, notifications) = deadline_notifying_admin_sender();
+    launched.control_sender = sender;
+    runtime
+        .reserve_instance_launch(
+            &key,
+            Arc::clone(&launched.context_bindings),
+            Arc::clone(&launched.startup_ready),
+        )
+        .expect("launch should reserve");
+    runtime
+        .request_shutdown_all(5)
+        .expect("shutdown should start");
+    assert_eq!(
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .global_shutdown_coordinators,
+        1,
+        "the pending producer must participate in shutdown coordination"
+    );
+    runtime.register_launched_instance(launched);
+    let (reason, deadline) = notifications
+        .recv_timeout(Duration::from_secs(5))
+        .expect("late registration should receive shutdown");
+    assert!(reason.contains("global shutdown"));
+    assert_eq!(
+        Some(deadline),
+        runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .global_shutdown_deadline
+    );
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(runtime.all_instances_exited());
+}
+
+/// Scenario: a launch is attempted during global shutdown and again after its coordinator completes.
+/// Guarantees: both attempts are rejected without creating reservations or changing instance liveness.
+#[test]
+fn launch_reservation_after_global_shutdown_is_rejected_without_changing_liveness() {
+    let runtime = test_runtime(&empty_engine_config());
+    let mut first = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    let first_key = first.pipeline_key.clone();
+    let (first_sender, first_notifications) = deadline_notifying_admin_sender();
+    first.control_sender = first_sender;
+    runtime.register_launched_instance(first);
+    runtime
+        .request_shutdown_all(5)
+        .expect("shutdown should start");
+    _ = first_notifications
+        .recv_timeout(Duration::from_secs(5))
+        .expect("registered producer should receive shutdown");
+
+    let late = launched_runtime_instance(&runtime, "g1", "p1", 1, 7);
+    let late_key = late.pipeline_key.clone();
+    let reserve_late = || {
+        runtime.reserve_instance_launch(
+            &late_key,
+            Arc::clone(&late.context_bindings),
+            Arc::clone(&late.startup_ready),
+        )
+    };
+    assert!(matches!(
+        reserve_late(),
+        Err(Error::PipelineLaunchCancelled)
+    ));
+    {
+        let state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.active_instances, 1);
+        assert!(!state.launching_instances.contains_key(&late_key));
+    }
+    runtime.note_instance_exit(first_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(runtime.all_instances_exited());
+    assert!(
+        matches!(reserve_late(), Err(Error::PipelineLaunchCancelled)),
+        "completing shutdown must not reopen launch admission"
+    );
+    assert!(runtime.all_instances_exited());
+}
+
+/// Scenario: a reserved producer exists alongside the system observability pipeline before registration.
+/// Guarantees: the controller does not classify observability as the only live instance until that producer exits.
+#[test]
+fn launch_reservation_participates_in_producer_liveness() {
+    let runtime = test_runtime(&empty_engine_config());
+    let observability = launched_runtime_instance(
+        &runtime,
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        0,
+        0,
+    );
+    let observability_key = observability.pipeline_key.clone();
+    runtime.register_launched_instance(observability);
+    assert!(runtime.only_observability_active());
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
+    runtime
+        .reserve_instance_launch(
+            &launched.pipeline_key,
+            Arc::clone(&launched.context_bindings),
+            Arc::clone(&launched.startup_ready),
+        )
+        .expect("producer launch should reserve");
+    assert!(!runtime.only_observability_active());
+    runtime.note_instance_exit(launched.pipeline_key.clone(), RuntimeInstanceExit::Success);
+    assert!(runtime.only_observability_active());
+    runtime.register_launched_instance(launched);
+    runtime.note_instance_exit(observability_key, RuntimeInstanceExit::Success);
+    assert!(runtime.all_instances_exited());
+}
+
 /// Scenario: a runtime thread reports exit before the controller finishes
 /// registering the launched instance as active.
 /// Guarantees: early exit bookkeeping is reconciled during registration, so
@@ -11179,7 +11907,7 @@ fn runtime_error_during_rollout_handoff_is_deferred_until_finish() {
 /// Scenario: a failed core already has a recovery worker in long backoff when
 /// rollout planning reserves the pipeline and cancels that worker.
 /// Guarantees: cancellation preserves the failed serving generation and starts
-/// a fresh recovery worker if planning releases ownership without a rollout.
+/// a fresh recovery worker on release without letting automatic producer drain finish.
 #[test]
 fn rollout_reservation_preserves_cancelled_recovery_work() {
     let config = engine_config_with_pipeline(
@@ -11217,7 +11945,7 @@ fn rollout_reservation_preserves_cancelled_recovery_work() {
         .begin_pipeline_operation_reservation(pipeline_key.clone(), PipelineOperationKind::Rollout)
         .expect("rollout ownership should be reserved");
     runtime.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
-    {
+    let pending_while_deferred = {
         let state = runtime
             .state
             .lock()
@@ -11233,7 +11961,8 @@ fn rollout_reservation_preserves_cancelled_recovery_work() {
                 .get(&(pipeline_key.clone(), 0))
                 .is_some_and(|recovery| recovery.worker_id.is_none())
         );
-    }
+        state.has_pending_producer_work()
+    };
 
     drop(reservation);
     {
@@ -11252,6 +11981,205 @@ fn rollout_reservation_preserves_cancelled_recovery_work() {
     runtime
         .request_shutdown_all(1)
         .expect("global shutdown should cancel the replacement worker");
+    assert!(
+        pending_while_deferred,
+        "producer drain lost the last failed producer during rollout ownership"
+    );
+}
+
+/// Scenario: a second core fails while shutdown is cancelling a worker that still owns core 0.
+/// Guarantees: cancellation fences further recoveries and the healthy producer receives the
+/// deadline established before cancellation, not a fresh timeout after the worker leaves.
+#[test]
+fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
+    let config = engine_config_with_pipeline(&format!(
+        "        policies:\n          runtime_recovery:\n            enabled: true\n            initial_backoff: 60s\n            max_backoff: 60s\n{}",
+        simple_pipeline_yaml()
+    ));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let pipeline = PipelineKey::new("g1".into(), "p1".into());
+    let worker_key = (pipeline.clone(), 0);
+    {
+        let mut state = runtime.state.lock().expect("state");
+        let context_bindings = Arc::clone(&state.latest_context_bindings);
+        _ = state.runtime_recoveries.insert(
+            worker_key.clone(),
+            RuntimeRecoveryState {
+                serving_generation: 0,
+                context_bindings,
+                restart_count: 0,
+                ready_since: None,
+                worker_id: Some(0),
+                candidate_generation: None,
+                cancel_requested: false,
+            },
+        );
+    }
+    let _failing =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let (healthy, received) = deadline_notifying_admin_sender();
+    let healthy_key = deployed_key("g1", "p1", 2, 0);
+    register_runtime_instance_with_sender(
+        &runtime,
+        healthy_key.clone(),
+        healthy,
+        RuntimeInstanceLifecycle::Active,
+    );
+
+    let (admission_closed, deadline, new_workers) = thread::scope(|scope| {
+        let shutdown = scope.spawn(|| runtime.request_shutdown_all(30));
+        let (state, _) = runtime
+            .state_changed
+            .wait_timeout_while(
+                runtime.state.lock().expect("state"),
+                Duration::from_secs(30),
+                |state| !state.runtime_recoveries[&worker_key].cancel_requested,
+            )
+            .expect("wait for core 0 cancellation");
+        let admission_closed = state.global_shutdown_requested;
+        let deadline = state.global_shutdown_deadline;
+        drop(state);
+        runtime.note_instance_exit(
+            deployed_key("g1", "p1", 1, 0),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("second core failed".into())),
+        );
+        let workers = std::mem::take(&mut *runtime.recovery_workers.lock().expect("workers"));
+        let new_workers = workers.len();
+        {
+            let mut state = runtime.state.lock().expect("state");
+            state
+                .runtime_recoveries
+                .get_mut(&worker_key)
+                .expect("held worker")
+                .worker_id = None;
+            // Clean up any worker the regression admitted before asserting.
+            if let Some(worker) = state.runtime_recoveries.get_mut(&(pipeline, 1)) {
+                worker.cancel_requested = true;
+            }
+            runtime.state_changed.notify_all();
+        }
+        for worker in workers {
+            worker.join().expect("join unexpected recovery");
+        }
+        shutdown
+            .join()
+            .expect("shutdown thread")
+            .expect("healthy producer accepts shutdown");
+        (admission_closed, deadline, new_workers)
+    });
+    let (_, dispatched_deadline) = received
+        .try_recv()
+        .expect("healthy producer received shutdown");
+    runtime.note_instance_exit(healthy_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert_eq!(
+        new_workers, 0,
+        "core 1 started a new recovery after core 0 was marked for cancellation"
+    );
+    assert!(admission_closed);
+    assert_eq!(deadline, Some(dispatched_deadline));
+}
+
+/// Scenario: a fatal build failure releases automatic shutdown while a peer's full control
+/// queue has rejected shutdown and the peer never reports an exit.
+/// Guarantees: shutdown retries once the queue has room, bounds the drain, and retains the build error.
+#[test]
+fn fatal_shutdown_does_not_wait_forever_for_a_stalled_producer() {
+    let config = engine_config_with_pipeline(&format!(
+        "        policies:\n          runtime_recovery:\n            enabled: false\n{}",
+        simple_pipeline_yaml()
+    ));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _failing =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill control queue");
+    let peer = deployed_key("g1", "p1", 1, 0);
+    register_runtime_instance_with_sender(
+        &runtime,
+        peer.clone(),
+        Arc::new(sender),
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 0, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("peer build failure".into())),
+    );
+    assert!(runtime.state.lock().expect("state").instance_wait_released);
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+
+    let (done_tx, done_rx) = std_mpsc::channel();
+    let drained = thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            runtime.wait_until_all_producer_instances_exit();
+            done_tx.send(()).expect("report drain completion");
+        });
+        let drained = done_rx.recv_timeout(Duration::from_secs(30));
+        // Release the blocked waiter on the broken implementation before reporting the failure.
+        runtime.note_instance_exit(peer, RuntimeInstanceExit::Success);
+        waiter.join().expect("producer drain waiter");
+        drained
+    });
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(
+        matches!(queue.try_recv(), Ok(RuntimeControlMsg::Shutdown { .. })),
+        "the retained sender must receive the shutdown retry"
+    );
+    assert!(
+        runtime
+            .take_runtime_error()
+            .expect("fatal error")
+            .to_string()
+            .contains("peer build failure")
+    );
+    drained.expect("fatal release must bound the wait even when the producer never exits");
+}
+
+/// Scenario: global shutdown arrives while a rollout holds the last producer's failed exit.
+/// Guarantees: explicit shutdown drains without waiting for the rollout or starting a replacement on release.
+#[test]
+fn global_shutdown_cancels_rollout_deferred_recovery() {
+    let config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _rx =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let reservation = runtime
+        .begin_pipeline_operation_reservation(
+            PipelineKey::new("g1".into(), "p1".into()),
+            PipelineOperationKind::Rollout,
+        )
+        .expect("reserve rollout");
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 0, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    );
+    assert!(
+        runtime
+            .state
+            .lock()
+            .expect("state")
+            .has_pending_producer_work()
+    );
+
+    runtime.request_shutdown_all(1).expect("explicit shutdown");
+    assert!(
+        !runtime
+            .state
+            .lock()
+            .expect("state")
+            .has_pending_producer_work(),
+        "explicit shutdown must not depend on releasing the rollout"
+    );
+    drop(reservation);
+    assert!(runtime.recovery_workers.lock().expect("workers").is_empty());
 }
 
 /// Scenario: two rollout reservations cancel the same failed core while each
@@ -11365,10 +12293,85 @@ fn cancelled_recovery_backoffs_do_not_consume_restart_budget() {
         .expect("recovered runtime should accept shutdown");
 }
 
+/// Scenario: a rollout relaunches the same deployed key after the predecessor's failure was deferred.
+/// Guarantees: a successful spawn supersedes only the predecessor's failure; abort preserves it.
+#[test]
+fn same_key_relaunch_supersedes_deferred_predecessor_failure() {
+    for (spawned, early_exit) in [
+        (true, None),
+        (true, Some(RuntimeInstanceExit::Success)),
+        (
+            true,
+            Some(RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                "new failure".into(),
+            ))),
+        ),
+        (false, None),
+    ] {
+        let config = engine_config_with_pipeline(&format!(
+            "        policies:\n          runtime_recovery:\n            enabled: false\n{}",
+            simple_pipeline_yaml()
+        ));
+        let runtime = test_runtime(&config);
+        register_existing_pipeline(&runtime, &config);
+        let _rx =
+            register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+        let guard = runtime
+            .begin_pipeline_operation_reservation(
+                PipelineKey::new("g1".into(), "p1".into()),
+                PipelineOperationKind::Rollout,
+            )
+            .expect("own rollout");
+        let relaunched = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+        let key = relaunched.pipeline_key.clone();
+        runtime.note_instance_exit(
+            key.clone(),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("old failure".into())),
+        );
+        runtime
+            .reserve_instance_launch(
+                &key,
+                Arc::clone(&relaunched.context_bindings),
+                Arc::clone(&relaunched.startup_ready),
+            )
+            .expect("reserve same key");
+        let failed_again = matches!(early_exit, Some(RuntimeInstanceExit::Error(_)));
+        let remains_active = spawned && early_exit.is_none();
+        if spawned {
+            if let Some(exit) = early_exit {
+                runtime.note_instance_exit(key.clone(), exit);
+            }
+            runtime.register_launched_instance(relaunched);
+        } else {
+            runtime.abort_instance_launch(&key);
+        }
+        drop(guard);
+        if remains_active {
+            runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+        }
+        let error = runtime.take_runtime_error().map(|e| e.to_string());
+        if failed_again || !spawned {
+            let expected = if failed_again {
+                "new failure"
+            } else {
+                "old failure"
+            };
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(expected)),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                error.is_none(),
+                "predecessor recovery fired after relaunch: {error:?}"
+            );
+        }
+    }
+}
+
 /// Scenario: a serving core fails while an engine-wide operation owns the
 /// controller but does not replace or delete that pipeline.
-/// Guarantees: the engine operation defers the failure and dropping its guard
-/// resumes recovery for the still-serving generation.
+/// Guarantees: automatic drain counts both the deferred exit and the resumed worker before replacement launch.
 #[test]
 fn runtime_error_during_engine_operation_recovers_after_guard_release() {
     let config = engine_config_with_pipeline(
@@ -11421,9 +12424,53 @@ fn runtime_error_during_engine_operation_recovers_after_guard_release() {
                 .runtime_recoveries
                 .contains_key(&(PipelineKey::new("g1".into(), "p1".into()), 0))
         );
+        assert_eq!(state.active_instances, 0);
+        assert!(state.pending_instance_failures.is_empty());
+        assert!(
+            state.has_pending_producer_work(),
+            "the deferred failure alone must prevent drain"
+        );
     }
 
+    let (tx, rx) = std_mpsc::channel();
+    for hook in [
+        &runtime.before_deferred_recovery_claim,
+        &runtime.before_recovery_backoff,
+    ] {
+        let observing = Arc::downgrade(&runtime);
+        let tx = tx.clone();
+        *hook.lock().expect("handoff hook") = Some(Box::new(move || {
+            let runtime = observing.upgrade().expect("live controller");
+            let state = runtime.state.lock().expect("state");
+            tx.send((
+                !state.deferred_runtime_recoveries.is_empty(),
+                state
+                    .runtime_recoveries
+                    .values()
+                    .any(|r| r.worker_id.is_some()),
+                state.active_instances,
+                state.has_pending_producer_work(),
+            ))
+            .expect("observe recovery ownership");
+        }));
+    }
     drop(guard);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("released operation before worker claim"),
+        (true, false, 0, true),
+        "selecting deferred work for resumption must not remove its liveness"
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("worker claimed failure"),
+        (false, true, 0, true),
+        "the resumed worker alone must prevent drain before it starts a replacement"
+    );
+    let workers = std::mem::take(&mut *runtime.recovery_workers.lock().expect("recovery workers"));
+    for worker in workers {
+        worker.join().expect("recovery promotion");
+    }
     let pipeline_key = PipelineKey::new("g1".into(), "p1".into());
     let status = wait_for_observed_status(&runtime, &pipeline_key, |status| {
         status
@@ -11449,6 +12496,231 @@ fn runtime_error_during_engine_operation_recovers_after_guard_release() {
             "engine operation recovery test cleanup",
         )
         .expect("recovered runtime should accept shutdown");
+    assert!(runtime.wait_until_all_instances_exit_for(Duration::from_secs(30)));
+}
+
+/// Scenario: the last producer fails and recovery pauses in backoff or before fatal error publication.
+/// Guarantees: producer drain waits for successful recovery or a recorded failure;
+/// explicit shutdown wakes both the recovery worker and drain waiter before backoff expires.
+#[test]
+fn runtime_recovery_blocks_producer_drain_until_recovery_finishes() {
+    struct RecoveryCleanup {
+        runtime: Arc<ControllerRuntime<()>>,
+        resume: std_mpsc::SyncSender<()>,
+    }
+
+    impl Drop for RecoveryCleanup {
+        fn drop(&mut self) {
+            let _ = self.resume.send(());
+            let shutdown = self.runtime.request_shutdown_all(30);
+            let workers = std::mem::take(
+                &mut *self
+                    .runtime
+                    .recovery_workers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            for worker in workers {
+                let result = worker.join();
+                if !thread::panicking() {
+                    result.expect("recovery worker should join cleanly");
+                }
+            }
+            let exited = self
+                .runtime
+                .wait_until_all_instances_exit_for(Duration::from_secs(30));
+            let completed = self.runtime.wait_for_global_shutdown_completion();
+            if !thread::panicking() {
+                shutdown.expect("test cleanup should accept shutdown");
+                assert!(exited, "test cleanup should drain runtime instances");
+                assert!(
+                    completed,
+                    "test cleanup should finish shutdown coordination"
+                );
+            }
+        }
+    }
+
+    // The std::time backoff is held at a channel handoff, not a timed negative assertion.
+    for (cancel_backoff, exhaust_recovery) in [(true, false), (false, true), (false, false)] {
+        let config = engine_config_with_pipeline(&format!(
+            r#"
+        policies:
+          runtime_recovery:
+            max_restarts: 1
+            initial_backoff: {}
+            max_backoff: 60s
+            startup_timeout: 30s
+          resources:
+            core_allocation:
+              type: core_count
+              count: 1
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          exporter:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: receiver
+            to: exporter
+"#,
+            if cancel_backoff { "60s" } else { "1ms" }
+        ));
+        let factory = if exhaust_recovery {
+            &STARTUP_FAILING_PIPELINE_FACTORY
+        } else {
+            &RECOVERY_TEST_PIPELINE_FACTORY
+        };
+        let runtime = test_runtime_with_factory(&config, factory);
+        let _runner = ObservedStateRunner::start(&runtime);
+        register_existing_pipeline(&runtime, &config);
+        let _rx =
+            register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+        report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
+
+        let (paused_tx, paused_rx) = std_mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std_mpsc::sync_channel(1);
+        let hook = if exhaust_recovery {
+            &runtime.before_recovery_failure
+        } else {
+            &runtime.before_recovery_backoff
+        };
+        *hook.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
+            paused_tx.send(()).expect("announce recovery handoff");
+            resume_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("release recovery handoff");
+        }));
+        let cleanup = RecoveryCleanup {
+            runtime: Arc::clone(&runtime),
+            resume: resume_tx,
+        };
+        runtime.note_instance_exit(
+            deployed_key("g1", "p1", 0, 0),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                "last producer failed".to_owned(),
+            )),
+        );
+        paused_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("recovery should reach the controlled handoff");
+
+        let pending_producer_work = {
+            let state = runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (state, _) = runtime
+                .state_changed
+                .wait_timeout_while(state, Duration::from_secs(30), |state| {
+                    !state.pending_instance_failures.is_empty()
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(state.pending_instance_failures.is_empty());
+            assert_eq!(state.active_instances, 0);
+            assert!(state.active_producer_keys().next().is_none());
+            assert!(state.first_error.is_none());
+            state.has_pending_producer_work()
+        };
+        if cancel_backoff {
+            let (backoff_tx, backoff_rx) = std_mpsc::channel();
+            let (drain_tx, drain_rx) = std_mpsc::channel();
+            {
+                let mut state = runtime.state.lock().expect("runtime state");
+                state.backoff_wait_started = Some(backoff_tx);
+                state.producer_drain_wait_started = Some(drain_tx);
+            }
+            cleanup.resume.send(()).expect("resume recovery");
+            let (done_tx, done_rx) = std_mpsc::channel();
+            thread::scope(|scope| {
+                let waiter = scope.spawn(|| runtime.wait_until_all_producer_instances_exit());
+                // Both waits atomically release the mutex that shutdown needs.
+                let backoff = backoff_rx.recv_timeout(Duration::from_secs(30));
+                let drain = drain_rx.recv_timeout(Duration::from_secs(30));
+                // Shutdown itself waits for recovery, so include it in the deadline.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let shutdown = scope.spawn(|| {
+                    let result = runtime.request_shutdown_all(30);
+                    waiter.join().expect("producer drain waiter should finish");
+                    let _ = done_tx.send(());
+                    result
+                });
+                let completed =
+                    done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                if completed.is_err() {
+                    // Release stranded waiters for cleanup without masking the timeout.
+                    runtime.state_changed.notify_all();
+                }
+                shutdown
+                    .join()
+                    .expect("shutdown thread should finish")
+                    .expect("explicit shutdown should cancel recovery");
+                backoff.expect("recovery must enter the long backoff before cancellation");
+                drain.expect("automatic drain must block while the worker is in backoff");
+                completed.expect(
+                    "shutdown and producer drain must finish without waiting for backoff expiry",
+                );
+            });
+        } else {
+            cleanup.resume.send(()).expect("resume recovery");
+        }
+        let workers = std::mem::take(
+            &mut *runtime
+                .recovery_workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        assert_eq!(workers.len(), 1);
+        for worker in workers {
+            worker.join().expect("recovery worker should finish");
+        }
+
+        if !cancel_backoff && !exhaust_recovery {
+            let state = runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(!state.global_shutdown_requested);
+            let recovery =
+                &state.runtime_recoveries[&(PipelineKey::new("g1".into(), "p1".into()), 0)];
+            assert_eq!(recovery.serving_generation, 1);
+            assert!(recovery.worker_id.is_none());
+            assert!(state.has_pending_producer_work());
+            drop(state);
+            runtime
+                .request_instance_shutdown(&deployed_key("g1", "p1", 0, 1), 30, "finish producer")
+                .expect("recovered producer should accept shutdown");
+        }
+        assert!(
+            runtime.wait_until_all_instances_exit_for(Duration::from_secs(30)),
+            "runtime instances should finish"
+        );
+        assert!(
+            !runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .has_pending_producer_work()
+        );
+        runtime.wait_until_all_producer_instances_exit();
+        let error = runtime.take_runtime_error();
+        if exhaust_recovery {
+            assert!(
+                error
+                    .expect("fatal error must be published before producer drain completes")
+                    .to_string()
+                    .contains("after 1 restart attempt(s)")
+            );
+        } else {
+            assert!(error.is_none());
+        }
+        assert!(
+            pending_producer_work,
+            "a recovery worker must keep automatic producer drain pending"
+        );
+    }
 }
 
 /// Scenario: every replacement runtime fails before it becomes ready and the
@@ -11688,6 +12960,94 @@ fn rollout_planning_cancels_scheduled_runtime_recovery() {
     assert_eq!(state.active_instances, 0);
     assert!(state.first_error.is_none());
 }
+/// Scenario: during global shutdown the last registered producer exits while another launch is reserved.
+/// Guarantees: observability receives shutdown only after the reserved producer registers, receives shutdown, and exits.
+#[test]
+fn global_shutdown_keeps_observability_alive_across_unregistered_launch() {
+    let runtime = test_runtime(&empty_engine_config());
+    let regular_key = deployed_key("g1", "p1", 0, 0);
+    let obs_key = deployed_key(
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        2,
+        0,
+    );
+    let (regular_sender, regular_rx) = notifying_admin_sender();
+    let (obs_sender, obs_rx) = notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        regular_key.clone(),
+        regular_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    register_runtime_instance_with_sender(
+        &runtime,
+        obs_key.clone(),
+        obs_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+
+    let mut late = launched_runtime_instance(&runtime, "g1", "p1", 1, 0);
+    let late_key = late.pipeline_key.clone();
+    let (late_sender, late_rx) = notifying_admin_sender();
+    late.control_sender = late_sender;
+    runtime
+        .reserve_instance_launch(
+            &late_key,
+            Arc::clone(&late.context_bindings),
+            Arc::clone(&late.startup_ready),
+        )
+        .expect("reserve before shutdown");
+
+    let timeout = Duration::from_secs(30);
+    let coordinator_wait_key = || {
+        let (tx, rx) = std_mpsc::channel();
+        {
+            let mut state = runtime.state.lock().expect("controller state");
+            state.shutdown_exit_wait_started = Some(tx);
+            // If already parked, have the coordinator recheck the same state and acknowledge its wait.
+            runtime.state_changed.notify_all();
+        }
+        rx.recv_timeout(timeout)
+    };
+
+    runtime.request_shutdown_all(60).expect("start shutdown");
+    let regular_shutdown = regular_rx.try_recv();
+    runtime.note_instance_exit(regular_key, RuntimeInstanceExit::Success);
+    let unregistered_wait = coordinator_wait_key();
+    runtime.register_launched_instance(late);
+    let late_shutdown = late_rx.try_recv();
+    let registered_wait = coordinator_wait_key();
+    let early_obs_shutdown = obs_rx.try_recv().ok();
+    runtime.note_instance_exit(late_key.clone(), RuntimeInstanceExit::Success);
+    let stopped_early = early_obs_shutdown.is_some();
+    let obs_shutdown = early_obs_shutdown.or_else(|| obs_rx.recv_timeout(timeout).ok());
+    runtime.note_instance_exit(obs_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+
+    assert_eq!(regular_shutdown.as_deref(), Ok("global shutdown"));
+    assert_eq!(
+        unregistered_wait.as_ref(),
+        Ok(&late_key),
+        "the reservation alone must hold observability open"
+    );
+    assert_eq!(
+        late_shutdown.as_deref(),
+        Ok("global shutdown (late registration)")
+    );
+    assert_eq!(
+        registered_wait.as_ref(),
+        Ok(&late_key),
+        "registration must not count as producer exit"
+    );
+    assert!(
+        !stopped_early,
+        "observability received shutdown before the late producer exited"
+    );
+    assert_eq!(obs_shutdown.as_deref(), Some("global shutdown"));
+    assert!(runtime.all_instances_exited());
+}
+
 /// Scenario: a pipeline instance registers with the controller *after* `request_shutdown_all`
 /// has already dispatched shutdown to all known instances and the original producer exits.
 /// Guarantees: the observability coordinator waits for the late-registered instance to exit
