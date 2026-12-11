@@ -387,14 +387,20 @@ The allocation strategies have different sharing behavior:
   from other pipelines nor observes their reservations.
 - `core_count` is controller-selected and exclusive. The controller excludes
   cores assigned to `core_count` and `core_set` pipelines and rejects the
-  configuration if the requested positive count cannot be satisfied. A count
-  of `0`, or an omitted count accepted from programmatic configuration, means
-  all currently unreserved visible cores and fails if none remain.
-- `core_set` uses exactly the configured ranges. Core IDs must be visible to
-  the process, ranges must be valid and non-overlapping within the allocation,
+  configuration if the requested positive count cannot be satisfied. `count`
+  is required. Set it to `0` to request all currently unreserved visible
+  cores. This fails if none remain or `pool: auto` requests the remainder.
+- `core_set` with `set` uses exactly the configured ranges. Core IDs must be
+  visible to the process, ranges must be valid and non-overlapping within it,
   and the set cannot be empty. Explicit `core_set` allocations may overlap one
   another, but their cores are unavailable to controller-selected
   `core_count` allocations.
+- `core_set` with `pool` lets pipelines share the same controller-selected
+  CPUs across hosts with different CPU IDs. Declare fixed pool sizes under
+  root `policies.resources.cpu_pools`, or select the built-in `auto` pool to
+  share the unreserved remainder. Full-engine reconciliation can grow or rename
+  one active fixed pool without changing its members. See the
+  [configuration model](configuration-model.md#core-allocation).
 
 On Linux, the controller discovers the CPUs available through process affinity
 and cgroup restrictions and their NUMA topology. For `core_count`, it
@@ -405,8 +411,8 @@ by ascending visible core ID.
 
 The controller resolves and validates all regular-pipeline placements before
 starting pipeline workers. Resource policies on the system observability
-pipeline are rejected. Its worker runs on one core that is not reserved and may
-overlap any regular-pipeline allocation.
+pipeline are rejected. Its worker does not reserve a core and may overlap any
+regular-pipeline allocation.
 
 For detailed policy guides, see:
 

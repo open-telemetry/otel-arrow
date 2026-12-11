@@ -5,9 +5,11 @@
 
 use crate::engine::{
     ContextPolicyLayer, ENGINE_CONFIG_VERSION_V1, INTERNAL_TELEMETRY_RECEIVER_URN,
-    OtelDataflowSpec, SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
+    OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineRole,
+    SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
 };
 use crate::error::Error;
+use crate::policy::{AUTO_CPU_POOL, CoreAllocationStrategy, Policies};
 
 /// Validates that context entries declared at the innermost scope (such as at pipeline or group
 /// level) do not shadow entries already declared at a broader scope (such as group or engine).
@@ -70,6 +72,39 @@ impl OtelDataflowSpec {
                 .into_iter()
                 .map(|error| Error::InvalidUserConfig { error }),
         );
+
+        let pools = self.policies.cpu_pools();
+        if pools.is_some_and(|pools| pools.contains_key(AUTO_CPU_POOL)) {
+            errors.push(Error::InvalidUserConfig {
+                error:
+                    "policies.resources.cpu_pools.auto is reserved for the built-in remainder pool"
+                        .to_owned(),
+            });
+        }
+        let validate_pool_scope = |policies: &Policies,
+                                   path: std::fmt::Arguments<'_>,
+                                   root: bool,
+                                   errors: &mut Vec<Error>| {
+            if !root && policies.cpu_pools().is_some() {
+                errors.push(Error::InvalidUserConfig {
+                    error: format!("{path}.resources.cpu_pools is only supported at top-level policies.resources.cpu_pools"),
+                });
+            }
+            if let Some(pool) = policies
+                .resources()
+                .and_then(|resources| resources.core_allocation.as_ref())
+                .and_then(|allocation| allocation.pool.as_deref())
+                && pool != AUTO_CPU_POOL
+                && !pools.is_some_and(|pools| pools.contains_key(pool))
+            {
+                errors.push(Error::InvalidUserConfig {
+                    error: format!(
+                        "{path}.resources.core_allocation references unknown CPU pool `{pool}`"
+                    ),
+                });
+            }
+        };
+        validate_pool_scope(&self.policies, format_args!("policies"), true, &mut errors);
 
         for (topic_name, topic) in &self.topics {
             let path = format!("topics.{topic_name}");
@@ -164,7 +199,7 @@ impl OtelDataflowSpec {
             }
         }
 
-        let has_rate_limiters = |policies: &crate::policy::Policies| {
+        let has_rate_limiters = |policies: &Policies| {
             policies
                 .resources
                 .as_ref()
@@ -208,6 +243,14 @@ impl OtelDataflowSpec {
             if let Err(e) = pipeline_group.validate(pipeline_group_id) {
                 errors.push(e);
             }
+            if let Some(policies) = &pipeline_group.policies {
+                validate_pool_scope(
+                    policies,
+                    format_args!("groups.{pipeline_group_id}.policies"),
+                    false,
+                    &mut errors,
+                );
+            }
             if pipeline_group
                 .policies
                 .as_ref()
@@ -226,6 +269,14 @@ impl OtelDataflowSpec {
                 &mut errors,
             );
             for (pipeline_id, pipeline) in &pipeline_group.pipelines {
+                if let Some(policies) = pipeline.policies() {
+                    validate_pool_scope(
+                        policies,
+                        format_args!("groups.{pipeline_group_id}.pipelines.{pipeline_id}.policies"),
+                        false,
+                        &mut errors,
+                    );
+                }
                 validate_context_entry_shadowing(
                     &self.context_policy_layers(pipeline_group_id, Some(pipeline_id)),
                     &mut errors,
@@ -253,6 +304,34 @@ impl OtelDataflowSpec {
     }
 }
 
+impl ResolvedOtelDataflowSpec {
+    /// Checks for competing claims to the unreserved CPUs after startup overrides and policy inheritance.
+    pub fn validate_cpu_pool_allocations(&self) -> Result<(), Error> {
+        let mut regular = self
+            .pipelines
+            .iter()
+            .filter(|pipeline| pipeline.role == ResolvedPipelineRole::Regular);
+        if let Some(auto) = regular.clone().find(|pipeline| {
+            pipeline.policies.resources.core_allocation.pool.as_deref() == Some(AUTO_CPU_POOL)
+        }) && let Some(exclusive) = regular.find(|pipeline| {
+            let allocation = &pipeline.policies.resources.core_allocation;
+            allocation.strategy == CoreAllocationStrategy::CoreCount
+                && allocation.count.unwrap_or(0) == 0
+        }) {
+            return Err(Error::InvalidUserConfig {
+                error: format!(
+                    "pipeline {}/{}: core_count requesting all unreserved cores conflicts with CPU pool `auto` selected by pipeline {}/{}",
+                    exclusive.pipeline_group_id,
+                    exclusive.pipeline_id,
+                    auto.pipeline_group_id,
+                    auto.pipeline_id,
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Returns whether an opaque internal telemetry receiver config selects logs.
 ///
 /// The config crate intentionally does not depend on the core-nodes crate's
@@ -267,5 +346,120 @@ fn internal_receiver_logs_enabled(config: &serde_json::Value) -> bool {
             signals.iter().any(|signal| signal.as_str() == Some("logs"))
         }
         Some(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod cpu_pool_tests {
+    use super::OtelDataflowSpec;
+
+    /// Scenario: two YAML declarations give the same CPU pool different sizes.
+    /// Guarantees: loading the engine configuration reports the repeated name instead of using the last size.
+    #[test]
+    fn cpu_pool_duplicate_name_rejected_in_yaml() {
+        let error = OtelDataflowSpec::from_yaml(
+            "version: otel_dataflow/v1\npolicies:\n  resources:\n    cpu_pools:\n      workers: {size: 1}\n      workers: {size: 2}\n",
+        )
+        .expect_err("duplicate CPU pool was accepted");
+        assert!(
+            error.to_string().contains("duplicate CPU pool `workers`"),
+            "{error}"
+        );
+    }
+
+    /// Scenario: two JSON object members declare the same CPU pool with different sizes.
+    /// Guarantees: loading the engine configuration reports the repeated name before a map can overwrite it.
+    #[test]
+    fn cpu_pool_duplicate_name_rejected_in_json() {
+        let error = OtelDataflowSpec::from_json(
+            r#"{"version":"otel_dataflow/v1","policies":{"resources":{"cpu_pools":{"workers":{"size":1},"workers":{"size":2}}}}}"#,
+        )
+        .expect_err("duplicate CPU pool was accepted");
+        assert!(
+            error.to_string().contains("duplicate CPU pool `workers`"),
+            "{error}"
+        );
+    }
+
+    /// Scenario: a declaration uses a reserved name, a non-positive/non-integral size, or a nested scope.
+    /// Guarantees: even unused or empty declarations cannot bypass the root-only pool contract.
+    #[test]
+    fn cpu_pool_declarations_are_root_only_and_exact() {
+        for resources in [
+            "cpu_pools: {auto: {size: 1}}",
+            "cpu_pools: {x: {size: 0}}",
+            "cpu_pools: {x: {size: -1}}",
+            "cpu_pools: {x: {size: 1.5}}",
+        ] {
+            let yaml =
+                format!("version: otel_dataflow/v1\npolicies:\n  resources:\n    {resources}\n");
+            assert!(OtelDataflowSpec::from_yaml(&yaml).is_err(), "{resources}");
+        }
+        let yaml = "version: otel_dataflow/v1\ngroups:\n  g:\n    policies: {resources: {cpu_pools: {}}}\n    pipelines: {}\n";
+        assert!(
+            OtelDataflowSpec::from_yaml(yaml)
+                .unwrap_err()
+                .to_string()
+                .contains("groups.g.policies.resources.cpu_pools")
+        );
+    }
+
+    /// Scenario: a policy requests a missing pool, combines selectors, or uses a pool on the wrong strategy.
+    /// Guarantees: configuration validation rejects each form before topology or workers are needed.
+    #[test]
+    fn cpu_pool_selectors_are_checked_even_without_active_pipelines() {
+        for (allocation, reason) in [
+            ("{type: core_set, pool: absent}", "unknown CPU pool"),
+            ("{type: core_set, pool: auto, set: []}", "exactly one"),
+            ("{type: all_cores, pool: auto}", "only valid"),
+            ("{type: core_count, count: 1, pool: auto}", "only valid"),
+        ] {
+            let yaml = format!(
+                "version: otel_dataflow/v1\npolicies:\n  resources:\n    core_allocation: {allocation}\n"
+            );
+            let err = OtelDataflowSpec::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    /// Scenario: a group or pipeline declares a local pool catalog or references an unknown pool.
+    /// Guarantees: validation identifies the offending scope even when a valid pipeline override hides the group selector.
+    #[test]
+    fn cpu_pool_nested_declarations_and_unknown_references_report_the_scope() {
+        use serde_json::json;
+        let base = json!({
+            "version": "otel_dataflow/v1",
+            "groups": {"g": {"pipelines": {"p": {
+                "policies": {"resources": {"core_allocation": {"type": "all_cores"}}},
+                "nodes": {"r":{"type":"urn:test:receiver:example"}, "e":{"type":"urn:test:exporter:example"}},
+                "connections": [{"from":"r","to":"e"}]
+            }}}}
+        });
+        assert!(OtelDataflowSpec::from_json(&base.to_string()).is_ok());
+        for (pointer, path) in [
+            ("/groups/g", "groups.g"),
+            ("/groups/g/pipelines/p", "groups.g.pipelines.p"),
+        ] {
+            for (resources, reason) in [
+                (
+                    json!({"cpu_pools":{}}),
+                    "cpu_pools is only supported at top-level",
+                ),
+                (
+                    json!({"core_allocation":{"type":"core_set","pool":"missing"}}),
+                    "core_allocation references unknown CPU pool",
+                ),
+            ] {
+                let mut spec = base.clone();
+                spec.pointer_mut(pointer).unwrap()["policies"] = json!({"resources":resources});
+                let err = OtelDataflowSpec::from_json(&spec.to_string())
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(&format!("{path}.policies.resources.{reason}")),
+                    "{err}"
+                );
+            }
+        }
     }
 }

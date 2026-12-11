@@ -416,6 +416,8 @@ impl ShutdownRecord {
 
 /// Controller-owned record for one deployed runtime instance.
 pub(super) struct RuntimeInstanceRecord {
+    /// Placement claim at launch, updated when a resize commits a retained worker.
+    pub(super) core_allocation_strategy: CoreAllocationStrategy,
     // The controller drops this sender once shutdown is requested so the
     // pipeline control loop can observe channel closure after node tasks exit.
     pub(super) control_sender: Option<Arc<dyn PipelineAdminSender>>,
@@ -470,6 +472,8 @@ pub(super) struct PipelineOperationReservationState {
 pub(super) struct RuntimeRecoveryState {
     /// Generation currently selected to serve this logical core.
     pub(super) serving_generation: u64,
+    /// Rollback kept this worker running, but it does not run the committed config.
+    pub(super) rollback_candidate: bool,
     /// Compiled context bindings to reuse when restarting this generation.
     pub(super) context_bindings: Arc<CompiledContextBindings>,
     /// Replacement launches consumed in the current failure streak.
@@ -484,10 +488,29 @@ pub(super) struct RuntimeRecoveryState {
     pub(super) cancel_requested: bool,
 }
 
+impl RuntimeRecoveryState {
+    pub(super) fn serving(generation: u64, context_bindings: Arc<CompiledContextBindings>) -> Self {
+        Self {
+            serving_generation: generation,
+            rollback_candidate: false,
+            context_bindings,
+            restart_count: 0,
+            ready_since: None,
+            worker_id: None,
+            candidate_generation: None,
+            cancel_requested: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
     pub(super) resolved: ResolvedPipelineConfig,
+    /// All workers accepted operator shutdown; only an explicit rollout restarts them.
+    pub(super) operator_stopped: bool,
+    /// The rollout that installed this deployment, including metadata-only commits.
+    pub(super) committed_rollout_id: Option<String>,
     /// Compiled context bindings for this deployment generation.
     pub(super) context_bindings: Arc<CompiledContextBindings>,
     /// Generation established when this logical deployment was created or replaced.
@@ -508,6 +531,8 @@ impl LogicalPipelineDeployment {
     ) -> Self {
         Self {
             resolved,
+            operator_stopped: false,
+            committed_rollout_id: None,
             context_bindings,
             baseline_generation,
             placement,
@@ -543,6 +568,8 @@ pub(super) struct TopicRuntimeProfile {
 pub(super) struct ControllerRuntimeState {
     /// Latest accepted full engine config, including committed live changes.
     pub(super) live_config: OtelDataflowSpec,
+    /// Shared reservations, committed together with the pool declarations.
+    pub(super) cpu_pools: Arc<CpuPoolPlacements>,
     /// Monotonic revision for committed logical config changes.
     pub(super) config_revision: u64,
     /// Latest node-binding snapshot compiled for the committed live configuration.
@@ -553,7 +580,7 @@ pub(super) struct ControllerRuntimeState {
     pub(super) runtime_instances: HashMap<DeployedPipelineKey, RuntimeInstanceRecord>,
     /// Per-core restart streak and active recovery-worker state.
     pub(super) runtime_recoveries: HashMap<(PipelineKey, usize), RuntimeRecoveryState>,
-    /// Runtime failures held while an explicit operation owns their lifecycle.
+    /// Failures published with runtime exit and held until recovery can claim them.
     pub(super) deferred_runtime_recoveries:
         HashMap<DeployedPipelineKey, (Arc<CompiledContextBindings>, RuntimeInstanceError)>,
     /// Planning-stage lifecycle reservations keyed by logical pipeline.
@@ -581,7 +608,9 @@ pub(super) struct ControllerRuntimeState {
     pub(super) active_instances: usize,
     /// Whether at least one engine-wide shutdown request has been accepted.
     pub(super) global_shutdown_requested: bool,
-    /// The deadline for the global shutdown, if requested.
+    /// Closed before joining recovery, independently of the producer drain window.
+    pub(super) recovery_admission_closed: bool,
+    /// The producer drain deadline, set when global shutdown starts dispatch.
     pub(super) global_shutdown_deadline: Option<Instant>,
     /// Number of phased global-shutdown coordinators still running.
     pub(super) global_shutdown_coordinators: usize,
@@ -614,9 +643,34 @@ pub(super) struct ControllerRuntimeState {
 }
 
 impl ControllerRuntimeState {
+    /// Assigned cores whose failed serving instances are waiting for an explicit
+    /// operation to release recovery. Exits of superseded candidates do not count.
+    pub(super) fn pending_serving_recovery_cores<'a>(
+        &'a self,
+        key: &'a PipelineKey,
+        deployment: &'a LogicalPipelineDeployment,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.deferred_runtime_recoveries
+            .keys()
+            .filter_map(move |exit| {
+                if &exit.pipeline_group_id != key.pipeline_group_id()
+                    || &exit.pipeline_id != key.pipeline_id()
+                    || deployment.core(exit.core_id).is_none()
+                {
+                    return None;
+                }
+                let serving = self
+                    .runtime_recoveries
+                    .get(&(key.clone(), exit.core_id))
+                    .map_or(deployment.baseline_generation, |r| r.serving_generation);
+                (exit.deployment_generation == serving).then_some(exit.core_id)
+            })
+    }
+
     /// Returns whether an explicit operation currently owns this pipeline.
     pub(super) fn recovery_preempted(&self, pipeline_key: &PipelineKey) -> bool {
-        self.global_shutdown_requested
+        self.recovery_admission_closed
+            || self.global_shutdown_requested
             || self.active_rollouts.contains_key(pipeline_key)
             || self.active_shutdowns.contains_key(pipeline_key)
             || self
@@ -627,7 +681,8 @@ impl ControllerRuntimeState {
 
     /// Returns whether shutdown owns failures instead of deferring recovery.
     pub(super) fn recovery_in_shutdown_context(&self, pipeline_key: &PipelineKey) -> bool {
-        self.global_shutdown_requested
+        self.recovery_admission_closed
+            || self.global_shutdown_requested
             || self.active_shutdowns.contains_key(pipeline_key)
             || self
                 .pipeline_operation_reservations
@@ -665,6 +720,8 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) action: RolloutAction,
     /// Runtime config revision used to build this plan.
     pub(super) base_config_revision: u64,
+    /// Publish a pool update's member declarations together with the catalog.
+    pub(super) defer_pool_declaration: bool,
     /// Current committed deployment, absent for create rollouts.
     pub(super) current_deployment: Option<LogicalPipelineDeployment>,
     /// Prospective deployment installed only after the rollout succeeds.
@@ -675,6 +732,8 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) target_assigned_cores: Vec<usize>,
     /// Active serving generation observed for each core before the rollout.
     pub(super) current_serving_generations: HashMap<usize, u64>,
+    /// Active workers outside the previous deployment, or duplicates of its serving workers.
+    pub(super) residual_instances: Vec<DeployedPipelineKey>,
     /// Cores present in both current and target assignments.
     pub(super) common_assigned_cores: Vec<usize>,
     /// Cores present only in the target assignment.
@@ -683,6 +742,10 @@ pub(super) struct CandidateRolloutPlan {
     pub(super) removed_assigned_cores: Vec<usize>,
     /// Cores to launch for resize-only rollouts.
     pub(super) resize_start_cores: Vec<usize>,
+    /// Pending incumbent failures consumed when resize relaunches the same key.
+    /// A failed resize hands them back after retiring its temporary workers.
+    pub(super) interrupted_repairs:
+        HashMap<DeployedPipelineKey, (Arc<CompiledContextBindings>, RuntimeInstanceError)>,
     /// Cores to drain for resize-only rollouts.
     pub(super) resize_stop_cores: Vec<usize>,
     /// Initial rollout status record to insert before spawning a worker.
@@ -708,10 +771,18 @@ pub(super) struct CandidateShutdownPlan {
 
 /// Snapshot of active runtime generations for a logical pipeline.
 pub(super) struct ActiveRuntimeCoreState {
+    /// Cores whose selected worker never reached readiness or already accepted shutdown.
+    pub(super) unready_cores: HashSet<usize>,
     /// Active cores still running the committed generation.
     pub(super) current_generation_cores: Vec<usize>,
     /// Whether another active generation exists for the same logical pipeline.
     pub(super) has_foreign_active_generations: bool,
+    /// Whether a non-baseline worker is not the selected result of a successful recovery.
+    pub(super) has_unpromoted_generation: bool,
+    /// A ready fallback is live but the selected serving generation has exited.
+    pub(super) has_missing_serving_generation: bool,
+    /// Live instances that are not serving and must be drained before a rollout.
+    pub(super) residual_instances: Vec<DeployedPipelineKey>,
     /// Selected active serving generation for each core.
     pub(super) serving_generations: HashMap<usize, u64>,
 }

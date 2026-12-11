@@ -507,6 +507,49 @@ mod tests {
         assert_eq!(args.config.as_deref(), Some("config.yaml"));
     }
 
+    /// Scenario: regular pipelines inherit competing requests for the remaining CPUs from root and group policies.
+    /// Guarantees: validation-only rejects that conflict, but accepts a CLI override that replaces the root request.
+    #[cfg(any(feature = "core-nodes", feature = "core-receivers", feature = "otlp"))]
+    #[test]
+    fn cpu_pool_validate_and_exit_checks_effective_allocations_after_overrides() {
+        let mut config = OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+policies:
+  resources:
+    core_allocation: {type: core_count, count: 0}
+groups:
+  dedicated:
+    pipelines:
+      first: &pipeline
+        nodes:
+          input:
+            type: receiver:otlp
+            config: {protocols: {grpc: {listening_addr: "127.0.0.1:0"}}}
+          output: {type: exporter:console, config: {}}
+        connections: [{from: input, to: output}]
+  shared:
+    policies:
+      resources:
+        core_allocation: {type: core_set, pool: auto}
+    pipelines: {second: *pipeline}
+"#,
+        )
+        .expect("raw configuration must load before CLI overrides are applied");
+        let options = ControllerRunOptions::default();
+        let without_override = validate_engine_config_for_startup(&config, &options);
+        startup::apply_cli_overrides(&mut config, Some(0), None, None);
+        validate_engine_config_for_startup(&config, &options)
+            .expect("--num-cores 0 selects shared all_cores, not exclusive core_count 0");
+
+        let error = without_override.expect_err("validation accepted competing remainder requests");
+        let message = error.to_string();
+        assert!(
+            message.contains("core_count") && message.contains("auto"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn validate_engine_config_for_startup_rejects_invalid_controller_extension_config() {
         let engine_cfg = OtelDataflowSpec::from_yaml(&format!(

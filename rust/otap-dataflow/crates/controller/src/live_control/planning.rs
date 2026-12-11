@@ -13,6 +13,27 @@ use super::*;
 // Each non-noop rollout owns an OS thread, even when pipelines share cores.
 const MAX_RECONCILE_WORKERS: usize = 4;
 
+pub(super) struct ReconcilePlacement<'a> {
+    reserved: &'a BTreeSet<usize>,
+    pools: &'a CpuPoolPlacements,
+    changing_pool: bool,
+    omitted: bool,
+}
+
+enum WorkerFootprint {
+    Assigned,
+    KeepStopped,
+    Restore(BTreeSet<usize>),
+}
+
+struct ResolvedRolloutTarget {
+    pipeline: ResolvedPipelineConfig,
+    bindings: Arc<CompiledContextBindings>,
+    placement: PipelinePlacement,
+    footprint: WorkerFootprint,
+    defer_pool_declaration: bool,
+}
+
 struct ReconcileSchedule {
     ready: VecDeque<usize>,
     waiting: Vec<usize>,
@@ -266,22 +287,113 @@ impl<
         &self,
         resolved_pipeline: &ResolvedPipelineConfig,
     ) -> Result<PipelinePlacement, ControlPlaneError> {
-        self.pipeline_placement_for_resolved_with_reserved(resolved_pipeline, &BTreeSet::new())
+        self.pipeline_placement_for_resolved_with_reserved(
+            resolved_pipeline,
+            BTreeSet::new(),
+            &self.cpu_pools(),
+        )
     }
 
-    /// Resolves placement using reservations for controller-selected `core_count` allocations.
+    fn cpu_pools(&self) -> Arc<CpuPoolPlacements> {
+        Arc::clone(
+            &self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cpu_pools,
+        )
+    }
+
+    fn occupied_pool_cpus<'a>(&self, pools: &'a CpuPoolPlacements) -> BTreeMap<usize, &'a str> {
+        let mut occupied: BTreeMap<_, _> = pools
+            .cores
+            .iter()
+            .flat_map(|(name, cores)| cores.iter().map(move |c| (c.id, name.as_str())))
+            .collect();
+        if pools.members.is_empty() {
+            return occupied;
+        }
+        // A failed rollback can leave a member on a CPU outside its committed
+        // pool. Do not assign it to an outsider until the worker actually exits
+        // and the logical deployment no longer claims it.
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for (key, deployment) in &state.logical_pipelines {
+            if let Some(name) = pools.members.get(key) {
+                occupied.extend(
+                    deployment
+                        .placement
+                        .cores
+                        .iter()
+                        .map(|c| (c.core_id.id, name.as_str())),
+                );
+            }
+        }
+        for (key, instance) in &state.runtime_instances {
+            if matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                && let Some(name) = pools.members.get(&PipelineKey::new(
+                    key.pipeline_group_id.clone(),
+                    key.pipeline_id.clone(),
+                ))
+            {
+                _ = occupied.insert(key.core_id, name.as_str());
+            }
+        }
+        occupied
+    }
+
+    /// Reuses a member's pool placement or selects cores respecting pool reservations.
     pub(super) fn pipeline_placement_for_resolved_with_reserved(
         &self,
         resolved_pipeline: &ResolvedPipelineConfig,
-        reserved_core_ids: &BTreeSet<usize>,
+        mut reserved_core_ids: BTreeSet<usize>,
+        pools: &CpuPoolPlacements,
     ) -> Result<PipelinePlacement, ControlPlaneError> {
-        Controller::<PData>::select_cores_for_allocation_with_placement(
-            self.available_core_ids.clone(),
-            &resolved_pipeline.policies.resources.core_allocation,
-            &self.topology,
-            reserved_core_ids,
-        )
-        .map(|cores| PipelinePlacement {
+        let key = PipelineKey::new(
+            resolved_pipeline.pipeline_group_id.clone(),
+            resolved_pipeline.pipeline_id.clone(),
+        );
+        let allocation = &resolved_pipeline.policies.resources.core_allocation;
+        Self::validate_cpu_pool_member(pools, &key, allocation.pool.as_ref())?;
+        let cores = if let Some(name) = &allocation.pool {
+            pools.cores[name].clone()
+        } else {
+            if allocation.strategy == CoreAllocationStrategy::CoreCount
+                && allocation.count.unwrap_or(0) == 0
+                && pools.cores.contains_key(AUTO_CPU_POOL)
+            {
+                return Err(ControlPlaneError::InvalidRequest {
+                    message:
+                        "core_count requesting all unreserved cores conflicts with CPU pool `auto`"
+                            .to_owned(),
+                });
+            }
+            let occupied = if allocation.strategy == CoreAllocationStrategy::AllCores {
+                BTreeMap::new()
+            } else {
+                self.occupied_pool_cpus(pools)
+            };
+            reserved_core_ids.extend(occupied.keys().copied());
+            let cores = Controller::<PData>::select_cores_for_allocation_with_placement(
+                self.available_core_ids.clone(),
+                allocation,
+                &self.topology,
+                &reserved_core_ids,
+            )
+            .map_err(|err| ControlPlaneError::InvalidRequest {
+                message: err.to_string(),
+            })?;
+            if allocation.strategy == CoreAllocationStrategy::CoreSet
+                && let Some((id, pool)) = cores
+                    .iter()
+                    .find_map(|c| occupied.get(&c.id).map(|pool| (c.id, pool)))
+            {
+                return Err(ControlPlaneError::InvalidRequest {
+                    message: format!("CPU {id} is reserved by CPU pool `{pool}`"),
+                });
+            }
+            cores
+        };
+        Ok(PipelinePlacement {
             pipeline_group_id: resolved_pipeline.pipeline_group_id.clone(),
             pipeline_id: resolved_pipeline.pipeline_id.clone(),
             cores: cores
@@ -289,15 +401,28 @@ impl<
                 .map(|core_id| CorePlacement::from_core_id(core_id, &self.topology))
                 .collect(),
         })
-        .map_err(|err| ControlPlaneError::InvalidRequest {
-            message: err.to_string(),
-        })
+    }
+
+    fn validate_cpu_pool_member(
+        pools: &CpuPoolPlacements,
+        key: &PipelineKey,
+        pool: Option<&String>,
+    ) -> Result<(), ControlPlaneError> {
+        if pools.members.get(key) != pool {
+            return Err(ControlPlaneError::UnsupportedMutation {
+                message: format!(
+                    "changing CPU pool membership for `{}:{}` requires a restart",
+                    key.pipeline_group_id(),
+                    key.pipeline_id()
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn core_allocation_reserves_exclusive_cores(strategy: &CoreAllocationStrategy) -> bool {
-        // Explicit core_set allocations reserve cores for later controller-chosen
-        // core_count placement, while all_cores remains shared. This mirrors startup
-        // preflight: core_count avoids both explicit core_set and prior core_count cores.
+        // core_count avoids both explicit and pooled core_set placements.
+        // all_cores remains shared.
         matches!(
             strategy,
             CoreAllocationStrategy::CoreCount | CoreAllocationStrategy::CoreSet
@@ -323,6 +448,18 @@ impl<
             .flat_map(|(_, record)| record.placement.cores.iter().map(|core| core.core_id.id))
             .collect();
 
+        reserved_core_ids.extend(
+            state
+                .runtime_instances
+                .iter()
+                .filter_map(|(key, instance)| {
+                    ((key.pipeline_group_id != *pipeline_key.pipeline_group_id()
+                        || key.pipeline_id != *pipeline_key.pipeline_id())
+                        && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                        && reserves_core(&instance.core_allocation_strategy))
+                    .then_some(key.core_id)
+                }),
+        );
         for (key, rollout_id) in &state.active_rollouts {
             if key == pipeline_key {
                 continue;
@@ -361,7 +498,7 @@ impl<
         pipeline_key: &PipelineKey,
         rollout: &RolloutRecord,
     ) -> Vec<usize> {
-        // Live insertion preserves the startup overlap matrix:
+        // Pool reservations were checked during placement. For individual rollouts:
         // - core_count candidates conflict with committed/in-flight core_count and core_set.
         // - core_set candidates conflict only with committed/in-flight core_count, preserving
         //   explicit core_set-to-core_set overlap as operator intent.
@@ -485,8 +622,10 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut current_generation_cores = Vec::new();
+        let mut unready_cores = HashSet::new();
         let mut has_foreign_active_generations = false;
         let mut active_generations: HashMap<usize, Vec<u64>> = HashMap::new();
+        let mut residual_instances = Vec::new();
 
         for (deployed_key, instance) in &state.runtime_instances {
             if deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
@@ -496,6 +635,26 @@ impl<
                 continue;
             }
 
+            // Rollback can leave a never-ready predecessor beside its serving
+            // candidate. That predecessor is cleanup work even if the candidate exits.
+            let ready = instance.control_sender.is_some()
+                && instance
+                    .startup_ready
+                    .load(std::sync::atomic::Ordering::Acquire);
+            if !ready {
+                let recovery = state
+                    .runtime_recoveries
+                    .get(&(pipeline_key.clone(), deployed_key.core_id));
+                if recovery
+                    .is_some_and(|r| r.serving_generation != deployed_key.deployment_generation)
+                {
+                    residual_instances.push(deployed_key.clone());
+                    continue;
+                }
+                if recovery.is_some() || deployed_key.deployment_generation == active_generation {
+                    _ = unready_cores.insert(deployed_key.core_id);
+                }
+            }
             if deployed_key.deployment_generation == active_generation {
                 current_generation_cores.push(deployed_key.core_id);
             } else {
@@ -509,31 +668,59 @@ impl<
 
         current_generation_cores.sort_unstable();
         current_generation_cores.dedup();
+        let mut has_missing_serving_generation = false;
+        let mut has_unpromoted_generation = false;
         let serving_generations = active_generations
             .into_iter()
-            .filter_map(|(core_id, generations)| {
-                // Prefer the controller's recovery selection when that runtime is
-                // still active. Otherwise use the committed generation, falling
-                // back to the newest live generation only for partially observed
-                // or legacy state without an explicit selection.
-                let recovered_generation = state
+            .map(|(core_id, generations)| {
+                let recovery = state
                     .runtime_recoveries
-                    .get(&(pipeline_key.clone(), core_id))
+                    .get(&(pipeline_key.clone(), core_id));
+                let recovered_generation = recovery
                     .map(|recovery| recovery.serving_generation)
                     .filter(|generation| generations.contains(generation));
+                has_missing_serving_generation |=
+                    recovery.is_some() && recovered_generation.is_none();
+                has_unpromoted_generation |= generations.iter().any(|&generation| {
+                    generation != active_generation
+                        && !recovery.is_some_and(|r| {
+                            r.serving_generation == generation
+                                && !r.rollback_candidate
+                                && r.ready_since.is_some()
+                                && r.candidate_generation.is_none()
+                        })
+                });
+                // Rollback can explicitly keep a candidate serving beside a
+                // stuck predecessor. Protect that choice during cleanup; it is
+                // not a recovery promotion or a change to the committed config.
                 let generation = recovered_generation
                     .or_else(|| {
                         generations
                             .contains(&active_generation)
                             .then_some(active_generation)
                     })
-                    .or_else(|| generations.into_iter().max())?;
-                Some((core_id, generation))
+                    .unwrap_or_else(|| *generations.iter().max().expect("active core"));
+                residual_instances.extend(
+                    generations
+                        .into_iter()
+                        .filter(|other| *other != generation)
+                        .map(|other| DeployedPipelineKey {
+                            pipeline_group_id: pipeline_key.pipeline_group_id().clone(),
+                            pipeline_id: pipeline_key.pipeline_id().clone(),
+                            core_id,
+                            deployment_generation: other,
+                        }),
+                );
+                (core_id, generation)
             })
             .collect();
         ActiveRuntimeCoreState {
+            unready_cores,
             current_generation_cores,
             has_foreign_active_generations,
+            has_unpromoted_generation,
+            has_missing_serving_generation,
+            residual_instances,
             serving_generations,
         }
     }
@@ -714,31 +901,55 @@ impl<
     fn validate_live_shared_policies_unchanged(
         current_config: &OtelDataflowSpec,
         desired_config: &OtelDataflowSpec,
+        rename: Option<(&str, &str)>,
     ) -> Result<(), ControlPlaneError> {
         // Context declarations are excluded here: pipelines whose context declarations
         // or selected composite definitions change are replaced, and engine-wide
         // original-name retention is checked when bindings compile. An absent group-level policy block is treated like
         // one that only declares context entries, so moving context declarations
         // between scopes is not mistaken for a shared-policy change.
-        fn normalized_group_policies(
+        fn normalized_policies(
             policies: Option<&otel_arrow_dfe_config::policy::Policies>,
+            rename: Option<(&str, &str)>,
         ) -> otel_arrow_dfe_config::policy::Policies {
-            policies
+            let mut normalized = policies
                 .map(otel_arrow_dfe_config::policy::Policies::without_context)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if let Some(mut resources) = normalized.resources().cloned() {
+                resources.cpu_pools = None;
+                if let Some((old, new)) = rename
+                    && let Some(pool) = resources
+                        .core_allocation
+                        .as_mut()
+                        .and_then(|a| a.pool.as_mut())
+                    && pool == old
+                {
+                    *pool = new.to_owned();
+                }
+                normalized.set_resources(resources);
+            }
+            normalized
         }
 
+        let root_policies = |spec: &OtelDataflowSpec, rename| {
+            let mut policies = normalized_policies(Some(&spec.policies), rename);
+            // A catalog can be the only reason the root resources block exists.
+            if policies.resources().is_none() {
+                policies.set_resources(Default::default());
+            }
+            policies
+        };
         let top_level_changed =
-            current_config.policies.without_context() != desired_config.policies.without_context();
+            root_policies(current_config, rename) != root_policies(desired_config, None);
         let group_policy_changed = desired_config
             .groups
             .iter()
             .any(|(group_id, desired_group)| {
-                let desired_normalized = normalized_group_policies(desired_group.policies.as_ref());
+                let desired_normalized = normalized_policies(desired_group.policies.as_ref(), None);
                 match current_config.groups.get(group_id) {
                     Some(current_group) => {
                         let current_normalized =
-                            normalized_group_policies(current_group.policies.as_ref());
+                            normalized_policies(current_group.policies.as_ref(), rename);
                         current_normalized != desired_normalized
                             && (!current_group.pipelines.is_empty()
                                 || !desired_group.pipelines.is_empty())
@@ -762,11 +973,12 @@ impl<
     fn validate_reconcile_capabilities(
         current_config: &OtelDataflowSpec,
         target_config: &OtelDataflowSpec,
+        rename: Option<(&str, &str)>,
     ) -> Result<(), ControlPlaneError> {
         Self::validate_live_engine_config_supported(current_config, target_config)?;
         Self::validate_topic_profiles_unchanged(current_config, target_config)?;
         Self::validate_live_memory_limiter_unchanged(current_config, target_config)?;
-        Self::validate_live_shared_policies_unchanged(current_config, target_config)
+        Self::validate_live_shared_policies_unchanged(current_config, target_config, rename)
     }
 
     fn validate_live_observability_codecs_unchanged(
@@ -887,13 +1099,13 @@ impl<
         planning_config: Option<&OtelDataflowSpec>,
         prepared_context_bindings: Option<Arc<CompiledContextBindings>>,
         engine_operation_id: Option<&str>,
-        projected_reserved_core_ids: Option<&BTreeSet<usize>>,
+        projected: Option<ReconcilePlacement<'_>>,
     ) -> Result<CandidateRolloutPlan, ControlPlaneError> {
         let pipeline_group_id: PipelineGroupId = pipeline_group_id.to_owned().into();
         let pipeline_id: PipelineId = pipeline_id.to_owned().into();
         let pipeline_key = PipelineKey::new(pipeline_group_id.clone(), pipeline_id.clone());
 
-        let (live_config, base_config_revision, mut current_deployment) = {
+        let (live_config, base_config_revision, current_deployment) = {
             let state = self
                 .state
                 .lock()
@@ -972,8 +1184,67 @@ impl<
             .ok_or_else(|| ControlPlaneError::Internal {
                 message: "candidate pipeline disappeared during resolution".to_owned(),
             })?;
-        // Initial deployments and older snapshots may still contain declarations.
-        // Compare the same canonical representation used by the validated target.
+        let mut reserved_core_ids = self.reserved_core_ids_except(&pipeline_key);
+        let committed_pools = self.cpu_pools();
+        let pools = projected
+            .as_ref()
+            .map_or(committed_pools.as_ref(), |p| p.pools);
+        if let Some(p) = &projected {
+            reserved_core_ids.extend(p.reserved);
+        }
+        let target_pipeline_placement = self.pipeline_placement_for_resolved_with_reserved(
+            &resolved_pipeline,
+            reserved_core_ids,
+            pools,
+        )?;
+        let keep_stopped = projected.as_ref().is_some_and(|p| p.omitted)
+            && resolved_pipeline
+                .policies
+                .resources
+                .core_allocation
+                .pool
+                .is_some()
+            && current_deployment
+                .as_ref()
+                .is_some_and(|deployment| deployment.operator_stopped);
+        self.plan_resolved_rollout(
+            current_deployment,
+            base_config_revision,
+            ResolvedRolloutTarget {
+                pipeline: resolved_pipeline,
+                bindings: context_bindings,
+                placement: target_pipeline_placement,
+                footprint: if keep_stopped {
+                    WorkerFootprint::KeepStopped
+                } else {
+                    WorkerFootprint::Assigned
+                },
+                defer_pool_declaration: projected.is_some_and(|p| p.changing_pool),
+            },
+            request.step_timeout_secs,
+            request.drain_timeout_secs,
+        )
+    }
+
+    fn plan_resolved_rollout(
+        &self,
+        mut current_deployment: Option<LogicalPipelineDeployment>,
+        base_config_revision: u64,
+        target: ResolvedRolloutTarget,
+        step_timeout_secs: u64,
+        drain_timeout_secs: u64,
+    ) -> Result<CandidateRolloutPlan, ControlPlaneError> {
+        let ResolvedRolloutTarget {
+            pipeline: resolved_pipeline,
+            bindings: context_bindings,
+            placement: target_pipeline_placement,
+            footprint,
+            defer_pool_declaration,
+        } = target;
+        let pipeline_group_id = resolved_pipeline.pipeline_group_id.clone();
+        let pipeline_id = resolved_pipeline.pipeline_id.clone();
+        let pipeline_key = PipelineKey::new(pipeline_group_id.clone(), pipeline_id.clone());
+        // Initial deployments may still contain declarations instead of canonical codecs.
         if let Some(record) = current_deployment.as_mut() {
             record.resolved.codecs = startup::canonical_codec_configuration(
                 &record.resolved.codecs,
@@ -982,47 +1253,70 @@ impl<
                 message: error.to_string(),
             })?;
         }
-        let current_pipeline_placement = current_deployment
-            .as_ref()
-            .map(|record| record.placement.clone());
-        let mut reserved_core_ids = self.reserved_core_ids_except(&pipeline_key);
-        if let Some(projected_reserved_core_ids) = projected_reserved_core_ids {
-            reserved_core_ids.extend(projected_reserved_core_ids.iter().copied());
-        }
-        let target_pipeline_placement = self.pipeline_placement_for_resolved_with_reserved(
-            &resolved_pipeline,
-            &reserved_core_ids,
-        )?;
         let mut target_listener_group_snapshot = listener_group::snapshot_for_pipeline(
             &resolved_pipeline,
             &target_pipeline_placement,
             0,
         );
         let target_has_listener_groups = !target_listener_group_snapshot.plans.is_empty();
-        let current_assigned_cores: Vec<usize> = current_pipeline_placement
+        let current_assigned_cores: Vec<usize> = current_deployment
             .as_ref()
-            .map(|placement| placement.cores.iter().map(|core| core.core_id.id).collect())
+            .map(|record| {
+                record
+                    .placement
+                    .cores
+                    .iter()
+                    .map(|core| core.core_id.id)
+                    .collect()
+            })
             .unwrap_or_default();
-        let target_assigned_cores = target_pipeline_placement
+        let mut target_assigned_cores = target_pipeline_placement
             .cores
             .iter()
             .map(|core| core.core_id.id)
             .collect::<Vec<_>>();
         self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
         let current_core_set: HashSet<_> = current_assigned_cores.iter().copied().collect();
+        let mut active_runtime_state = self.active_runtime_core_state(
+            &pipeline_key,
+            current_deployment
+                .as_ref()
+                .map_or(0, |record| record.baseline_generation),
+        );
+        // A stopped member still reserves the pool's entire placement. Worker
+        // actions, unlike reservations and listener snapshots, follow the footprint.
+        let operator_stopped = matches!(footprint, WorkerFootprint::KeepStopped);
+        match footprint {
+            WorkerFootprint::KeepStopped => target_assigned_cores.clear(),
+            WorkerFootprint::Restore(cores) => {
+                target_assigned_cores.retain(|id| cores.contains(id))
+            }
+            _ => {}
+        }
         let target_core_set: HashSet<_> = target_assigned_cores.iter().copied().collect();
-        let active_runtime_state = current_deployment
-            .as_ref()
-            .map(|record| self.active_runtime_core_state(&pipeline_key, record.baseline_generation))
-            .unwrap_or(ActiveRuntimeCoreState {
-                current_generation_cores: Vec::new(),
-                has_foreign_active_generations: false,
-                serving_generations: HashMap::new(),
+        let mut residual_instances = active_runtime_state.residual_instances;
+        // These instances have no committed predecessor to restore on rollback.
+        // Remove them by exact generation, even on a core the new target will reuse.
+        active_runtime_state
+            .serving_generations
+            .retain(|core_id, generation| {
+                if current_core_set.contains(core_id) {
+                    return true;
+                }
+                residual_instances.push(DeployedPipelineKey {
+                    pipeline_group_id: pipeline_group_id.clone(),
+                    pipeline_id: pipeline_id.clone(),
+                    core_id: *core_id,
+                    deployment_generation: *generation,
+                });
+                false
             });
+        residual_instances.sort_by_key(|key| (key.core_id, key.deployment_generation));
         let active_core_set: HashSet<_> = active_runtime_state
             .current_generation_cores
             .iter()
             .copied()
+            .filter(|id| current_core_set.contains(id))
             .collect();
         let common_assigned_cores: Vec<_> = target_assigned_cores
             .iter()
@@ -1048,7 +1342,7 @@ impl<
             .current_generation_cores
             .iter()
             .copied()
-            .filter(|core_id| !target_core_set.contains(core_id))
+            .filter(|id| current_core_set.contains(id) && !target_core_set.contains(id))
             .collect();
         let action = if let Some(record) = current_deployment.as_ref() {
             // Resolved-policy equality excludes context definitions. The declaration
@@ -1057,13 +1351,65 @@ impl<
             let context_declarations_eq = record
                 .context_bindings
                 .pipeline_declarations_eq(&context_bindings, &pipeline_key);
-            let identical_update = current_core_set == target_core_set
-                && active_core_set == target_core_set
-                && !active_runtime_state.has_foreign_active_generations
+            let runtime_matches = || {
+                let previous = &record.resolved.policies.resources;
+                let target = &resolved_pipeline.policies.resources;
+                if let (Some(old), Some(new)) =
+                    (&previous.core_allocation.pool, &target.core_allocation.pool)
+                    && old != new
+                {
+                    // A selector rename is metadata when the worker footprint is unchanged.
+                    let mut renamed = previous.clone();
+                    renamed
+                        .core_allocation
+                        .pool
+                        .clone_from(&target.core_allocation.pool);
+                    renamed == *target
+                        && record
+                            .resolved
+                            .runtime_shape_matches_ignoring_resources(&resolved_pipeline)
+                } else {
+                    record.resolved.runtime_matches(&resolved_pipeline)
+                }
+            };
+            // A pool selector does not change a worker's runtime. Count only
+            // explicitly promoted recoveries, never a fallback live candidate.
+            let pooled = resolved_pipeline
+                .policies
+                .resources
+                .core_allocation
+                .pool
+                .is_some();
+            let retained_ready = !pooled
+                || common_assigned_cores
+                    .iter()
+                    .all(|id| !active_runtime_state.unready_cores.contains(id));
+            let healthy_footprint = if pooled {
+                !active_runtime_state.has_unpromoted_generation
+                    && active_runtime_state.serving_generations.len() == target_core_set.len()
+                    && target_core_set
+                        .iter()
+                        .all(|id| active_runtime_state.serving_generations.contains_key(id))
+            } else {
+                active_core_set == target_core_set
+                    && !active_runtime_state.has_foreign_active_generations
+            };
+            let identical_update = record.placement == target_pipeline_placement
+                && retained_ready
+                && !active_runtime_state.has_missing_serving_generation
+                && healthy_footprint
+                && residual_instances.is_empty()
                 && context_declarations_eq
-                && record.resolved.runtime_matches(&resolved_pipeline);
-            let resize_only = current_core_set != target_core_set
-                && !active_runtime_state.has_foreign_active_generations
+                && runtime_matches();
+            let cleanup_only = !residual_instances.is_empty()
+                && active_core_set == target_core_set
+                && runtime_matches();
+            let resize_only = (current_core_set != target_core_set || cleanup_only)
+                && retained_ready
+                && !active_runtime_state.has_missing_serving_generation
+                && active_runtime_state.serving_generations.values().all(|generation| *generation == record.baseline_generation)
+                // Pool repair uses a new generation for a missing incumbent.
+                && (!pooled || resize_start_cores.iter().all(|id| !current_core_set.contains(id)))
                 && context_declarations_eq
                 // Listener snapshots are immutable per worker. Retained cores cannot
                 // participate in an in-place resize without keeping stale membership.
@@ -1165,13 +1511,15 @@ impl<
         } else {
             context_bindings
         };
-        let target_deployment = LogicalPipelineDeployment::new(
+        let mut target_deployment = LogicalPipelineDeployment::new(
             resolved_pipeline,
             target_context_bindings,
             target_generation,
             target_pipeline_placement,
             target_listener_group_snapshot,
         );
+        target_deployment.committed_rollout_id = Some(rollout_id.clone());
+        target_deployment.operator_stopped = operator_stopped;
 
         let rollout_core_ids = match action {
             RolloutAction::NoOp => Vec::new(),
@@ -1191,6 +1539,14 @@ impl<
                 ids
             }
         };
+        let mut rollout_core_ids = rollout_core_ids;
+        let mut listed: HashSet<_> = rollout_core_ids.iter().copied().collect();
+        rollout_core_ids.extend(
+            residual_instances
+                .iter()
+                .map(|key| key.core_id)
+                .filter(|id| listed.insert(*id)),
+        );
         let cores = rollout_core_ids
             .into_iter()
             .map(|core_id| RolloutCoreProgress {
@@ -1210,8 +1566,8 @@ impl<
                 detail: None,
             })
             .collect();
-        let step_timeout_secs = request.step_timeout_secs.max(1);
-        let drain_timeout_secs = request.drain_timeout_secs.max(1);
+        let step_timeout_secs = step_timeout_secs.max(1);
+        let drain_timeout_secs = drain_timeout_secs.max(1);
         let rollout = RolloutRecord::new(
             rollout_id,
             pipeline_group_id.clone(),
@@ -1233,7 +1589,26 @@ impl<
             cores,
         );
 
+        let mut interrupted_repairs = HashMap::new();
+        if matches!(action, RolloutAction::Resize) && !resize_start_cores.is_empty() {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for &core_id in &resize_start_cores {
+                if current_core_set.contains(&core_id) {
+                    let key = DeployedPipelineKey {
+                        pipeline_group_id: pipeline_group_id.clone(),
+                        pipeline_id: pipeline_id.clone(),
+                        core_id,
+                        deployment_generation: target_generation,
+                    };
+                    if let Some(failure) = state.deferred_runtime_recoveries.get(&key) {
+                        _ = interrupted_repairs.insert(key, failure.clone());
+                    }
+                }
+            }
+        }
         Ok(CandidateRolloutPlan {
+            interrupted_repairs,
+            defer_pool_declaration,
             pipeline_key,
             pipeline_group_id,
             pipeline_id,
@@ -1244,6 +1619,7 @@ impl<
             current_assigned_cores,
             target_assigned_cores,
             current_serving_generations: active_runtime_state.serving_generations,
+            residual_instances,
             common_assigned_cores,
             added_assigned_cores,
             removed_assigned_cores,
@@ -1423,16 +1799,18 @@ impl<
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            _ = state
-                .live_config
-                .groups
-                .entry(plan.pipeline_group_id.clone())
-                .or_default()
-                .pipelines
-                .insert(
-                    plan.pipeline_id.clone(),
-                    plan.target_deployment.resolved.pipeline.clone(),
-                );
+            if !plan.defer_pool_declaration {
+                _ = state
+                    .live_config
+                    .groups
+                    .entry(plan.pipeline_group_id.clone())
+                    .or_default()
+                    .pipelines
+                    .insert(
+                        plan.pipeline_id.clone(),
+                        plan.target_deployment.resolved.pipeline.clone(),
+                    );
+            }
             _ = state
                 .logical_pipelines
                 .insert(plan.pipeline_key.clone(), plan.target_deployment.clone());
@@ -1440,10 +1818,36 @@ impl<
                 state.latest_context_bindings =
                     Arc::clone(&plan.target_deployment.context_bindings);
             }
+            if matches!(plan.action, RolloutAction::Resize)
+                && plan.current_deployment.as_ref().is_some_and(|previous| {
+                    previous
+                        .resolved
+                        .policies
+                        .resources
+                        .core_allocation
+                        .strategy
+                        != plan.rollout.target_core_allocation_strategy
+                })
+            {
+                for &core_id in &plan.common_assigned_cores {
+                    if let Some(instance) = state.runtime_instances.get_mut(&DeployedPipelineKey {
+                        pipeline_group_id: plan.pipeline_group_id.clone(),
+                        pipeline_id: plan.pipeline_id.clone(),
+                        core_id,
+                        deployment_generation: plan.target_deployment.baseline_generation,
+                    }) {
+                        instance
+                            .core_allocation_strategy
+                            .clone_from(&plan.rollout.target_core_allocation_strategy);
+                    }
+                }
+            }
             state.config_revision += 1;
-            state
-                .runtime_recoveries
-                .retain(|(pipeline_key, _), _| pipeline_key != &plan.pipeline_key);
+            if !matches!(plan.action, RolloutAction::NoOp) {
+                state
+                    .runtime_recoveries
+                    .retain(|(pipeline_key, _), _| pipeline_key != &plan.pipeline_key);
+            }
         }
         self.observed_state_store.register_pipeline_health_policy(
             plan.pipeline_key.clone(),
@@ -1526,7 +1930,19 @@ impl<
                     }
                 })
                 .collect();
-            if targets.is_empty() {
+            // Stopping a pool member also sets its intent for omitted pool
+            // updates. That change is meaningful even with every worker in backoff.
+            let member = &state.logical_pipelines[&pipeline_key];
+            if targets.is_empty()
+                && (member.operator_stopped
+                    || member
+                        .resolved
+                        .policies
+                        .resources
+                        .core_allocation
+                        .pool
+                        .is_none())
+            {
                 return Err(ControlPlaneError::InvalidRequest {
                     message: format!(
                         "pipeline {}:{} is already stopped",
@@ -1701,6 +2117,9 @@ impl<
             pipeline_id: pipeline_key.pipeline_id().clone(),
             active_generation: Some(record.baseline_generation),
             pipeline: record.resolved.pipeline.clone(),
+            effective_core_allocation: Some(
+                record.resolved.policies.resources.core_allocation.clone(),
+            ),
             rollout,
         }))
     }
@@ -1790,7 +2209,11 @@ impl<
         state.live_config.clone()
     }
 
-    fn apply_reconcile_success(&self, desired_config: &OtelDataflowSpec) {
+    fn apply_reconcile_success(
+        &self,
+        desired_config: &OtelDataflowSpec,
+        pools: Arc<CpuPoolPlacements>,
+    ) {
         self.log_filter_handle
             .apply(desired_config.engine.telemetry.logs.level.as_ref());
         let mut state = self
@@ -1798,6 +2221,7 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.live_config = desired_config.clone();
+        state.cpu_pools = pools;
         state.config_revision += 1;
     }
 
@@ -2283,6 +2707,7 @@ impl<
         let pipeline_group_id: PipelineGroupId = pipeline_group_id.to_owned().into();
         let pipeline_id: PipelineId = pipeline_id.to_owned().into();
         let pipeline_key = PipelineKey::new(pipeline_group_id.clone(), pipeline_id.clone());
+        Self::validate_cpu_pool_member(&self.cpu_pools(), &pipeline_key, None)?;
         let (candidate_config, base_config_revision) = {
             let state = self
                 .state
@@ -2431,6 +2856,14 @@ impl<
     ) -> Result<GroupDeleteStatus, ControlPlaneError> {
         let started_at = timestamp_now();
         let pipeline_group_id: PipelineGroupId = pipeline_group_id.to_owned().into();
+        let pools = self.cpu_pools();
+        if let Some(member) = pools
+            .members
+            .keys()
+            .find(|key| key.pipeline_group_id() == &pipeline_group_id)
+        {
+            Self::validate_cpu_pool_member(&pools, member, None)?;
+        }
         let pipeline_ids = {
             let state = self
                 .state
@@ -2513,6 +2946,122 @@ impl<
         })
     }
 
+    /// Retain each member's current CPUs and reserve only the growth delta. A pool
+    /// can change names, but cannot take a CPU from an unrelated live deployment.
+    fn plan_cpu_pool_update(
+        &self,
+        live: &OtelDataflowSpec,
+        target: &OtelDataflowSpec,
+        pipelines: &[ResolvedPipelineConfig],
+        current: &Arc<CpuPoolPlacements>,
+    ) -> Result<Arc<CpuPoolPlacements>, ControlPlaneError> {
+        let old_defs = live.policies.cpu_pools().filter(|defs| !defs.is_empty());
+        let new_defs = target.policies.cpu_pools().filter(|defs| !defs.is_empty());
+        let members = CpuPoolPlacements::memberships(pipelines);
+        let unsupported = || {
+            ControlPlaneError::UnsupportedMutation {
+            message: "live reconciliation can rename or grow one fixed CPU pool with unchanged members; other pool changes require a restart".to_owned(),
+        }
+        };
+        if old_defs == new_defs {
+            return if members == current.members {
+                Ok(Arc::clone(current))
+            } else {
+                Err(unsupported())
+            };
+        }
+        let changed = |a: Option<&BTreeMap<String, CpuPool>>,
+                       b: Option<&BTreeMap<String, CpuPool>>| {
+            a.into_iter()
+                .flatten()
+                .filter(|(name, def)| b.and_then(|b| b.get(*name)) != Some(*def))
+                .take(2)
+                .map(|(name, def)| (name.clone(), def.size.get()))
+                .collect::<Vec<_>>()
+        };
+        let removed = changed(old_defs, new_defs);
+        let added = changed(new_defs, old_defs);
+        let ([(old, _)], [(new, size)]) = (&removed[..], &added[..]) else {
+            return Err(unsupported());
+        };
+        let old_cores = current.cores.get(old).ok_or_else(unsupported)?;
+        if *size < old_cores.len()
+            || members.len() != current.members.len()
+            || current
+                .members
+                .iter()
+                .any(|(key, pool)| members.get(key) != Some(if pool == old { new } else { pool }))
+        {
+            return Err(unsupported());
+        }
+        // Keep every declared reservation, including the pool's existing CPUs.
+        // Its own members' extra workers can be reconciled on the added CPUs;
+        // an outsider's live claim must survive even a failed, uncommitted rollout.
+        let mut reserved: BTreeSet<_> = current.cores.values().flatten().map(|c| c.id).collect();
+        {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, deployment) in &state.logical_pipelines {
+                if current.members.get(key) != Some(old)
+                    && Self::core_allocation_reserves_exclusive_cores(
+                        &deployment
+                            .resolved
+                            .policies
+                            .resources
+                            .core_allocation
+                            .strategy,
+                    )
+                {
+                    reserved.extend(deployment.placement.cores.iter().map(|c| c.core_id.id));
+                }
+            }
+            for (key, instance) in &state.runtime_instances {
+                if matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                    && Self::core_allocation_reserves_exclusive_cores(
+                        &instance.core_allocation_strategy,
+                    )
+                    && current.members.get(&PipelineKey::new(
+                        key.pipeline_group_id.clone(),
+                        key.pipeline_id.clone(),
+                    )) != Some(old)
+                {
+                    _ = reserved.insert(key.core_id);
+                }
+            }
+        }
+        let visible =
+            Controller::<PData>::process_visible_core_ids(&self.available_core_ids, &self.topology);
+        for pipeline in pipelines
+            .iter()
+            .filter(|p| p.role == ResolvedPipelineRole::Regular)
+        {
+            let alloc = &pipeline.policies.resources.core_allocation;
+            if alloc.set.is_some() {
+                let explicit = Controller::<PData>::select_cores_for_allocation_with_placement(
+                    visible.clone(),
+                    alloc,
+                    &self.topology,
+                    &BTreeSet::new(),
+                )
+                .map_err(|e| ControlPlaneError::InvalidRequest {
+                    message: e.to_string(),
+                })?;
+                reserved.extend(explicit.iter().map(|c| c.id));
+            }
+        }
+        let delta = size - old_cores.len();
+        let extra = PlacementPlanner::new(&self.topology)
+            .select_core_count(&visible, &reserved, delta)
+            .map_err(|e| ControlPlaneError::InvalidRequest {
+                message: format!("CPU pool `{new}` needs {delta} additional unreserved CPUs: {e}"),
+            })?;
+        let mut cores = current.cores.clone();
+        let mut selected = cores.remove(old).expect("active pool checked above");
+        selected.extend(extra);
+        selected.sort_by_key(|c| c.id);
+        _ = cores.insert(new.clone(), selected);
+        Ok(Arc::new(CpuPoolPlacements { members, cores }))
+    }
+
     /// Reconciles live controller state to a complete desired engine config.
     pub(super) fn reconcile_engine_config(
         self: &Arc<Self>,
@@ -2520,7 +3069,7 @@ impl<
     ) -> Result<EngineConfigReconcileStatus, ControlPlaneError> {
         let (reconcile_id, guard) = self.begin_reconcile_operation()?;
         let started_at = timestamp_now();
-        let mut status = EngineConfigReconcileStatus::new(
+        let status = EngineConfigReconcileStatus::new(
             reconcile_id,
             EngineConfigReconcileState::Running,
             None,
@@ -2528,7 +3077,7 @@ impl<
         );
 
         let live_config = self.engine_config_snapshot();
-        let desired_config = request.config;
+        let desired_config = &request.config;
         desired_config
             .validate()
             .map_err(|err| ControlPlaneError::InvalidRequest {
@@ -2537,7 +3086,7 @@ impl<
         // Validate codec scopes on the merged target below: omitted pipelines
         // can supply nearer overrides, so an omitted pipeline is not an empty group.
         let target_config =
-            Self::reconcile_target_config(&live_config, &desired_config, request.delete_missing);
+            Self::reconcile_target_config(&live_config, desired_config, request.delete_missing);
         Self::validate_live_state_dir_unchanged(&live_config, &target_config)?;
         target_config
             .validate()
@@ -2550,16 +3099,47 @@ impl<
                     message: error.to_string(),
                 })?;
 
-        Self::validate_reconcile_capabilities(&live_config, &target_config)?;
+        let current_pools = self.cpu_pools();
+        let target_pools = self.plan_cpu_pool_update(
+            &live_config,
+            &target_config,
+            &target_resolved_config.pipelines,
+            &current_pools,
+        )?;
+
+        let rename = target_pools.members.iter().find_map(|(key, new)| {
+            let old = &current_pools.members[key];
+            (old != new).then_some((old.as_str(), new.as_str()))
+        });
+        Self::validate_reconcile_capabilities(&live_config, &target_config, rename)?;
         Self::validate_live_observability_codecs_unchanged(&live_config, &target_resolved_config)?;
 
         let target_context_bindings = self.compile_context_bindings(&target_resolved_config)?;
         let mut desired_keys = self.reconcile_pipeline_requests(
             &live_config,
-            &desired_config,
+            desired_config,
             &target_resolved_config,
             &target_context_bindings,
         )?;
+        let changed_pool_members: HashSet<_> = target_pools
+            .members
+            .iter()
+            .filter_map(|(key, name)| {
+                let old = &current_pools.members[key];
+                (old != name || current_pools.cores[old].len() != target_pools.cores[name].len())
+                    .then_some(key.clone())
+            })
+            .collect();
+        if !changed_pool_members.is_empty() {
+            let requested: HashSet<_> = desired_keys.iter().map(|(key, _)| key.clone()).collect();
+            for key in changed_pool_members.difference(&requested) {
+                desired_keys.push((
+                    key.clone(),
+                    target_config.groups[key.pipeline_group_id()].pipelines[key.pipeline_id()]
+                        .clone(),
+                ));
+            }
+        }
         let target_resolved: HashMap<_, _> = target_resolved_config
             .pipelines
             .into_iter()
@@ -2630,7 +3210,17 @@ impl<
                 Some(&target_config),
                 Some(Arc::clone(&target_context_bindings)),
                 Some(guard.operation_id()),
-                Some(&projected_exclusive_core_ids),
+                Some(ReconcilePlacement {
+                    reserved: &projected_exclusive_core_ids,
+                    pools: &target_pools,
+                    changing_pool: changed_pool_members.contains(&pipeline_key),
+                    omitted: !desired_config
+                        .groups
+                        .get(pipeline_key.pipeline_group_id())
+                        .is_some_and(|group| {
+                            group.pipelines.contains_key(pipeline_key.pipeline_id())
+                        }),
+                }),
             )?;
             let current_conflicting_core_ids =
                 self.current_reserved_conflicting_core_ids(&pipeline_key, &plan.rollout);
@@ -2668,6 +3258,143 @@ impl<
         }
 
         Self::validate_listener_handoffs(&rollout_plans)?;
+        let pool_rollouts = rollout_plans
+            .iter()
+            .filter(|plan| changed_pool_members.contains(&plan.pipeline_key))
+            .map(|plan| {
+                let previous =
+                    plan.current_deployment
+                        .clone()
+                        .ok_or_else(|| ControlPlaneError::Internal {
+                            message: format!(
+                                "no committed deployment for CPU pool member {}",
+                                plan.pipeline_key.as_string()
+                            ),
+                        })?;
+                let footprint = if previous.operator_stopped {
+                    WorkerFootprint::KeepStopped
+                } else {
+                    // A missing worker still belongs in the restore when this
+                    // operation preempted its recovery rather than a shutdown.
+                    let mut cores: BTreeSet<_> =
+                        plan.current_serving_generations.keys().copied().collect();
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    cores.extend(
+                        state.pending_serving_recovery_cores(&plan.pipeline_key, &previous),
+                    );
+                    WorkerFootprint::Restore(cores)
+                };
+                Ok((
+                    plan.pipeline_key.clone(),
+                    plan.rollout.rollout_id.clone(),
+                    previous,
+                    footprint,
+                ))
+            })
+            .collect::<Result<Vec<_>, ControlPlaneError>>()?;
+        let mut result = self.execute_reconcile_changes(
+            status,
+            rollout_plans,
+            &guard,
+            &request,
+            &desired_key_set,
+            &target_config,
+        );
+        if result
+            .as_ref()
+            .is_ok_and(|s| s.state == EngineConfigReconcileState::Succeeded)
+        {
+            self.apply_reconcile_success(&target_config, target_pools);
+        } else if !pool_rollouts.is_empty() {
+            // Individual rollouts commit independently. Restore members that already
+            // committed before a sibling failed, under the same engine operation.
+            let mut rollback_errors = Vec::new();
+            for (key, rollout_id, previous, footprint) in pool_rollouts {
+                let (current, revision) = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(current) = state.logical_pipelines.get(&key) else {
+                        continue;
+                    };
+                    if current.committed_rollout_id.as_ref() != Some(&rollout_id) {
+                        if let Some(rollout) = state.rollouts.get(&rollout_id)
+                            && matches!(rollout.state, RolloutLifecycleState::RollbackFailed)
+                        {
+                            rollback_errors.push(format!(
+                                "{}: {}",
+                                key.as_string(),
+                                rollout
+                                    .failure_reason
+                                    .as_deref()
+                                    .unwrap_or("member rollback failed")
+                            ));
+                        }
+                        continue;
+                    }
+                    (current.clone(), state.config_revision)
+                };
+                // Inherited declarations can lag successful member deployments
+                // after a partial reconcile. Restore what was actually installed.
+                let restore = self
+                    .plan_resolved_rollout(
+                        Some(current),
+                        revision,
+                        ResolvedRolloutTarget {
+                            pipeline: previous.resolved,
+                            bindings: previous.context_bindings,
+                            placement: previous.placement,
+                            footprint,
+                            defer_pool_declaration: true,
+                        },
+                        request.step_timeout_secs,
+                        request.drain_timeout_secs,
+                    )
+                    .and_then(|plan| self.run_reconcile_rollouts(vec![plan], guard.operation_id()));
+                match restore {
+                    Ok(changes) => {
+                        for change in changes {
+                            if change.state != "succeeded" {
+                                rollback_errors.push(format!(
+                                    "{}: {}",
+                                    key.as_string(),
+                                    change.detail.unwrap_or(change.state)
+                                ));
+                            } else if let Ok(status) = &mut result
+                                && let Some(original) = status.changes.iter_mut().find(|c| {
+                                    c.pipeline_group_id.as_ref() == Some(key.pipeline_group_id())
+                                        && c.pipeline_id.as_ref() == Some(key.pipeline_id())
+                                })
+                            {
+                                original.detail = Some(
+                                    "Previous placement restored after CPU pool update failed"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => rollback_errors.push(format!("{}: {err:?}", key.as_string())),
+                }
+            }
+            if !rollback_errors.is_empty() {
+                return Err(ControlPlaneError::Internal {
+                    message: format!(
+                        "CPU pool update failed and rollback did not complete: {}",
+                        rollback_errors.join("; ")
+                    ),
+                });
+            }
+        }
+        result
+    }
+
+    fn execute_reconcile_changes(
+        self: &Arc<Self>,
+        mut status: EngineConfigReconcileStatus,
+        rollout_plans: Vec<CandidateRolloutPlan>,
+        guard: &EngineOperationGuard<PData>,
+        request: &EngineConfigReconcileRequest,
+        desired_key_set: &HashSet<PipelineKey>,
+        target_config: &OtelDataflowSpec,
+    ) -> Result<EngineConfigReconcileStatus, ControlPlaneError> {
         status.changes = self.run_reconcile_rollouts(rollout_plans, guard.operation_id())?;
         if let Some(failed) = status
             .changes
@@ -2745,7 +3472,6 @@ impl<
             }
         }
 
-        self.apply_reconcile_success(&target_config);
         status.state = EngineConfigReconcileState::Succeeded;
         status.updated_at = timestamp_now();
         Ok(status)

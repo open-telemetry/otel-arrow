@@ -56,8 +56,8 @@ use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue;
 use otel_arrow_dfe_config::pipeline_group::PipelineGroupConfig;
 use otel_arrow_dfe_config::policy::MemoryLimiterMode;
 use otel_arrow_dfe_config::policy::{
-    ChannelCapacityPolicy, CoreAllocation, CoreAllocationStrategy, RateLimiterPolicy,
-    RuntimeRecoveryPolicy, TelemetryPolicy,
+    AUTO_CPU_POOL, ChannelCapacityPolicy, CoreAllocation, CoreAllocationStrategy, CpuPool,
+    RateLimiterPolicy, RuntimeRecoveryPolicy, TelemetryPolicy,
 };
 use otel_arrow_dfe_config::topic::{
     TopicAckPropagationMode, TopicBackendKind, TopicBroadcastAckMode, TopicBroadcastOnLagPolicy,
@@ -146,7 +146,9 @@ pub use controller_monitor::{
 };
 
 use live_control::{ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment};
-use placement::{CorePlacement, PipelinePlacement, PlacementPlanner, PlacementSnapshot};
+use placement::{
+    CorePlacement, CpuPoolPlacements, PipelinePlacement, PlacementPlanner, PlacementSnapshot,
+};
 
 use otel_arrow_dfe_engine::component_inventory;
 
@@ -1734,8 +1736,12 @@ impl<
             visible_cpu_count = topology.visible_cpus().len(),
             visible_node_count = topology.visible_nodes().len()
         );
-        let placement_snapshot =
-            Self::preflight_pipeline_placement(&pipelines, &all_cores, &topology)?;
+        let placement_snapshot = Self::preflight_pipeline_placement(
+            &pipelines,
+            &all_cores,
+            &topology,
+            engine_config.policies.cpu_pools(),
+        )?;
         let observability_placement = PipelinePlacement {
             pipeline_group_id: observability_pipeline.pipeline_group_id.clone(),
             pipeline_id: observability_pipeline.pipeline_id.clone(),
@@ -1761,6 +1767,7 @@ impl<
             Arc::clone(&context.bindings),
             all_cores.clone(),
             topology,
+            placement_snapshot.pools,
             telemetry_system.engine_tracing_setup(),
             telemetry_system.log_filter_handle(),
             telemetry_reporting_interval,
@@ -2440,7 +2447,7 @@ impl<
         })
     }
 
-    /// Selects which CPU cores to use based on the given allocation.
+    /// Returns process-visible CPUs in ID order, intersecting with topology when known.
     fn process_visible_core_ids(
         available_core_ids: &[CoreId],
         topology: &NumaTopology,
@@ -2471,6 +2478,7 @@ impl<
         )
     }
 
+    /// Selects an individual allocation. Pool selectors use the shared placement snapshot.
     fn select_cores_for_allocation_with_placement(
         mut available_core_ids: Vec<CoreId>,
         core_allocation: &CoreAllocation,
@@ -2644,7 +2652,7 @@ impl<
                 }
                 None => Err(Error::InvalidCoreAllocation {
                     alloc: core_allocation.clone(),
-                    message: "'set' is required when strategy is 'core_set'".to_owned(),
+                    message: "an explicit core_set allocation requires 'set' ranges".to_owned(),
                     available: available_core_ids.iter().map(|core| core.id).collect(),
                 }),
             },
@@ -2681,15 +2689,22 @@ impl<
         pipelines: &[ResolvedPipelineConfig],
         available_core_ids: &[CoreId],
         topology: &NumaTopology,
+        definitions: Option<&BTreeMap<String, CpuPool>>,
     ) -> Result<PlacementSnapshot, Error> {
         let mut reserved_core_ids = BTreeSet::new();
         let mut placements = vec![None; pipelines.len()];
+        let members = CpuPoolPlacements::memberships(pipelines);
+        let mut pools = CpuPoolPlacements {
+            cores: members
+                .values()
+                .map(|name| (name.clone(), Vec::new()))
+                .collect(),
+            members,
+        };
 
         for (idx, pipeline_entry) in pipelines.iter().enumerate() {
-            if !matches!(
-                pipeline_entry.policies.resources.core_allocation.strategy,
-                CoreAllocationStrategy::CoreSet
-            ) {
+            let allocation = &pipeline_entry.policies.resources.core_allocation;
+            if allocation.strategy != CoreAllocationStrategy::CoreSet || allocation.pool.is_some() {
                 continue;
             }
             let selected = Self::select_cores_for_allocation_with_placement(
@@ -2702,19 +2717,64 @@ impl<
                 Self::add_pipeline_context_to_core_allocation_error(err, pipeline_entry)
             })?;
             reserved_core_ids.extend(selected.iter().map(|core| core.id));
-            placements[idx] = Some(PipelinePlacement {
-                pipeline_group_id: pipeline_entry.pipeline_group_id.clone(),
-                pipeline_id: pipeline_entry.pipeline_id.clone(),
-                cores: selected
-                    .into_iter()
-                    .map(|core_id| CorePlacement::from_core_id(core_id, topology))
-                    .collect(),
-            });
+            placements[idx] = Some(selected);
+        }
+
+        let visible = Self::process_visible_core_ids(available_core_ids, topology);
+        for (name, cores) in &mut pools.cores {
+            if name == AUTO_CPU_POOL {
+                continue;
+            }
+            let free_ids = || {
+                visible
+                    .iter()
+                    .filter(|c| !reserved_core_ids.contains(&c.id))
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>()
+            };
+            let size = definitions
+                .and_then(|pools| pools.get(name))
+                .ok_or_else(|| Error::InvalidCoreAllocation {
+                    alloc: CoreAllocation::core_pool(name),
+                    message: format!("Unknown CPU pool `{name}`"),
+                    available: free_ids(),
+                })?
+                .size
+                .get();
+            *cores = PlacementPlanner::new(topology)
+                .select_core_count(&visible, &reserved_core_ids, size)
+                .map_err(|err| Error::InvalidCoreAllocation {
+                    alloc: CoreAllocation::core_pool(name),
+                    message: format!("CPU pool `{name}` requested {size} cores: {err}"),
+                    available: free_ids(),
+                })?;
+            reserved_core_ids.extend(cores.iter().map(|core| core.id));
         }
 
         for (idx, pipeline_entry) in pipelines.iter().enumerate() {
-            if placements[idx].is_some() {
+            let allocation = &pipeline_entry.policies.resources.core_allocation;
+            if placements[idx].is_some() || allocation.pool.is_some() {
                 continue;
+            }
+            if allocation.strategy == CoreAllocationStrategy::CoreCount
+                && allocation.count.unwrap_or(0) == 0
+                && pools.cores.contains_key(AUTO_CPU_POOL)
+            {
+                let err = Error::InvalidCoreAllocation {
+                    alloc: allocation.clone(),
+                    message:
+                        "core_count requesting all unreserved cores conflicts with CPU pool `auto`"
+                            .to_owned(),
+                    available: visible
+                        .iter()
+                        .filter(|c| !reserved_core_ids.contains(&c.id))
+                        .map(|c| c.id)
+                        .collect(),
+                };
+                return Err(Self::add_pipeline_context_to_core_allocation_error(
+                    err,
+                    pipeline_entry,
+                ));
             }
             let selected = Self::select_cores_for_allocation_with_placement(
                 available_core_ids.to_vec(),
@@ -2731,23 +2791,54 @@ impl<
             ) {
                 reserved_core_ids.extend(selected.iter().map(|core| core.id));
             }
-            placements[idx] = Some(PipelinePlacement {
-                pipeline_group_id: pipeline_entry.pipeline_group_id.clone(),
-                pipeline_id: pipeline_entry.pipeline_id.clone(),
-                cores: selected
-                    .into_iter()
-                    .map(|core_id| CorePlacement::from_core_id(core_id, topology))
-                    .collect(),
-            });
+            placements[idx] = Some(selected);
         }
 
-        Ok(PlacementSnapshot::from_assignments(
-            0,
-            placements
-                .into_iter()
-                .map(|placement| placement.expect("every pipeline placement is resolved"))
-                .collect(),
-        ))
+        if let Some(auto) = pools.cores.get_mut(AUTO_CPU_POOL) {
+            auto.extend(
+                visible
+                    .into_iter()
+                    .filter(|c| !reserved_core_ids.contains(&c.id)),
+            );
+            if auto.is_empty() {
+                return Err(Error::InvalidCoreAllocation {
+                    alloc: CoreAllocation::core_pool(AUTO_CPU_POOL),
+                    message:
+                        "CPU pool `auto` requires at least one unreserved core; 0 are available"
+                            .to_owned(),
+                    available: Vec::new(),
+                });
+            }
+        }
+        let pipelines = pipelines
+            .iter()
+            .zip(placements)
+            .map(|(pipeline, assigned)| {
+                let cores = assigned.as_deref().unwrap_or_else(|| {
+                    let name = pipeline
+                        .policies
+                        .resources
+                        .core_allocation
+                        .pool
+                        .as_ref()
+                        .expect("unassigned pipelines select a pool");
+                    &pools.cores[name]
+                });
+                PipelinePlacement {
+                    pipeline_group_id: pipeline.pipeline_group_id.clone(),
+                    pipeline_id: pipeline.pipeline_id.clone(),
+                    cores: cores
+                        .iter()
+                        .map(|core| CorePlacement::from_core_id(*core, topology))
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(PlacementSnapshot {
+            generation: 0,
+            pipelines,
+            pools,
+        })
     }
 
     /// Pre-resolves core assignments for compatibility tests.
@@ -2760,6 +2851,7 @@ impl<
             pipelines,
             available_core_ids,
             &NumaTopology::unknown(),
+            None,
         )?
         .pipelines
         .into_iter()
@@ -2881,6 +2973,9 @@ impl<
             let _pipeline_entity_guard =
                 set_pipeline_entity_key(pipeline_context.metrics_registry(), pipeline_entity_key);
 
+            // Resize and rollback may reuse a deployment key. Its previous exit
+            // was queued before relaunch; start a new lifecycle before admission.
+            obs_evt_reporter.report(EngineEvent::start_requested(pipeline_key.clone(), None));
             obs_evt_reporter.report(EngineEvent::admitted(
                 pipeline_key.clone(),
                 Some("Pipeline admission successful.".to_owned()),
@@ -3155,6 +3250,181 @@ groups: {{}}
 "#
         ))
         .expect("admin shutdown test config")
+    }
+
+    fn cpu_pool_startup_config(size: usize) -> OtelDataflowSpec {
+        let mut config = admin_shutdown_test_config("127.0.0.1:0".parse().unwrap());
+        config.policies = serde_json::from_value(serde_json::json!({
+            "resources": {
+                "cpu_pools": {"shared": {"size": size}},
+                "core_allocation": {"type": "core_set", "pool": "shared"}
+            }
+        }))
+        .unwrap();
+        let mut group = PipelineGroupConfig::default();
+        for id in ["logs", "metrics"] {
+            _ = group.pipelines.insert(id.into(), minimal_pipeline_config());
+        }
+        _ = config.groups.insert("ingest".into(), group);
+        config
+    }
+
+    /// Scenario: two pipelines boot on the same host-selected pool and a live update replaces one of them.
+    /// Guarantees: both still have a live worker on every shared CPU; only the updated member advances generation.
+    #[test]
+    fn cpu_pool_startup_launches_each_member_on_every_selected_cpu() {
+        let visible = Controller::<()>::process_visible_core_ids(
+            &core_affinity::get_core_ids().unwrap(),
+            &NumaTopology::detect(),
+        );
+        let size = visible.len().min(2);
+        let config = cpu_pool_startup_config(size);
+        let (tx, rx) = std_mpsc::channel();
+        let mut extensions = ControllerExtensionRegistry::empty();
+        extensions.register(
+            "urn:test:extension:observe_shutdown".into(),
+            move |context| {
+                let tx = tx.clone();
+                Ok(Box::new(move |_| {
+                    Box::pin(async move {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        for id in ["logs", "metrics"] {
+                            let key = PipelineKey::new("ingest".into(), id.into());
+                            loop {
+                                let status = context.observed_state.pipeline_status(&key);
+                                if status.as_ref().is_some_and(|s| {
+                                    s.active_generation() == Some(0)
+                                        && s.running_cores() == size
+                                        && s.readiness()
+                                }) {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(std::io::Error::other(format!(
+                                        "startup workers not ready for {id}: {status:?}"
+                                    ))
+                                    .into());
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        let mut desired = context.engine_config;
+                        let pipelines = &mut desired.groups.get_mut("ingest").unwrap().pipelines;
+                        let mut logs = serde_json::to_value(&pipelines["logs"])?;
+                        logs["policies"] = serde_json::json!({"channel_capacity":{"pdata":17}});
+                        _ = pipelines.insert("logs".into(), serde_json::from_value(logs)?);
+                        let applied = context
+                            .control_plane
+                            .reconcile_engine_config(
+                                otel_arrow_dfe_admin::EngineConfigReconcileRequest {
+                                    config: desired,
+                                    step_timeout_secs: 10,
+                                    drain_timeout_secs: 10,
+                                    delete_timeout_secs: 10,
+                                    delete_missing: true,
+                                },
+                            )
+                            .map_err(|err| std::io::Error::other(format!("{err:?}")))?;
+                        if applied.state
+                            != otel_arrow_dfe_admin::EngineConfigReconcileState::Succeeded
+                        {
+                            return Err(std::io::Error::other(format!(
+                                "reconciliation failed: {applied:?}"
+                            ))
+                            .into());
+                        }
+                        // Shutdown targets are registered live instances, not the intended allocation.
+                        for id in ["logs", "metrics"] {
+                            let shutdown = context
+                                .control_plane
+                                .shutdown_pipeline(
+                                    "ingest",
+                                    id,
+                                    10,
+                                    otel_arrow_dfe_admin::PipelineShutdownInitiator::AdminApi,
+                                )
+                                .map_err(|err| std::io::Error::other(format!("{err:?}")))?;
+                            tx.send((id, shutdown.cores))?;
+                        }
+                        Ok(())
+                    })
+                }))
+            },
+            accept_any_test_config,
+        );
+        Controller::new(test_pipeline_factory())
+            .run_till_shutdown_with_options(
+                config,
+                ControllerRunOptions {
+                    extensions,
+                    ..Default::default()
+                },
+            )
+            .expect("both running pipelines should drain");
+        let workers: Vec<BTreeSet<_>> = rx
+            .into_iter()
+            .map(|(id, cores)| {
+                assert_eq!(cores.len(), size);
+                cores
+                    .into_iter()
+                    .map(|core| {
+                        assert_eq!(core.deployment_generation > 0, id == "logs", "{id}");
+                        core.core_id
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].len(), size);
+        assert_eq!(workers[0], workers[1]);
+        assert!(
+            workers[0]
+                .iter()
+                .all(|id| visible.iter().any(|core| core.id == *id))
+        );
+    }
+
+    /// Scenario: a valid shared pool requests more CPUs than the host exposes.
+    /// Guarantees: controller startup reports demand and available IDs before preparing extensions or launching pipelines.
+    #[test]
+    fn cpu_pool_shortfall_stops_controller_at_preflight() {
+        let available = core_affinity::get_core_ids().unwrap();
+        let size = available.len() + 1;
+        let mut extensions = ControllerExtensionRegistry::empty();
+        extensions.register(
+            "urn:test:extension:observe_shutdown".into(),
+            |_| Err(std::io::Error::other("extension prepared before CPU preflight").into()),
+            accept_any_test_config,
+        );
+        let err = Controller::new(test_pipeline_factory())
+            .run_till_shutdown_with_options(
+                cpu_pool_startup_config(size),
+                ControllerRunOptions {
+                    extensions,
+                    ..Default::default()
+                },
+            )
+            .expect_err("the controller must not launch a partial pool");
+        let Error::InvalidCoreAllocation {
+            alloc,
+            message,
+            available: reported,
+        } = err
+        else {
+            panic!("unexpected startup error: {err}");
+        };
+        assert_eq!(alloc, CoreAllocation::core_pool("shared"));
+        assert!(
+            message.contains(&format!("requested {size} cores")),
+            "{message}"
+        );
+        assert_eq!(
+            reported,
+            Controller::<()>::process_visible_core_ids(&available, &NumaTopology::detect())
+                .into_iter()
+                .map(|core| core.id)
+                .collect::<Vec<_>>()
+        );
     }
 
     fn admin_shutdown_test_options() -> (
@@ -5247,6 +5517,7 @@ groups: {{}}
             &pipelines,
             &available_core_ids(),
             &NumaTopology::unknown(),
+            None,
         )
         .expect_err("core_count allocations should not oversubscribe implicit cores");
 
@@ -5278,6 +5549,7 @@ groups: {{}}
             &pipelines,
             &available_core_ids(),
             &NumaTopology::unknown(),
+            None,
         )
         .expect("preflight should succeed");
 
@@ -5318,6 +5590,7 @@ groups: {{}}
             &pipelines,
             &available_core_ids(),
             &NumaTopology::unknown(),
+            None,
         )
         .expect("preflight should succeed");
 
@@ -5348,6 +5621,7 @@ groups: {{}}
             &pipelines,
             &available_core_ids(),
             &NumaTopology::unknown(),
+            None,
         )
         .expect_err("preflight should reject empty effective core_count placement");
 

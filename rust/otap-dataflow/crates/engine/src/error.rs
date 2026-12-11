@@ -208,6 +208,10 @@ pub enum Error {
         error: String,
     },
 
+    /// The pipeline dropped its control receiver before shutdown was dispatched.
+    #[error("The pipeline shutdown control channel is closed")]
+    ShutdownChannelClosed,
+
     /// A wrapper for the node control message send errors.
     #[error("A node control message send error occurred in node {node}: {error}")]
     NodeControlMsgSendError {
@@ -644,6 +648,7 @@ impl Error {
             Error::PdataReceiverNotSupported => "PdataReceiverNotSupported",
             Error::PdataSenderNotSupported => "PdataSenderNotSupported",
             Error::RuntimeMsgError { .. } => "RuntimeMsgError",
+            Error::ShutdownChannelClosed => "ShutdownChannelClosed",
             Error::ProcessorAlreadyExists { .. } => "ProcessorAlreadyExists",
             Error::ProcessorError { .. } => "ProcessorError",
             Error::ReceiverAlreadyExists { .. } => "ReceiverAlreadyExists",

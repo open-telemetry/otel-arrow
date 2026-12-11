@@ -4,9 +4,10 @@
 //! Controller-owned runtime placement metadata.
 
 use core_affinity::CoreId;
-use otel_arrow_dfe_config::{PipelineGroupId, PipelineId};
+use otel_arrow_dfe_config::engine::{ResolvedPipelineConfig, ResolvedPipelineRole};
+use otel_arrow_dfe_config::{PipelineGroupId, PipelineId, PipelineKey};
 use otel_arrow_dfe_engine::topology::{NumaTopology, TopologyCompleteness};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Stable placement snapshot for a controller deployment generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,16 +16,36 @@ pub struct PlacementSnapshot {
     pub generation: u64,
     /// Per-pipeline placements in controller launch order.
     pub pipelines: Vec<PipelinePlacement>,
+    /// Shared CPU reservations at this generation.
+    pub(super) pools: CpuPoolPlacements,
 }
 
-impl PlacementSnapshot {
-    /// Creates a placement snapshot from resolved per-pipeline assignments.
-    #[must_use]
-    pub fn from_assignments(generation: u64, pipelines: Vec<PipelinePlacement>) -> Self {
-        Self {
-            generation,
-            pipelines,
-        }
+/// Pool memberships and CPU IDs; a stopped member still owns its reservation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CpuPoolPlacements {
+    pub(super) members: HashMap<PipelineKey, String>,
+    pub(super) cores: BTreeMap<String, Vec<CoreId>>,
+}
+
+impl CpuPoolPlacements {
+    /// Only effective allocations on regular pipelines activate a pool.
+    pub(super) fn memberships(
+        pipelines: &[ResolvedPipelineConfig],
+    ) -> HashMap<PipelineKey, String> {
+        pipelines
+            .iter()
+            .filter(|pipeline| pipeline.role == ResolvedPipelineRole::Regular)
+            .filter_map(|pipeline| {
+                let pool = pipeline.policies.resources.core_allocation.pool.as_ref()?;
+                Some((
+                    PipelineKey::new(
+                        pipeline.pipeline_group_id.clone(),
+                        pipeline.pipeline_id.clone(),
+                    ),
+                    pool.clone(),
+                ))
+            })
+            .collect()
     }
 }
 

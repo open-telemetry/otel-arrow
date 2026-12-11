@@ -108,10 +108,11 @@ traffic flip across the whole pipeline.
   `engine` fields require restart until they gain an explicit live-apply path.
   If one request combines supported changes with any unsupported change, the
   complete request is rejected before rollout planning starts.
-- With `delete_missing: false`, omitted groups and pipelines remain in the
+- With `deleteMissing: false`, omitted groups and pipelines remain in the
   effective target.
-- There is no dedicated scale endpoint. Scale-only changes use the same `PUT`
-  endpoint as topology changes.
+- There is no dedicated scale endpoint. Change an individual allocation with
+  the pipeline `PUT` endpoint. To grow or rename a shared fixed CPU pool, use
+  `POST /config/reconcile` so all members are planned together.
 
 ### Full-Config Reconciliation Capabilities
 
@@ -125,11 +126,13 @@ traffic flip across the whole pipeline.
 | Topic declaration description | Committed as metadata; broker behavior is unchanged | Accepted |
 | Topic additions, removals, backend, selected mode, policies, or inferred runtime profile | Topic broker registry is created at startup | `unsupported_mutation`; restart required |
 | System observability pipeline | Created at startup | `unsupported_mutation`; restart required |
-| Top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot be committed atomically across several pipeline rollouts | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
+| Active fixed CPU pool and its selectors | Rename or grow one pool per reconciliation with the same members | Needs only the additional free CPUs; other pool changes require a restart |
+| Other top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot generally be changed live | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
 
 Policies on empty groups are metadata-only and may be reconciled. Admission
-rejects a group policy change when either the current or requested group
-contains pipelines.
+normally rejects a group policy change when either the current or requested
+group contains pipelines. An inherited pool selector may follow a supported
+pool rename.
 
 `unsupported_mutation` means the submitted configuration cannot be applied by
 this live operation. The message and table identify whether the caller should
@@ -183,8 +186,10 @@ the existing pipeline endpoint or response schema.
    - `create`: the logical pipeline does not exist yet;
    - `noop`: the resolved pipeline and active serving footprint already match
      the request;
-   - `replace`: the runtime graph or runtime-significant node config changed;
-   - `resize`: only the effective core allocation changed.
+   - `resize`: only the assigned cores change and workers can keep their
+     existing listener configuration;
+   - `replace`: the pipeline needs new worker instances, for example after
+     a node config change or a change to a listener group's worker set.
 1. The controller executes the plan:
    - `create`: start all target instances in parallel and commit only if they
      all become healthy.
@@ -353,6 +358,7 @@ Returns:
 - `pipelineId`
 - `activeGeneration`
 - `pipeline`
+- `effectiveCoreAllocation` (including inherited policies, when available)
 - optional `rollout` summary
 
 ### Create, replace, or resize a pipeline
@@ -375,8 +381,12 @@ Behavior:
 
 - If `(group, id)` does not exist, the action is `create`.
 - If the submitted config is already in effect, the action is `noop`.
-- If only the effective core allocation changed, the action is `resize`.
+- If only the assigned cores change, the action is normally `resize`. A
+  pipeline with a listener group uses `replace` so every worker receives the
+  new listener membership.
 - Otherwise the action is `replace`.
+- This endpoint cannot add a pipeline to a CPU pool, remove it from one, or
+  switch it to another. Those changes require a restart.
 
 Response body is a `RolloutStatus` with:
 
@@ -494,13 +504,31 @@ Behavior:
 - `core_count` placements avoid both committed `core_set` cores and other
   committed or in-flight `core_count` cores. Explicit `core_set` pipelines may
   still overlap other explicit `core_set` pipelines as operator intent.
+- A full-config reconciliation can rename or grow one active fixed CPU pool
+  with the same members, including inheriting members omitted with
+  `deleteMissing=false`. An omitted member that was shut down keeps its
+  reservation without starting workers. A member awaiting recovery after a
+  worker failure is not considered shut down. Renaming alone keeps healthy
+  workers running. Growth
+  keeps the existing CPUs and reserves only the additional CPUs. If those
+  CPUs are unavailable, the request fails before any rollout.
+- The new pool declaration is published only on success. If reconciliation
+  fails, the controller attempts to restore pool members that already
+  committed the change, using their pre-request settings and serving CPUs
+  and the request's rollout and drain timeouts. Skipped members are not changed.
+  An incomplete rollback returns `500` and identifies each member that could
+  not be restored. Pool growth cannot claim a CPU held by another exclusive
+  allocation, even if its worker is still exiting after a failed rollout.
+  `all_cores` workers do not reserve CPUs.
+  Shrink, membership changes, and redistribution of `auto` require a restart.
 - Reconciliation rejects placement changes that would require another live
   pipeline to vacate cores first. Stage those transitions manually, for example
   by resizing or deleting the conflicting pipeline before reconciling the full
   config. This includes cores held by pipelines that are omitted from the
   desired config, because `deleteMissing` deletes them after desired rollouts.
-- When `deleteMissing=true`, live pipelines and groups omitted from the desired
-  config are gracefully deleted.
+- When `deleteMissing=true`, omitted pipelines and groups are gracefully
+  deleted unless that would remove a CPU pool member. Such a request is
+  rejected before any rollout or deletion.
 - When `deleteMissing=false`, omitted live pipelines and groups are preserved.
 - Engine-level and group-level metadata is committed only after the
   reconciliation succeeds.
@@ -518,8 +546,8 @@ Behavior:
 - Each rollout commits or rolls back its own pipeline. If a worker cannot
   start, reconcile waits for workers already started and returns an error
   without their individual outcomes.
-- Reconciliation is not atomic across pipelines. Pipeline rollouts that
-  succeeded remain applied and are reflected in the committed live config even
+- Reconciliation is not atomic across pipelines. Apart from the pool-member
+  rollback described above, successful pipeline rollouts remain applied even
   when another rollout fails. If any rollout fails, `deleteMissing` deletions
   and engine/group metadata commits are skipped.
 - Runtime topic profile mutation is rejected with `422 Unprocessable Entity`.
@@ -564,7 +592,8 @@ group-local topic declarations. Group-level policies are allowed.
 `DELETE /groups/{group}?timeout_secs=<seconds>`
 
 Gracefully drains and deletes every logical pipeline in the group, then removes
-the empty group from the committed live config.
+the empty group from the committed live config. If any pipeline is a CPU pool
+member, the request returns `422` before draining any pipeline.
 
 Status codes:
 
@@ -573,8 +602,8 @@ Status codes:
 - `404 Not Found`: group does not exist
 - `409 Conflict`: the group already exists, another incompatible lifecycle
   operation is active, or delete reached a terminal failed state
-- `422 Unprocessable Entity`: the submitted group config is invalid or outside
-  the supported create boundary
+- `422 Unprocessable Entity`: invalid group configuration or unsupported
+  group creation or deletion
 - `500 Internal Server Error`: unexpected control-plane failure
 
 ### Delete a pipeline
@@ -584,6 +613,8 @@ Status codes:
 Gracefully drains the logical pipeline if it has active runtime instances, then
 removes the pipeline from the committed live config. The containing group is
 kept as an empty group when the deleted pipeline was its last pipeline.
+Deleting a CPU pool member returns `422`; shut down the pipeline instead to
+stop its workers without removing its membership or releasing its reservation.
 
 Response body is a `PipelineDeleteStatus` with:
 

@@ -14,31 +14,33 @@ use super::*;
 impl AppState {
     /// Reports whether the selected pipeline can be resized through the TUI shortcut.
     pub(crate) fn selected_pipeline_scale_support(&self) -> Option<PipelineScaleSupport> {
-        let describe = self.pipelines.describe.as_ref()?;
-        let Some(policies) = describe.details.pipeline.policies() else {
-            return Some(PipelineScaleSupport::Unsupported {
-                reason: "Scaling in the TUI requires an explicit pipeline resources.core_allocation policy.".to_string(),
-            });
-        };
-        let Some(resources) = policies.resources() else {
-            return Some(PipelineScaleSupport::Unsupported {
-                reason: "Scaling in the TUI requires an explicit pipeline resources.core_allocation policy.".to_string(),
-            });
-        };
-        match resources.core_allocation.as_ref() {
+        let details = &self.pipelines.describe.as_ref()?.details;
+        let local = details
+            .pipeline
+            .policies()
+            .and_then(|policies| policies.resources())
+            .and_then(|resources| resources.core_allocation.as_ref());
+        let allocation = details.effective_core_allocation.as_ref().or(local);
+        match allocation {
             Some(CoreAllocation {
                 strategy: CoreAllocationStrategy::CoreCount,
                 count: Some(count),
                 ..
             }) => {
-                if *count > 0 {
+                if *count == 0 {
+                    Some(PipelineScaleSupport::Unsupported {
+                        reason:
+                            "Scaling in the TUI is disabled for core_count=0 because it requests all unreserved cores."
+                                .to_string(),
+                    })
+                } else if local == allocation {
                     Some(PipelineScaleSupport::Supported {
                         current_cores: *count,
                     })
                 } else {
                     Some(PipelineScaleSupport::Unsupported {
                         reason:
-                            "Scaling in the TUI is disabled for core_count=0 because that means all available cores."
+                            "The TUI edits only an explicit pipeline-level core count matching the effective allocation."
                                 .to_string(),
                     })
                 }
@@ -50,6 +52,17 @@ impl AppState {
                 reason:
                     "Scaling in the TUI is disabled for all_cores allocations. Use a full reconfigure instead."
                         .to_string(),
+            }),
+            Some(CoreAllocation {
+                strategy: CoreAllocationStrategy::CoreSet,
+                pool: Some(name),
+                ..
+            }) => Some(PipelineScaleSupport::Unsupported {
+                reason: if name == otel_arrow_dfe_config::policy::AUTO_CPU_POOL {
+                    "The auto pool shares the unreserved cores selected at startup. Restart to redistribute them.".to_string()
+                } else {
+                    format!("Grow CPU pool `{name}` through full-engine reconciliation, not by scaling a single member. Shrinking the pool requires a restart.")
+                },
             }),
             Some(CoreAllocation {
                 strategy: CoreAllocationStrategy::CoreSet,
@@ -69,7 +82,7 @@ impl AppState {
                         .to_string(),
             }),
             None => Some(PipelineScaleSupport::Unsupported {
-                reason: "Scaling in the TUI requires an explicit pipeline resources.core_allocation policy.".to_string(),
+                reason: "The effective allocation is unavailable. Check group and engine policies: grow fixed pools through full-engine reconciliation; restart to redistribute auto.".to_string(),
             }),
         }
     }

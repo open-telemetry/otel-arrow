@@ -77,6 +77,12 @@ impl Policies {
         self.resources.as_ref()
     }
 
+    /// Named CPU pools declared at this scope (only permitted at the root).
+    #[must_use]
+    pub fn cpu_pools(&self) -> Option<&BTreeMap<String, CpuPool>> {
+        self.resources()?.cpu_pools.as_ref()
+    }
+
     /// Returns a clone of this policy set with the context declarations
     /// cleared, for comparisons that intentionally ignore context-only
     /// changes (which live control compares per pipeline through its compiled context).
@@ -940,6 +946,13 @@ pub struct ResourcesPolicy {
     /// CPU core allocation strategy for this pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_allocation: Option<CoreAllocation>,
+    /// Fixed-size shared CPU sets declared under unique names at the root policy scope.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_cpu_pools"
+    )]
+    pub cpu_pools: Option<BTreeMap<String, CpuPool>>,
     /// Optional process-wide memory limiter configuration.
     ///
     /// This is currently supported only at the top-level `policies.resources`
@@ -954,6 +967,55 @@ pub struct ResourcesPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limiters: Option<BTreeMap<String, RateLimiterPolicy>>,
 }
+
+/// An exact-size CPU pool shared by the regular pipelines that select it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CpuPool {
+    /// Exact number of process-visible CPUs to reserve.
+    pub size: std::num::NonZeroUsize,
+}
+
+fn deserialize_cpu_pools<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, CpuPool>>, D::Error> {
+    struct CpuPoolsVisitor;
+
+    impl<'de> de::Visitor<'de> for CpuPoolsVisitor {
+        type Value = Option<BTreeMap<String, CpuPool>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct CPU pool names")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut pools = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if pools.contains_key(&name) {
+                    return Err(de::Error::custom(format!("duplicate CPU pool `{name}`")));
+                }
+                _ = pools.insert(name, map.next_value()?);
+            }
+            Ok(Some(pools))
+        }
+    }
+
+    deserializer.deserialize_option(CpuPoolsVisitor)
+}
+
+/// Built-in CPU pool containing the unreserved remainder.
+pub const AUTO_CPU_POOL: &str = "auto";
 
 /// Process-wide memory limiter declarations.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1056,8 +1118,9 @@ pub struct CoreAllocation {
     #[serde(default = "default_strategy", alias = "type")]
     pub strategy: CoreAllocationStrategy,
 
-    /// Number of cores to use (only valid when strategy is "core_count").
-    /// If 0, uses all unreserved visible cores. `core_count` placement is
+    /// Number of cores to use (required for "core_count", invalid for other strategies).
+    /// If 0, uses all unreserved visible cores and cannot coexist with an
+    /// active `auto` pool. `core_count` placement is
     /// controller-selected and exclusive across pipelines using `core_count` or
     /// `core_set`; it fails when enough unreserved visible cores are not
     /// available.
@@ -1067,6 +1130,9 @@ pub struct CoreAllocation {
     /// Core set defined as a set of ranges (only valid when strategy is "core_set").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<Vec<CoreRange>>,
+    /// Named CPU pool or `auto`, instead of explicit `core_set` ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// Defines how CPU cores should be allocated for pipeline execution.
@@ -1078,9 +1144,9 @@ pub enum CoreAllocationStrategy {
     #[default]
     AllCores,
     /// Use a controller-selected number of CPU cores exclusively.
-    /// If the requested number exceeds available cores, configuration validation fails.
+    /// Placement fails if the requested number exceeds the unreserved visible cores.
     CoreCount,
-    /// Defines an explicit set of CPU cores for pipeline execution.
+    /// Run one worker on each CPU in explicit ranges or in a shared pool.
     CoreSet,
 }
 
@@ -1094,6 +1160,7 @@ impl Default for CoreAllocation {
             strategy: CoreAllocationStrategy::AllCores,
             count: None,
             set: None,
+            pool: None,
         }
     }
 }
@@ -1112,6 +1179,7 @@ impl CoreAllocation {
             strategy: CoreAllocationStrategy::CoreCount,
             count: Some(count),
             set: None,
+            pool: None,
         }
     }
 
@@ -1122,15 +1190,27 @@ impl CoreAllocation {
             strategy: CoreAllocationStrategy::CoreSet,
             count: None,
             set: Some(set),
+            pool: None,
+        }
+    }
+
+    /// Creates a `CoreSet` allocation using a shared CPU pool.
+    #[must_use]
+    pub fn core_pool(pool: impl Into<String>) -> Self {
+        Self {
+            strategy: CoreAllocationStrategy::CoreSet,
+            pool: Some(pool.into()),
+            ..Self::default()
         }
     }
 
     /// Validates that the fields are consistent with the selected strategy.
     ///
-    /// - `all_cores`: `count` and `set` must both be `None`.
-    /// - `core_count`: `count` must be `Some`, `set` must be `None`.
-    /// - `core_set`: `set` must be `Some` and non-empty, `count` must be `None`.
+    /// A `core_set` uses exactly one of explicit ranges or a pool reference.
     pub fn validate(&self) -> Result<(), String> {
+        if self.pool.is_some() && self.strategy != CoreAllocationStrategy::CoreSet {
+            return Err("'pool' is only valid when strategy is 'core_set'".to_owned());
+        }
         match self.strategy {
             CoreAllocationStrategy::AllCores => {
                 if self.count.is_some() {
@@ -1152,11 +1232,11 @@ impl CoreAllocation {
                 if self.count.is_some() {
                     return Err("'count' must not be set when strategy is 'core_set'".to_string());
                 }
-                match &self.set {
-                    None => {
-                        return Err("'set' is required when strategy is 'core_set'".to_string());
+                match (&self.set, &self.pool) {
+                    (None, None) | (Some(_), Some(_)) => {
+                        return Err("exactly one of 'set' or 'pool' is required when strategy is 'core_set'".to_owned());
                     }
-                    Some(set) if set.is_empty() => {
+                    (Some(set), _) if set.is_empty() => {
                         return Err(
                             "'set' must not be empty when strategy is 'core_set'".to_string()
                         );
@@ -1178,6 +1258,9 @@ impl Display for CoreAllocation {
                 write!(f, "[{count} cores]")
             }
             CoreAllocationStrategy::CoreSet => {
+                if let Some(pool) = &self.pool {
+                    return write!(f, "[pool: {pool}]");
+                }
                 let mut first = true;
                 if let Some(set) = &self.set {
                     for item in set {
@@ -1840,6 +1923,19 @@ hard_limit: 2 GiB
         );
     }
 
+    /// Scenario: an embedder constructs a pool selector rather than supplying CPU ranges.
+    /// Guarantees: serializing the config retains the shared-set selection and diagnostics identify its pool.
+    #[test]
+    fn cpu_pool_selector_roundtrips_and_names_the_pool_in_diagnostics() {
+        let selector = super::CoreAllocation::core_pool("telemetry");
+        let encoded = serde_json::to_string(&selector).unwrap();
+        let decoded: super::CoreAllocation = serde_json::from_str(&encoded).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded.strategy, super::CoreAllocationStrategy::CoreSet);
+        assert_eq!(decoded.pool.as_deref(), Some("telemetry"));
+        assert!(decoded.to_string().contains("telemetry"));
+    }
+
     #[test]
     fn core_allocation_display_core_set_multiple_ranges() {
         assert_eq!(
@@ -2121,6 +2217,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::from_secs(5),
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2150,6 +2247,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::from_secs(5),
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2177,6 +2275,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::from_secs(5),
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2204,6 +2303,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::from_secs(5),
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2231,6 +2331,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::from_secs(5),
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2258,6 +2359,7 @@ hard_limit: 2 GiB
                     purge_min_interval: Duration::ZERO,
                 }),
                 rate_limiters: None,
+                ..Default::default()
             }),
             ..Policies::default()
         };
@@ -2342,6 +2444,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::AllCores,
             count: Some(4),
             set: None,
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'count' must not be set"));
@@ -2353,6 +2456,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::AllCores,
             count: None,
             set: Some(vec![super::CoreRange { start: 0, end: 3 }]),
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'set' must not be set"));
@@ -2364,6 +2468,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::CoreCount,
             count: None,
             set: None,
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'count' is required"));
@@ -2375,6 +2480,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::CoreCount,
             count: Some(4),
             set: Some(vec![super::CoreRange { start: 0, end: 3 }]),
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'set' must not be set"));
@@ -2386,9 +2492,10 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::CoreSet,
             count: None,
             set: None,
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
-        assert!(err.contains("'set' is required"));
+        assert!(err.contains("exactly one of 'set' or 'pool'"));
     }
 
     #[test]
@@ -2397,6 +2504,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::CoreSet,
             count: None,
             set: Some(vec![]),
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'set' must not be empty"));
@@ -2408,6 +2516,7 @@ hard_limit: 2 GiB
             strategy: super::CoreAllocationStrategy::CoreSet,
             count: Some(4),
             set: Some(vec![super::CoreRange { start: 0, end: 3 }]),
+            pool: None,
         };
         let err = alloc.validate().unwrap_err();
         assert!(err.contains("'count' must not be set"));
@@ -2421,6 +2530,7 @@ hard_limit: 2 GiB
                     strategy: super::CoreAllocationStrategy::CoreCount,
                     count: None,
                     set: None,
+                    pool: None,
                 }),
                 ..Default::default()
             }),
