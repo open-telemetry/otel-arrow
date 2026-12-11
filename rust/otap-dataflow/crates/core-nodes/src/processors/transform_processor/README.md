@@ -41,7 +41,7 @@ config:
 
 ## Examples
 
-OTTL log statements:
+OTTL statements, grouped by signal:
 
 ```yaml
 type: processor:transform
@@ -49,7 +49,13 @@ config:
   ottl:
     log_statements:
       - set(attributes["processed"], true)
+    trace_statements:
+      - set(span.name, "renamed")
 ```
+
+Each statement list is scoped to its signal: `log_statements` run against logs
+and `trace_statements` run against traces (spans). Batches of other signal types
+pass through unchanged.
 
 ## Telemetry
 
@@ -101,9 +107,10 @@ items, channel send failures, and downstream acknowledgement outcomes.
 - The transformation query surface is still evolving.
 - `skip_sanitize_result: true` can leave removed data in unused Arrow buffers;
   keep the default when transformations redact sensitive data.
-- OTTL currently supports only updating setting log fields to literal values. Additional
-  operations such as filtering, function evaluation, and other expression types, as well as
-  applying OTTL transforms to spans and metrics are not yet supported.
+- OTTL currently supports only `set(...)` statements against logs
+  (`log_statements`) and traces (`trace_statements`). Additional operations such
+  as filtering, function evaluation, and other expression types, as well as
+  applying OTTL transforms to metrics, are not yet supported.
 
 ## Related Docs
 
