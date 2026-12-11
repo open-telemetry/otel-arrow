@@ -6800,4 +6800,120 @@ mod test {
             &[log_records[0].clone()]
         );
     }
+
+    /// Scenario: `substring(event_name, 0, 1) == severity_text` where `event_name` is absent.
+    /// Guarantees: the comparison drops the row instead of failing on the absent field.
+    #[tokio::test]
+    async fn test_filter_function_over_absent_field_equals_field() {
+        let present = LogRecord::build()
+            .severity_text("I")
+            .event_name("INFO")
+            .finish();
+        let absent = LogRecord::build().severity_text("INFO").finish();
+
+        // Whole batch lacks event_name: the comparison must drop the row, not error.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where substring(event_name, 0, 1) == severity_text",
+            to_logs_data(vec![absent.clone()]),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        // Mixed batch: the record with event_name whose first character equals severity_text is
+        // kept; the record lacking event_name is dropped.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where substring(event_name, 0, 1) == severity_text",
+            to_logs_data(vec![absent, present.clone()]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[present]
+        );
+    }
+
+    /// Scenario: `substring(attributes["missing"], 0, 1) =~ "x"` where the attribute key is
+    /// absent, comparing a function over the absent attribute against a string literal.
+    /// Guarantees: the literal operand keeps its own scope, so the comparison is `null =~ "x"`
+    /// (the row is dropped) rather than `null =~ null` (which would keep every record).
+    #[tokio::test]
+    async fn test_filter_function_over_absent_attribute_equals_literal() {
+        let matching = LogRecord::build()
+            .event_name("1")
+            .attributes(vec![KeyValue::new("key", AnyValue::new_string("xray"))])
+            .finish();
+        let no_key = LogRecord::build().event_name("2").finish();
+
+        // Whole batch lacks the attribute key: the comparison must drop the row, not keep it.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where substring(attributes["missing"], 0, 1) =~ "x""#,
+            to_logs_data(vec![no_key.clone()]),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        // Mixed batch: only the record whose attribute value begins with "x" is kept; the record
+        // lacking the key is dropped rather than retained via `null =~ null`.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where substring(attributes["key"], 0, 1) =~ "x""#,
+            to_logs_data(vec![no_key, matching.clone()]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[matching]
+        );
+    }
+
+    /// Scenario: `coalesce(event_name, "I") == severity_text` where `event_name` is absent from
+    /// the batch, comparing a null-handling function against another field.
+    /// Guarantees: `coalesce` still evaluates its fallback for the absent column, so the record
+    /// whose `severity_text` equals the fallback is kept rather than dropped.
+    #[tokio::test]
+    async fn test_filter_coalesce_over_absent_field_equals_field() {
+        let matching = LogRecord::build().severity_text("I").finish();
+        let other = LogRecord::build().severity_text("WARN").finish();
+
+        // Whole batch lacks event_name: coalesce falls back to "I", so the record whose
+        // severity_text is "I" matches and is kept, while the other is dropped.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(event_name, "I") == severity_text"#,
+            to_logs_data(vec![matching.clone(), other]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[matching]
+        );
+    }
+
+    /// Scenario: `time_unix_nano < now()` with every field present, comparing a column against a
+    /// zero-argument scalar function that references no column.
+    /// Guarantees: the comparison is not split into a scoped join (which rejects the scalar
+    /// `now()` operand), so the filter runs and keeps every record whose timestamp is in the past.
+    #[tokio::test]
+    async fn test_filter_column_compared_to_now() {
+        let ns_per_second: u64 = 1000 * 1000 * 1000;
+        let log_records = vec![
+            LogRecord::build()
+                .severity_text("TRACE")
+                .time_unix_nano(ns_per_second)
+                .finish(),
+            LogRecord::build()
+                .severity_text("INFO")
+                .time_unix_nano(2 * ns_per_second)
+                .finish(),
+        ];
+
+        // Every record's timestamp is seconds past the epoch, well before now(), so all are kept.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where time_unix_nano < now()",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &log_records
+        );
+    }
 }

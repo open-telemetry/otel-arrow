@@ -362,6 +362,27 @@ mod test {
         )
     }
 
+    /// Scenario: an `apply attributes` filter wraps the attribute key in a non-null-tolerant
+    /// scalar function (`substring`) and compares it against a literal.
+    /// Guarantees: the filter runs without error (it is not rejected as a split `JoinAndEval`)
+    /// and keeps the attributes whose key matches; here every key begins with "k", so all are
+    /// retained.
+    #[tokio::test]
+    async fn test_filtering_attributes_using_function_over_key() {
+        let logs_data = to_logs_data(gen_logs_records_with_string_attrs());
+
+        let query = r#"
+            logs | apply attributes {
+                where substring(key, 0, 1) =~ "k"
+            }"#;
+        let result = exec_logs_pipeline::<OplParser>(query, logs_data.clone()).await;
+
+        assert_equivalent(
+            &[OtlpProtoMessage::Logs(result)],
+            &[OtlpProtoMessage::Logs(logs_data)],
+        )
+    }
+
     #[tokio::test]
     async fn test_removing_resource_attributes() {
         let logs_data = LogsData::new(vec![ResourceLogs::new(

@@ -9,8 +9,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::string::{concat, concat_ws, replace};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -52,7 +54,7 @@ use crate::pipeline::functions::is_type::IsTypeFunc;
 use crate::pipeline::functions::regex_match::RegexMatchFunc;
 use crate::pipeline::functions::{arity_range, regexp_substr, substring};
 use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
-use crate::pipeline::project::{Projection, ProjectionOptions};
+use crate::pipeline::project::Projection;
 
 pub(crate) mod func;
 
@@ -1214,8 +1216,7 @@ impl<'a> ExprPlanner<'a> {
         if self.record_type.is_attribute() {
             resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
         }
-        let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
-        if !either_side_literal || is_case_insensitive_equals {
+        let expr = if !either_side_literal || is_case_insensitive_equals {
             // When both sides of the comparison are not literals, we want to use a special
             // comparison evaluation which handles:
             // - when each side resolves to a different type (the normal DF binary expr evaluation
@@ -1226,8 +1227,16 @@ impl<'a> ExprPlanner<'a> {
             // This special function also handles the case-insensitive string equality check, which
             // is why it is also used for that purpose regardless of whether either side is a
             // literal.
-            expr = self.compare_using_udf(operator, expr, case_sensitive);
-        }
+            self.compare_using_udf(
+                left,
+                operator,
+                right,
+                case_sensitive,
+                requires_dict_downcast,
+            )
+        } else {
+            self.build_binary_expr(left, operator, right, requires_dict_downcast)
+        }?;
 
         Ok(expr)
     }
@@ -1236,56 +1245,76 @@ impl<'a> ExprPlanner<'a> {
     /// [`compare`](crate::pipeline::filter::compare::compare)
     fn compare_using_udf(
         &self,
+        left: PlannedOp,
         op: Operator,
-        expr: ScopedExpr,
+        right: PlannedOp,
         case_sensitive: bool,
-    ) -> ScopedExpr {
-        fn transform_leaf(eval: LeafEval, case_sensitive: bool) -> LeafEval {
-            match eval {
-                LeafEval::DatafusionExpr {
-                    logical_expr: Expr::BinaryExpr(binary_expr),
-                    physical_expr,
-                    projection,
-                    projection_opts,
-                    eval_anyval_as_struct,
-                    attr_key_case_sensitive,
-                    missing_data_passes,
-                } => LeafEval::DatafusionExpr {
-                    logical_expr: CompareFunc::new_expr(
-                        *binary_expr.left,
-                        binary_expr.op,
-                        *binary_expr.right,
-                        case_sensitive,
-                    ),
-                    physical_expr,
-                    projection,
-                    projection_opts: ProjectionOptions {
-                        // the comparison function here handles all null columns
-                        default_null_columns: true,
-                        ..projection_opts
-                    },
-                    eval_anyval_as_struct,
-                    attr_key_case_sensitive,
-                    missing_data_passes,
-                },
-                other => other,
+        dict_downcast: bool,
+    ) -> Result<ScopedExpr> {
+        let possible_scope = try_combine_scopes(&left, &right);
+
+        // A single DF expr can only compare both sides if each tolerates a `Null` projected for a
+        // missing column (so `null == null` evaluates correctly). If one side would not (e.g.
+        // `substring(col, x) == ...`), split the operands so each is evaluated separately and null
+        // propagation produces the null result.
+        let both_sides_null_tolerant = is_null_tolerant_scoped_df_expr(&left.expr)
+            && is_null_tolerant_scoped_df_expr(&right.expr);
+
+        // Attribute batches do not support `JoinAndEval`, so never split there.
+        let should_avoid_split_eval = both_sides_null_tolerant || self.record_type.is_attribute();
+
+        // Combining also needs a combinable scope and both operands to be datafusion leaf exprs so
+        // they can be compared directly; otherwise each operand becomes its own join child.
+        let combined = match (
+            possible_scope,
+            should_avoid_split_eval,
+            left.expr.as_df_eval_expr_ref().cloned(),
+            right.expr.as_df_eval_expr_ref().cloned(),
+        ) {
+            (Some(scope), true, Some(left_expr), Some(right_expr)) => {
+                Some((scope, left_expr, right_expr))
             }
+            _ => None,
+        };
+
+        let func_invocation = if let Some((_, left_expr, right_expr)) = &combined {
+            CompareFunc::new_expr(left_expr.clone(), op, right_expr.clone(), case_sensitive)
+        } else {
+            CompareFunc::new_expr(
+                col(arg_column_name(0)),
+                op,
+                col(arg_column_name(1)),
+                case_sensitive,
+            )
+        };
+        let mut leaf_eval = LeafEval::new_df_expr_with_key_case(
+            func_invocation,
+            dict_downcast,
+            self.attr_key_case_sensitive,
+        )?;
+
+        // the comparison function handles null columns itself
+        if let LeafEval::DatafusionExpr {
+            projection_opts, ..
+        } = &mut leaf_eval
+        {
+            projection_opts.default_null_columns = true
+        };
+
+        if let Some((scope, _, _)) = combined {
+            return Ok(ScopedExpr::Eval {
+                scope,
+                eval: leaf_eval,
+            });
         }
 
-        match expr {
-            ScopedExpr::Eval { scope, eval } => ScopedExpr::Eval {
-                scope,
-                eval: transform_leaf(eval, case_sensitive),
-            },
-            ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
-                children,
-                default_null_children: true,
-                align_children_to_record: op == Operator::Eq,
-                short_circuit: None,
-                eval: transform_leaf(eval, case_sensitive),
-            },
-            other => other,
-        }
+        Ok(ScopedExpr::JoinAndEval {
+            children: vec![left.expr, right.expr],
+            default_null_children: true,
+            align_children_to_record: op == Operator::Eq,
+            short_circuit: None,
+            eval: leaf_eval,
+        })
     }
 
     /// Plan a null comparison: `<value_expr> == null`.
@@ -2286,6 +2315,66 @@ fn is_literal_eval(plan: &PlannedOp) -> bool {
     )
 }
 
+fn is_null_tolerant_scoped_df_expr(expr: &ScopedExpr) -> bool {
+    match expr {
+        ScopedExpr::Eval {
+            eval:
+                LeafEval::DatafusionExpr {
+                    logical_expr,
+                    projection_opts,
+                    ..
+                },
+            ..
+        } => {
+            // If the leaf's own planner already declared it null-safe (e.g. `coalesce`, `concat`,
+            // `is <type>`, which select a fallback or evaluate missing input to `false`), the
+            // `Null` placeholder is handled; no split needed.
+            projection_opts.default_null_columns || is_null_tolerant_df_expr(logical_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an absent column projected as `Null` can flow into this operand without a function
+/// misbehaving on it. A bare column, literal, cast, or struct field access is tolerant; a scalar
+/// function over a column (e.g. `substring`) is not. A function that references no column (e.g.
+/// `now()`) is tolerant too, since no column can be absent.
+fn is_null_tolerant_df_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal(_, _) => true,
+        Expr::Cast(cast) => is_null_tolerant_df_expr(&cast.expr),
+        Expr::TryCast(try_cast) => is_null_tolerant_df_expr(&try_cast.expr),
+        Expr::ScalarFunction(scalar_fn) => {
+            // No column below this function, so no `Null` can reach it.
+            if !references_column(expr) {
+                return true;
+            }
+            // A `Null` could flow in, so only struct field access is tolerant here. Functions that
+            // handle a `Null` argument themselves set `default_null_columns` on their leaf and are
+            // caught by `is_null_tolerant_scoped_df_expr` before reaching this check.
+            scalar_fn.func.as_ref().inner().is::<GetFieldFunc>()
+                && scalar_fn.args.iter().all(is_null_tolerant_df_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` references any column.
+fn references_column(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr
+        .apply(|node| {
+            if matches!(node, Expr::Column(_)) {
+                found = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })
+        .expect("walking an Expr tree is infallible");
+    found
+}
+
 /// Try to combine the scopes of two `PlannedOp`s. Returns `Some(scope)` if they're
 /// combinable (same scope or one is scalar), `None` if they require a join.
 fn try_combine_scopes(left: &PlannedOp, right: &PlannedOp) -> Option<DataScope> {
@@ -2750,6 +2839,79 @@ mod test {
             ColumnarValue::Array(arr) => assert_eq!(arr.len(), 3),
             other => panic!("expected array, got {other:?}"),
         }
+    }
+
+    /// Scenario: operand shapes are classified for null-placeholder tolerance.
+    /// Guarantees: columns, literals, casts, and struct field access are tolerant; a scalar
+    /// function over a column (`substring`) is not.
+    #[test]
+    fn test_is_null_tolerant_df_expr() {
+        assert!(is_null_tolerant_df_expr(&col("event_name")));
+        assert!(is_null_tolerant_df_expr(&lit("x")));
+        assert!(is_null_tolerant_df_expr(&cast(
+            col("severity_number"),
+            DataType::Int64
+        )));
+        // struct field access lowers to a GetFieldFunc call over a column.
+        assert!(is_null_tolerant_df_expr(&col("body").field("str")));
+
+        // a scalar function over a column is intolerant.
+        let substr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            substring(),
+            vec![col("event_name"), lit(0i64), lit(1i64)],
+        ));
+        assert!(!is_null_tolerant_df_expr(&substr));
+    }
+
+    /// Scenario: `compare_using_udf` turns a two-non-literal comparison into the compare UDF.
+    /// Guarantees: a two-column comparison stays a single `Eval` (no join overhead), while a
+    /// comparison with a function-wrapped operand is split into a `JoinAndEval` so the function
+    /// never runs on a Null placeholder for an absent column.
+    #[test]
+    fn test_compare_using_udf_splits_function_operand() {
+        let planner = make_expr_planner(
+            false,
+            RecordType::Signal(SignalContext::Single(SignalKind::Logs)),
+        );
+
+        let operand = |expr: Expr| PlannedOp {
+            expr: ScopedExpr::Eval {
+                scope: DataScope::Record(RecordScope::Signal),
+                eval: LeafEval::new_df_expr(expr, false).unwrap(),
+            },
+            expr_type: ExprLogicalType::String,
+            requires_dict_downcast: false,
+        };
+
+        // Both operands are bare columns (null-tolerant), so the comparison collapses into a
+        // single `Eval`.
+        let two_columns = planner
+            .compare_using_udf(
+                operand(col("event_name")),
+                Operator::Eq,
+                operand(col("severity_text")),
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(two_columns, ScopedExpr::Eval { .. }));
+
+        // The left operand wraps a column in `substring`, which is not null-tolerant, so the
+        // comparison is split into a `JoinAndEval`.
+        let substr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            substring(),
+            vec![col("event_name"), lit(0i64), lit(1i64)],
+        ));
+        let function_wrapped = planner
+            .compare_using_udf(
+                operand(substr),
+                Operator::Eq,
+                operand(col("severity_text")),
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(function_wrapped, ScopedExpr::JoinAndEval { .. }));
     }
 
     #[test]
