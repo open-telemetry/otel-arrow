@@ -96,6 +96,7 @@ arrow-ipc = { version = "59.3", features=["zstd"] }
 arrow-schema = { version = "59.3" }
 arrow-array = { version = "59.3" }
 arrow-cast = { version = "59.3" }
+arrow-ord = { version = "59.3" }
 arrow-select = { version = "59.3" }
 prometheus-expfmt = { version = "0.1.0", default-features = false, features = ["arrow"] }
 wasmtime = { version = "48.0.11", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
