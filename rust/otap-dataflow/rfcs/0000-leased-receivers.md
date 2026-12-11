@@ -1,7 +1,7 @@
 ---
 Proposal Name: leased-receivers
 Start Date: 2026-12-11
-RFC PR: open-telemetry/otel-arrow#0000
+RFC PR: open-telemetry/otel-arrow#5116
 Tracking Issue: open-telemetry/otel-arrow#5113; related issues open-telemetry/otel-arrow#3918, open-telemetry/otel-arrow#4001
 ---
 
