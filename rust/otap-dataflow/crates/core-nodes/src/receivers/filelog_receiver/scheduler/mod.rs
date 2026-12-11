@@ -84,6 +84,7 @@ pub(crate) struct Turn {
     pub bytes: usize,
     pub steps: usize,
     pub reason: Reason,
+    accepted_output: bool,
 }
 
 struct Limits {
@@ -694,6 +695,7 @@ impl<I: ReaderIo> Scheduler<I> {
             bytes: 0,
             steps: 0,
             reason: Reason::Idle,
+            accepted_output: false,
         };
         if let Some(fault) = self.terminal {
             self.clear_probe(None);
@@ -831,7 +833,12 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
             }
             Reason::Paused => {
-                self.ready.push_front(id);
+                // Flushing a peer's batch has not spent this reader's output turn.
+                if turn.accepted_output {
+                    self.ready.push_back(id);
+                } else {
+                    self.ready.push_front(id);
+                }
                 self.sink_stopped = true;
             }
             Reason::Capacity => self.waiting.push_back(id),
@@ -1197,7 +1204,10 @@ impl<I: ReaderIo> Scheduler<I> {
                     };
                     let offered = sink.offer(output);
                     let flow = match offered {
-                        Ok(flow) => flow,
+                        Ok(flow) => {
+                            turn.accepted_output = true;
+                            flow
+                        }
                         Err(rejected) => {
                             self.rejected = Some(rejected.output);
                             self.sink_stopped = true;
