@@ -592,7 +592,7 @@ async fn await_operation<T>(
             cancel_native(cancel).await;
             match tokio::time::timeout(CANCEL_COMPLETION_TIMEOUT, &mut future).await {
                 Ok(Err(OperationError::Rollback(error) | OperationError::Query(error @ (
-                    Error::Cleanup | Error::Metadata | Error::Value | Error::Limit
+                    Error::Cleanup | Error::Database | Error::Metadata | Error::Value | Error::Limit
                     | Error::SnapshotRowLimit { .. } | Error::SnapshotByteLimit { .. }
                 )))) => OperationCompletion::Completed(Err(error)),
                 Ok(_) => OperationCompletion::Completed(Err(Error::Timeout)),

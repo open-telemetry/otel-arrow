@@ -104,9 +104,9 @@ acknowledgement. The receiver also sets PostgreSQL's `statement_timeout` and
 `idle_in_transaction_session_timeout` to this value for each session.
 If credential lookup exhausts the deadline, the receiver reports a terminal
 credential error rather than retrying it as a database timeout.
-If a snapshot exceeds its row or byte limit before the deadline and rollback
-is confirmed during cleanup, the receiver still pauses the source rather than
-retrying the snapshot as a timeout.
+If rollback is confirmed during cleanup, a database rejection such as a
+missing table remains non-retryable, and a snapshot row or byte limit still
+pauses the source. Neither is retried as a timeout.
 
 ### Watermark modes
 

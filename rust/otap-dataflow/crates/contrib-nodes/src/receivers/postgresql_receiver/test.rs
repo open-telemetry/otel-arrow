@@ -746,12 +746,13 @@ macro_rules! postgresql_module_tests {
             }
 
             /// Scenario: Transaction rollback completion and the operation deadline are ready on the same poll.
-            /// Guarantees: Confirmed rollback preserves a snapshot limit, rollback failure takes precedence, and a late page is rejected.
+            /// Guarantees: Confirmed rollback preserves snapshot limits and database rejections; rollback failure takes precedence and late pages are rejected.
             #[tokio::test(start_paused = true)]
             async fn timeout_preserves_known_errors_after_rollback() {
                 let limit = Error::SnapshotRowLimit { limit: 2 };
                 for (query, rollback, expected) in [
                     (Err(limit), Ok(()), limit),
+                    (Err(Error::Database), Ok(()), Error::Database),
                     (Err(limit), Err(Error::Unavailable), Error::Unavailable),
                     (Ok(()), Ok(()), Error::Timeout),
                 ] {
