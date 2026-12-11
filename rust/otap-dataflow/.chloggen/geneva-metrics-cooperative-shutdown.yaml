@@ -1,0 +1,7 @@
+change_type: enhancement
+component: pipeline
+note: Geneva metrics exporter now yields during prepare and encode work, and never starts a new publish request after the shutdown deadline.
+issues: [5061]
+subtext: |
+  Large metric batches are processed cooperatively so control messages and timeout checks are reached sooner.
+  During shutdown, already-started publications can still complete, while unstarted publications are nacked.

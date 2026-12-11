@@ -83,6 +83,8 @@ struct InFlightPublication {
     data: OtapPdata,
     auth_generation: Option<u64>,
     request: LocalBoxFuture<'static, Result<(), PublishError>>,
+    // Set on first poll so shutdown never starts a request after its deadline.
+    started: bool,
     // Preserved across packets so splitting cannot restart the input timeout.
     deadline: tokio::time::Instant,
     attempt: ExporterAttempt,
@@ -163,7 +165,10 @@ impl WorkState {
                 };
                 return Ok(Some(CompletedWork::Encoding(encoding, result)));
             }
-            Self::Publishing(publication) => publication.request.as_mut().await,
+            Self::Publishing(publication) => {
+                publication.started = true;
+                publication.request.as_mut().await
+            }
             Self::Notifying(completion) => {
                 let result = completion.as_mut().await;
                 *self = Self::Idle;
@@ -463,6 +468,7 @@ impl GenevaMetricsExporter {
                     result = request => result,
                 }
             }),
+            started: false,
             deadline,
             attempt,
             remaining,
@@ -636,22 +642,25 @@ impl GenevaMetricsExporter {
                 WorkState::Publishing(publication) => publication,
             };
             let publication_deadline = deadline.min(publication.deadline);
-            // `timeout_at` polls first, so a request that already finished keeps its result.
-            let result = tokio::time::timeout_at(
-                publication_deadline,
-                self.with_auth_refresh(publication.request.as_mut()),
-            )
-            .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(_) => {
-                    let nack = NackMsg::new(
-                        "Geneva metrics exporter shutdown deadline exhausted during publication",
-                        publication.data,
-                    );
-                    work = self.abandon_at_shutdown(publication.attempt, nack, effect_handler);
-                    continue;
-                }
+            // A started request is polled once past the deadline so a finished one keeps its
+            // result; an unstarted one is never started.
+            let result = if publication.started || tokio::time::Instant::now() < deadline {
+                tokio::time::timeout_at(
+                    publication_deadline,
+                    self.with_auth_refresh(publication.request.as_mut()),
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let Some(result) = result else {
+                let nack = NackMsg::new(
+                    "Geneva metrics exporter shutdown deadline exhausted during publication",
+                    publication.data,
+                );
+                work = self.abandon_at_shutdown(publication.attempt, nack, effect_handler);
+                continue;
             };
             let completed = publication.complete(result, &mut self.metrics);
             if completed.result.is_ok() && !completed.remaining.as_slice().is_empty() {
@@ -1940,6 +1949,46 @@ mod tests {
         }
     }
 
+    /// Scenario: An already-expired shutdown finds a publication the start loop has not polled.
+    /// Guarantees: The request never starts, and the input is retryably NACKed.
+    #[tokio::test(start_paused = true)]
+    async fn expired_shutdown_never_starts_publication() {
+        let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
+        let (effect_handler, mut completions) = completion_harness();
+        let WorkState::Publishing(mut publication) =
+            start_settled_publication(&mut exporter, metrics_pdata(1), &effect_handler).await
+        else {
+            panic!("publication should start");
+        };
+        let polled = Rc::new(Cell::new(false));
+        let request_polled = Rc::clone(&polled);
+        publication.request = Box::pin(async move {
+            request_polled.set(true);
+            Ok(())
+        });
+        // Paused time freezes the engine clock, so expire against tokio's clock.
+        exporter
+            .finish_shutdown_work(
+                WorkState::Publishing(publication),
+                tokio::time::Instant::now().into_std(),
+                &effect_handler,
+            )
+            .await
+            .expect("shutdown should finish");
+
+        let nack = expect_nack(&mut completions).await;
+        assert!(!nack.permanent, "shutdown expiry should allow retry");
+        assert!(
+            nack.reason.contains("during publication"),
+            "unexpected NACK reason: {}",
+            nack.reason
+        );
+        assert!(
+            !polled.get(),
+            "an expired shutdown must not start a request"
+        );
+    }
+
     /// Scenario: An already-expired shutdown arrives while a large packet is being encoded.
     /// Guarantees: The input is retryably NACKed and nothing is published.
     #[tokio::test(start_paused = true)]
@@ -2242,6 +2291,7 @@ mod tests {
                 panic!("publication should start");
             };
             publication.request = stalled_request();
+            publication.started = true;
             let deadline = tokio::time::Instant::now() + remaining;
             tokio::time::timeout(
                 Duration::from_secs(10),
