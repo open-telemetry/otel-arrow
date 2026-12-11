@@ -6864,4 +6864,26 @@ mod test {
             &[matching]
         );
     }
+
+    /// Scenario: `coalesce(event_name, "I") == severity_text` where `event_name` is absent from
+    /// the batch, comparing a null-handling function against another field.
+    /// Guarantees: `coalesce` still evaluates its fallback for the absent column, so the record
+    /// whose `severity_text` equals the fallback is kept rather than dropped.
+    #[tokio::test]
+    async fn test_filter_coalesce_over_absent_field_equals_field() {
+        let matching = LogRecord::build().severity_text("I").finish();
+        let other = LogRecord::build().severity_text("WARN").finish();
+
+        // Whole batch lacks event_name: coalesce falls back to "I", so the record whose
+        // severity_text is "I" matches and is kept, while the other is dropped.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(event_name, "I") == severity_text"#,
+            to_logs_data(vec![matching.clone(), other]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[matching]
+        );
+    }
 }
