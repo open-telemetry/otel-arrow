@@ -21,7 +21,6 @@ use secrecy::SecretString;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
 };
 use tokio::time::Instant;
 
@@ -115,7 +114,6 @@ pub(crate) struct PostgreSqlAdapter {
     pub(crate) reconnect_not_before: Option<Instant>,
     stopped: bool,
     shutdown_result: Option<Result<()>>,
-    timeout: Duration,
 }
 
 impl PostgreSqlAdapter {
@@ -123,7 +121,6 @@ impl PostgreSqlAdapter {
         validated: Validated,
         credentials: Box<dyn BasicAuthProvider>,
     ) -> Result<Self> {
-        let timeout = validated.common.timeout();
         Ok(Self {
             credentials,
             validated,
@@ -138,20 +135,25 @@ impl PostgreSqlAdapter {
             reconnect_not_before: None,
             stopped: false,
             shutdown_result: None,
-            timeout,
         })
     }
 
-    async fn credential(&self, operation: &Operation) -> Result<BasicAuthCredential> {
+    async fn credential(
+        &self,
+        operation: &Operation,
+        deadline: Instant,
+    ) -> Result<BasicAuthCredential> {
         operation.check()?;
         let credential = tokio::select! {
             biased;
             _ = operation.notify.notified() => return Err(Error::Cancelled),
-            result = tokio::time::timeout(self.timeout, self.credentials.get_credential()) => {
-                result.map_err(|_| Error::Credential)?.map_err(|_| Error::Credential)?
-            }
+            _ = tokio::time::sleep_until(deadline) => return Err(Error::Credential),
+            result = self.credentials.get_credential() => result.map_err(|_| Error::Credential)?,
         };
         operation.check()?;
+        if Instant::now() >= deadline {
+            return Err(Error::Credential);
+        }
         if credential.expires_on().is_some_and(|expiry| {
             expiry.saturating_duration_since(std::time::Instant::now())
                 <= BASIC_AUTH_CREDENTIAL_USABLE_MARGIN
@@ -168,12 +170,27 @@ impl PostgreSqlAdapter {
         on_failure: &dyn Fn(),
     ) -> Result<worker::Reply> {
         let guard = OperationGuard::start(operation.clone())?;
-        let result = match self.credential(&operation).await {
-            Ok(credential) => {
-                self.run_worker(action, &operation, &credential, on_failure)
+        let ready = async {
+            if matches!(action, worker::Action::Reconnect) {
+                // Failed operations already closed their session before retry.
+                _ = self.close_session(worker::CloseReason::Idle).await?;
+            }
+            // Prior session cleanup and fencing are separate from the new attempt.
+            self.await_reconnect_fence(&operation).await?;
+            let deadline = Instant::now() + self.validated.common.timeout();
+            let credential = self.credential(&operation, deadline).await?;
+            Ok((deadline, credential))
+        }
+        .await;
+        let result = match ready {
+            Ok((deadline, credential)) => {
+                self.run_worker(action, &operation, &credential, deadline, on_failure)
                     .await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                on_failure();
+                Err(error)
+            }
         };
         guard.complete();
         result

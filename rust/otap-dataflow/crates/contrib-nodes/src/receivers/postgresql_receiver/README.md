@@ -83,7 +83,7 @@ Bind it through `basic_auth_provider`; receiver TLS and checkpoint behavior are 
 | `query.statement` | Yes | One read-only `SELECT`, at most 16 KiB. |
 | `query.event_time_column` | No | Selected `timestamp` or `timestamptz` column or alias for event time in any watermark mode. Timestamps without a timezone are interpreted as UTC. |
 | `query.interval` | No | `1m`; `1m`-`24h` in whole seconds (`1.5m` is valid). |
-| `query.timeout` | N/A | Fixed at default `30s` and not configurable for v1. |
+| `query.timeout` | No | `30s`; `1s`-`5m` in whole seconds. One deadline per validation, reconnect, or page fetch. |
 | `query.max_rows_per_poll` | Yes | `1`-`10000`, no default. Composite/scalar: per-page ceiling, not a whole-cycle cap. Snapshot: complete-result ceiling; overflow rejects the entire observation. |
 | `query.max_batch_bytes` | Yes | Separate normalized-page and encoded-OTLP ceilings, `1` byte-`256 MiB`; integer bytes or strings such as `10 MiB`. A snapshot must fit both limits completely. |
 | `query.fetch_size_rows` | No | `300`; `1`-`10000`, no greater than the page ceiling. The largest of the last 32 rows may reduce a fetch; sustained smaller rows let it grow again. |
@@ -97,12 +97,21 @@ Checkpoint defaults: `on_nack: rewind`, `on_permanent_nack: pause`, `nack_backof
 Explicit `null` values are rejected for PostgreSQL receiver fields. Omit optional
 fields to use defaults.
 
+Each operation's timeout starts after any wait for earlier server work to end.
+It includes credential lookup, any needed connection setup, and all database
+work for the operation. It does not bound a whole polling cycle or downstream
+acknowledgement. The receiver also sets PostgreSQL's `statement_timeout` and
+`idle_in_transaction_session_timeout` to this value for each session.
+If credential lookup exhausts the deadline, the receiver reports a terminal
+credential error rather than retrying it as a database timeout.
+If rollback is confirmed during cleanup, a database rejection such as a
+missing table remains non-retryable, and a snapshot row or byte limit still
+pauses the source. Neither is retried as a timeout.
+
 ### Watermark modes
 
-All modes retain the existing PostgreSQL query schema: use
-`fetch_size_rows`, not `fetch_size`, and omit `query.timeout` because operations
-retain the fixed `30s` deadline. No new connection or authentication fields are
-needed. Fetch size is a target; the existing byte-aware fetch sizing can reduce it.
+All modes use `fetch_size_rows`, not `fetch_size`. Fetch size is a target;
+byte-aware fetch sizing can reduce it.
 
 | Mode | Required watermark fields | Collection behavior | OTLP event timestamp |
 | --- | --- | --- | --- |
@@ -262,8 +271,9 @@ plus any configured CA bundle.
 
 Build with one of the workspace `crypto-*` features (for example
 `postgresql,crypto-ring`). Connection setup, including trust loading, DNS,
-TCP, TLS, and login, has a fixed 10-second deadline. Cancellation requests
-use the same TLS policy and server identity as the active session.
+TCP, TLS, and login, is capped at 10 seconds within the operation budget.
+Cancellation requests use the same TLS policy and server identity as the
+active session.
 
 For an isolated development database that does not support TLS, opt out
 explicitly:
@@ -454,7 +464,7 @@ deserializer details.
 | TLS configuration | Missing crypto provider, unavailable trust store, persistently missing/unreadable or invalid CA bundle, untrusted/expired/mismatched server certificate, TLS refusal | Terminal errors identify the failing TLS stage without exposing certificate contents, paths, or native server diagnostics. | Check the indicated provider, CA file, server certificate, hostname, or TLS protocol settings, then restart the receiver. |
 | Authentication | Missing, expired, unavailable, or rejected username/password | Credential details are redacted. The latest provider credential is fetched for each operation, but an authentication failure is terminal rather than retried indefinitely. | Repair or rotate the provider credential, wait for provider refresh if configured, then restart the receiver. |
 | Transient transport | Connection reset/refused, EOF, broken pipe (including during TLS handshakes), temporary CA-file storage I/O, failover, server restart, overload, idle-session or temporary lock timeout, serialization failure, deadlock | The partial page is discarded. The receiver reconnects and revalidates after shared backoff (`1s`, `2s`, `4s`, `8s`, `16s`, then `30s`); the checkpoint remains unchanged. | Usually none. Investigate the database, network, or CA-file storage if retries continue. |
-| Timeout or cancellation | Native operation exceeds the fixed 30-second deadline, pipeline stop interrupts a query | PostgreSQL cancellation is requested and the local connection task is stopped and joined. Retryable timeouts reconnect after backoff; possible old server work is fenced for the statement timeout. Unconfirmed cleanup fails closed. | Usually none for a recovered timeout. Perform a full process restart after terminal `Cleanup`. |
+| Timeout or cancellation | An operation reaches `query.timeout`, PostgreSQL cancels a statement, or pipeline stop interrupts a query | For in-flight database work, the receiver requests cancellation when needed and joins the local connection task. Retryable timeouts reconnect after backoff and wait out the statement timeout if old server work may still be running. Unconfirmed cleanup fails closed. A failed page does not advance the checkpoint. | Tune `query.timeout` or the query if timeouts persist. Perform a full process restart after terminal `Cleanup`. |
 | Query or metadata | Syntax error, missing table, permission denied, changed result columns/types, invalid cursor | The query is non-retryable and collection terminates without emitting or checkpointing the failed page. | Restore the expected query, result contract, and grants. For an intentional semantic change, review checkpoint compatibility rather than resetting progress. |
 | Conversion or bounds | Unsupported type/value, overflow, malformed timestamp or UTF-8, precision loss, non-advancing cursor, oversized frame/row/page | The entire page fails without skipping, truncating, coercing to text, or advancing the checkpoint. | Repair the source value/query or increase `max_batch_bytes`, then restart the receiver. |
 | Downstream delivery | Closed output channel, retryable NACK, permanent NACK/export rejection | A matching ACK and successful checkpoint write are both required to commit. Retryable NACK replays retained immutable encoded bytes and candidate without querying or encoding again; permanent NACK pauses the source by default or explicitly retries by re-querying with capped backoff. | Repair downstream delivery. Restart a source that remains paused under the default permanent-NACK policy. |
@@ -512,9 +522,8 @@ loopback port; commands own a process group terminated before failure cleanup.
 Readiness requires the final TCP server, not its Unix-only initialization server.
 Manual fixture defaults are unchanged. Idle-disconnect coverage follows failed
 polling, retryable error, reconnect, revalidation, and polling. It currently waits
-through the receiver's conservative 30-second reconnect fence; shutdown during
-that fence reports unconfirmed cleanup, and a reconnect timeout may require another
-controller retry. Fixing that production behavior is separate.
+through the receiver's conservative reconnect fence (30 seconds by default).
+Shutdown during that fence reports unconfirmed cleanup.
 For an already provisioned fixture, set `OTEL_ARROW_POSTGRESQL_TEST_PORT` and
 `OTEL_ARROW_POSTGRESQL_TEST_CA_FILE`, then run from `rust/otap-dataflow`:
 
