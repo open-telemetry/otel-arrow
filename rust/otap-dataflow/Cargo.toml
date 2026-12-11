@@ -55,12 +55,12 @@ dhat = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [workspace.dependencies]
-otel-arrow-dfe-admin-api = { version = "0.70.0", path = "crates/admin-api" }
+otel-arrow-dfe-admin-api = { version = "0.70.0", path = "crates/admin-api", default-features = false }
 otel-arrow-dfe-admin-types = { version = "0.70.0", path = "crates/admin-types" }
 otel-arrow-dfe-pdata-otlp-macros = { version = "0.70.0", path = "./crates/pdata/src/otlp/macros"}
 otel-arrow-dfe-pdata-otlp-model = { version = "0.70.0", path = "./crates/pdata/src/otlp/model"}
 otel-arrow-dfe-config = { version = "0.70.0", path = "crates/config" }
-otel-arrow-dfe-contrib-extensions = { version = "0.70.0", path = "crates/contrib-extensions" }
+otel-arrow-dfe-contrib-extensions = { version = "0.70.0", path = "crates/contrib-extensions", default-features = false }
 otel-arrow-dfe-contrib-nodes = { version = "0.70.0", path = "crates/contrib-nodes" }
 otel-arrow-dfe-control-channel = { path = "crates/control-channel" }
 otel-arrow-dfe-controller = { version = "0.70.0", path = "crates/controller" }
@@ -314,7 +314,7 @@ otel-arrow-dfe-state = { version = "0.70.0", path = 'crates/state' }
 otel-arrow-dfe-telemetry-macros = { version = "0.70.0", path = 'crates/telemetry-macros' }
 prost-build = "0.14"
 ratatui = "0.30"
-testcontainers = "0.28"
+testcontainers = { version = "0.28", default-features = false }
 toml = "1.0.0"
 tonic-prost-build = "0.14"
 tracepoint = { version = "0.5.0", features = ["user_events"] }
@@ -329,7 +329,7 @@ opentelemetry-resource-detectors = "0.13.0"
 otel-arrow-dfe-pdata-views = { path = "crates/pdata-views" }
 
 [features]
-default = ["core-nodes", "dev-tools", "admin-live-logs-ws", "jemalloc", "crypto-ring"]
+default = ["core-nodes", "dev-tools", "admin-live-logs-ws", "jemalloc", "crypto-default"]
 
 # Core-node feature forwarding. Keep these lists aligned with
 # `crates/core-nodes/Cargo.toml`.
@@ -432,6 +432,7 @@ azure = [
 
 # Cryptographic provider selection (mutually exclusive).
 # Exactly one must be enabled when using TLS or any rustls-backed dependency.
+crypto-default = ["crypto-ring"]
 crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "otel-arrow-dfe-contrib-extensions/crypto-aws-lc"]
 crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "otel-arrow-dfe-contrib-extensions/crypto-openssl"]
 crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "otel-arrow-dfe-contrib-extensions/crypto-ring"]
