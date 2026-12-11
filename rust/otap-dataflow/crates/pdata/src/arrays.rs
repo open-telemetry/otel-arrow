@@ -408,12 +408,56 @@ impl NullableArrayAccessor for ByteArrayAccessor<'_> {
 }
 
 impl<'a> ByteArrayAccessor<'a> {
-    /// Return the byte slice at `idx`, or `None` when that row is null.
+    /// Return the byte slice at `idx`, or `None` when that row is null or out of bounds.
     #[must_use]
     pub fn slice_at(&self, idx: usize) -> Option<&'a [u8]> {
         match self {
             Self::Binary(b) => b.slice_at(idx),
             Self::FixedSizeBinary(b) => b.slice_at(idx),
+        }
+    }
+
+    /// Borrows the underlying Arrow [`Array`] (native or dictionary-encoded).
+    #[inline]
+    #[must_use]
+    pub fn as_array(&self) -> &'a dyn Array {
+        match self {
+            Self::Binary(m) => m.as_array(),
+            Self::FixedSizeBinary(m) => m.as_array(),
+        }
+    }
+
+    /// Returns the dictionary value count if dictionary-encoded, or `None` for native arrays.
+    #[inline]
+    #[must_use]
+    pub fn dict_len(&self) -> Option<usize> {
+        match self {
+            Self::Binary(m) => m.dict_values().map(Array::len),
+            Self::FixedSizeBinary(m) => m.dict_values().map(Array::len),
+        }
+    }
+
+    /// Returns `(dict_idx, slice)` for a dictionary-encoded array at `idx`, checking both
+    /// dictionary-key validity and dictionary-value validity. Returns `None` for native arrays,
+    /// out-of-bounds indices, or null keys/values.
+    #[inline]
+    #[must_use]
+    pub fn valid_dict_entry(&self, idx: usize) -> Option<(usize, &'a [u8])> {
+        match self {
+            Self::Binary(MaybeDictArrayAccessor::Native(_))
+            | Self::FixedSizeBinary(MaybeDictArrayAccessor::Native(_)) => None,
+            Self::Binary(MaybeDictArrayAccessor::Dictionary8(d)) => {
+                d.valid_dict_idx(idx).map(|k| (k, d.values().value(k)))
+            }
+            Self::Binary(MaybeDictArrayAccessor::Dictionary16(d)) => {
+                d.valid_dict_idx(idx).map(|k| (k, d.values().value(k)))
+            }
+            Self::FixedSizeBinary(MaybeDictArrayAccessor::Dictionary8(d)) => {
+                d.valid_dict_idx(idx).map(|k| (k, d.values().value(k)))
+            }
+            Self::FixedSizeBinary(MaybeDictArrayAccessor::Dictionary16(d)) => {
+                d.valid_dict_idx(idx).map(|k| (k, d.values().value(k)))
+            }
         }
     }
 }
@@ -434,6 +478,46 @@ impl<'a, V> MaybeDictArrayAccessor<'a, V> {
     #[must_use]
     pub const fn iter(&'a self) -> MaybeDictArrayIter<'a, V> {
         MaybeDictArrayIter::new(self)
+    }
+
+    /// Returns the resolved dictionary values array if dictionary-encoded, or `None` for native
+    /// arrays.
+    #[inline]
+    #[must_use]
+    pub const fn dict_values(&self) -> Option<&'a V> {
+        match self {
+            Self::Native(_) => None,
+            Self::Dictionary8(d) => Some(d.values()),
+            Self::Dictionary16(d) => Some(d.values()),
+        }
+    }
+}
+
+impl<'a, V: Array> MaybeDictArrayAccessor<'a, V> {
+    /// Returns the dictionary value index for `idx` if dictionary-encoded and both the key and
+    /// referenced dictionary value are valid. Returns `None` for native arrays, out-of-bounds
+    /// indices, or null keys/values.
+    #[inline]
+    #[must_use]
+    pub fn valid_dict_idx(&self, idx: usize) -> Option<usize> {
+        match self {
+            Self::Native(_) => None,
+            Self::Dictionary8(d) => d.valid_dict_idx(idx),
+            Self::Dictionary16(d) => d.valid_dict_idx(idx),
+        }
+    }
+}
+
+impl<'a, V: Array + 'static> MaybeDictArrayAccessor<'a, V> {
+    /// Borrows the underlying Arrow [`Array`] (native or dictionary-encoded).
+    #[inline]
+    #[must_use]
+    pub fn as_array(&self) -> &'a dyn Array {
+        match self {
+            Self::Native(arr) => *arr,
+            Self::Dictionary8(d) => d.inner(),
+            Self::Dictionary16(d) => d.inner(),
+        }
     }
 }
 
@@ -587,11 +671,7 @@ impl<'a> MaybeDictArrayAccessor<'a, BinaryArray> {
             Self::Dictionary16(dict) => dict.slice_at(idx),
             Self::Dictionary8(dict) => dict.slice_at(idx),
             Self::Native(bin_arr) => {
-                if bin_arr.is_valid(idx) {
-                    Some(bin_arr.value(idx))
-                } else {
-                    None
-                }
+                (idx < bin_arr.len() && bin_arr.is_valid(idx)).then(|| bin_arr.value(idx))
             }
         }
     }
@@ -607,11 +687,7 @@ impl<'a> MaybeDictArrayAccessor<'a, FixedSizeBinaryArray> {
             Self::Dictionary16(dict) => dict.slice_at(idx),
             Self::Dictionary8(dict) => dict.slice_at(idx),
             Self::Native(fsb_arr) => {
-                if fsb_arr.is_valid(idx) {
-                    Some(fsb_arr.value(idx))
-                } else {
-                    None
-                }
+                (idx < fsb_arr.len() && fsb_arr.is_valid(idx)).then(|| fsb_arr.value(idx))
             }
         }
     }
@@ -631,18 +707,14 @@ impl<'a> MaybeDictArrayAccessor<'a, StringArray> {
         Self::try_new(get_required_array(record_batch, column_name)?)
     }
 
-    /// Borrow the string at a row, returning `None` for a null value.
+    /// Borrow the string at a row, returning `None` for a null value or out-of-bounds index.
     #[must_use]
     pub fn str_at(&self, idx: usize) -> Option<&'a str> {
         match self {
             Self::Dictionary16(dict) => dict.str_at(idx),
             Self::Dictionary8(dict) => dict.str_at(idx),
             Self::Native(str_arr) => {
-                if str_arr.is_valid(idx) {
-                    Some(str_arr.value(idx))
-                } else {
-                    None
-                }
+                (idx < str_arr.len() && str_arr.is_valid(idx)).then(|| str_arr.value(idx))
             }
         }
     }
@@ -773,7 +845,24 @@ where
     }
 
     pub(crate) fn is_valid(&self, index: usize) -> bool {
-        self.inner.is_valid(index)
+        self.inner
+            .key(index)
+            .is_some_and(|offset| self.value.is_valid(offset))
+    }
+}
+
+impl<'a, K, V> DictionaryArrayAccessor<'a, K, V>
+where
+    K: ArrowDictionaryKeyType,
+    V: Array,
+{
+    #[inline]
+    pub(crate) fn valid_dict_idx(&self, idx: usize) -> Option<usize> {
+        if idx >= self.inner.len() {
+            return None;
+        }
+        let offset = self.inner.key(idx)?;
+        (offset < self.value.len() && self.value.is_valid(offset)).then_some(offset)
     }
 }
 
@@ -782,15 +871,8 @@ where
     K: ArrowDictionaryKeyType,
 {
     pub(crate) fn slice_at(&self, idx: usize) -> Option<&'a [u8]> {
-        if self.inner.is_valid(idx) {
-            let offset = self
-                .inner
-                .key(idx)
-                .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
-        } else {
-            None
-        }
+        self.valid_dict_idx(idx)
+            .map(|offset| self.value.value(offset))
     }
 }
 
@@ -799,15 +881,8 @@ where
     K: ArrowDictionaryKeyType,
 {
     pub(crate) fn slice_at(&self, idx: usize) -> Option<&'a [u8]> {
-        if self.inner.is_valid(idx) {
-            let offset = self
-                .inner
-                .key(idx)
-                .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
-        } else {
-            None
-        }
+        self.valid_dict_idx(idx)
+            .map(|offset| self.value.value(offset))
     }
 }
 
@@ -816,15 +891,8 @@ where
     K: ArrowDictionaryKeyType,
 {
     pub(crate) fn str_at(&self, idx: usize) -> Option<&'a str> {
-        if self.inner.is_valid(idx) {
-            let offset = self
-                .inner
-                .key(idx)
-                .expect("dictionary should be valid at index");
-            Some(self.value.value(offset))
-        } else {
-            None
-        }
+        self.valid_dict_idx(idx)
+            .map(|offset| self.value.value(offset))
     }
 }
 
@@ -928,9 +996,15 @@ impl<'a> StructColumnAccessor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::arrays::{NullableArrayAccessor, StringArrayAccessor};
-    use arrow::array::{ArrayRef, DictionaryArray};
-    use arrow::datatypes::UInt16Type;
+    use crate::arrays::{
+        ByteArrayAccessor, Int64ArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
+    };
+    use arrow::array::{
+        Array, ArrayRef, BinaryArray, DictionaryArray, FixedSizeBinaryArray, Int64Array,
+        StringArray, UInt8Array, UInt16Array,
+    };
+    use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{UInt8Type, UInt16Type};
     use std::sync::Arc;
 
     #[test]
@@ -942,5 +1016,293 @@ mod tests {
         assert_eq!("a", accessor.value_at(1).unwrap());
         assert_eq!("b", accessor.value_at(2).unwrap());
         assert_eq!("c", accessor.value_at(3).unwrap());
+    }
+
+    /// Scenario: UInt8 and UInt16 dictionary arrays contain a valid key pointing to a null
+    /// BinaryArray, FixedSizeBinaryArray, StringArray, or Int64Array value (with nonempty backing
+    /// bytes for byte/string arrays), alongside a valid key pointing to a valid value and a null
+    /// key.
+    /// Guarantees: Borrowed accessors (`slice_at`, `str_at`) and `is_valid` treat both the null
+    /// dictionary value (matching `value_at`) and the null key as null, while returning the exact
+    /// value and `true` for the valid entry.
+    #[test]
+    fn test_dictionary_borrowed_accessors_check_value_validity() {
+        let nulls = Some(NullBuffer::from(vec![false, true]));
+
+        let bin_values = Arc::new(
+            BinaryArray::try_new(
+                OffsetBuffer::from_lengths([5, 3]),
+                Buffer::from_slice_ref(b"staleok!"),
+                nulls.clone(),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                bin_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                bin_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = ByteArrayAccessor::try_new(&dict).unwrap();
+            let ByteArrayAccessor::Binary(inner) = &accessor else {
+                panic!("expected binary accessor");
+            };
+            assert!(!inner.is_valid(0));
+            assert!(inner.is_valid(1));
+            assert!(!inner.is_valid(2));
+            assert_eq!(accessor.slice_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.slice_at(1), Some(b"ok!".as_slice()));
+            assert_eq!(accessor.slice_at(2), None);
+        }
+
+        let fsb_values = Arc::new(
+            FixedSizeBinaryArray::try_new(4, Buffer::from_slice_ref(b"stalok!!"), nulls.clone())
+                .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                fsb_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                fsb_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = ByteArrayAccessor::try_new(&dict).unwrap();
+            let ByteArrayAccessor::FixedSizeBinary(inner) = &accessor else {
+                panic!("expected fixed-size binary accessor");
+            };
+            assert!(!inner.is_valid(0));
+            assert!(inner.is_valid(1));
+            assert!(!inner.is_valid(2));
+            assert_eq!(accessor.slice_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.slice_at(1), Some(b"ok!!".as_slice()));
+            assert_eq!(accessor.slice_at(2), None);
+        }
+
+        let str_values = Arc::new(
+            StringArray::try_new(
+                OffsetBuffer::from_lengths([5, 2]),
+                Buffer::from_slice_ref(b"staleok"),
+                nulls.clone(),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                str_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                str_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = StringArrayAccessor::try_new(&dict).unwrap();
+            assert!(!accessor.is_valid(0));
+            assert!(accessor.is_valid(1));
+            assert!(!accessor.is_valid(2));
+            assert_eq!(accessor.str_at(0), None);
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.str_at(1), Some("ok"));
+            assert_eq!(accessor.str_at(2), None);
+        }
+
+        let int_values =
+            Arc::new(Int64Array::new(ScalarBuffer::from(vec![42, 7]), nulls)) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                int_values.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                int_values,
+            )) as ArrayRef,
+        ] {
+            let accessor = Int64ArrayAccessor::try_new(&dict).unwrap();
+            assert!(!accessor.is_valid(0));
+            assert!(accessor.is_valid(1));
+            assert!(!accessor.is_valid(2));
+            assert_eq!(accessor.value_at(0), None);
+            assert_eq!(accessor.value_at(1), Some(7));
+            assert_eq!(accessor.value_at(2), None);
+        }
+    }
+
+    /// Scenario: Inspect dictionary values, valid dictionary indices/entries, raw Arrow array
+    /// handles, and out-of-bounds indices via `MaybeDictArrayAccessor` and `ByteArrayAccessor`
+    /// across native, `UInt8`, and `UInt16` dictionary encodings with null keys and null values.
+    /// Guarantees: Native arrays return `None` for dictionary metadata/indices and expose the
+    /// native array via `as_array`, dictionary arrays return resolved dictionary values/lengths,
+    /// check both key and value validity in `valid_dict_idx`/`valid_dict_entry`, and return `None`
+    /// without panicking on out-of-bounds indices.
+    #[test]
+    fn test_accessor_dict_introspection_and_as_array() {
+        let native_str: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let str_acc = StringArrayAccessor::try_new(&native_str).unwrap();
+        assert!(str_acc.dict_values().is_none());
+        assert_eq!(str_acc.valid_dict_idx(0), None);
+        assert_eq!(str_acc.as_array().len(), 2);
+        assert_eq!(str_acc.str_at(0), Some("a"));
+        assert_eq!(str_acc.str_at(1), None);
+        assert_eq!(str_acc.str_at(2), None);
+
+        let str_vals = Arc::new(StringArray::from(vec![None, Some("ok")])) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                str_vals.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                str_vals,
+            )) as ArrayRef,
+        ] {
+            let acc = StringArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(acc.dict_values().unwrap().len(), 2);
+            assert_eq!(acc.as_array().len(), 3);
+            assert_eq!(acc.valid_dict_idx(0), None);
+            assert_eq!(acc.valid_dict_idx(1), Some(1));
+            assert_eq!(acc.valid_dict_idx(2), None);
+            assert_eq!(acc.valid_dict_idx(3), None);
+            assert_eq!(acc.str_at(3), None);
+        }
+
+        let native_bin: ArrayRef = Arc::new(BinaryArray::from_opt_vec(vec![Some(b"xy"), None]));
+        let bin_acc = ByteArrayAccessor::try_new(&native_bin).unwrap();
+        assert_eq!(bin_acc.dict_len(), None);
+        assert_eq!(bin_acc.valid_dict_entry(0), None);
+        assert_eq!(bin_acc.as_array().len(), 2);
+        assert_eq!(bin_acc.slice_at(0), Some(b"xy".as_slice()));
+        assert_eq!(bin_acc.slice_at(2), None);
+
+        let native_fsb: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some([1u8, 2]), None].into_iter(),
+                2,
+            )
+            .unwrap(),
+        );
+        let fsb_acc = ByteArrayAccessor::try_new(&native_fsb).unwrap();
+        assert_eq!(fsb_acc.dict_len(), None);
+        assert_eq!(fsb_acc.valid_dict_entry(0), None);
+        assert_eq!(fsb_acc.as_array().len(), 2);
+        assert_eq!(fsb_acc.slice_at(0), Some(&[1u8, 2][..]));
+        assert_eq!(fsb_acc.slice_at(2), None);
+
+        let nulls = Some(NullBuffer::from(vec![false, true]));
+        let bin_vals = Arc::new(
+            BinaryArray::try_new(
+                OffsetBuffer::from_lengths([5, 3]),
+                Buffer::from_slice_ref(b"staleok!"),
+                nulls.clone(),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                bin_vals.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                bin_vals,
+            )) as ArrayRef,
+        ] {
+            let acc = ByteArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(acc.dict_len(), Some(2));
+            assert_eq!(acc.as_array().len(), 3);
+            assert_eq!(acc.valid_dict_entry(0), None);
+            assert_eq!(acc.valid_dict_entry(1), Some((1, b"ok!".as_slice())));
+            assert_eq!(acc.valid_dict_entry(2), None);
+            assert_eq!(acc.valid_dict_entry(3), None);
+            assert_eq!(acc.slice_at(3), None);
+        }
+
+        let fsb_vals = Arc::new(
+            FixedSizeBinaryArray::try_new(4, Buffer::from_slice_ref(b"stalok!!"), nulls).unwrap(),
+        ) as ArrayRef;
+        for dict in [
+            Arc::new(DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                fsb_vals.clone(),
+            )) as ArrayRef,
+            Arc::new(DictionaryArray::<UInt16Type>::new(
+                UInt16Array::from(vec![Some(0), Some(1), None]),
+                fsb_vals,
+            )) as ArrayRef,
+        ] {
+            let acc = ByteArrayAccessor::try_new(&dict).unwrap();
+            assert_eq!(acc.dict_len(), Some(2));
+            assert_eq!(acc.as_array().len(), 3);
+            assert_eq!(acc.valid_dict_entry(0), None);
+            assert_eq!(acc.valid_dict_entry(1), Some((1, b"ok!!".as_slice())));
+            assert_eq!(acc.valid_dict_entry(2), None);
+            assert_eq!(acc.valid_dict_entry(3), None);
+            assert_eq!(acc.slice_at(3), None);
+        }
+
+        // Sliced dictionary arrays (offset > 0) keep full dictionary values while shifting keys.
+        let sliced_str_dict: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                Arc::new(StringArray::from(vec![Some("drop"), Some("keep")])),
+            )
+            .slice(1, 2),
+        );
+        let sliced_str_acc = StringArrayAccessor::try_new(&sliced_str_dict).unwrap();
+        assert_eq!(sliced_str_acc.as_array().len(), 2);
+        assert_eq!(sliced_str_acc.dict_values().unwrap().len(), 2);
+        assert_eq!(sliced_str_acc.valid_dict_idx(0), Some(1));
+        assert_eq!(sliced_str_acc.str_at(0), Some("keep"));
+        assert_eq!(sliced_str_acc.valid_dict_idx(1), None);
+        assert_eq!(sliced_str_acc.valid_dict_idx(2), None);
+        assert_eq!(sliced_str_acc.str_at(2), None);
+
+        let sliced_bin_dict: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::new(
+                UInt8Array::from(vec![Some(0), Some(1), None]),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"drop"),
+                    Some(b"keep"),
+                ])),
+            )
+            .slice(1, 2),
+        );
+        let sliced_bin_acc = ByteArrayAccessor::try_new(&sliced_bin_dict).unwrap();
+        assert_eq!(sliced_bin_acc.as_array().len(), 2);
+        assert_eq!(sliced_bin_acc.dict_len(), Some(2));
+        assert_eq!(
+            sliced_bin_acc.valid_dict_entry(0),
+            Some((1, b"keep".as_slice()))
+        );
+        assert_eq!(sliced_bin_acc.valid_dict_entry(1), None);
+        assert_eq!(sliced_bin_acc.valid_dict_entry(2), None);
+        assert_eq!(sliced_bin_acc.slice_at(2), None);
+
+        // Zero-length native and dictionary arrays return None cleanly at index 0.
+        let empty_str: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        let empty_str_acc = StringArrayAccessor::try_new(&empty_str).unwrap();
+        assert_eq!(empty_str_acc.as_array().len(), 0);
+        assert_eq!(empty_str_acc.str_at(0), None);
+        assert_eq!(empty_str_acc.valid_dict_idx(0), None);
+
+        let empty_dict_bin: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from(Vec::<Option<u8>>::new()),
+            Arc::new(BinaryArray::from_opt_vec(Vec::<Option<&[u8]>>::new())),
+        ));
+        let empty_dict_bin_acc = ByteArrayAccessor::try_new(&empty_dict_bin).unwrap();
+        assert_eq!(empty_dict_bin_acc.as_array().len(), 0);
+        assert_eq!(empty_dict_bin_acc.dict_len(), Some(0));
+        assert_eq!(empty_dict_bin_acc.valid_dict_entry(0), None);
+        assert_eq!(empty_dict_bin_acc.slice_at(0), None);
     }
 }
