@@ -137,7 +137,10 @@ fn projection_and_internal_progress_are_independent() {
     assert_eq!(other.expected_committed_offset, 0);
     assert_eq!(other.new_committed_offset, 5);
     assert_eq!(other.new_committed_frontier_guard, other_guard);
-    assert_ne!(p.new_committed_frontier_guard, other.new_committed_frontier_guard);
+    assert_ne!(
+        p.new_committed_frontier_guard,
+        other.new_committed_frontier_guard
+    );
     assert_eq!(p.new_framing_resume, cp::FramingResume::Clean);
     let request = decode(batch);
     let logs = &request.resource_logs[0].scope_logs[0].log_records;
