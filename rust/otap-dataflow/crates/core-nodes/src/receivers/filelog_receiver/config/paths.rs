@@ -36,6 +36,7 @@ enum DirectoryRule {
 
 impl PathPolicy {
     /// Create a second worker-owned policy with fresh single-owner regex scratch.
+    #[cfg(target_os = "linux")]
     pub(crate) fn clone_for_worker(&self) -> Self {
         Self {
             includes: self.includes.as_ref().map(GlobProgram::clone_for_worker),

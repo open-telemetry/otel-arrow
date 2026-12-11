@@ -36,6 +36,7 @@ impl GlobProgram {
     pub fn observed_scratch_bytes(&self) -> usize {
         self.cache.borrow().memory_usage()
     }
+    #[cfg(target_os = "linux")]
     pub fn clone_for_worker(&self) -> Self {
         let regex = self.regex.clone();
         let cache = RefCell::new(regex.create_cache());
@@ -97,6 +98,7 @@ impl IndexedGlobProgram {
     pub fn observed_scratch_bytes(&self) -> usize {
         self.cache.borrow().memory_usage()
     }
+    #[cfg(target_os = "linux")]
     pub fn clone_for_worker(&self) -> Self {
         let regex = self.regex.clone();
         let cache = RefCell::new(regex.create_cache());
