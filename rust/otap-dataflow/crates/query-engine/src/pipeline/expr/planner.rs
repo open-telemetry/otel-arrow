@@ -1251,16 +1251,36 @@ impl<'a> ExprPlanner<'a> {
         dict_downcast: bool,
     ) -> Result<ScopedExpr> {
         let possible_scope = try_combine_scopes(&left, &right);
+
+        // In order to use a single DF expr for the evaluation both sides of the binary comparison
+        // expression must tolerate having null projected in place of missing columns so we can
+        // correctly compare `null == null`. IF one side wouldn't tolerate this (e.g. for exprs like
+        // `substring(col, x) == ...`, we need to eval both sides separately and allow null
+        // propagation to produce the null result.
         let both_sides_null_tolerant = is_null_tolerant_scoped_df_expr(&left.expr)
             && is_null_tolerant_scoped_df_expr(&right.expr);
 
+        // we also want to avoid doing a "eval both sides separately and join" if the record type
+        // we're planning for is the attributes batch, as it doesn't support JoinAndEval.
+        let should_avoid_split_eval = both_sides_null_tolerant || self.record_type.is_attribute();
 
-        let func_invocation = if possible_scope.is_some()
-            && both_sides_null_tolerant
-            && let Some(left_expr) = left.expr.as_df_eval_expr_ref().cloned()
-            && let Some(right_expr) = right.expr.as_df_eval_expr_ref().cloned()
-        {
-            CompareFunc::new_expr(left_expr, op, right_expr, case_sensitive)
+        // Combining also requires a combinable scope and both operands to be datafusion leaf
+        // exprs so they can be compared directly; otherwise each operand becomes its own join
+        // child.
+        let combined = match (
+            possible_scope,
+            should_avoid_split_eval,
+            left.expr.as_df_eval_expr_ref().cloned(),
+            right.expr.as_df_eval_expr_ref().cloned(),
+        ) {
+            (Some(scope), true, Some(left_expr), Some(right_expr)) => {
+                Some((scope, left_expr, right_expr))
+            }
+            _ => None,
+        };
+
+        let func_invocation = if let Some((_, left_expr, right_expr)) = &combined {
+            CompareFunc::new_expr(left_expr.clone(), op, right_expr.clone(), case_sensitive)
         } else {
             CompareFunc::new_expr(
                 col(arg_column_name(0)),
@@ -1283,9 +1303,7 @@ impl<'a> ExprPlanner<'a> {
             projection_opts.default_null_columns = true
         };
 
-        if let Some(scope) = possible_scope
-            && both_sides_null_tolerant
-        {
+        if let Some((scope, _, _)) = combined {
             return Ok(ScopedExpr::Eval {
                 scope,
                 eval: leaf_eval,
