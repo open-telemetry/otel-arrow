@@ -284,6 +284,8 @@ pub struct Framing {
     pub multiline: Multiline,
     /// `max_multiline_lines` in the Phase 1 configuration contract.
     pub max_multiline_lines: u32,
+    /// Optional containerd CRI partial-line reassembly settings.
+    pub cri: Cri,
 }
 impl Default for Framing {
     fn default() -> Self {
@@ -294,8 +296,17 @@ impl Default for Framing {
             force_flush_period: Duration::ZERO,
             multiline: Multiline::default(),
             max_multiline_lines: 500,
+            cri: Cri::default(),
         }
     }
+}
+
+/// Opt-in containerd CRI `P`/`F` header parsing and partial-line reassembly.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cri {
+    /// Enable containerd CRI partial-line reassembly for UTF-8 and ASCII logs.
+    pub enabled: bool,
 }
 
 /// Parsed multiline settings; defaults do not imply validation.

@@ -29,6 +29,7 @@ fn config() -> StoreConfig {
         max_log_size_behavior: MaxLogSizeBehavior::Split,
         max_multiline_lines: 100,
         force_flush_period_millis: 0,
+        cri_enabled: false,
     };
     StoreConfig {
         replay: ReplayConfig::new(100, 1024 * 1024, &profile).expect("valid test configuration"),
