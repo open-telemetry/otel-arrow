@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: Add opt-in containerd CRI partial-line (P/F) reassembly under framing.cri.enabled to the filelog receiver.
+issues: [2844, 4896]
+subtext: Disabled by default with zero inline or runtime overhead. Requires utf-8 or ascii encoding and preserves the first chunk header, flipping P to F on completion (retaining P on idle flush).

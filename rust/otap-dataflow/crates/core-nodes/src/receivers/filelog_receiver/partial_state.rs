@@ -3,15 +3,17 @@
 
 //! Shared partial-state layout and accounting for configuration and scheduling.
 
-use super::{framer::LineFramer, multiline::MultilineFramer};
+use super::{cri::CriFramer, framer::LineFramer, multiline::MultilineFramer};
 use std::collections::VecDeque;
 
 // Inline storage is included in every conservative slot, avoiding a separate
 // allocation and pointer chase for the framer on each capacity admission.
+// Box CriFramer so disabling CRI adds zero inline overhead to Partial.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Framing {
     Line(LineFramer),
     Multiline(MultilineFramer),
+    Cri(Box<CriFramer>),
 }
 
 pub(crate) struct Partial {
