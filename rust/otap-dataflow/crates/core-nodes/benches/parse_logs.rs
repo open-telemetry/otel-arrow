@@ -34,6 +34,7 @@ fn main() {
     let limits = json!({"max_input_bytes":1048576,"max_scratch_bytes":8388608,
         "max_pattern_bytes":4096,"max_compiled_regex_bytes":1048576,"max_json_depth":32,"max_entries":4096});
     json_width_probe(&mut output, &limits);
+    attributes_scratch_probe(&mut output, &limits);
     if std::env::args().any(|argument| argument == "--json-width-only") {
         return;
     }
@@ -208,6 +209,69 @@ fn json_width_probe(output: &mut impl Write, limits: &serde_json::Value) {
             "mode=json_width fields={fields} input_bytes={} requested_peak_bytes={peak} reserved_bytes={bound} rejected_peak_bytes={rejected_peak} iterations={iterations} records_per_second={records_per_second:.1} nanos_per_field={nanos_per_field:.1}",
             input.len(),
         ).expect("write JSON width result");
+    }
+}
+
+fn attributes_scratch_probe(output: &mut impl Write, limits: &serde_json::Value) {
+    let wide_json = serde_json::to_string(
+        &(0..4096)
+            .map(|i| (format!("k{i}"), json!(i)))
+            .collect::<serde_json::Map<_, _>>(),
+    )
+    .expect("serialize wide json");
+    let float_json = serde_json::to_string(&json!({"vals": vec![1e15; 1024]})).expect("floats");
+    let nested_json = json!({"a": {"b": "x".repeat(4096)}}).to_string();
+    let nested_regex = format!(
+        "{}.*{}",
+        (0..16).map(|i| format!("(?P<g{i}>")).collect::<String>(),
+        ")".repeat(16)
+    );
+    let regex_input = "a".repeat(2048);
+    let unpack = json!({"format":"json","on_error":"preserve","limits":limits,"attributes":{"unpack_all":true}});
+    let cases = [
+        ("json_wide_unpack_all", unpack.clone(), wide_json.as_str()),
+        ("json_nested_floats_unpack_all", unpack, float_json.as_str()),
+        (
+            "json_overlapping_mappings",
+            json!({"format":"json","on_error":"preserve","limits":limits,
+                "attributes":{"unpack_all":true,"mapping":{"":"root","/a":"sub_a","/a/b":"sub_b"}}}),
+            nested_json.as_str(),
+        ),
+        (
+            "regex_overlapping_captures",
+            json!({"format":"regex","pattern":nested_regex,"on_error":"preserve","limits":limits,
+                "attributes":{"unpack_all":true}}),
+            regex_input.as_str(),
+        ),
+    ];
+    for (name, mut config, input) in cases {
+        let bound = BenchLogParser::new(config.clone()).scratch_bound(input);
+        let measure = |cfg| {
+            let parser = BenchLogParser::new(cfg);
+            let profiler = dhat::Profiler::builder().testing().build();
+            let ok = parser.parse(input);
+            let peak = dhat::HeapStats::get().max_bytes;
+            drop(profiler);
+            (ok, peak)
+        };
+        config["limits"]["max_scratch_bytes"] = bound.into();
+        let (ok, peak) = measure(config.clone());
+        assert!(
+            ok && peak <= bound,
+            "{name}: ok={ok} peak={peak} bound={bound}"
+        );
+        config["limits"]["max_scratch_bytes"] = (bound - 1).into();
+        let (ok, rejected_peak) = measure(config);
+        assert!(
+            !ok && rejected_peak == 0,
+            "{name}: ok={ok} rejected_peak={rejected_peak}"
+        );
+        writeln!(
+            output,
+            "mode=attributes_scratch case={name} input_bytes={} requested_peak_bytes={peak} reserved_bytes={bound} rejected_peak_bytes={rejected_peak}",
+            input.len()
+        )
+        .expect("write attributes scratch result");
     }
 }
 
