@@ -117,6 +117,10 @@ pub enum RecordEnding {
     Idle,
     /// The caller confirmed permanent rotation EOF; terminal-unterminated evidence.
     PermanentEof,
+    /// A containerd CRI logical line completed on its `F` frame.
+    CriComplete,
+    /// Buffered CRI partial state flushed before a stream switch or non-CRI line.
+    CriBoundary,
 }
 
 /// Correlation coordinates; projection adds durable file identity and epoch.

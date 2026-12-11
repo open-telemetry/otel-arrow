@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: Enable nonzero framing.force_flush_period with EOF-gated idle partial flush in the experimental filelog receiver.
+issues: [2844, 4896]
+subtext: Buffered multiline records and unterminated physical lines now flush after framing.force_flush_period of inactivity at EOF; arriving bytes cancel the timer before expiry.
