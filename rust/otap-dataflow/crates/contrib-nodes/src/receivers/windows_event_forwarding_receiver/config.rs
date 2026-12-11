@@ -119,12 +119,15 @@ pub struct Limits {
     pub max_bookmark_bytes: usize,
     /// Maximum source identities with retained state.
     pub max_sources: usize,
+    /// Maximum accepted connections, including handshakes and requests awaiting feedback.
+    pub max_connections: usize,
     /// Maximum unresolved WEF batches across all sources.
     pub max_in_flight_batches: usize,
     /// Combined deadline for delivery conversion, downstream enqueue, and feedback.
     #[serde(with = "humantime_serde")]
     pub feedback_timeout: Duration,
-    /// Maximum time reading an HTTP request.
+    /// Maximum time reading HTTP headers and body. Also contributes a response
+    /// write allowance to the finite total HTTP connection deadline.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
     /// Maximum time establishing mutual TLS.
@@ -140,7 +143,10 @@ impl Default for Limits {
             max_event_bytes: 1024 * 1024,   // 1 MiB per event XML fragment.
             max_bookmark_bytes: 64 * 1024,  // 64 KiB per bookmark.
             max_sources: 1024,              // 1,024 source identities, not bytes.
-            max_in_flight_batches: 64,      // 64 unresolved batches across all sources.
+            // Match default batch concurrency, but independently cap connections
+            // during TLS handshakes, idle reads, and response writes as well.
+            max_connections: 64,
+            max_in_flight_batches: 64, // 64 unresolved batches across all sources.
             feedback_timeout: thirty_seconds(),
             request_timeout: thirty_seconds(),
             handshake_timeout: Duration::from_secs(10),
@@ -208,6 +214,7 @@ impl Config {
             limits.max_event_bytes,
             limits.max_bookmark_bytes,
             limits.max_sources,
+            limits.max_connections,
             limits.max_in_flight_batches,
             subscription.max_envelope_size_bytes,
         ]
@@ -669,6 +676,9 @@ limits:
         assert!(config.validate().is_err());
         config.tls.client_ca_files = client_ca_files;
         config.limits.max_sources = 0;
+        assert!(config.validate().is_err());
+        config.limits = Limits::default();
+        config.limits.max_connections = 0;
         assert!(config.validate().is_err());
         config.limits = Limits::default();
         assert_eq!(config.limits.max_request_bytes, 1024 * 1024);
