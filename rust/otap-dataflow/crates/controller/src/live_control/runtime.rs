@@ -123,6 +123,13 @@ impl<
             pipeline_key.core_id,
         )?;
         pipeline_ctx.set_topic_set(topic_set);
+        if deployment.resolved.role == ResolvedPipelineRole::Regular
+            && let Some(scoped_capabilities) = self
+                .scoped_extension_catalog()
+                .and_then(|catalog| catalog.for_group(&pipeline_key.pipeline_group_id))
+        {
+            pipeline_ctx.set_scoped_shared_capabilities(scoped_capabilities);
+        }
         pipeline_ctx
             .set_listener_group_snapshot_arc(Arc::clone(&deployment.listener_group_snapshot));
         pipeline_ctx.set_compiled_context_bindings(Arc::clone(&deployment.context_bindings));
