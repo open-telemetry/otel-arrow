@@ -188,8 +188,19 @@ impl TransformProcessor {
             }
             Query::Ottl(ottl_config) => {
                 let mut transforms = Vec::new();
-                if let Some(log_statements) = &ottl_config.log_statements {
-                    for statement in log_statements {
+
+                // OTTL statements carry no source keyword, so the signal context
+                // is fixed per statement list rather than inferred like KQL/OPL.
+                let statement_lists = [
+                    (ottl_config.log_statements.as_ref(), SignalKind::Logs),
+                    (ottl_config.trace_statements.as_ref(), SignalKind::Traces),
+                ];
+
+                for (statements, signal_kind) in statement_lists {
+                    let Some(statements) = statements else {
+                        continue;
+                    };
+                    for statement in statements {
                         let pipeline_expr =
                             OttlParser::parse_with_options(statement, parser_options.clone())
                                 .map_err(map_parser_err)?
@@ -197,7 +208,7 @@ impl TransformProcessor {
 
                         let pipeline_options = PipelineOptions {
                             filter_attribute_keys_case_sensitive,
-                            signal_context: SignalContext::Single(SignalKind::Logs),
+                            signal_context: SignalContext::Single(signal_kind),
                             node_bindings: Arc::clone(&node_bindings),
                         };
                         transforms.push(Transform {
@@ -1305,6 +1316,107 @@ mod test {
             ],
             runtime,
         );
+    }
+
+    /// Scenario: An OTTL `trace_statements` set statement transforms one incoming traces message.
+    /// Guarantees: The span's targeted field is updated and the operation is reported once as a
+    /// successful OTTL operation on the `traces` signal.
+    #[test]
+    fn test_ottl_trace_statements() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let telemetry_registry = runtime.metrics_registry();
+        let metrics_reporter = runtime.metrics_reporter();
+        let processor = try_create_with_config(
+            json!({
+                "ottl": {
+                    "trace_statements": ["set(span.name, \"renamed\")"]
+                }
+            }),
+            &runtime,
+        )
+        .expect("created processor");
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                let span = Span::build()
+                    .name("original")
+                    .trace_id([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .span_id([0, 0, 0, 0, 0, 0, 0, 0])
+                    .status(Status {
+                        message: String::new(),
+                        code: 0,
+                    })
+                    .finish();
+                let otap_batch = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+                    resource_spans: vec![ResourceSpans::new(
+                        Resource::default(),
+                        vec![ScopeSpans::new(
+                            InstrumentationScope::default(),
+                            vec![span.clone()],
+                        )],
+                    )],
+                }));
+
+                let pdata = OtapPdata::new_default(otap_batch.into());
+                ctx.process(Message::PData(pdata))
+                    .await
+                    .expect("no process error");
+
+                let out = ctx
+                    .drain_pdata()
+                    .await
+                    .into_iter()
+                    .map(OtapPdata::payload)
+                    .map(OtapArrowRecords::try_from_with_default)
+                    .map(Result::unwrap);
+                let otap_batch = out.into_iter().next().unwrap();
+                let result = otap_to_otlp(&otap_batch);
+
+                match result {
+                    OtlpProtoMessage::Traces(traces_data) => {
+                        assert_eq!(traces_data.resource_spans.len(), 1);
+                        assert_eq!(traces_data.resource_spans[0].scope_spans.len(), 1);
+                        assert_eq!(
+                            &traces_data.resource_spans[0].scope_spans[0].spans[0],
+                            &Span {
+                                name: "renamed".into(),
+                                ..span
+                            }
+                        );
+                    }
+                    invalid => {
+                        panic!(
+                            "invalid signal type from output. Expected traces, received {invalid:?}"
+                        )
+                    }
+                }
+
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter,
+                }))
+                .await
+                .expect("collect transform metrics");
+            })
+            .validate(|_ctx| async move {
+                telemetry_registry
+                    .flush_pending_metrics()
+                    .await
+                    .expect("flush transform metrics");
+
+                let points = transform_metric_points(&telemetry_registry);
+                assert_eq!(
+                    transform_metric_value(
+                        &points,
+                        "operations",
+                        &[
+                            ("language", "ottl"),
+                            ("signal", "traces"),
+                            ("outcome", "success"),
+                        ],
+                    ),
+                    Some(1)
+                );
+            });
     }
 
     #[test]
