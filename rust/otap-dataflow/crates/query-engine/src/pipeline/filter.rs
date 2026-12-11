@@ -6831,4 +6831,37 @@ mod test {
             &[present]
         );
     }
+
+    /// Scenario: `substring(attributes["missing"], 0, 1) =~ "x"` where the attribute key is
+    /// absent, comparing a function over the absent attribute against a string literal.
+    /// Guarantees: the literal operand keeps its own scope, so the comparison is `null =~ "x"`
+    /// (the row is dropped) rather than `null =~ null` (which would keep every record).
+    #[tokio::test]
+    async fn test_filter_function_over_absent_attribute_equals_literal() {
+        let matching = LogRecord::build()
+            .event_name("1")
+            .attributes(vec![KeyValue::new("key", AnyValue::new_string("xray"))])
+            .finish();
+        let no_key = LogRecord::build().event_name("2").finish();
+
+        // Whole batch lacks the attribute key: the comparison must drop the row, not keep it.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where substring(attributes["missing"], 0, 1) =~ "x""#,
+            to_logs_data(vec![no_key.clone()]),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        // Mixed batch: only the record whose attribute value begins with "x" is kept; the record
+        // lacking the key is dropped rather than retained via `null =~ null`.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where substring(attributes["key"], 0, 1) =~ "x""#,
+            to_logs_data(vec![no_key, matching.clone()]),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[matching]
+        );
+    }
 }
