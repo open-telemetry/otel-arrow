@@ -64,6 +64,7 @@ pub(super) struct WorkerInputs {
     pub(super) settings: ValidatedInputs,
     pub(super) store: CheckpointStore,
     pub(super) scanner: Scanner<PathPolicy>,
+    pub(super) opener: Scanner<PathPolicy>,
 }
 
 impl WorkerInputs {
@@ -183,26 +184,26 @@ impl WorkerInputs {
             .filter(|root| seen.insert(root.as_os_str()))
             .cloned()
             .collect();
-        let scanner = Scanner::with_probe(
-            ScanConfig {
-                recursive: config.recursive,
-                include_roots,
-                exclusion_roots: paths.exclude_roots().to_vec(),
-                symlinks: if config.follow_symlinks {
-                    SymlinkPolicy::Follow
-                } else {
-                    SymlinkPolicy::Reject
-                },
-                checkpoint_namespace,
-                limits,
+        let scan_config = ScanConfig {
+            recursive: config.recursive,
+            include_roots,
+            exclusion_roots: paths.exclude_roots().to_vec(),
+            symlinks: if config.follow_symlinks {
+                SymlinkPolicy::Follow
+            } else {
+                SymlinkPolicy::Reject
             },
-            paths,
-            verification,
-        )?;
+            checkpoint_namespace,
+            limits,
+        };
+        let opener =
+            Scanner::with_probe(scan_config.clone(), paths.clone_for_worker(), verification)?;
+        let scanner = Scanner::with_probe(scan_config, paths, verification)?;
         Ok(Self {
             settings,
             store,
             scanner,
+            opener,
         })
     }
 }

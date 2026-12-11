@@ -113,6 +113,8 @@ struct Sink {
     blocked: bool,
     stop_at: Option<usize>,
     reject: bool,
+    failed: bool,
+    fail_on_offer: bool,
     hold: bool,
     unresolved: BTreeSet<(ReaderKey, u32)>,
     preflights: usize,
@@ -120,7 +122,7 @@ struct Sink {
 impl BatchSink for Sink {
     fn preflight(&mut self, _: ReaderKey, _: u32) -> Flow {
         self.preflights += 1;
-        if self.blocked {
+        if self.blocked || self.failed {
             Flow::Stop
         } else {
             Flow::Continue
@@ -135,6 +137,10 @@ impl BatchSink for Sink {
             let _ = self.unresolved.insert((output.key, output.epoch));
         }
         self.frames.push(output);
+        if self.fail_on_offer {
+            self.failed = true;
+            return Ok(Flow::Continue);
+        }
         if self.stop_at == Some(self.frames.len()) {
             self.blocked = true;
             Ok(Flow::Stop)
@@ -144,6 +150,9 @@ impl BatchSink for Sink {
     }
     fn unresolved(&self, key: ReaderKey, epoch: u32) -> bool {
         self.unresolved.contains(&(key, epoch))
+    }
+    fn failed(&self) -> bool {
+        self.failed
     }
 }
 fn line() -> LineConfig {

@@ -744,3 +744,417 @@ fn unpin_during_eviction_reaches_the_newly_eligible_resident() {
         }
     }
 }
+
+/// Scenario: A rotated reader hits EOF with an unterminated trailing line.
+/// Guarantees: `complete_permanent_eof` flushes the trailing line, and after applied progress `retire` frees the slot and handle.
+#[test]
+fn complete_permanent_eof_flushes_unterminated_line_and_allows_retire() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"first\ntrailing"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = lifecycle_sink(&s, now);
+    let key = ReaderKey(0, 0);
+    let mut reached_eof = false;
+    for _ in 0..16 {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "unexpected turn before EOF: {:?}",
+            turn.reason
+        );
+        if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
+            break;
+        }
+    }
+    assert!(reached_eof, "reader should reach EOF within bounded turns");
+    assert!(s.complete_permanent_eof(key, &mut sink).unwrap());
+    // With `lifecycle_sink`'s 300-byte batch cap, the flushed unterminated line
+    // triggers carry-over after `"first\n"` (offset 6). Release both batches.
+    sink.builder.seal().unwrap();
+    let first = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(sink.builder.retained().unwrap().record_count, 1);
+    assert_eq!(first[0].new_committed_offset, 6);
+    sink.builder.release_applied(&first, now).unwrap();
+
+    sink.builder.seal().unwrap();
+    let second = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(sink.builder.retained().unwrap().record_count, 1);
+    assert_eq!(second[0].new_committed_offset, 14);
+    sink.builder.release_applied(&second, now).unwrap();
+
+    let applied = record(&s, key);
+    s.observe_applied(key, &applied).unwrap();
+    s.retire(key, &mut sink).unwrap().release().unwrap();
+    assert_eq!(s.slots, 0);
+    assert_eq!(s.io.opens.get(), 0);
+}
+
+/// Scenario: A reader parked on its EOF reprobe timer is woken explicitly when rotation begins.
+/// Guarantees: `wake_reader` moves the reader back to `ready` immediately and delivers newly appended bytes before the timer expires.
+#[test]
+fn wake_reader_moves_parked_reader_to_ready_immediately() {
+    let now = Instant::now();
+    let mut s = scheduler(&[b"one\n"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink = Sink::default();
+    park_at_eof(&mut s, &mut sink, 1, now);
+    assert_eq!(sink.frames.len(), 1);
+    s.io.files[0].bytes.extend_from_slice(b"trailing\n");
+    // Without waking, the reader would remain idle until `eof_interval`.
+    assert!(matches!(
+        s.turn(now, permission(), &mut sink, Waker::noop(), || false)
+            .reason,
+        Reason::Idle
+    ));
+    s.wake_reader(ReaderKey(0, 0));
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"trailing");
+}
+
+/// Scenario: A file shrinks while speculative unterminated bytes remain buffered after an applied line.
+/// Guarantees: `discard_for_reset` drops speculative partial state, returns the lease and resident handle, and allows re-admission on the next generation.
+#[test]
+fn discard_for_reset_discards_speculative_partial_and_returns_handle() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"ok\nspeculative"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = lifecycle_sink(&s, now);
+    let key = ReaderKey(0, 0);
+    let mut reached_eof = false;
+    for _ in 0..16 {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "unexpected turn before EOF: {:?}",
+            turn.reason
+        );
+        if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
+            break;
+        }
+    }
+    assert!(reached_eof, "reader should reach EOF within bounded turns");
+    sink.builder.seal().unwrap();
+    let progress = sink.builder.retained().unwrap().progress.clone();
+    assert_eq!(progress[0].new_committed_offset, 3);
+    sink.builder.release_applied(&progress, now).unwrap();
+    let mut applied = record(&s, key);
+    applied.committed_offset = 3;
+    applied.committed_frontier_guard =
+        CommittedFrontierGuard::compute(3, b"ok\n").expect("frontier guard");
+    s.observe_applied(key, &applied).unwrap();
+
+    // Truncate below the uncommitted frontier so the next reprobe halts with `Shrunk`.
+    s.io.files[0].bytes.clear();
+    let next = s.next_deadline(permission(), &sink).unwrap();
+    let turn = s.turn(next, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(
+        turn.reason,
+        Reason::Transition(Transition::Shrunk)
+    ));
+
+    // `retire` refuses because speculative bytes exist, whereas `discard_for_reset` succeeds.
+    assert_eq!(
+        s.retire(key, &mut sink).unwrap_err(),
+        LifecycleRefusal::Unfinished
+    );
+    let (lease, handle) = s
+        .discard_for_reset(key, &mut sink, cp::FramingResume::Clean)
+        .unwrap();
+    assert!(handle.is_some());
+    drop(handle);
+    assert_eq!(s.slots, 0);
+    let next_key = s.admit(seed(lease, 99)).unwrap();
+    assert_ne!(next_key, key);
+}
+
+/// Scenario: Multiline start-pattern and end-pattern readers reach permanent EOF while the sink returns `Flow::Stop`.
+/// Guarantees: `complete_permanent_eof` pauses and resumes cleanly across `Flow::Stop`, latches `sink_stopped` even when `complete` is true on the final frame, and releases partial slots once complete.
+#[test]
+fn complete_permanent_eof_flushes_multiline_and_handles_flow_stop() {
+    let now = Instant::now();
+    let start_cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 16,
+            mode: GroupingMode::Start,
+        },
+        BoundaryPattern::compile("^START", PatternMode::Text).unwrap(),
+    );
+    let mut s = scheduler(&[b"START one\ncont\nSTART two"], 64, 64, 1, 1, start_cfg);
+    let mut sink = Sink::default();
+    let key = ReaderKey(0, 0);
+    park_at_eof(&mut s, &mut sink, 1, now);
+    assert!(sink.frames.is_empty());
+
+    // Stop the sink on the first frame so `complete_permanent_eof` yields `Ok(false)`.
+    sink.stop_at = Some(1);
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert!(s.sink_stopped);
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"START one\ncont");
+
+    // Calling again while still blocked stays paused without re-emitting.
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert_eq!(sink.frames.len(), 1);
+
+    // Resuming emits the unterminated second record and yields `Ok(false)` on the next `Flow::Stop`.
+    sink.blocked = false;
+    sink.stop_at = Some(2);
+    s.resume_sink();
+    assert!(!s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert!(s.sink_stopped);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), b"START two");
+
+    // Resuming once more observes completion and releases the partial slot.
+    sink.blocked = false;
+    sink.stop_at = None;
+    s.resume_sink();
+    assert!(s.complete_permanent_eof(key, &mut sink).unwrap());
+    assert_eq!(s.slots, 0);
+
+    // End-pattern buffered complete lines flush in one step (`complete == true`); `Flow::Stop` must still latch `sink_stopped`.
+    let end_cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 16,
+            mode: GroupingMode::End,
+        },
+        BoundaryPattern::compile("END$", PatternMode::Text).unwrap(),
+    );
+    let mut s_end = scheduler(&[b"part1\npart2\n"], 64, 64, 1, 1, end_cfg);
+    let mut sink_end = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    park_at_eof(&mut s_end, &mut sink_end, 1, now);
+    assert!(sink_end.frames.is_empty());
+    assert!(s_end.complete_permanent_eof(key, &mut sink_end).unwrap());
+    assert!(s_end.sink_stopped);
+    assert_eq!(s_end.slots, 0);
+    assert_eq!(sink_end.frames.len(), 1);
+    assert_eq!(body(&sink_end.frames[0]), b"part1\npart2");
+}
+
+/// Scenario: `complete_permanent_eof` encounters decode errors, sink rejection, failed sinks, terminal state, or unknown keys.
+/// Guarantees: every error path reports the right `Reason`, halts or marks terminal state as required, and refuses further terminal framing.
+#[test]
+fn complete_permanent_eof_guards_errors_and_terminal_state() {
+    let now = Instant::now();
+    let key = ReaderKey(0, 0);
+
+    // Incomplete UTF-8 sequence at EOF fails under `OnDecodeError::Fail` and halts the reader.
+    let mut strict = line();
+    strict.on_decode_error = OnDecodeError::Fail;
+    let mut s_decode = scheduler(
+        &[b"ok\n\xe2\x82"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(strict),
+    );
+    let mut sink_decode = Sink::default();
+    park_at_eof(&mut s_decode, &mut sink_decode, 1, now);
+    assert_eq!(sink_decode.frames.len(), 1);
+    assert!(matches!(
+        s_decode.complete_permanent_eof(key, &mut sink_decode),
+        Err(Reason::Framing(_))
+    ));
+    assert!(matches!(
+        s_decode.readers[0].as_ref().unwrap().read_state,
+        ReadState::Halted
+    ));
+
+    // Unknown reader key reports `SourceContract` without mutating valid readers.
+    assert!(matches!(
+        s_decode.complete_permanent_eof(ReaderKey(99, 0), &mut sink_decode),
+        Err(Reason::Terminal(Fault::SourceContract))
+    ));
+
+    // Sink rejection retains the rejected output, stops the sink, and latches terminal fault.
+    let mut s_reject = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_reject = Sink::default();
+    park_at_eof(&mut s_reject, &mut sink_reject, 1, now);
+    sink_reject.reject = true;
+    assert!(matches!(
+        s_reject.complete_permanent_eof(key, &mut sink_reject),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+    assert!(s_reject.rejected.is_some());
+    assert!(s_reject.sink_stopped);
+    assert!(matches!(
+        s_reject.complete_permanent_eof(key, &mut sink_reject),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+
+    // A sink reporting `failed()` on `preflight` latches `Fault::SinkRejected`.
+    let mut s_preflight_fail = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_preflight_fail = Sink::default();
+    park_at_eof(&mut s_preflight_fail, &mut sink_preflight_fail, 1, now);
+    sink_preflight_fail.failed = true;
+    assert!(matches!(
+        s_preflight_fail.complete_permanent_eof(key, &mut sink_preflight_fail),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+
+    // A sink reporting `failed()` after `offer` also latches `Fault::SinkRejected`.
+    let mut s_offer_fail = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut sink_offer_fail = Sink::default();
+    park_at_eof(&mut s_offer_fail, &mut sink_offer_fail, 1, now);
+    sink_offer_fail.fail_on_offer = true;
+    assert!(matches!(
+        s_offer_fail.complete_permanent_eof(key, &mut sink_offer_fail),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+}
+
+/// Scenario: `wake_reader` is invoked for an already-ready reader, a stale/unknown key, and a halted reader.
+/// Guarantees: `wake_reader` never duplicates ready entries or wakes halted/unknown readers.
+#[test]
+fn wake_reader_ignores_ready_halted_and_stale_keys() {
+    let now = Instant::now();
+    let mut s = scheduler(&[b"one\n"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let key = ReaderKey(0, 0);
+    assert_eq!(s.ready.len(), 1);
+    s.wake_reader(key);
+    assert_eq!(s.ready.len(), 1);
+
+    s.wake_reader(ReaderKey(0, 99));
+    s.wake_reader(ReaderKey(99, 0));
+    assert_eq!(s.ready.len(), 1);
+
+    let mut sink = Sink::default();
+    park_at_eof(&mut s, &mut sink, 1, now);
+    s.io.files[0].bytes.clear();
+    let next = s.next_deadline(permission(), &sink).unwrap();
+    let turn = s.turn(next, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(
+        turn.reason,
+        Reason::Transition(Transition::Shrunk)
+    ));
+    assert!(matches!(
+        s.readers[0].as_ref().unwrap().read_state,
+        ReadState::Halted
+    ));
+    s.wake_reader(key);
+    assert!(s.ready.is_empty());
+    assert!(matches!(
+        s.turn(next, permission(), &mut sink, Waker::noop(), || false)
+            .reason,
+        Reason::Idle
+    ));
+}
+
+/// Scenario: A reader in `Continuation` split framing is truncated, and `discard_for_reset` is also tested against pinned, unknown, unresolved, and stopped/rejected states.
+/// Guarantees: `discard_for_reset` drops continuation state for the matching applied resume and refuses pinned, unknown, unresolved, or stopped readers.
+#[test]
+fn discard_for_reset_supports_continuation_and_enforces_refusals() {
+    let now = Instant::now();
+    let mut split_line = line();
+    split_line.max_line_bytes = 8;
+    split_line.max_record_bytes = 8;
+    split_line.oversize = OversizeBehavior::Split;
+    let mut s = scheduler(
+        &[b"0123456789abcdef"],
+        64,
+        64,
+        1,
+        1,
+        FramingConfig::Line(split_line),
+    );
+    let mut config = super::super::super::config::Config {
+        include: vec!["/logs/*.log".into()],
+        ..Default::default()
+    };
+    config.limits.max_tracked_files = 1;
+    config.limits.max_open_files = 1;
+    config.framing.max_line_bytes = 8;
+    config.framing.max_record_bytes = 8;
+    config.framing.max_log_size_behavior = OversizeBehavior::Split;
+    config.batch.max_bytes = 4096;
+    let mut sink = batcher_with_config(&s, Rc::new(Cell::new(now)), config);
+    let key = ReaderKey(0, 0);
+
+    let mut reached_eof = false;
+    for _ in 0..16 {
+        let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        if matches!(turn.reason, Reason::Eof) {
+            reached_eof = true;
+            break;
+        }
+    }
+    assert!(reached_eof);
+    // Unresolved progress in the batch must refuse `discard_for_reset`.
+    assert!(matches!(
+        s.discard_for_reset(key, &mut sink, cp::FramingResume::Clean),
+        Err(LifecycleRefusal::Batch(_))
+    ));
+
+    // Seal and release the split fragments so applied resume is `Continuation`.
+    sink.builder.seal().unwrap();
+    let progress = sink.builder.retained().unwrap().progress.clone();
+    let applied_resume = progress[0].new_framing_resume;
+    assert!(matches!(
+        applied_resume,
+        cp::FramingResume::Continuation { .. }
+    ));
+    let committed_offset = progress[0].new_committed_offset;
+    sink.builder.release_applied(&progress, now).unwrap();
+    let mut applied = record(&s, key);
+    applied.committed_offset = committed_offset;
+    applied.committed_frontier_guard = CommittedFrontierGuard::compute(
+        committed_offset,
+        &b"0123456789abcdef"[..committed_offset as usize],
+    )
+    .expect("frontier guard");
+    applied.framing_resume = applied_resume;
+    s.observe_applied(key, &applied).unwrap();
+
+    // Unknown key and pinned reader must both be refused.
+    assert!(matches!(
+        s.discard_for_reset(ReaderKey(9, 0), &mut sink, applied_resume),
+        Err(LifecycleRefusal::UnknownReader)
+    ));
+    s.pin(key).unwrap();
+    assert!(matches!(
+        s.discard_for_reset(key, &mut sink, applied_resume),
+        Err(LifecycleRefusal::Pinned)
+    ));
+    s.unpin(key).unwrap();
+
+    // Unpinned with resolved progress succeeds even with `Continuation` and releases slot/handle.
+    let (lease, handle) = s.discard_for_reset(key, &mut sink, applied_resume).unwrap();
+    assert!(handle.is_some());
+    drop(handle);
+    lease.release().unwrap();
+    assert_eq!(s.slots, 0);
+
+    // Terminal / rejected scheduler refuses `discard_for_reset`.
+    let mut s_term = scheduler(&[b"tail"], 64, 64, 1, 1, FramingConfig::Line(line()));
+    let mut rej_sink = Sink::default();
+    park_at_eof(&mut s_term, &mut rej_sink, 1, now);
+    rej_sink.reject = true;
+    assert!(matches!(
+        s_term.complete_permanent_eof(key, &mut rej_sink),
+        Err(Reason::Terminal(Fault::SinkRejected))
+    ));
+    let mut term_batcher = lifecycle_sink(&s_term, now);
+    assert!(matches!(
+        s_term.discard_for_reset(key, &mut term_batcher, cp::FramingResume::Clean),
+        Err(LifecycleRefusal::RejectedOutput)
+    ));
+}

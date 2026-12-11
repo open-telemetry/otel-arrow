@@ -1393,6 +1393,56 @@ events:
         - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
         availability:
         - all (target_os = "linux" , feature = "experimental-filelog")
+- name: filelog_receiver.rotated_without_handle
+  brief: The filelog receiver switched to a replacement inode without an open handle to the rotated file.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: committed_offset
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
+- name: filelog_receiver.truncated_reset
+  brief: The filelog receiver detected truncation under on_truncate=read_new and reset the file epoch to offset 0.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: new_epoch
+    requirement_level: required
+  - ref: observed_size
+    requirement_level: required
+  - ref: old_epoch
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
 - name: host_metrics.dropped_backpressure
   brief: The host_metrics.dropped_backpressure internal telemetry event occurred.
   stability: development

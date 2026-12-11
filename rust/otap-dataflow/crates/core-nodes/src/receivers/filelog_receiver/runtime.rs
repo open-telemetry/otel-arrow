@@ -57,11 +57,6 @@ fn compile(
             "experimental filelog supports only framing.force_flush_period: 0s; idle partial records are retained until more bytes arrive",
         ));
     }
-    if config.rotation.on_truncate == super::config::TruncatePolicy::ReadNew {
-        return Err(invalid(
-            "experimental filelog supports only rotation.on_truncate: fail; restarting a truncated file at a new epoch is unsupported",
-        ));
-    }
     let compiled = config
         .compile(group, pipeline, node, Path::new(""))
         .map_err(invalid)?;
@@ -159,9 +154,11 @@ impl local::Receiver<OtapPdata> for Receiver {
         let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
-                if let Ok((scanner, interval, jitter)) = scanner_rx.blocking_recv() {
+                if let Ok((scanner, active_locator, interval, jitter)) = scanner_rx.blocking_recv()
+                {
                     runtime_worker::discover(
                         scanner,
+                        active_locator,
                         observations,
                         discovery_intake,
                         cancel,
@@ -354,7 +351,7 @@ impl local::Receiver<OtapPdata> for Receiver {
 }
 
 /// Scenario: the experimental factory validates idle-flush and truncate settings for a literal file.
-/// Guarantees: default and explicit zero idle flush are accepted, while unsupported behavior names the required setting.
+/// Guarantees: default and explicit zero idle flush and both truncate policies are accepted, while unsupported idle flush names the required setting.
 #[cfg(test)]
 #[test]
 fn experimental_config_rejects_unsupported_behavior() {
@@ -372,10 +369,7 @@ fn experimental_config_rejects_unsupported_behavior() {
     );
     value["framing"]["force_flush_period"] = "0s".into();
     value["rotation"] = serde_json::json!({"on_truncate":"read_new"});
-    assert!(
-        validate(&value)
-            .unwrap_err()
-            .to_string()
-            .contains("rotation.on_truncate: fail")
-    );
+    validate(&value).unwrap();
+    value["rotation"] = serde_json::json!({"on_truncate":"fail"});
+    validate(&value).unwrap();
 }

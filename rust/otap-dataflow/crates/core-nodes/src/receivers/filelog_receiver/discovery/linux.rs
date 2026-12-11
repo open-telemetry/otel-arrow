@@ -18,7 +18,7 @@ const OPEN_ROOT: &str = "openat2(/) with RESOLVE_NO_SYMLINKS";
 const READ_PINNED_PATH: &str = "readlinkat(/proc/self/fd/<fd>)";
 
 /// Receiver-local cache shared by startup and subsequent scans.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct VerificationProbe(Option<Result<(), (&'static str, i32)>>);
 
 impl VerificationProbe {

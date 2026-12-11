@@ -459,6 +459,146 @@ impl<I: ReaderIo> Scheduler<I> {
         self.remove_reader(key, sink, cp::FramingResume::Clean)
     }
 
+    /// Unregister a reader after all open, retained, and carry-over progress has been
+    /// applied, discarding any speculative unfinished partial state (for example on
+    /// `on_truncate: read_new` reset or handle-less replacement containment).
+    /// Returns the held lease and any resident handle for replacement evidence probing.
+    pub(crate) fn discard_for_reset<C: Fn() -> Instant>(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut batch::Batcher<C>,
+        applied_resume: cp::FramingResume,
+    ) -> Result<(LeaseGuard, Option<I::Handle>), LifecycleRefusal> {
+        let _ = self.removable_reader(key)?;
+        self.remove_reader_with_handle(key, sink, applied_resume)
+    }
+
+    /// Move a running reader parked on a timer back to the ready queue immediately.
+    pub(crate) fn wake_reader(&mut self, key: ReaderKey) {
+        let Some(reader) = self
+            .readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .filter(|reader| reader.key == key && reader.read_state == ReadState::Running)
+        else {
+            return;
+        };
+        let id = reader.key.0 as usize;
+        let before = self.deadlines.len();
+        self.deadlines.retain(|(_, entry)| *entry != id);
+        if self.deadlines.len() != before && !self.ready.contains(&id) {
+            self.ready.push_front(id);
+        }
+    }
+
+    /// Flush any pending unterminated or buffered multiline record after confirmed
+    /// rotation EOF. Returns `Ok(true)` once terminal framing is complete, or
+    /// `Ok(false)` when the sink stops and requires delivery/Ack before continuing.
+    pub(crate) fn complete_permanent_eof(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut impl BatchSink,
+    ) -> Result<bool, Reason> {
+        if let Some(fault) = self.terminal {
+            return Err(Reason::Terminal(fault));
+        }
+        if sink.failed() {
+            self.terminal = Some(Fault::SinkRejected);
+            return Err(Reason::Terminal(Fault::SinkRejected));
+        }
+        let id = key.0 as usize;
+        if self
+            .readers
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_none_or(|reader| reader.key != key)
+        {
+            return Err(Reason::Terminal(Fault::SourceContract));
+        }
+        let mut reader = self.readers[id].take().expect("checked reader");
+        let result = (|| {
+            if reader.partial.is_none() {
+                return Ok(true);
+            }
+            loop {
+                if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
+                    if sink.failed() {
+                        self.terminal = Some(Fault::SinkRejected);
+                        return Err(Reason::Terminal(Fault::SinkRejected));
+                    }
+                    self.sink_stopped = true;
+                    return Ok(false);
+                }
+                let step = reader
+                    .partial
+                    .as_mut()
+                    .expect("checked partial")
+                    .complete_permanent_eof(&mut self.matcher);
+                let (frame, complete) = match step {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        reader.read_state = ReadState::Halted;
+                        return Err(Reason::Framing(error));
+                    }
+                };
+                let mut flow = Flow::Continue;
+                if let Some(frame) = frame {
+                    let end = frame.range().end;
+                    let boundary = match reader
+                        .partial
+                        .as_ref()
+                        .expect("checked partial")
+                        .boundary(end)
+                    {
+                        Ok(boundary) => boundary,
+                        Err(fault) => {
+                            self.terminal = Some(fault);
+                            return Err(Reason::Terminal(fault));
+                        }
+                    };
+                    if frame.complete_record() {
+                        reader.record_start = end;
+                        reader.resume = cp::FramingResume::Clean;
+                    }
+                    let output = Output {
+                        file_id: reader.file_id,
+                        key: reader.key,
+                        epoch: reader.epoch,
+                        frame,
+                        guard: boundary.guard(),
+                    };
+                    match sink.offer(output) {
+                        Ok(next_flow) => {
+                            if sink.failed() {
+                                self.terminal = Some(Fault::SinkRejected);
+                                return Err(Reason::Terminal(Fault::SinkRejected));
+                            }
+                            flow = next_flow;
+                        }
+                        Err(rejected) => {
+                            self.rejected = Some(rejected.output);
+                            self.sink_stopped = true;
+                            self.terminal = Some(Fault::SinkRejected);
+                            return Err(Reason::Terminal(Fault::SinkRejected));
+                        }
+                    }
+                }
+                if flow == Flow::Stop {
+                    self.sink_stopped = true;
+                }
+                if complete {
+                    self.release_slot(id, &mut reader);
+                    return Ok(true);
+                }
+                if flow == Flow::Stop {
+                    return Ok(false);
+                }
+            }
+        })();
+        self.readers[id] = Some(reader);
+        result
+    }
+
     fn removable_reader(&self, key: ReaderKey) -> Result<&Reader<I::Handle>, LifecycleRefusal> {
         let reader = self
             .readers
@@ -488,6 +628,17 @@ impl<I: ReaderIo> Scheduler<I> {
         sink: &mut batch::Batcher<C>,
         applied_resume: cp::FramingResume,
     ) -> Result<LeaseGuard, LifecycleRefusal> {
+        let (lease, handle) = self.remove_reader_with_handle(key, sink, applied_resume)?;
+        drop(handle);
+        Ok(lease)
+    }
+
+    fn remove_reader_with_handle<C: Fn() -> Instant>(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut batch::Batcher<C>,
+        applied_resume: cp::FramingResume,
+    ) -> Result<(LeaseGuard, Option<I::Handle>), LifecycleRefusal> {
         // Both callers checked the key and lifecycle preconditions on this worker.
         // Unregister is the last fallible step and checks all accepted batch work.
         let reader = self.readers[key.0 as usize]
@@ -526,14 +677,14 @@ impl<I: ReaderIo> Scheduler<I> {
         }
         let mut reader = self.readers[id].take().expect("validated reader");
         let _ = self.resident.remove(&(reader.last_service, id));
-        drop(reader.handle.take());
+        let handle = reader.handle.take();
         // Drops allocations before handing the reservation to another reader.
         self.release_slot(id, &mut reader);
         if let Some(generation) = key.1.checked_add(1) {
             self.free.push(ReaderKey(key.0, generation));
         }
         self.resources_changed();
-        Ok(reader.lease)
+        Ok((reader.lease, handle))
     }
 
     fn new(
