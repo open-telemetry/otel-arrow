@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796960459990,
+  "lastUpdate": 1796982021949,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -109487,6 +109487,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/a5929b2d1794607957d2b44c6cdee30265f93312"
         },
         "date": 1796960429379,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.92,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.46,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1866ae016b7f392ea92066eb76a382c8ba2a9a7c",
+          "message": "feat(filelog): support multi-file Linux collection (#5037)\n\n## Change summary\n\nExtend the experimental Linux Filelog receiver from a single file to\nmultiple stable files on one core. Users can now configure multiple\nabsolute paths and glob patterns, discover new matching files after\nstartup, and resume each file\nfrom its own acknowledged source-byte offset.\n\nExample configuration:\n\n```yaml\ninclude:\n  - /var/log/my-app/*.log\n  - /var/log/system.log\nexclude:\n  - /var/log/my-app/debug.log\nstart_at: beginning\ninclude_file_metadata: path\n```\n\n## How it works\n\n- Discovery periodically scans for new matching files. Overlapping\nincludes and hardlink aliases do not create duplicate readers for an\nadmitted file.\n- Files receive bounded round-robin reading turns so a busy file does\nnot monopolize the reader.\n- `limits.max_open_files` limits open file handles independently of the\nnumber of tracked files. Eligible handles can be closed and reopened\nwhile preserving unfinished record state.\n- A single OTAP batch can contain records from multiple files. An Ack\nadvances the corresponding per-file checkpoints together. A Nack retries\nthe retained batch without advancing any checkpoint.\n- The receiver keeps one in-flight batch across all files. Downstream\nbackpressure pauses further reading and discovery.\n- During graceful shutdown, the receiver stops new reads and admissions\nand drains processable buffered records across all admitted files.\n- If repeated checkpoint compaction prevents a new file from being\nadmitted, the receiver temporarily prioritizes admission over existing\nreaders.\n- Admission-time quarantine and incompatible framing profiles are\nisolated to the affected file. Other eligible files continue to be\ndiscovered and read.\n\n## Related issue\n\nPart of Task 24 in\n[#2844](https://github.com/open-telemetry/otel-arrow/issues/2844). This\nPR delivers the multi-file milestone. Task 24 remains open for the\nremaining integration work.\n\n## Performance\n\nThe following release benchmarks were measured on Linux using feature\ncommit `f4dd3196b`, before the subsequent graceful shutdown fixes.\n\n### Single-file comparison\n\nCompared against `main` (`bab3623e0`) to assess the overhead of\nmulti-file support on the existing single-file workload. Results are\nmedians of three paired runs with 1 million 128-byte records and\nidentical CPU affinity, batching, and checkpoint settings.\n\n| Metric | Main | This PR | Change |\n|---|---:|---:|---:|\n| Records/sec | 248,016 | 246,438 | -0.64% |\n| CPU seconds/million records | 0.4653 | 0.4763 | +2.37% |\n| Peak RSS | 18.16 MiB | 18.56 MiB | +0.41 MiB |\n\nSingle-file throughput remained comparable, with a small increase in CPU\nusage and peak memory.\n\n### Multi-file comparison\n\nRelease benchmark with 32 input files and different open file limits.\n\n| Max open files | Records/sec | CPU seconds/million records | Peak RSS\n|\n|---:|---:|---:|---:|\n| 2 | 31,366 | 1.772 | 22.85 MiB |\n| 32 | 217,857 | 0.538 | 23.42 MiB |\n\nThroughput was higher when all files could remain open. Tight descriptor\nlimits increased file reopen, batch flush, and checkpoint work.\n\nAll final per-file checkpoint offsets were verified in both benchmarks.\n\n## Validation\n\nPassed on Linux, including the graceful shutdown fixes:\n\n- `cargo xtask check`\n- `cargo check -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog`\n- `cargo clippy -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog --all-targets -- -D warnings`\n- `cargo test -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog`\n- All 41 Filelog runtime tests passed in three consecutive runs.\n\nTest coverage includes ongoing discovery, overlapping includes,\nexclusions, fair scheduling, descriptor turnover, partial records,\nmixed-file Ack/Nack delivery, backpressure, restart recovery, and\ngraceful shutdown.\n\n## Current limitations\n\n- Linux only, with one core and one direct destination.\n- Rotation and automatic retirement of tracked file history remain\nunsupported.\n- Sustained downstream backpressure can delay discovery of new files.\n\nSee the [Filelog configuration\ndocumentation](https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/crates/core-nodes/src/receivers/filelog_receiver/docs/configuration.md)\nfor configuration options and delivery semantics.\n\n---------\n\nSigned-off-by: Lalit Bhasin <lalit_fin@yahoo.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 97cb2856-9674-49ab-b206-c09518dc804d\nCopilot-Session: f8765b22-64f1-409c-9262-56f4d8e7468c",
+          "timestamp": "2026-12-11T08:55:49Z",
+          "tree_id": "735c4448599aac18bfa008c064e28bf807ca3503",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/1866ae016b7f392ea92066eb76a382c8ba2a9a7c"
+        },
+        "date": 1796981996340,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
