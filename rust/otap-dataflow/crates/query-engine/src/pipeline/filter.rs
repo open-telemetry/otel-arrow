@@ -6886,4 +6886,34 @@ mod test {
             &[matching]
         );
     }
+
+    /// Scenario: `time_unix_nano < now()` with every field present, comparing a column against a
+    /// zero-argument scalar function that references no column.
+    /// Guarantees: the comparison is not split into a scoped join (which rejects the scalar
+    /// `now()` operand), so the filter runs and keeps every record whose timestamp is in the past.
+    #[tokio::test]
+    async fn test_filter_column_compared_to_now() {
+        let ns_per_second: u64 = 1000 * 1000 * 1000;
+        let log_records = vec![
+            LogRecord::build()
+                .severity_text("TRACE")
+                .time_unix_nano(ns_per_second)
+                .finish(),
+            LogRecord::build()
+                .severity_text("INFO")
+                .time_unix_nano(2 * ns_per_second)
+                .finish(),
+        ];
+
+        // Every record's timestamp is seconds past the epoch, well before now(), so all are kept.
+        let result = exec_logs_pipeline::<OplParser>(
+            "logs | where time_unix_nano < now()",
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &log_records
+        );
+    }
 }

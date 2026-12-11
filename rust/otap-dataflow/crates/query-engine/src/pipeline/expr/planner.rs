@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::core::getfield::GetFieldFunc;
@@ -1252,21 +1253,18 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<ScopedExpr> {
         let possible_scope = try_combine_scopes(&left, &right);
 
-        // In order to use a single DF expr for the evaluation both sides of the binary comparison
-        // expression must tolerate having null projected in place of missing columns so we can
-        // correctly compare `null == null`. IF one side wouldn't tolerate this (e.g. for exprs like
-        // `substring(col, x) == ...`, we need to eval both sides separately and allow null
-        // propagation to produce the null result.
+        // A single DF expr can only compare both sides if each tolerates a `Null` projected for a
+        // missing column (so `null == null` evaluates correctly). If one side would not (e.g.
+        // `substring(col, x) == ...`), split the operands so each is evaluated separately and null
+        // propagation produces the null result.
         let both_sides_null_tolerant = is_null_tolerant_scoped_df_expr(&left.expr)
             && is_null_tolerant_scoped_df_expr(&right.expr);
 
-        // we also want to avoid doing a "eval both sides separately and join" if the record type
-        // we're planning for is the attributes batch, as it doesn't support JoinAndEval.
+        // Attribute batches do not support `JoinAndEval`, so never split there.
         let should_avoid_split_eval = both_sides_null_tolerant || self.record_type.is_attribute();
 
-        // Combining also requires a combinable scope and both operands to be datafusion leaf
-        // exprs so they can be compared directly; otherwise each operand becomes its own join
-        // child.
+        // Combining also needs a combinable scope and both operands to be datafusion leaf exprs so
+        // they can be compared directly; otherwise each operand becomes its own join child.
         let combined = match (
             possible_scope,
             should_avoid_split_eval,
@@ -1295,7 +1293,7 @@ impl<'a> ExprPlanner<'a> {
             self.attr_key_case_sensitive,
         )?;
 
-        // the comparison function here handles all null columns
+        // the comparison function handles null columns itself
         if let LeafEval::DatafusionExpr {
             projection_opts, ..
         } = &mut leaf_eval
@@ -2327,20 +2325,44 @@ fn is_null_tolerant_scoped_df_expr(expr: &ScopedExpr) -> bool {
     }
 }
 
-/// Whether a comparison operand tolerates a `Null` placeholder standing in for an absent column:
-/// a bare column, literal, cast, or struct field access (a `GetFieldFunc` call). Any other scalar
-/// function (e.g. `substring`) does not, since it would run on the `Null`.
+/// Whether an absent column projected as `Null` can flow into this operand without a function
+/// misbehaving on it. A bare column, literal, cast, or struct field access is tolerant; a scalar
+/// function over a column (e.g. `substring`) is not. A function that references no column (e.g.
+/// `now()`) is tolerant too, since no column can be absent.
 fn is_null_tolerant_df_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::Cast(cast) => is_null_tolerant_df_expr(&cast.expr),
         Expr::TryCast(try_cast) => is_null_tolerant_df_expr(&try_cast.expr),
         Expr::ScalarFunction(scalar_fn) => {
+            // No column below this function, so no `Null` can reach it.
+            if !references_column(expr) {
+                return true;
+            }
+            // A `Null` could flow in, so only functions that handle a `Null` argument are
+            // tolerant. Today just struct field access; null-handling functions like
+            // coalesce/concat belong here when we check by function.
             scalar_fn.func.as_ref().inner().is::<GetFieldFunc>()
                 && scalar_fn.args.iter().all(is_null_tolerant_df_expr)
         }
         _ => false,
     }
+}
+
+/// Whether `expr` references any column.
+fn references_column(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr
+        .apply(|node| {
+            if matches!(node, Expr::Column(_)) {
+                found = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })
+        .expect("walking an Expr tree is infallible");
+    found
 }
 
 /// Try to combine the scopes of two `PlannedOp`s. Returns `Some(scope)` if they're
