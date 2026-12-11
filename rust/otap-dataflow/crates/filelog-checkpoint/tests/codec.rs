@@ -101,6 +101,7 @@ fn idle_flush_500ms_profile(multiline: bool) -> FramingProfileParams {
         max_log_size_behavior: MaxLogSizeBehavior::Split,
         max_multiline_lines: 500,
         force_flush_period_millis: 500,
+        cri_enabled: false,
     }
 }
 

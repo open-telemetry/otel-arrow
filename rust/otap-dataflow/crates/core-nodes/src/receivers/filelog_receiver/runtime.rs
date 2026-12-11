@@ -368,6 +368,8 @@ fn experimental_config_rejects_unsupported_behavior() {
             .contains("framing.force_flush_period")
     );
     value["framing"]["force_flush_period"] = "0s".into();
+    value["framing"]["cri"] = serde_json::json!({"enabled": true});
+    validate(&value).unwrap();
     value["rotation"] = serde_json::json!({"on_truncate":"read_new"});
     assert!(
         validate(&value)

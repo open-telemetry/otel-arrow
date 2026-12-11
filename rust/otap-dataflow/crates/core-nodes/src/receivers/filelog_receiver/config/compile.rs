@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::{
+    cri::CriConfig,
     discovery_memory,
     framer::LineConfig,
     multiline::{GroupingMode, MultilineConfig},
@@ -195,6 +196,12 @@ impl Config {
             );
             ConfigError::new("framing.max_line_bytes/max_record_bytes", reason)
         })?;
+        if self.framing.cri.enabled && !matches!(self.encoding, Encoding::Utf8 | Encoding::Ascii) {
+            return Err(ConfigError::new(
+                "framing.cri.enabled",
+                "CRI framing requires utf-8 or ascii encoding",
+            ));
+        }
         let ml = &self.framing.multiline;
         let (grouping, pattern, field) = match (&ml.line_start_pattern, &ml.line_end_pattern) {
             (Some(_), Some(_)) => {
@@ -215,6 +222,12 @@ impl Config {
             ),
             (None, None) => (None, None, "framing.multiline"),
         };
+        if self.framing.cri.enabled && grouping.is_some() {
+            return Err(ConfigError::new(
+                "framing.cri.enabled",
+                "CRI framing with framing.multiline is not yet supported",
+            ));
+        }
         let boundary = pattern
             .map(|p| {
                 if p.is_empty() {
@@ -261,6 +274,7 @@ impl Config {
                 OnDecodeError::Fail => checkpoint::FramingOnDecodeError::Fail,
             },
             multiline_mode,
+            cri_enabled: self.framing.cri.enabled,
             max_line_bytes: self.framing.max_line_bytes,
             max_record_bytes: self.framing.max_record_bytes,
             max_log_size_behavior: match self.framing.max_log_size_behavior {
@@ -614,7 +628,11 @@ impl Config {
         )
         .map_err(|e| ConfigError::new("checkpoint", format!("{e}; {checkpoint_inputs}")))?;
         let snapshot = checkpoint.snapshot_bytes;
-        let payload = if let Some(mode) = grouping {
+        let payload = if self.framing.cri.enabled {
+            CriConfig { line }
+                .payload_peak_bytes()
+                .map_err(|e| ConfigError::new("framing", e.to_string()))?
+        } else if let Some(mode) = grouping {
             MultilineConfig {
                 line,
                 max_lines: self.framing.max_multiline_lines,
@@ -630,7 +648,7 @@ impl Config {
             payload as usize,
             usize::try_from(l.max_read_bytes_per_turn)
                 .map_err(|e| ConfigError::new("limits.max_read_bytes_per_turn", e.to_string()))?,
-            if grouping.is_some() {
+            if !self.framing.cri.enabled && grouping.is_some() {
                 line.max_line_bytes
             } else {
                 0
@@ -659,7 +677,7 @@ impl Config {
                 ),
             ));
         }
-        let record_bytes = record_bound(self, grouping.is_some())?;
+        let record_bytes = record_bound(self, grouping.is_some() || self.framing.cri.enabled)?;
         if record_bytes > self.batch.max_bytes {
             return Err(ConfigError::new(
                 "batch.max_bytes",

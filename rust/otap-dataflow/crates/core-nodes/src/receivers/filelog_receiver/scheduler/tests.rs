@@ -3090,3 +3090,72 @@ fn idle_flush_pause_drain_and_empty_continuation_invariants() {
         Some(t0 + eof_interval)
     );
 }
+
+/// Scenario: an incomplete CRI P chunk sits buffered at EOF with eof_interval < force_flush_period.
+/// Guarantees: the CRI P record stays buffered until exact deadline expiry, then flushes with RecordEnding::Idle and releases its slot.
+#[test]
+fn idle_flush_flushes_incomplete_cri_partial_record() {
+    use super::super::{cri::CriConfig, multiline::RecordEnding};
+    let cfg = FramingConfig::Cri(CriConfig { line: line() });
+    let line_bytes = b"2026-01-02T03:04:05Z stdout P half-line\n";
+    let eof_interval = Duration::from_millis(30);
+    let flush_period = Duration::from_millis(80);
+    let mut s = scheduler_with_timers(
+        &[line_bytes],
+        128,
+        32,
+        1,
+        1,
+        cfg,
+        eof_interval,
+        flush_period,
+    );
+    let mut sink = Sink::default();
+    let t0 = Instant::now();
+
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t0 + eof_interval)
+    );
+
+    for delta_ms in [30, 60] {
+        let now = t0 + Duration::from_millis(delta_ms);
+        while !matches!(tick(&mut s, &mut sink, now).reason, Reason::Eof) {}
+        assert!(sink.frames.is_empty());
+    }
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t0 + flush_period)
+    );
+    assert!(matches!(
+        tick(&mut s, &mut sink, t0 + Duration::from_millis(79)).reason,
+        Reason::Idle
+    ));
+    assert!(sink.frames.is_empty());
+
+    let t1 = t0 + flush_period;
+    while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(
+        body(&sink.frames[0]),
+        b"2026-01-02T03:04:05Z stdout P half-line"
+    );
+    assert_eq!(
+        sink.frames[0].frame.range(),
+        super::super::decoder::SourceRange {
+            start: 0,
+            end: line_bytes.len() as u64,
+        }
+    );
+    let Frame::Multiline(ref rf) = sink.frames[0].frame else {
+        panic!("expected CRI frame");
+    };
+    assert_eq!(rf.ending, RecordEnding::Idle);
+    assert_eq!(s.slots, 0);
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t1 + eof_interval)
+    );
+}

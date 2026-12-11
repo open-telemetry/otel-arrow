@@ -43,14 +43,23 @@ experimental receiver:
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
 | `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
 
-### Idle partial flush
+### Idle partial flush and containerd CRI framing
 
 - **`framing.force_flush_period`** (default `0s`): When set to a nonzero
   whole-millisecond duration strictly less than `rotation.rotate_wait`, an
-  EOF-gated idle timer flushes buffered multiline records and unterminated
-  physical lines after `force_flush_period` of inactivity. If new bytes arrive
-  before the deadline expires, the timer is cancelled and framing continues
-  normally. Leave at `0s` to disable idle flushes.
+  EOF-gated idle timer flushes buffered multiline records, incomplete CRI `P`
+  chunks, and unterminated physical lines after `force_flush_period` of
+  inactivity. If new bytes arrive before the deadline expires, the timer is
+  cancelled and framing continues normally. Leave at `0s` to disable idle
+  flushes.
+- **`framing.cri.enabled`** (default `false`): Enables containerd CRI
+  `<timestamp> <stdout|stderr> <P|F[:ext]> <payload>` partial-line reassembly
+  for `utf-8` and `ascii` inputs. Consecutive same-stream `P` chunks are
+  joined onto the terminating `F` chunk while preserving the first chunk's
+  header and flipping `P` to `F`. Only one active `P` accumulator is kept per
+  file, so an interleaved `stdout`/`stderr` line or non-CRI line flushes the
+  buffered `P` chunk early. Combining `framing.cri.enabled` with
+  `framing.multiline` is currently rejected.
 
 ### Startup and readiness
 
