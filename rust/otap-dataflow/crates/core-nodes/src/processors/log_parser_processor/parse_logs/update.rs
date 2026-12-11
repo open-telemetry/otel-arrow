@@ -550,21 +550,56 @@ async fn resolve_log_ids(
     Ok((updated, row_ids, Some(old_to_new)))
 }
 
-async fn update_log_attributes(
+// Tracks Arrow i32 byte offsets matching StrKeysAttributesRecordBatchBuilder's u16::MAX
+// dictionary cap so repeated dictionary entries are counted once until native fallback.
+struct ByteColBudget<'a> {
+    distinct: Option<HashSet<&'a [u8]>>,
+    dict_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<'a> ByteColBudget<'a> {
+    fn new() -> Self {
+        Self {
+            distinct: Some(HashSet::new()),
+            dict_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn record(&mut self, value: &'a [u8]) -> Result<()> {
+        self.total_bytes = self.total_bytes.saturating_add(value.len());
+        let Some(distinct) = &mut self.distinct else {
+            let _ = checked_string_bytes(self.total_bytes, 0)?;
+            return Ok(());
+        };
+        if distinct.insert(value) {
+            if distinct.len() > usize::from(u16::MAX) {
+                self.distinct = None;
+                let _ = checked_string_bytes(self.total_bytes, 0)?;
+                return Ok(());
+            }
+            self.dict_bytes = checked_string_bytes(self.dict_bytes, value.len())?;
+        }
+        Ok(())
+    }
+}
+
+async fn update_log_attributes<'a>(
     output: &RecordBatch,
-    existing_attrs: Option<&RecordBatch>,
-    candidates: &[StagedCandidate],
+    existing_attrs: Option<&'a RecordBatch>,
+    candidates: &'a [StagedCandidate],
     budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Option<RecordBatch>)> {
     let (updated_output, row_ids, parent_id_remap) =
         resolve_log_ids(output, candidates, budget).await?;
     let mut builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
-    // Guard Arrow 32-bit byte offsets across key/str/bytes/ser columns before appending so
-    // oversized batches return an error even if AdaptiveArrayBuilder falls back to native arrays.
-    let mut key_bytes = 0usize;
-    let mut str_bytes = 0usize;
-    let mut bytes_bytes = 0usize;
-    let mut ser_bytes = 0usize;
+    let (mut key_budget, mut str_budget, mut bytes_budget, mut ser_budget) = (
+        ByteColBudget::new(),
+        ByteColBudget::new(),
+        ByteColBudget::new(),
+        ByteColBudget::new(),
+    );
 
     if let Some(existing) = existing_attrs
         && existing.num_rows() > 0
@@ -663,7 +698,7 @@ async fn update_log_attributes(
                     "unsupported LogAttrs value type {raw_type}"
                 )))
             })?;
-            key_bytes = checked_string_bytes(key_bytes, key.len())?;
+            key_budget.record(key.as_bytes())?;
             builder.append_parent_id(&parent_id);
             builder.append_key(key);
             budget.consume(0, key.len()).await;
@@ -677,7 +712,7 @@ async fn update_log_attributes(
                         .as_ref()
                         .and_then(|col| col.str_at(row))
                         .unwrap_or_default();
-                    str_bytes = checked_string_bytes(str_bytes, value.len())?;
+                    str_budget.record(value.as_bytes())?;
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_str(value.as_bytes());
                 }
@@ -710,13 +745,13 @@ async fn update_log_attributes(
                         .as_ref()
                         .and_then(|col| col.slice_at(row))
                         .unwrap_or_default();
-                    bytes_bytes = checked_string_bytes(bytes_bytes, value.len())?;
+                    bytes_budget.record(value)?;
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_bytes(value);
                 }
                 AttributeValueType::Map => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
-                        ser_bytes = checked_string_bytes(ser_bytes, value.len())?;
+                        ser_budget.record(value)?;
                         budget.consume(0, value.len()).await;
                         builder.any_values_builder.append_map(value);
                     } else {
@@ -725,7 +760,7 @@ async fn update_log_attributes(
                 }
                 AttributeValueType::Slice => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
-                        ser_bytes = checked_string_bytes(ser_bytes, value.len())?;
+                        ser_budget.record(value)?;
                         budget.consume(0, value.len()).await;
                         builder.any_values_builder.append_slice(value);
                     } else {
@@ -747,12 +782,12 @@ async fn update_log_attributes(
         let parent_id = row_ids[row].expect("assigned parent id");
         builder.append_parent_id_n(&parent_id, candidate.attributes.len());
         for (key, value) in &candidate.attributes {
-            key_bytes = checked_string_bytes(key_bytes, key.len())?;
+            key_budget.record(key.as_bytes())?;
             budget.consume(1, key.len()).await;
             builder.append_key(key.as_ref());
             match value {
                 AttrValue::Str(s) => {
-                    str_bytes = checked_string_bytes(str_bytes, s.len())?;
+                    str_budget.record(s.as_bytes())?;
                     budget.consume(0, s.len()).await;
                     builder.any_values_builder.append_str(s.as_bytes());
                 }
@@ -1709,5 +1744,26 @@ mod tests {
         }
         assert_eq!(key_ptrs.len(), 2);
         assert_eq!(val_ptrs.len(), 2);
+    }
+
+    /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16::MAX distinct entries.
+    /// Guarantees: Repeated dictionary entries stay accepted until cardinality overflows into native fallback.
+    #[test]
+    fn byte_col_budget_tracks_dictionary_and_native_fallback() {
+        let shared = vec![b'x'; 64 * 1024];
+        let mut budget = ByteColBudget::new();
+        for _ in 0..32_768 {
+            budget.record(&shared).unwrap();
+        }
+        let unique: Vec<[u8; 4]> = (0..=u32::from(u16::MAX)).map(u32::to_le_bytes).collect();
+        for entry in &unique[..usize::from(u16::MAX) - 1] {
+            budget.record(entry).unwrap();
+        }
+        assert!(budget.record(&unique[usize::from(u16::MAX)]).is_err());
+
+        let mut small_native = ByteColBudget::new();
+        for entry in &unique {
+            small_native.record(entry).unwrap();
+        }
     }
 }
