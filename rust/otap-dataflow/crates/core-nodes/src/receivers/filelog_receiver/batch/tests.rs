@@ -555,3 +555,46 @@ fn multiline_known_end_rejects_early_clean_resume() {
         }
     ));
 }
+
+/// Scenario: CRI framing without multiline reassembles a record longer than max_line_bytes but within max_record_bytes.
+/// Guarantees: BatchBuilder admits CRI records up to max_record_bytes rather than capping them at max_line_bytes.
+#[test]
+fn cri_without_multiline_admits_bodies_up_to_max_record_bytes() {
+    let mut config = Config {
+        include: vec!["logs/*.log".into()],
+        ..Config::default()
+    };
+    config.framing.cri.enabled = true;
+    config.framing.max_line_bytes = 64;
+    config.framing.max_record_bytes = 256;
+    let inputs = config
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let body = format!("2026-01-02T03:04:05Z stdout F {}", "x".repeat(120));
+    let len = body.len() as u64;
+    let mut rec = record(1, 0, &body);
+    rec.frame = Frame::Multiline(RecordFrame {
+        body: LineBody::Text(body),
+        body_range: SourceRange { start: 0, end: len },
+        frame_range: SourceRange {
+            start: 0,
+            end: len + 1,
+        },
+        ending: RecordEnding::CriComplete,
+        pattern_not_matched: false,
+        fragment: None,
+        continuation: None,
+        truncated: false,
+        discarded_source_bytes: 0,
+        malformed_units: 0,
+    });
+    assert_eq!(builder.offer(rec, Instant::now()).unwrap(), Flow::Continue);
+}

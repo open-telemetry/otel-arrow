@@ -5,7 +5,8 @@ pub(crate) use super::super::partial_state::Partial;
 use super::super::partial_state::{self, Framing};
 use super::*;
 use crate::receivers::filelog_receiver::{
-    framer::{LineConfig, LineError, LineFramer, LineStart},
+    cri::{CriConfig, CriError, CriFramer},
+    framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
 };
@@ -14,6 +15,7 @@ use crate::receivers::filelog_receiver::{
 pub(crate) enum FramingConfig {
     Line(LineConfig),
     Multiline(MultilineConfig, BoundaryPattern),
+    Cri(CriConfig),
 }
 
 impl FramingConfig {
@@ -23,7 +25,7 @@ impl FramingConfig {
 
     fn lookahead_bytes(&self) -> usize {
         match self {
-            Self::Line(_) => 0,
+            Self::Line(_) | Self::Cri(_) => 0,
             Self::Multiline(c, _) => c.line.max_line_bytes,
         }
     }
@@ -32,6 +34,7 @@ impl FramingConfig {
         let payload = match self {
             Self::Line(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
+            Self::Cri(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
         };
         partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes())
             .ok_or(Fault::Configuration)
@@ -68,28 +71,13 @@ impl FramingConfig {
                 .map_err(|_| Fault::Configuration)?,
             ),
             Self::Multiline(c, pattern) => Framing::Multiline(
-                MultilineFramer::new(
-                    *c,
-                    pattern.clone(),
-                    match resume {
-                        cp::FramingResume::Clean if initial => RecordStart::NewStream,
-                        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
-                        cp::FramingResume::Continuation {
-                            record_start_offset,
-                            record_end_offset,
-                            next_fragment_index,
-                        } => RecordStart::Continuation {
-                            offset,
-                            continuation: super::super::multiline::RecordContinuation {
-                                record_start_offset,
-                                record_end_offset,
-                                next_fragment_index,
-                            },
-                        },
-                    },
-                )
-                .map_err(|_| Fault::Configuration)?,
+                MultilineFramer::new(*c, pattern.clone(), record_start(offset, initial, resume))
+                    .map_err(|_| Fault::Configuration)?,
             ),
+            Self::Cri(c) => Framing::Cri(Box::new(
+                CriFramer::new(*c, record_start(offset, initial, resume), window.bytes())
+                    .map_err(|_| Fault::Configuration)?,
+            )),
         };
         let history_limit = self.history_bytes()?;
         let mut history = VecDeque::new();
@@ -107,9 +95,28 @@ impl FramingConfig {
 
     pub(crate) fn matcher(&self) -> Option<BoundaryMatcher> {
         match self {
-            Self::Line(_) => None,
+            Self::Line(_) | Self::Cri(_) => None,
             Self::Multiline(_, p) => Some(p.matcher()),
         }
+    }
+}
+
+fn record_start(offset: u64, initial: bool, resume: cp::FramingResume) -> RecordStart {
+    match resume {
+        cp::FramingResume::Clean if initial => RecordStart::NewStream,
+        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
+        cp::FramingResume::Continuation {
+            record_start_offset,
+            record_end_offset,
+            next_fragment_index,
+        } => RecordStart::Continuation {
+            offset,
+            continuation: super::super::multiline::RecordContinuation {
+                record_start_offset,
+                record_end_offset,
+                next_fragment_index,
+            },
+        },
     }
 }
 
@@ -119,12 +126,19 @@ pub(crate) use super::super::batch::Frame;
 pub(crate) enum FramingFailure {
     Line(LineError),
     Multiline(MultilineError),
+    Cri(CriError),
 }
 
 pub(crate) struct Step {
     pub consumed: usize,
     pub advanced: bool,
     pub frame: Option<Frame>,
+    pub error: Option<FramingFailure>,
+}
+
+pub(crate) struct Completion {
+    pub frame: Option<Frame>,
+    pub complete: bool,
     pub error: Option<FramingFailure>,
 }
 
@@ -161,6 +175,20 @@ impl Partial {
                     },
                 }
             }
+            Framing::Cri(f) => match f.next(f.next_expected_input_offset(), input) {
+                Ok(s) => Step {
+                    consumed: s.consumed,
+                    advanced: s.advanced,
+                    frame: s.frame.map(Frame::Multiline),
+                    error: None,
+                },
+                Err(e) => Step {
+                    consumed: e.consumed,
+                    advanced: false,
+                    frame: None,
+                    error: Some(FramingFailure::Cri(e.error)),
+                },
+            },
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
@@ -180,7 +208,63 @@ impl Partial {
         step
     }
 
+    pub(crate) fn complete_partial(
+        &mut self,
+        reason: PartialCompletion,
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Completion {
+        let step = match &mut self.framer {
+            Framing::Line(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Line),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(e) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Line(e.error)),
+                },
+            },
+            Framing::Multiline(f) => {
+                match f.complete_partial(reason, matcher.as_mut().expect("multiline matcher")) {
+                    Ok(s) => Completion {
+                        frame: s.frame.map(Frame::Multiline),
+                        complete: s.complete,
+                        error: None,
+                    },
+                    Err(e) => Completion {
+                        frame: None,
+                        complete: true,
+                        error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
+            Framing::Cri(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Multiline),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(e) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Cri(e.error)),
+                },
+            },
+        };
+        if let Some(frame) = &step.frame {
+            self.continuing = !frame.complete_record();
+        }
+        step
+    }
+
     pub(crate) fn boundary(&self, offset: u64) -> Result<Window, Fault> {
+        if let Framing::Cri(f) = &self.framer
+            && let Some((end, data)) = f.emitted_window(offset)
+        {
+            return Ok(Window { end, data });
+        }
         let behind = usize::try_from(
             self.history_end
                 .checked_sub(offset)
@@ -207,13 +291,17 @@ impl Partial {
         Ok(result)
     }
 
-    pub(crate) fn unfinished(&self) -> bool {
-        self.continuing
-            || self.cursor < self.input.len()
+    pub(crate) fn has_pending_bytes(&self) -> bool {
+        self.cursor < self.input.len()
             || match &self.framer {
                 Framing::Line(f) => f.pending_source_start().is_some(),
                 Framing::Multiline(f) => f.pending_source_start().is_some(),
+                Framing::Cri(f) => f.pending_source_start().is_some(),
             }
+    }
+
+    pub(crate) fn unfinished(&self) -> bool {
+        self.continuing || self.has_pending_bytes()
     }
 
     pub(crate) fn used(&self) -> usize {
@@ -223,6 +311,7 @@ impl Partial {
             + match &self.framer {
                 Framing::Line(f) => f.retained_capacity(),
                 Framing::Multiline(f) => f.retained_capacity(),
+                Framing::Cri(f) => f.retained_capacity(),
             }
     }
 }

@@ -2985,3 +2985,159 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
 }
+
+/// Scenario: a multiline record reaches EOF with nonzero force_flush_period driven by SyncClock.
+/// Guarantees: the record stays buffered before the virtual deadline, flushes on expiry, and advances the checkpoint only after Ack.
+#[test]
+fn force_flush_period_flushes_multiline_after_idle_deadline() {
+    let initial = b"START alpha\n  detail line\n";
+    let start = Instant::now();
+    let (time, now) = tokio::sync::watch::channel(start);
+    let (synced, _barriers) = flume::bounded(16);
+    let mut fixture = Fixture::new(initial);
+    fixture.sync_clock = Some(SyncClock { now, synced });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "200ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "force_flush_period": "50ms",
+        "multiline": {"line_start_pattern": "^START "},
+    });
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.eof.recv_timeout(LIMIT).expect("observed EOF");
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(49)).unwrap();
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(50)).unwrap();
+    let rec = pipeline.next("START alpha\n  detail line");
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    rec.reply.send(true).unwrap();
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).unwrap(),
+        initial.len() as u64
+    );
+    pipeline.shutdown();
+    pipeline.join();
+    drop(time);
+    assert_eq!(fixture.saved_offset(), initial.len() as u64);
+}
+
+/// Scenario: an incomplete CRI P chunk reaches EOF with nonzero force_flush_period driven by SyncClock.
+/// Guarantees: the record stays buffered before the virtual deadline, flushes on expiry, and advances the checkpoint only after Ack.
+#[test]
+fn force_flush_period_flushes_incomplete_cri_partial() {
+    let cri_partial = b"2026-01-02T03:04:05.100Z stdout P partial-no-F\n";
+    let start = Instant::now();
+    let (time, now) = tokio::sync::watch::channel(start);
+    let (synced, _barriers) = flume::bounded(16);
+    let mut fixture = Fixture::new(cri_partial);
+    fixture.sync_clock = Some(SyncClock { now, synced });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "200ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "force_flush_period": "50ms",
+        "cri": {"enabled": true},
+    });
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.eof.recv_timeout(LIMIT).expect("observed EOF");
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(49)).unwrap();
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(50)).unwrap();
+    let rec = pipeline.next("2026-01-02T03:04:05.100Z stdout P partial-no-F");
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    rec.reply.send(true).unwrap();
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).unwrap(),
+        cri_partial.len() as u64
+    );
+    pipeline.shutdown();
+    pipeline.join();
+    drop(time);
+    assert_eq!(fixture.saved_offset(), cri_partial.len() as u64);
+}
+
+/// Scenario: containerd splits a >32 KiB log line across P + P + F chunks.
+/// Guarantees: nothing is emitted or checkpointed while only P chunks exist; once F arrives, one reassembled record is emitted and checkpoint advances only on Ack.
+#[test]
+fn cri_reassembles_over_16kib_p_p_f_and_checkpoints_on_f_ack() {
+    let p1 = "a".repeat(16 * 1024);
+    let p2 = "b".repeat(16 * 1024);
+    let f3 = "c".repeat(600);
+    let partials = format!(
+        "2026-01-02T03:04:05.100000000Z stdout P {p1}\n\
+         2026-01-02T03:04:05.100000001Z stdout P {p2}\n"
+    );
+    let final_chunk = format!("2026-01-02T03:04:05.100000002Z stdout F {f3}\n");
+    let total_len = (partials.len() + final_chunk.len()) as u64;
+
+    let mut fixture = Fixture::new(partials.as_bytes());
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "10ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "max_line_bytes": 20 * 1024,
+        "max_record_bytes": 64 * 1024,
+        "cri": {"enabled": true},
+    });
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("observed EOF after P+P");
+    assert!(pipeline.received.is_empty());
+    assert_eq!(pipeline.snapshot(), (0, 0));
+
+    fixture.append(final_chunk.as_bytes());
+    let expected = format!("2026-01-02T03:04:05.100000000Z stdout F {p1}{p2}{f3}");
+    let rec = pipeline.next(&expected);
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    rec.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), total_len);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), total_len);
+}
+
+/// Scenario: runaway CRI P chunks hit max_record_bytes and the receiver restarts across a buffered CRI partial boundary.
+/// Guarantees: max_record_bytes splits runaway P chunks cleanly, and restart resumes from the committed boundary without dropping or duplicating buffered partials.
+#[test]
+fn cri_max_record_limit_and_restart_recovery_across_partial_boundary() {
+    let p1 = format!("2026-01-02T03:04:05Z stdout P {}\n", "x".repeat(50));
+    let p2 = format!("2026-01-02T03:04:06Z stdout P {}\n", "y".repeat(50));
+    let f3 = "2026-01-02T03:04:07Z stdout F done\n";
+    let initial = format!("{p1}{p2}");
+
+    let mut fixture = Fixture::new(initial.as_bytes());
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "10ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "max_line_bytes": 120,
+        "max_record_bytes": 120,
+        "cri": {"enabled": true},
+    });
+
+    let first = Pipeline::start(&fixture, None);
+    first
+        .next(&format!("2026-01-02T03:04:05Z stdout P {}", "x".repeat(50)))
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(first.applied.recv_timeout(LIMIT).unwrap(), p1.len() as u64);
+    first.eof.recv_timeout(LIMIT).expect("p2 buffered at EOF");
+    assert_eq!(first.snapshot(), (p1.len() as u64, 1));
+    assert!(first.received.is_empty());
+    first.shutdown();
+    first.join();
+    assert_eq!(fixture.saved_offset(), p1.len() as u64);
+
+    fixture.append(f3.as_bytes());
+    let second = Pipeline::start(&fixture, None);
+    second
+        .next(&format!(
+            "2026-01-02T03:04:06Z stdout F {}done",
+            "y".repeat(50)
+        ))
+        .reply
+        .send(true)
+        .unwrap();
+    let total = (p1.len() + p2.len() + f3.len()) as u64;
+    assert_eq!(second.applied.recv_timeout(LIMIT).unwrap(), total);
+    second.shutdown();
+    second.join();
+    assert_eq!(fixture.saved_offset(), total);
+}

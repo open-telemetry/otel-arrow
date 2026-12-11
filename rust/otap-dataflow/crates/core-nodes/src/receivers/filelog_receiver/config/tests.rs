@@ -52,6 +52,7 @@ fn defaults() {
     assert_eq!(s.framing.max_log_size_behavior, OversizeBehavior::Split);
     assert_eq!(s.framing.max_multiline_lines, 500);
     assert!(s.framing.force_flush_period.is_zero());
+    assert!(!s.framing.cri.enabled);
     assert!(s.ignore_older_than.is_zero());
     assert_eq!(s.limits.max_tracked_files, 10000);
     assert_eq!(s.limits.max_pending_candidates, 10000);
@@ -112,6 +113,7 @@ fn strict_schema() {
         "reader: {unknown: 1}",
         "identity: {unknown: 1}",
         "framing: {unknown: 1}",
+        "framing: {cri: {unknown: 1}}",
         "framing: {multiline: {regex_profile: pcre}}",
         "limits: {unknown: 1}",
         "batch: {unknown: 1}",
@@ -315,6 +317,27 @@ fn multiline_validation() {
             .is_match(super::super::multiline_pattern::PatternInput::Raw(&[255]))
             .unwrap()
     );
+
+    let cri = compiled("framing: {cri: {enabled: true}, force_flush_period: 250ms}").unwrap();
+    let non_cri = compiled("framing: {cri: {enabled: false}, force_flush_period: 250ms}").unwrap();
+    assert!(cri.inputs().settings().framing.cri.enabled);
+    assert!(cri.inputs().profile().cri_enabled);
+    assert!(!non_cri.inputs().profile().cri_enabled);
+    assert_ne!(
+        cri.inputs().profile().digest().unwrap(),
+        non_cri.inputs().profile().digest().unwrap()
+    );
+    for bad_enc in ["raw", "utf-16le", "utf-16be"] {
+        let err = compiled(&format!(
+            "encoding: {bad_enc}\nframing: {{cri: {{enabled: true}}}}"
+        ))
+        .unwrap_err();
+        assert_eq!(err.setting, "framing.cri.enabled", "{bad_enc}");
+    }
+    assert!(compiled("encoding: ascii\nframing: {cri: {enabled: true}}").is_ok());
+    let err = compiled("framing: {cri: {enabled: true}, multiline: {line_start_pattern: '^x'}}")
+        .unwrap_err();
+    assert_eq!(err.setting, "framing.cri.enabled");
 }
 
 /// Scenario: Logical IDs have ambiguous concatenations and explicit IDs vary by case.
