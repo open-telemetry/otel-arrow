@@ -3,7 +3,9 @@
 
 //! Shared pipeline-scoped admin models.
 
-use otel_arrow_dfe_config::{PipelineGroupId, PipelineId, pipeline::PipelineConfig};
+use otel_arrow_dfe_config::{
+    PipelineGroupId, PipelineId, pipeline::PipelineConfig, policy::CoreAllocation,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -104,6 +106,9 @@ pub struct PipelineDetails {
     pub active_generation: Option<u64>,
     /// Current live pipeline configuration.
     pub pipeline: PipelineConfig,
+    /// Committed core allocation after policy inheritance; absent on older controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_core_allocation: Option<CoreAllocation>,
     /// Optional rollout summary mirrored into `/status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout: Option<PipelineRolloutSummary>,

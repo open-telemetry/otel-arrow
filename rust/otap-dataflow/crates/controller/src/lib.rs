@@ -2973,6 +2973,9 @@ impl<
             let _pipeline_entity_guard =
                 set_pipeline_entity_key(pipeline_context.metrics_registry(), pipeline_entity_key);
 
+            // Resize and rollback may reuse a deployment key. Its previous exit
+            // was queued before relaunch; start a new lifecycle before admission.
+            obs_evt_reporter.report(EngineEvent::start_requested(pipeline_key.clone(), None));
             obs_evt_reporter.report(EngineEvent::admitted(
                 pipeline_key.clone(),
                 Some("Pipeline admission successful.".to_owned()),
@@ -3284,6 +3287,27 @@ groups: {{}}
                 let tx = tx.clone();
                 Ok(Box::new(move |_| {
                     Box::pin(async move {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        for id in ["logs", "metrics"] {
+                            let key = PipelineKey::new("ingest".into(), id.into());
+                            loop {
+                                let status = context.observed_state.pipeline_status(&key);
+                                if status.as_ref().is_some_and(|s| {
+                                    s.active_generation() == Some(0)
+                                        && s.running_cores() == size
+                                        && s.readiness()
+                                }) {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(std::io::Error::other(format!(
+                                        "startup workers not ready for {id}: {status:?}"
+                                    ))
+                                    .into());
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
                         let mut desired = context.engine_config;
                         let pipelines = &mut desired.groups.get_mut("ingest").unwrap().pipelines;
                         let mut logs = serde_json::to_value(&pipelines["logs"])?;

@@ -358,6 +358,7 @@ Returns:
 - `pipelineId`
 - `activeGeneration`
 - `pipeline`
+- `effectiveCoreAllocation` (including inherited policies, when available)
 - optional `rollout` summary
 
 ### Create, replace, or resize a pipeline
@@ -505,8 +506,10 @@ Behavior:
   still overlap other explicit `core_set` pipelines as operator intent.
 - A full-config reconciliation can rename or grow one active fixed CPU pool
   with the same members, including inheriting members omitted with
-  `deleteMissing=false`. A stopped, omitted member keeps its reservation
-  without starting workers. Renaming alone keeps healthy workers running. Growth
+  `deleteMissing=false`. An omitted member that was shut down keeps its
+  reservation without starting workers. A member awaiting recovery after a
+  worker failure is not considered shut down. Renaming alone keeps healthy
+  workers running. Growth
   keeps the existing CPUs and reserves only the additional CPUs. If those
   CPUs are unavailable, the request fails before any rollout.
 - The new pool declaration is published only on success. If reconciliation

@@ -269,6 +269,31 @@ impl receiver::Receiver<()> for RecoveryTestReceiver {
 
 struct StartupFailingReceiver;
 
+struct FailOnDrainReceiver;
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for FailOnDrainReceiver {
+    async fn start(
+        self: Box<Self>,
+        mut ctrl: receiver::ControlChannel<()>,
+        effects: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        loop {
+            if matches!(
+                ctrl.recv().await?,
+                NodeControlMsg::DrainIngress { .. } | NodeControlMsg::Shutdown { .. }
+            ) {
+                return Err(EngineError::ReceiverError {
+                    receiver: effects.receiver_id(),
+                    kind: otel_arrow_dfe_engine::error::ReceiverErrorKind::Other,
+                    error: "simulated worker failure during drain".into(),
+                    source_detail: String::new(),
+                });
+            }
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl receiver::Receiver<()> for StartupFailingReceiver {
     async fn start(
@@ -1129,7 +1154,7 @@ fn cpu_pool_follows_process_visible_ids_after_restart() {
 }
 
 /// Scenario: one pipeline selects a pool directly and another inherits it on a host with sparse CPU IDs.
-/// Guarantees: named and auto pools place both members exactly like explicit core sets, without rewriting their declared configs.
+/// Guarantees: placement matches explicit core sets and pipeline details report the effective pool without rewriting the declared config.
 #[test]
 fn cpu_pool_members_match_explicit_core_sets() {
     let topology = NumaTopology::from_node_cpulists(&[(1, "1,3,5,7".into())]);
@@ -1178,12 +1203,14 @@ fn cpu_pool_members_match_explicit_core_sets() {
                 expected.contains(&placement),
                 "{pool} live placement: {placement:?}"
             );
+            let allocation = pipeline.policies.resources.core_allocation.clone();
             register_committed_pipeline(&runtime, pipeline, placement, 0);
             let details = runtime
                 .pipeline_details_snapshot(&PipelineKey::new(group.clone(), id.clone()))
                 .unwrap()
                 .unwrap();
             assert_eq!(details.pipeline, pooled.groups[&group].pipelines[&id]);
+            assert_eq!(details.effective_core_allocation, Some(allocation));
         }
         assert_eq!(runtime.engine_config_snapshot(), pooled);
     }
@@ -1507,6 +1534,20 @@ fn pool_config_with_size(name: &str, size: usize) -> OtelDataflowSpec {
     )
 }
 
+// Run a competing reconcile on the reporting test thread after an exit has
+// been applied, before recovery admission. Other tests and workers are unaffected.
+thread_local! {
+    pub(super) static BEFORE_EXIT_RECOVERY: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn pool_test_runtime(config: &OtelDataflowSpec) -> Arc<ControllerRuntime<()>> {
+    test_runtime_with_factory_and_topology(
+        config,
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+        NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
+    )
+}
+
 struct RunningCpuPools {
     runtime: Arc<ControllerRuntime<()>>,
     _observed: ObservedStateRunner,
@@ -1514,11 +1555,7 @@ struct RunningCpuPools {
 
 impl RunningCpuPools {
     fn start(config: OtelDataflowSpec) -> Self {
-        let runtime = test_runtime_with_factory_and_topology(
-            &config,
-            &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
-            NumaTopology::from_node_cpulists(&[(0, "1,3,5".into())]),
-        );
+        let runtime = pool_test_runtime(&config);
         let _observed = ObservedStateRunner::start(&runtime);
         let fixture = Self { runtime, _observed };
         let started = fixture
@@ -1566,6 +1603,919 @@ fn assert_pool_workers(runtime: &ControllerRuntime<()>, expected: &[usize]) {
             expected,
         );
     }
+}
+
+// Reconcile releases deferred exits before it returns. Wait for any recovery it
+// dispatched, then count actual instances, including duplicates on the same core.
+fn workers_after_recovery(runtime: &ControllerRuntime<()>, key: &PipelineKey) -> Vec<usize> {
+    let (state, timeout) = runtime
+        .state_changed
+        .wait_timeout_while(
+            runtime.state.lock().unwrap(),
+            Duration::from_secs(30),
+            |state| {
+                state
+                    .runtime_recoveries
+                    .iter()
+                    .any(|((pipeline, _), recovery)| {
+                        pipeline == key && recovery.worker_id.is_some()
+                    })
+            },
+        )
+        .unwrap();
+    assert!(!timeout.timed_out(), "recovery did not settle for {key:?}");
+    let mut cores: Vec<_> = state
+        .runtime_instances
+        .iter()
+        .filter_map(|(instance, record)| {
+            (&instance.pipeline_group_id == key.pipeline_group_id()
+                && &instance.pipeline_id == key.pipeline_id()
+                && matches!(record.lifecycle, RuntimeInstanceLifecycle::Active))
+            .then_some(instance.core_id)
+        })
+        .collect();
+    cores.sort_unstable();
+    cores
+}
+
+/// Scenario: a retry drains the baseline-generation worker left on an uncommitted CPU
+/// by a failed resize; that worker reports an error while the retry owns recovery.
+/// Guarantees: after growth and deferred recovery finish, each CPU runs exactly one worker.
+#[test]
+fn cpu_pool_interleaving_retry_does_not_duplicate_added_worker() {
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    let runtime = pool_test_runtime(&old);
+    let start = runtime
+        .reconcile_engine_config(reconcile_request(old.clone(), true))
+        .unwrap();
+    assert_eq!(start.state, EngineConfigReconcileState::Succeeded);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let generation = runtime.state.lock().unwrap().logical_pipelines[&key].baseline_generation;
+    let residual = deployed_key("g1", "p1", 3, generation);
+    let (sender, drain) = notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        residual.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let mut grow = old;
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    // Let rollout observe readiness directly before the observer processes the
+    // old terminal event for the reused key, a permitted delivery order.
+    let retry = thread::scope(|scope| {
+        let retry = scope.spawn(|| runtime.reconcile_engine_config(reconcile_request(grow, true)));
+        _ = drain
+            .recv_timeout(Duration::from_secs(30))
+            .expect("retry must drain the leftover worker");
+        runtime.note_instance_exit(
+            residual,
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                "residual failed during drain".into(),
+            )),
+        );
+        retry.join().unwrap()
+    });
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    let retry = retry.unwrap();
+    assert_eq!(
+        retry.state,
+        EngineConfigReconcileState::Succeeded,
+        "{retry:?}"
+    );
+    assert_eq!(
+        workers_after_recovery(&runtime, &key),
+        [1, 3],
+        "stale residual exit launched a duplicate"
+    );
+}
+
+/// Scenario: a rollout reuses a failed worker's key while its terminal record is
+/// retained. The replacement exits normally, either before or after registration.
+/// Guarantees: the replacement stays stopped and the old failure cannot launch recovery.
+#[test]
+fn cpu_pool_interleaving_reused_key_keeps_replacements_own_exit() {
+    for early_exit in [false, true] {
+        let config = pool_config_with_size("shared", 1);
+        let runtime = pool_test_runtime(&config);
+        let _fixture = RunningCpuPools {
+            _observed: ObservedStateRunner::start(&runtime),
+            runtime: Arc::clone(&runtime),
+        };
+        register_existing_pipeline(&runtime, &config);
+        let key = PipelineKey::new("g1".into(), "p1".into());
+        let instance = deployed_key("g1", "p1", 1, 0);
+        let guard = runtime
+            .begin_pipeline_operation_reservation(key.clone(), PipelineOperationKind::Rollout)
+            .unwrap();
+        let _old =
+            register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+        runtime.note_instance_exit(
+            instance.clone(),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("old worker failed".into())),
+        );
+        if early_exit {
+            runtime.note_instance_exit(instance.clone(), RuntimeInstanceExit::Success);
+        }
+        runtime.register_launched_instance(launched_runtime_instance(&runtime, "g1", "p1", 1, 0));
+        if !early_exit {
+            runtime.note_instance_exit(instance, RuntimeInstanceExit::Success);
+        }
+        drop(guard);
+        let workers = workers_after_recovery(&runtime, &key);
+        assert!(
+            workers.is_empty(),
+            "replacement exit before registration: {early_exit}; unexpected workers: {workers:?}"
+        );
+    }
+}
+
+/// Scenario: an added CPU's old failure reaches the observer while a retry is
+/// still draining another residual on that CPU.
+/// Guarantees: growth succeeds and both workers report ready, independently of event delivery order.
+#[test]
+fn cpu_pool_growth_retries_after_observed_failure() {
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    let fixture = RunningCpuPools::start(old.clone());
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let mut drains = Vec::new();
+    for generation in [0, 9] {
+        let mut worker = launched_runtime_instance(runtime, "g1", "p1", 3, generation);
+        let (sender, drain) = notifying_admin_sender();
+        worker.control_sender = sender;
+        runtime.register_launched_instance(worker);
+        drains.push(drain);
+    }
+    let failed = deployed_key("g1", "p1", 3, 0);
+    report_ready(runtime, failed.clone());
+    let mut grow = old;
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    let retry = thread::scope(|scope| {
+        let retry = scope.spawn(|| runtime.reconcile_engine_config(reconcile_request(grow, true)));
+        for drain in drains {
+            _ = drain
+                .recv_timeout(Duration::from_secs(10))
+                .expect("retry must drain both residuals");
+        }
+        runtime.note_instance_exit(
+            failed,
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("residual failed".into())),
+        );
+        _ = wait_for_observed_status(runtime, &key, |s| {
+            s.instance_status(3, 0)
+                .is_some_and(|i| matches!(i.phase(), PipelinePhase::Failed(_)))
+        });
+        runtime.note_instance_exit(deployed_key("g1", "p1", 3, 9), RuntimeInstanceExit::Success);
+        retry.join().unwrap().unwrap()
+    });
+    assert_eq!(
+        retry.state,
+        EngineConfigReconcileState::Succeeded,
+        "{retry:?}"
+    );
+    _ = wait_for_observed_status(runtime, &key, |s| s.running_cores() == 2 && s.readiness());
+    assert_eq!(workers_after_recovery(runtime, &key), [1, 3]);
+    assert_eq!(retry.changes[0].action, ConfigChangeAction::Resize);
+    assert_pool_member(runtime, &key, 0, &[1, 3]);
+}
+
+/// Scenario: an operator shuts down a pooled member whose last worker is in recovery backoff.
+/// Guarantees: shutdown records the stop, and growth that omits the member does not restart it.
+#[test]
+fn cpu_pool_shutdown_during_backoff_survives_omitted_growth() {
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    old.groups.get_mut("g1").unwrap().policies = Some(
+        serde_yaml::from_str("runtime_recovery: {initial_backoff: 1h, max_backoff: 1h}").unwrap(),
+    );
+    let runtime = pool_test_runtime(&old);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_existing_pipeline(&runtime, &old);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let _rx =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 1, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("worker exited".into())),
+    );
+    _ = wait_for_recovery_candidate_generation(&runtime, &key, 1);
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 5).unwrap();
+    _ = wait_for_shutdown_state(&runtime, &stop.shutdown_id, "succeeded");
+    let mut grow = old;
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    grow.groups.get_mut("g1").unwrap().pipelines.clear();
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(grow, false))
+        .unwrap();
+    assert_eq!(
+        status.state,
+        EngineConfigReconcileState::Succeeded,
+        "{status:?}"
+    );
+    assert!(workers_after_recovery(&runtime, &key).is_empty());
+}
+
+struct RecoveryDrainGate {
+    first: Mutex<Option<std::sync::mpsc::Sender<std::sync::mpsc::Sender<bool>>>>,
+    actual: Arc<dyn PipelineAdminSender>,
+}
+
+impl PipelineAdminSender for RecoveryDrainGate {
+    fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), EngineError> {
+        let first = self.first.lock().unwrap().take();
+        if let Some(first) = first {
+            let (reply, answer) = std::sync::mpsc::channel();
+            first.send(reply).unwrap();
+            if !answer
+                .recv_timeout(Duration::from_secs(30))
+                .expect("test must resolve the drain")
+            {
+                return Err(EngineError::RuntimeMsgError {
+                    error: "candidate refused shutdown".into(),
+                });
+            }
+        }
+        self.actual.try_send_shutdown(deadline, reason)
+    }
+}
+
+struct InterceptedRecovery {
+    runtime: Arc<ControllerRuntime<()>>,
+    generation: u64,
+    drain: std::sync::mpsc::Receiver<std::sync::mpsc::Sender<bool>>,
+}
+
+fn intercept_pool_recovery(size: usize) -> InterceptedRecovery {
+    let mut config = pool_config_with_size("shared", size);
+    config.groups.get_mut("g1").unwrap().policies =
+        Some(serde_yaml::from_str("runtime_recovery: {startup_timeout: 1h}").unwrap());
+    let runtime = pool_test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let _rx =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 1, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("worker exited".into())),
+    );
+
+    // Hold readiness events until recovery has acknowledged cancellation. Intercept
+    // the drain so its worker cannot release its token before the operation ends.
+    let generation = wait_for_recovery_candidate_generation(&runtime, &key, 1);
+    let candidate = deployed_key("g1", "p1", 1, generation);
+    let (request, drain) = std::sync::mpsc::channel();
+    {
+        let (mut state, _) = runtime
+            .state_changed
+            .wait_timeout_while(
+                runtime.state.lock().unwrap(),
+                Duration::from_secs(30),
+                |state| !state.runtime_instances.contains_key(&candidate),
+            )
+            .unwrap();
+        let sender = &mut state
+            .runtime_instances
+            .get_mut(&candidate)
+            .expect("recovery candidate must launch")
+            .control_sender;
+        *sender = Some(Arc::new(RecoveryDrainGate {
+            first: Mutex::new(Some(request)),
+            actual: sender.take().unwrap(),
+        }));
+    }
+    InterceptedRecovery {
+        runtime,
+        generation,
+        drain,
+    }
+}
+
+/// Scenario: an unrelated engine operation ends while a recovery candidate is draining.
+/// Guarantees: the failed pool member still gets a ready replacement after the operation's handoff.
+#[test]
+fn cpu_pool_recovery_outlives_unrelated_engine_operation() {
+    let InterceptedRecovery {
+        runtime,
+        generation,
+        drain,
+    } = intercept_pool_recovery(1);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let guard = runtime
+        .begin_named_engine_operation("unrelated operation".into())
+        .unwrap();
+    let answer = drain
+        .recv_timeout(Duration::from_secs(30))
+        .expect("recovery must drain its unpromoted candidate");
+    drop(guard);
+    answer.send(true).unwrap();
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    _ = wait_for_observed_status(&runtime, &key, |status| {
+        status
+            .serving_generations()
+            .get(&1)
+            .is_some_and(|&g| g > generation)
+            && status.readiness()
+    });
+    assert_eq!(workers_after_recovery(&runtime, &key), [1]);
+}
+
+/// Scenario: a cancelled candidate refuses shutdown after the competing operation has finished.
+/// Guarantees: recovery reports cleanup failure rather than launching a second worker on that CPU.
+#[test]
+fn cpu_pool_recovery_does_not_retry_over_live_candidate() {
+    let InterceptedRecovery {
+        runtime,
+        generation,
+        drain,
+    } = intercept_pool_recovery(1);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let guard = runtime
+        .begin_named_engine_operation("unrelated operation".into())
+        .unwrap();
+    let answer = drain.recv_timeout(Duration::from_secs(30)).unwrap();
+    drop(guard);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    answer.send(false).unwrap();
+    let (state, _) = runtime
+        .state_changed
+        .wait_timeout_while(
+            runtime.state.lock().unwrap(),
+            Duration::from_secs(30),
+            |s| {
+                s.first_error.is_none()
+                    && s.runtime_recoveries[&(key.clone(), 1)].serving_generation <= generation
+            },
+        )
+        .unwrap();
+    let error = state.first_error.clone();
+    let launches = state.runtime_recoveries[&(key, 1)].restart_count;
+    drop(state);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("candidate refused shutdown")),
+        "unretired candidate was not reported; launches={launches}"
+    );
+    assert_eq!(launches, 1);
+}
+
+/// Scenario: global shutdown is joining a recovery candidate when a second serving core fails.
+/// Guarantees: recovery admission closes before the join, but healthy producers
+/// still receive their entire drain window after it completes.
+#[test]
+fn cpu_pool_global_shutdown_fences_recovery_admission() {
+    let InterceptedRecovery { runtime, drain, .. } = intercept_pool_recovery(3);
+    let _second =
+        register_runtime_instance(&runtime, "g1", "p1", 3, 0, RuntimeInstanceLifecycle::Active);
+    let producer = deployed_key("g1", "p1", 5, 0);
+    let (sender, dispatched) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        producer.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let before = runtime.state.lock().unwrap().next_recovery_id;
+    thread::scope(|scope| {
+        let shutdown = scope.spawn(|| runtime.request_shutdown_all(5));
+        let answer = drain.recv_timeout(Duration::from_secs(30)).unwrap();
+        runtime.note_instance_exit(
+            deployed_key("g1", "p1", 3, 0),
+            RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("second core failed".into())),
+        );
+        let after = runtime.state.lock().unwrap().next_recovery_id;
+        let earliest_producer_deadline = Instant::now() + Duration::from_secs(5);
+        answer.send(true).unwrap();
+        let _runner = ObservedStateRunner::start(&runtime);
+        let (_, deadline) = dispatched.recv_timeout(Duration::from_secs(30)).unwrap();
+        runtime.note_instance_exit(producer, RuntimeInstanceExit::Success);
+        shutdown.join().unwrap().unwrap();
+        assert!(runtime.wait_for_global_shutdown_completion());
+        assert!(
+            deadline >= earliest_producer_deadline,
+            "joining recovery consumed the producer drain window"
+        );
+        assert_eq!(
+            before, after,
+            "admitted a worker behind the shutdown barrier"
+        );
+    });
+}
+
+/// Scenario: a recovered predecessor drains and its candidate fails before rollback selects it.
+/// Guarantees: neither immediate selection nor downtime past reset_after renews the restart budget.
+#[test]
+fn cpu_pool_rollback_preserves_unexpired_restart_budget() {
+    for downtime in [Duration::ZERO, Duration::from_secs(7200)] {
+        check_rollback_recovery_budget(downtime);
+    }
+}
+
+fn check_rollback_recovery_budget(downtime: Duration) {
+    let mut config = pool_config_with_size("shared", 1);
+    config.groups.get_mut("g1").unwrap().policies =
+        Some(serde_yaml::from_str("runtime_recovery: {max_restarts: 1, reset_after: 1h}").unwrap());
+    let runtime = pool_test_runtime(&config);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_existing_pipeline(&runtime, &config);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let _first =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let failure = || {
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+            "serving worker failed".into(),
+        ))
+    };
+    runtime.note_instance_exit(deployed_key("g1", "p1", 1, 0), failure());
+    assert_eq!(workers_after_recovery(&runtime, &key), [1]);
+    let rollout = runtime
+        .begin_pipeline_operation_reservation(key.clone(), PipelineOperationKind::Rollout)
+        .unwrap();
+    runtime
+        .shutdown_instance(&deployed_key("g1", "p1", 1, 1), 5, "cutover")
+        .unwrap();
+    let _candidate =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 2, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(deployed_key("g1", "p1", 1, 2), failure());
+    runtime.keep_rollback_candidate(&key, 1, 2, Instant::now() + downtime);
+    drop(rollout);
+    assert!(
+        workers_after_recovery(&runtime, &key).is_empty(),
+        "failed rollback renewed the restart budget"
+    );
+    assert!(runtime.global_shutdown_requested());
+}
+
+fn pool_member_past_shutdown_deadline() -> (RunningCpuPools, OtelDataflowSpec, DeployedPipelineKey)
+{
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    let runtime = pool_test_runtime(&old);
+    register_existing_pipeline(&runtime, &old);
+    let mut worker = launched_runtime_instance(&runtime, "g1", "p1", 1, 0);
+    let key = worker.pipeline_key.clone();
+    worker.startup_ready.store(true, Ordering::Release);
+    worker.control_sender = recording_admin_sender(None).0;
+    runtime.register_launched_instance(worker);
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 1).unwrap();
+    assert!(
+        wait_for_shutdown_state(&runtime, &stop.shutdown_id, "failed")
+            .failure_reason
+            .unwrap()
+            .contains("timed out")
+    );
+    (
+        RunningCpuPools {
+            _observed: ObservedStateRunner::start(&runtime),
+            runtime,
+        },
+        old,
+        key,
+    )
+}
+
+/// Scenario: a previously ready worker is still draining when growth explicitly requests its CPU.
+/// Guarantees: growth cannot succeed and then lose the retained CPU when the accepted stop completes.
+#[test]
+fn cpu_pool_growth_cannot_retain_a_draining_worker() {
+    let (fixture, mut grow, old) = pool_member_past_shutdown_deadline();
+    let runtime = &fixture.runtime;
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    let mut request = reconcile_request(grow, true);
+    request.drain_timeout_secs = 1;
+    let result = runtime.reconcile_engine_config(request);
+    runtime.note_instance_exit(old, RuntimeInstanceExit::Success);
+    let result = result.unwrap();
+    let workers = workers_after_recovery(runtime, &PipelineKey::new("g1".into(), "p1".into()));
+    assert!(
+        result.state != EngineConfigReconcileState::Succeeded || workers == [1, 3],
+        "{result:?}; actual CPUs: {workers:?}"
+    );
+}
+
+/// Scenario: a pooled worker drains cleanly after its operator shutdown has already timed out.
+/// Guarantees: partial growth updates the reservation without restarting the omitted pipeline.
+#[test]
+fn cpu_pool_omitted_member_stays_stopped_after_late_exit() {
+    let (fixture, mut grow, old) = pool_member_past_shutdown_deadline();
+    let runtime = &fixture.runtime;
+    runtime.note_instance_exit(old, RuntimeInstanceExit::Success);
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    grow.groups.get_mut("g1").unwrap().pipelines.clear();
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(grow, false))
+        .unwrap();
+    assert_eq!(result.state, EngineConfigReconcileState::Succeeded);
+    assert!(
+        workers_after_recovery(runtime, &PipelineKey::new("g1".into(), "p1".into())).is_empty()
+    );
+}
+
+/// Scenario: a stopped, omitted pool member inherits a new group codec but its own pool is unchanged.
+/// Guarantees: its deployed settings update without starting workers until it is explicitly requested.
+#[test]
+fn cpu_pool_omitted_codec_change_preserves_stop() {
+    let old = pool_config_with_size("shared", 1);
+    let fixture = RunningCpuPools::start(old.clone());
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let previous = runtime.state.lock().unwrap().logical_pipelines[&key]
+        .resolved
+        .codecs
+        .clone();
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 5).unwrap();
+    _ = wait_for_shutdown_state(runtime, &stop.shutdown_id, "succeeded");
+    let mut target = old;
+    target.groups.get_mut("g1").unwrap().codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: strict}}}").unwrap(),
+    );
+    let mut partial = target.clone();
+    partial.groups.get_mut("g1").unwrap().pipelines.clear();
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(partial, false))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    assert_ne!(
+        runtime.state.lock().unwrap().logical_pipelines[&key]
+            .resolved
+            .codecs,
+        previous
+    );
+    assert!(workers_after_recovery(runtime, &key).is_empty());
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(target, true))
+        .unwrap();
+    assert_eq!(result.state, EngineConfigReconcileState::Succeeded);
+    assert_eq!(workers_after_recovery(runtime, &key), [1]);
+}
+
+/// Scenario: a non-pool resize restarts a missing incumbent, then an added CPU fails startup.
+/// Guarantees: rollback resumes recovery for the incumbent and leaves the healthy CPU untouched.
+#[test]
+fn non_pool_growth_rollback_recovers_repaired_incumbent() {
+    let mut config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let set = |count: usize| {
+        let entries = [1, 3, 5]
+            .into_iter()
+            .take(count)
+            .map(|id| format!("{{start: {id}, end: {id}}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let yaml = simple_pipeline_yaml().replace(
+            "urn:test:receiver:example",
+            "urn:test:receiver:fail_on_cpu_5",
+        );
+        PipelineConfig::from_yaml("g1".into(), "p1".into(), &format!("        policies:\n          resources:\n            core_allocation: {{type: core_set, set: [{entries}]}}\n{yaml}")).unwrap()
+    };
+    _ = config
+        .groups
+        .get_mut("g1")
+        .unwrap()
+        .pipelines
+        .insert("p1".into(), set(2));
+    let fixture = RunningCpuPools::start(config.clone());
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let incumbent = deployed_key("g1", "p1", 3, 0);
+    runtime
+        .request_instance_shutdown(&incumbent, 5, "retire test worker")
+        .unwrap();
+    _ = wait_for_observed_status(runtime, &key, |_| {
+        !runtime
+            .state
+            .lock()
+            .unwrap()
+            .runtime_instances
+            .contains_key(&incumbent)
+    });
+    let _worker =
+        register_runtime_instance(runtime, "g1", "p1", 3, 0, RuntimeInstanceLifecycle::Active);
+    let mut grow = config.clone();
+    _ = grow
+        .groups
+        .get_mut("g1")
+        .unwrap()
+        .pipelines
+        .insert("p1".into(), set(3));
+    let reconcile = Arc::clone(runtime);
+    BEFORE_EXIT_RECOVERY.set(Some(Box::new(move || {
+        let failed = reconcile
+            .reconcile_engine_config(reconcile_request(grow, true))
+            .unwrap();
+        assert_eq!(
+            failed.state,
+            EngineConfigReconcileState::Failed,
+            "{failed:?}"
+        );
+        assert_eq!(failed.changes[0].action, ConfigChangeAction::Resize);
+    })));
+    runtime.note_instance_exit(
+        incumbent,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("incumbent failed".into())),
+    );
+    assert_eq!(runtime.engine_config_snapshot(), config);
+    assert_eq!(workers_after_recovery(runtime, &key), [1, 3]);
+    assert_eq!(
+        runtime
+            .active_runtime_core_state(&key, 0)
+            .current_generation_cores,
+        [1]
+    );
+}
+
+/// Scenario: a listener-free explicit core set grows while one incumbent is missing.
+/// Guarantees: the resize repairs the missing core without replacing the healthy common worker.
+#[test]
+fn non_pool_growth_retains_healthy_worker_while_repairing_gap() {
+    let mut config = engine_config_with_pipeline(simple_pipeline_yaml());
+    let group = config.groups.get_mut("g1").unwrap();
+    _ = group.pipelines.insert(
+        "p1".into(),
+        cpu_pool_override("{type: core_set, set: [{start: 1, end: 1}, {start: 3, end: 3}]}"),
+    );
+    let runtime = pool_test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let _incumbent =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let target = cpu_pool_override(
+        "{type: core_set, set: [{start: 1, end: 1}, {start: 3, end: 3}, {start: 5, end: 5}]}",
+    );
+    let plan = runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline: target,
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.action, RolloutAction::Resize);
+    assert_eq!(plan.resize_start_cores, [3, 5]);
+}
+
+/// Scenario: an incomplete restore leaves a never-ready baseline worker with no serving override.
+/// Guarantees: an unchanged pool request cannot report success while this is its only worker.
+#[test]
+fn cpu_pool_never_ready_restore_is_not_a_healthy_noop() {
+    let mut config = pool_config_with_size("shared", 1);
+    _ = config.groups.remove("g2");
+    let runtime = pool_test_runtime(&config);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_existing_pipeline(&runtime, &config);
+    let stuck = deployed_key("g1", "p1", 1, 0);
+    let (sender, _) = recording_admin_sender(Some("restored worker cannot drain"));
+    register_runtime_instance_with_sender(
+        &runtime,
+        stuck.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let result = runtime.reconcile_engine_config(reconcile_request(config, true));
+    runtime.note_instance_exit(stuck, RuntimeInstanceExit::Success);
+    let result = result.unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Failed,
+        "{result:?}"
+    );
+}
+
+/// Scenario: growth explicitly restarts a stopped member. Its original-CPU worker
+/// then fails after commit, before a sibling failure forces compensation.
+/// Guarantees: releasing the deferred exit cannot restart the compensated, stopped member.
+#[test]
+fn cpu_pool_interleaving_compensated_stop_survives_deferred_exit() {
+    let mut old = pool_config_with_size("shared", 1);
+    set_pool_test_receiver(
+        &mut old,
+        "g1",
+        "p1",
+        "urn:test:receiver:fail_on_grown_drain",
+    );
+    let fixture = RunningCpuPools::start(old.clone());
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 5).unwrap();
+    _ = wait_for_shutdown_state(runtime, &stop.shutdown_id, "succeeded");
+
+    // Hold the sibling at residual cleanup until the first member has committed
+    // and its transient worker has really exited. Then let the failing receiver start.
+    let residual = deployed_key("g2", "p2", 5, 9);
+    let (sender, drain) = notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        runtime,
+        residual.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let mut grow = old.clone();
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    set_pool_test_receiver(&mut grow, "g2", "p2", "urn:test:receiver:failing");
+    let result = thread::scope(|scope| {
+        let mut request = reconcile_request(grow, true);
+        request.drain_timeout_secs = 30;
+        let reconcile = scope.spawn(|| runtime.reconcile_engine_config(request));
+        _ = drain
+            .recv_timeout(Duration::from_secs(30))
+            .expect("sibling must enter cleanup");
+        _ = wait_for_observed_status(runtime, &key, |_| {
+            runtime.state.lock().unwrap().logical_pipelines[&key]
+                .placement
+                .cores
+                .len()
+                == 2
+        });
+        let generation = runtime.state.lock().unwrap().logical_pipelines[&key].baseline_generation;
+        let transient = deployed_key("g1", "p1", 1, generation);
+        runtime
+            .request_instance_shutdown(&transient, 5, "trigger receiver failure")
+            .unwrap();
+        _ = wait_for_observed_status(runtime, &key, |_| {
+            runtime
+                .state
+                .lock()
+                .unwrap()
+                .deferred_runtime_recoveries
+                .contains_key(&transient)
+        });
+        runtime.note_instance_exit(residual, RuntimeInstanceExit::Success);
+        reconcile.join().unwrap().unwrap()
+    });
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Failed,
+        "{result:?}"
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    assert!(runtime.state.lock().unwrap().logical_pipelines[&key].operator_stopped);
+    let workers = workers_after_recovery(runtime, &key);
+    assert!(
+        workers.is_empty(),
+        "recovery restarted the stopped member on {workers:?}"
+    );
+}
+
+/// Scenario: a serving worker exits and is pruned just before growth captures
+/// the rollback footprint; its exit reporter resumes after sibling failure and compensation.
+/// Guarantees: once exit processing finishes, the old member again serves its original CPU.
+#[test]
+fn cpu_pool_interleaving_compensation_does_not_lose_unqueued_exit() {
+    let old = pool_config_with_size("shared", 1);
+    let runtime = pool_test_runtime(&old);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_pipeline(&runtime, &old, "g1", "p1");
+    register_pipeline(&runtime, &old, "g2", "p2");
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let _worker =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    let mut grow = old.clone();
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    set_pool_test_receiver(&mut grow, "g2", "p2", "urn:test:receiver:failing");
+    let reconciling = Arc::clone(&runtime);
+    BEFORE_EXIT_RECOVERY.set(Some(Box::new(move || {
+        let status = reconciling
+            .reconcile_engine_config(reconcile_request(grow, true))
+            .unwrap();
+        assert_eq!(
+            status.state,
+            EngineConfigReconcileState::Failed,
+            "{status:?}"
+        );
+        assert!(
+            status.changes.iter().any(|change| change
+                .pipeline_group_id
+                .as_ref()
+                .is_some_and(|id| id.as_ref() == "g1")
+                && change
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("restored"))),
+            "{status:?}"
+        );
+    })));
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 1, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+            "serving worker failed".into(),
+        )),
+    );
+    assert!(
+        BEFORE_EXIT_RECOVERY.take().is_none(),
+        "exit/reconcile interleaving did not run"
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    assert_eq!(
+        workers_after_recovery(&runtime, &key),
+        [1],
+        "compensation lost the failed serving worker"
+    );
+}
+
+/// Scenario: a rollback-selected ready candidate fails before the revived, never-ready
+/// predecessor exits. The operator retries the unchanged committed configuration.
+/// Guarantees: repair cannot report success with only a never-ready predecessor left.
+#[test]
+fn cpu_pool_interleaving_repair_after_serving_candidate_exits_first() {
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    let runtime = pool_test_runtime(&old);
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_existing_pipeline(&runtime, &old);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let predecessor = deployed_key("g1", "p1", 1, 0);
+    let target = runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline: old.groups["g1"].pipelines["p1"].clone(),
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+        .unwrap()
+        .rollout
+        .target_generation;
+    let (stuck, _) = recording_admin_sender(Some("predecessor cannot drain"));
+    register_runtime_instance_with_sender(
+        &runtime,
+        predecessor.clone(),
+        stuck,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let launched = launched_runtime_instance(&runtime, "g1", "p1", 1, target);
+    launched.startup_ready.store(true, Ordering::Release);
+    let candidate = launched.pipeline_key.clone();
+    runtime.register_launched_instance(launched);
+    runtime.keep_rollback_candidate(&key, 1, target, Instant::now());
+    report_ready(&runtime, candidate.clone());
+    _ = wait_for_observed_status(&runtime, &key, |s| {
+        s.serving_generations().get(&1) == Some(&target) && s.readiness()
+    });
+    runtime.note_instance_exit(
+        candidate,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+            "serving candidate failed".into(),
+        )),
+    );
+    let recovered = workers_after_recovery(&runtime, &key);
+    let repaired = runtime.reconcile_engine_config(reconcile_request(old, true));
+    let serving = runtime
+        .active_runtime_core_state(&key, 0)
+        .serving_generations;
+    let ready = serving.get(&1).is_some_and(|generation| {
+        runtime
+            .state
+            .lock()
+            .unwrap()
+            .runtime_instances
+            .get(&deployed_key("g1", "p1", 1, *generation))
+            .is_some_and(|r| r.startup_ready.load(Ordering::Acquire))
+    });
+    runtime.note_instance_exit(predecessor, RuntimeInstanceExit::Success);
+    assert_eq!(
+        recovered,
+        [1, 1],
+        "the selected candidate must be recovered even while the unready predecessor is stuck"
+    );
+    let repaired = repaired.unwrap();
+    assert!(
+        repaired.state != EngineConfigReconcileState::Succeeded || ready,
+        "repair reported success with no ready worker: {repaired:?}"
+    );
 }
 
 /// Scenario: both pipelines inherit a fixed pool that is renamed without resizing.
@@ -1722,6 +2672,84 @@ fn cpu_pool_failed_live_replacement_restores_old_pool_and_can_retry() {
     assert!(!active.has_foreign_active_generations);
 }
 
+/// Scenario: a member awaiting recovery starts on the larger pool, but a sibling
+/// fails and the controller must compensate the growth.
+/// Guarantees: compensation brings back the old CPU's worker and original settings;
+/// a temporarily empty serving set is not restored as a permanent shutdown.
+#[test]
+fn cpu_pool_compensation_restores_member_that_was_awaiting_recovery() {
+    let mut old = pool_config_with_size("shared", 1);
+    // Keep recovery in backoff until the reconcile takes ownership of it.
+    old.groups.get_mut("g1").unwrap().policies = Some(
+        serde_yaml::from_str("runtime_recovery: {initial_backoff: 1h, max_backoff: 1h}").unwrap(),
+    );
+    let runtime = test_runtime_with_factory_and_topology(
+        &old,
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+        NumaTopology::from_node_cpulists(&[(0, "1,3".into())]),
+    );
+    let _fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime: Arc::clone(&runtime),
+    };
+    register_pipeline(&runtime, &old, "g1", "p1");
+    register_pipeline(&runtime, &old, "g2", "p2");
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let _worker =
+        register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
+    runtime.note_instance_exit(
+        deployed_key("g1", "p1", 1, 0),
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("test worker exited".into())),
+    );
+    assert!(
+        runtime.state.lock().unwrap().runtime_recoveries[&(key.clone(), 1)]
+            .worker_id
+            .is_some()
+    );
+
+    let mut desired = old.clone();
+    let before = startup::canonical_codec_configuration(
+        &runtime.state.lock().unwrap().logical_pipelines[&key]
+            .resolved
+            .codecs,
+    )
+    .unwrap();
+    desired.policies = pool_config_with_size("shared", 2).policies;
+    desired.groups.get_mut("g1").unwrap().codecs = Some(
+        serde_yaml::from_str("bindings: {otlp-bytes: {decode: {validation: strict}}}").unwrap(),
+    );
+    set_pool_test_receiver(&mut desired, "g2", "p2", "urn:test:receiver:failing");
+    let requested = desired
+        .resolve()
+        .pipelines
+        .into_iter()
+        .find(|p| p.pipeline_id.as_ref() == "p1")
+        .unwrap();
+    assert_ne!(
+        before,
+        startup::canonical_codec_configuration(&requested.codecs).unwrap()
+    );
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .unwrap();
+    assert_eq!(status.state, EngineConfigReconcileState::Failed);
+    assert!(
+        status.changes.iter().any(
+            |change| change.pipeline_id.as_ref() == Some(key.pipeline_id())
+                && change.state == "succeeded"
+                && change
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("restored"))
+        ),
+        "{status:?}"
+    );
+    assert_eq!(runtime.engine_config_snapshot(), old);
+    let restored = runtime.state.lock().unwrap().logical_pipelines[&key].clone();
+    assert_eq!(restored.resolved.codecs, before);
+    assert_pool_member(&runtime, &key, restored.baseline_generation, &[1]);
+}
+
 fn set_pool_test_receiver(spec: &mut OtelDataflowSpec, group: &str, id: &str, receiver: &str) {
     let yaml = simple_pipeline_yaml().replace("urn:test:receiver:example", receiver);
     _ = spec.groups.get_mut(group).unwrap().pipelines.insert(
@@ -1819,6 +2847,157 @@ fn cpu_pool_compensation_preserves_stopped_member() {
             2
         );
     }
+}
+
+fn grow_pool_while_receiver_is_in_backoff(
+    listener: bool,
+    explicit: bool,
+) -> (RunningCpuPools, u64) {
+    // The initial worker fails on its original placement. Grown workers run
+    // normally, including one incorrectly relaunched under the old identity.
+    static FACTORY: PipelineFactory<()> = PipelineFactory::new(
+        &[
+            ReceiverFactory {
+                name: "urn:otel:receiver:otlp",
+                create: |pipeline, node, config, settings, caps| {
+                    if pipeline.num_cores() == 1 && pipeline.deployment_generation() == 0 {
+                        startup_failing_receiver_create(pipeline, node, config, settings, caps)
+                    } else {
+                        recovery_test_receiver_create(pipeline, node, config, settings, caps)
+                    }
+                },
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: test_validate_config,
+            },
+            ReceiverFactory {
+                name: "urn:otel:receiver:internal_telemetry",
+                create: recovery_test_receiver_create,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: test_validate_config,
+            },
+        ],
+        TEST_PROCESSOR_FACTORIES,
+        RECOVERY_TEST_EXPORTER_FACTORIES,
+        &[],
+    );
+    let mut old = pool_config_with_size("shared", 1);
+    _ = old.groups.remove("g2");
+    let group = old.groups.get_mut("g1").unwrap();
+    group.policies = Some(
+        serde_yaml::from_str("runtime_recovery: {initial_backoff: 1h, max_backoff: 1h}").unwrap(),
+    );
+    let mut yaml =
+        simple_pipeline_yaml().replace("urn:test:receiver:example", "urn:otel:receiver:otlp");
+    if listener {
+        yaml = yaml.replacen("config: null", "config: {listening_addr: '127.0.0.1:0'}", 1);
+    }
+    _ = group.pipelines.insert(
+        "p1".into(),
+        PipelineConfig::from_yaml("g1".into(), "p1".into(), &yaml).unwrap(),
+    );
+    let runtime = test_runtime_with_factory_and_topology(
+        &old,
+        &FACTORY,
+        NumaTopology::from_node_cpulists(&[(0, "1,3".into())]),
+    );
+    register_existing_pipeline(&runtime, &old);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let deployment = runtime.state.lock().unwrap().logical_pipelines[&key].clone();
+    _ = runtime
+        .launch_regular_pipeline_instance(&deployment, 1, 0)
+        .unwrap();
+    _ = wait_for_recovery_candidate_generation(&runtime, &key, 1);
+    let next_recovery_id = runtime.state.lock().unwrap().next_recovery_id;
+    let mut grow = old;
+    grow.policies = pool_config_with_size("shared", 2).policies;
+    if !explicit {
+        grow.groups.get_mut("g1").unwrap().pipelines.clear();
+    }
+    // Hold the asynchronous observer behind the rollout. This exercises the
+    // legal ordering where readiness is acknowledged before the observer sees
+    // the old terminal event, so stale exit replay cannot hide behind a timeout.
+    let result = runtime.reconcile_engine_config(reconcile_request(grow, false));
+    let fixture = RunningCpuPools {
+        _observed: ObservedStateRunner::start(&runtime),
+        runtime,
+    };
+    let result = result.unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    (fixture, next_recovery_id)
+}
+
+/// Scenario: partial growth omits a listener whose only worker just failed and is in recovery backoff.
+/// Guarantees: growth restores both listener workers on the new placement rather than committing a stopped member.
+#[test]
+fn cpu_pool_recovery_lifecycle_omitted_listener_restarts_on_grown_pool() {
+    let (fixture, _) = grow_pool_while_receiver_is_in_backoff(true, false);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let deployment = fixture.runtime.state.lock().unwrap().logical_pipelines[&key].clone();
+    assert_eq!(
+        deployment.listener_group_snapshot.plans[0]
+            .expected_members
+            .len(),
+        2
+    );
+    assert_pool_member(
+        &fixture.runtime,
+        &key,
+        deployment.baseline_generation,
+        &[1, 3],
+    );
+}
+
+/// Scenario: an operator shuts down a listener-free member and then explicitly grows its pool without any other edits.
+/// Guarantees: both new workers report readiness under a generation distinct from the stopped worker.
+#[test]
+fn cpu_pool_recovery_lifecycle_explicit_growth_restarts_stopped_workers() {
+    let fixture = RunningCpuPools::start(pool_config_with_size("shared", 1));
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let old_generation = runtime.state.lock().unwrap().logical_pipelines[&key].baseline_generation;
+    let stop = runtime.request_shutdown_pipeline("g1", "p1", 5).unwrap();
+    _ = wait_for_shutdown_state(runtime, &stop.shutdown_id, "succeeded");
+    _ = wait_for_observed_status(runtime, &key, |status| {
+        status
+            .instance_status(1, old_generation)
+            .is_some_and(|instance| matches!(instance.phase(), PipelinePhase::Stopped))
+    });
+    let result = runtime
+        .reconcile_engine_config(reconcile_request(pool_config_with_size("shared", 2), true))
+        .unwrap();
+    assert_eq!(
+        result.state,
+        EngineConfigReconcileState::Succeeded,
+        "{result:?}"
+    );
+    let generation = runtime.state.lock().unwrap().logical_pipelines[&key].baseline_generation;
+    assert_ne!(generation, old_generation);
+    assert_pool_member(runtime, &key, generation, &[1, 3]);
+    _ = wait_for_observed_status(runtime, &key, |status| {
+        status.running_cores() == 2 && status.readiness()
+    });
+}
+
+/// Scenario: explicit growth relaunches a failed listener-free worker while its automatic recovery is still in backoff.
+/// Guarantees: releasing reconcile ownership leaves both target workers running without dispatching a second recovery for the old exit.
+#[test]
+fn cpu_pool_recovery_lifecycle_explicit_growth_does_not_replay_recovered_exit() {
+    let (fixture, next_recovery_id) = grow_pool_while_receiver_is_in_backoff(false, true);
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let generation = runtime.state.lock().unwrap().logical_pipelines[&key].baseline_generation;
+    assert_pool_member(runtime, &key, generation, &[1, 3]);
+    assert_eq!(
+        runtime.state.lock().unwrap().next_recovery_id,
+        next_recovery_id,
+        "replaying the retired exit dispatched another recovery for a running core"
+    );
 }
 
 /// Scenario: a rename partially commits for a publisher whose old receiver cannot
@@ -2042,9 +3221,8 @@ fn cpu_pool_failed_rename_distinguishes_committed_and_skipped_noops() {
     }
 }
 
-/// Scenario: one pool member commits a replacement on a third CPU, its sibling fails,
-/// and the first member's old receiver cannot start again during rollback.
-/// Guarantees: the controller identifies the unrestored member and blocks reuse of the
+/// Scenario: one member cannot restore its old receiver and its sibling cannot retire a candidate.
+/// Guarantees: the controller identifies both unrestored members and blocks reuse of the
 /// third CPU until a corrective rollout actually returns the running member to two CPUs.
 #[test]
 fn cpu_pool_failed_rollback_quarantines_extra_cpu_until_repaired() {
@@ -2064,16 +3242,29 @@ fn cpu_pool_failed_rollback_quarantines_extra_cpu_until_repaired() {
     let fixture = RunningCpuPools::start(old.clone());
     let runtime = &fixture.runtime;
     let mut target = pool_config_with_size("larger", 3);
+    let (release, gate) = std::sync::mpsc::channel();
+    *POOL_ROLLBACK_CONSTRUCTION_GATE.lock().unwrap() = Some(gate);
     _ = target.groups.get_mut("g2").unwrap().pipelines.insert(
         "p2".into(),
-        receiver("g2", "p2", "urn:test:receiver:failing"),
+        receiver("g2", "p2", "urn:test:receiver:hold_pool_rollback"),
     );
-    let err = runtime
-        .reconcile_engine_config(reconcile_request(target, true))
-        .unwrap_err();
+    let mut request = reconcile_request(target, true);
+    request.step_timeout_secs = 1;
+    request.drain_timeout_secs = 1;
+    let err = runtime.reconcile_engine_config(request).unwrap_err();
+    release.send(()).unwrap();
+    let sibling = PipelineKey::new("g2".into(), "p2".into());
+    _ = wait_for_observed_status(runtime, &sibling, |_| {
+        !runtime
+            .state
+            .lock()
+            .unwrap()
+            .runtime_instances
+            .contains_key(&deployed_key("g2", "p2", 5, 1))
+    });
     assert!(
         matches!(err, ControlPlaneError::Internal { ref message }
-            if message.contains("rollback did not complete") && message.contains("g1:p1:")),
+            if message.contains("rollback did not complete") && message.contains("g1:p1:") && message.contains("g2:p2:")),
         "{err:?}"
     );
     assert_eq!(runtime.engine_config_snapshot(), old);
@@ -2279,6 +3470,184 @@ fn cpu_pool_ownership_repair_drains_every_extra_generation() {
     assert_pool_member(runtime, &key, 0, &[1, 3]);
 }
 
+/// Scenario: replace rollback kept a ready candidate serving beside a revived predecessor
+/// that never readied and still refuses to drain.
+/// Guarantees: repair preserves the candidate until it can replace it with a worker
+/// running the committed config, even when the requested spec has not changed.
+#[test]
+fn cpu_pool_serving_repair_preserves_candidate_until_safe_cutover() {
+    let mut config = pool_config_with_size("shared", 1);
+    _ = config.groups.remove("g2");
+    let fixture = RunningCpuPools::start(config.clone());
+    let runtime = &fixture.runtime;
+    let plan = runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline: PipelineConfig::from_yaml(
+                    "g1".into(),
+                    "p1".into(),
+                    &simple_pipeline_yaml()
+                        .replace("urn:test:exporter:example", "urn:otel:exporter:noop"),
+                )
+                .unwrap(),
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.action, RolloutAction::Replace);
+    let predecessor = deployed_key("g1", "p1", 1, 0);
+    runtime
+        .request_instance_shutdown(&predecessor, 5, "old worker drained before rollback")
+        .unwrap();
+    _ = wait_for_observed_status(runtime, &plan.pipeline_key, |_| {
+        !runtime
+            .state
+            .lock()
+            .unwrap()
+            .runtime_instances
+            .contains_key(&predecessor)
+    });
+    let candidate = runtime
+        .launch_regular_pipeline_instance(
+            &plan.target_deployment,
+            1,
+            plan.rollout.target_generation,
+        )
+        .unwrap();
+    runtime
+        .wait_for_pipeline_ready(&candidate, Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    let (sender, stops) = recording_admin_sender(Some("predecessor still stuck"));
+    register_runtime_instance_with_sender(
+        runtime,
+        predecessor.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime.keep_rollback_candidate(
+        &plan.pipeline_key,
+        1,
+        candidate.deployment_generation,
+        Instant::now(),
+    );
+
+    let blocked = runtime.reconcile_engine_config(reconcile_request(config.clone(), true));
+    runtime.note_instance_exit(
+        predecessor,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+            "stuck predecessor failed".into(),
+        )),
+    );
+    let blocked = blocked.unwrap();
+    assert_eq!(
+        blocked.state,
+        EngineConfigReconcileState::Failed,
+        "{blocked:?}"
+    );
+    assert!(!stops.lock().unwrap().is_empty());
+    assert_eq!(
+        workers_after_recovery(runtime, &plan.pipeline_key),
+        [1],
+        "a non-serving predecessor must not trigger recovery"
+    );
+    assert_pool_member(
+        runtime,
+        &plan.pipeline_key,
+        candidate.deployment_generation,
+        &[1],
+    );
+
+    let repaired = runtime
+        .reconcile_engine_config(reconcile_request(config, true))
+        .unwrap();
+    assert_eq!(
+        repaired.state,
+        EngineConfigReconcileState::Succeeded,
+        "{repaired:?}"
+    );
+    let rollout = repaired.changes[0].rollout.as_ref().unwrap();
+    assert_eq!(repaired.changes[0].action, ConfigChangeAction::Replace);
+    assert_ne!(rollout.target_generation, candidate.deployment_generation);
+    assert_pool_member(runtime, &plan.pipeline_key, rollout.target_generation, &[1]);
+}
+
+/// Scenario: two known duplicates exit and are pruned between planning and admission;
+/// one instance is relaunched under the same key before its rollout executes.
+/// Guarantees: the absent duplicate is already retired but the live duplicate still
+/// has to drain, and unrelated unknown keys are not acknowledged as stopped.
+#[test]
+fn cpu_pool_serving_repair_accepts_pruned_residual_but_drains_relaunch() {
+    let config = pool_config_with_size("shared", 1);
+    let fixture = RunningCpuPools::start(config.clone());
+    let runtime = &fixture.runtime;
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let duplicates = [
+        deployed_key("g1", "p1", 1, 8),
+        deployed_key("g1", "p1", 1, 9),
+    ];
+    for duplicate in &duplicates {
+        _ = register_runtime_instance(
+            runtime,
+            "g1",
+            "p1",
+            1,
+            duplicate.deployment_generation,
+            RuntimeInstanceLifecycle::Active,
+        );
+    }
+    let plan = runtime.prepare_rollout_plan(
+        "g1",
+        "p1",
+        &ReconfigureRequest {
+            pipeline: config.groups["g1"].pipelines["p1"].clone(),
+            step_timeout_secs: 5,
+            drain_timeout_secs: 5,
+        },
+    );
+    for duplicate in &duplicates {
+        runtime.note_instance_exit(duplicate.clone(), RuntimeInstanceExit::Success);
+    }
+    let plan = plan.unwrap();
+    assert!(
+        duplicates
+            .iter()
+            .all(|key| plan.residual_instances.contains(key))
+    );
+    {
+        let state = runtime.state.lock().unwrap();
+        assert!(
+            duplicates
+                .iter()
+                .all(|key| !state.runtime_instances.contains_key(key))
+        );
+    }
+    let relaunched = runtime
+        .launch_regular_pipeline_instance(plan.current_deployment.as_ref().unwrap(), 1, 9)
+        .unwrap();
+    runtime
+        .wait_for_pipeline_ready(&relaunched, Instant::now() + Duration::from_secs(5))
+        .unwrap();
+
+    let id = plan.rollout.rollout_id.clone();
+    runtime.insert_rollout_plan(&plan).unwrap();
+    Arc::clone(runtime).run_rollout(plan);
+    let result = runtime.rollout_status_snapshot(&id).unwrap();
+    assert_eq!(
+        result.state,
+        ApiPipelineRolloutState::Succeeded,
+        "{result:?}"
+    );
+    assert_pool_member(runtime, &key, 0, &[1]);
+    assert!(
+        runtime
+            .request_instance_shutdown(&deployed_key("g1", "p1", 1, 99), 5, "unknown")
+            .is_err()
+    );
+}
+
 /// Scenario: automatic recovery promoted a replacement on a member before its fixed pool is renamed.
 /// Guarantees: the rename commits without a restart, retaining the generation used for health and future recovery.
 #[test]
@@ -2403,6 +3772,54 @@ fn cpu_pool_failed_cleanup_keeps_live_cpu_reserved_until_exit() {
     runtime.note_instance_exit(deployed_key("g1", "p1", 5, 1), RuntimeInstanceExit::Success);
     for allocation in [pin, count] {
         assert_eq!(outsider(allocation).unwrap().target_assigned_cores, [5]);
+    }
+}
+
+/// Scenario: a running auto member reconciles between an omitted root policy and an empty catalog.
+/// Guarantees: both directions preserve workers, but adding a definition or leaving auto still requires a restart.
+#[test]
+fn cpu_pool_live_empty_catalog_is_equivalent_to_no_catalog() {
+    let mut absent = engine_config_with_pipeline(simple_pipeline_yaml());
+    absent.groups.get_mut("g1").unwrap().policies = Some(
+        serde_yaml::from_str("resources: {core_allocation: {type: core_set, pool: auto}}").unwrap(),
+    );
+    let mut empty = absent.clone();
+    empty.policies = serde_yaml::from_str("resources: {cpu_pools: {}}").unwrap();
+
+    let fixture = RunningCpuPools::start(absent.clone());
+    let runtime = &fixture.runtime;
+    let member = PipelineKey::new("g1".into(), "p1".into());
+    for desired in [&empty, &absent] {
+        let result = runtime
+            .reconcile_engine_config(reconcile_request(desired.clone(), true))
+            .unwrap();
+        assert_eq!(
+            result.state,
+            EngineConfigReconcileState::Succeeded,
+            "{result:?}"
+        );
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].action, ConfigChangeAction::Noop);
+        assert_eq!(runtime.engine_config_snapshot(), *desired);
+        assert_pool_member(runtime, &member, 0, &[1, 3, 5]);
+    }
+
+    let mut leaves_auto = empty.clone();
+    _ = leaves_auto
+        .groups
+        .get_mut("g1")
+        .unwrap()
+        .pipelines
+        .insert("p1".into(), cpu_pool_override("{type: all_cores}"));
+    let mut adds_pool = absent.clone();
+    adds_pool.policies = serde_yaml::from_str("resources: {cpu_pools: {new: {size: 1}}}").unwrap();
+    for desired in [leaves_auto, adds_pool] {
+        assert!(matches!(
+            runtime.reconcile_engine_config(reconcile_request(desired, true)),
+            Err(ControlPlaneError::UnsupportedMutation { .. })
+        ));
+        assert_eq!(runtime.engine_config_snapshot(), absent);
+        assert_pool_member(runtime, &member, 0, &[1, 3, 5]);
     }
 }
 
@@ -7223,6 +8640,7 @@ fn rollback_replace_rollout_restores_recovered_serving_generation() {
             (pipeline_key.clone(), 0),
             RuntimeRecoveryState {
                 serving_generation: 1,
+                rollback_candidate: false,
                 context_bindings,
                 restart_count: 1,
                 ready_since: Some(Instant::now()),
@@ -9730,7 +11148,58 @@ impl exporter::Exporter<()> for DataPathExporter {
     }
 }
 
+// Only the double-rollback test installs this receiver. Hold construction so
+// its worker cannot process the already queued shutdown until rollback returns.
+static POOL_ROLLBACK_CONSTRUCTION_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    Mutex::new(None);
+
 static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:fail_on_cpu_5",
+        create: |pipeline, node, config, settings, caps| {
+            if pipeline.core_id() == 5 {
+                startup_failing_receiver_create(pipeline, node, config, settings, caps)
+            } else {
+                recovery_test_receiver_create(pipeline, node, config, settings, caps)
+            }
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:hold_pool_rollback",
+        create: |pipeline, node, config, settings, caps| {
+            let gate = POOL_ROLLBACK_CONSTRUCTION_GATE
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+            recovery_test_receiver_create(pipeline, node, config, settings, caps)
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:fail_on_grown_drain",
+        create: |pipeline, node, config, settings, caps| {
+            if pipeline.num_cores() == 2 && pipeline.core_id() == 1 {
+                Ok(ReceiverWrapper::local(
+                    FailOnDrainReceiver,
+                    node,
+                    config,
+                    settings,
+                ))
+            } else {
+                recovery_test_receiver_create(pipeline, node, config, settings, caps)
+            }
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
     ReceiverFactory {
         name: "urn:test:receiver:first_generation_only",
         create: |pipeline, node, config, settings, caps| {

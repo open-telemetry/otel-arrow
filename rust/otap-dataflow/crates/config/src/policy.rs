@@ -1118,7 +1118,7 @@ pub struct CoreAllocation {
     #[serde(default = "default_strategy", alias = "type")]
     pub strategy: CoreAllocationStrategy,
 
-    /// Number of cores to use (only valid when strategy is "core_count").
+    /// Number of cores to use (required for "core_count", invalid for other strategies).
     /// If 0, uses all unreserved visible cores and cannot coexist with an
     /// active `auto` pool. `core_count` placement is
     /// controller-selected and exclusive across pipelines using `core_count` or

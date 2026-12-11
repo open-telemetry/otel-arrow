@@ -622,8 +622,10 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut current_generation_cores = Vec::new();
+        let mut unready_cores = HashSet::new();
         let mut has_foreign_active_generations = false;
         let mut active_generations: HashMap<usize, Vec<u64>> = HashMap::new();
+        let mut residual_instances = Vec::new();
 
         for (deployed_key, instance) in &state.runtime_instances {
             if deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
@@ -633,6 +635,26 @@ impl<
                 continue;
             }
 
+            // Rollback can leave a never-ready predecessor beside its serving
+            // candidate. That predecessor is cleanup work even if the candidate exits.
+            let ready = instance.control_sender.is_some()
+                && instance
+                    .startup_ready
+                    .load(std::sync::atomic::Ordering::Acquire);
+            if !ready {
+                let recovery = state
+                    .runtime_recoveries
+                    .get(&(pipeline_key.clone(), deployed_key.core_id));
+                if recovery
+                    .is_some_and(|r| r.serving_generation != deployed_key.deployment_generation)
+                {
+                    residual_instances.push(deployed_key.clone());
+                    continue;
+                }
+                if recovery.is_some() || deployed_key.deployment_generation == active_generation {
+                    _ = unready_cores.insert(deployed_key.core_id);
+                }
+            }
             if deployed_key.deployment_generation == active_generation {
                 current_generation_cores.push(deployed_key.core_id);
             } else {
@@ -646,29 +668,31 @@ impl<
 
         current_generation_cores.sort_unstable();
         current_generation_cores.dedup();
-        let mut duplicates = Vec::new();
+        let mut has_missing_serving_generation = false;
         let mut has_unpromoted_generation = false;
         let serving_generations = active_generations
             .into_iter()
             .map(|(core_id, generations)| {
-                // Prefer the controller's recovery selection when that runtime is
-                // still active. Otherwise use the committed generation, falling
-                // back to the newest live generation only for partially observed
-                // or legacy state without an explicit selection.
                 let recovery = state
                     .runtime_recoveries
                     .get(&(pipeline_key.clone(), core_id));
                 let recovered_generation = recovery
                     .map(|recovery| recovery.serving_generation)
                     .filter(|generation| generations.contains(generation));
+                has_missing_serving_generation |=
+                    recovery.is_some() && recovered_generation.is_none();
                 has_unpromoted_generation |= generations.iter().any(|&generation| {
                     generation != active_generation
                         && !recovery.is_some_and(|r| {
                             r.serving_generation == generation
+                                && !r.rollback_candidate
                                 && r.ready_since.is_some()
                                 && r.candidate_generation.is_none()
                         })
                 });
+                // Rollback can explicitly keep a candidate serving beside a
+                // stuck predecessor. Protect that choice during cleanup; it is
+                // not a recovery promotion or a change to the committed config.
                 let generation = recovered_generation
                     .or_else(|| {
                         generations
@@ -676,7 +700,7 @@ impl<
                             .then_some(active_generation)
                     })
                     .unwrap_or_else(|| *generations.iter().max().expect("active core"));
-                duplicates.extend(
+                residual_instances.extend(
                     generations
                         .into_iter()
                         .filter(|other| *other != generation)
@@ -691,10 +715,12 @@ impl<
             })
             .collect();
         ActiveRuntimeCoreState {
+            unready_cores,
             current_generation_cores,
             has_foreign_active_generations,
             has_unpromoted_generation,
-            duplicates,
+            has_missing_serving_generation,
+            residual_instances,
             serving_generations,
         }
     }
@@ -905,8 +931,16 @@ impl<
             normalized
         }
 
-        let top_level_changed = normalized_policies(Some(&current_config.policies), rename)
-            != normalized_policies(Some(&desired_config.policies), None);
+        let root_policies = |spec: &OtelDataflowSpec, rename| {
+            let mut policies = normalized_policies(Some(&spec.policies), rename);
+            // A catalog can be the only reason the root resources block exists.
+            if policies.resources().is_none() {
+                policies.set_resources(Default::default());
+            }
+            policies
+        };
+        let top_level_changed =
+            root_policies(current_config, rename) != root_policies(desired_config, None);
         let group_policy_changed = desired_config
             .groups
             .iter()
@@ -1163,6 +1197,16 @@ impl<
             reserved_core_ids,
             pools,
         )?;
+        let keep_stopped = projected.as_ref().is_some_and(|p| p.omitted)
+            && resolved_pipeline
+                .policies
+                .resources
+                .core_allocation
+                .pool
+                .is_some()
+            && current_deployment
+                .as_ref()
+                .is_some_and(|deployment| deployment.operator_stopped);
         self.plan_resolved_rollout(
             current_deployment,
             base_config_revision,
@@ -1170,10 +1214,7 @@ impl<
                 pipeline: resolved_pipeline,
                 bindings: context_bindings,
                 placement: target_pipeline_placement,
-                footprint: if projected
-                    .as_ref()
-                    .is_some_and(|p| p.changing_pool && p.omitted)
-                {
+                footprint: if keep_stopped {
                     WorkerFootprint::KeepStopped
                 } else {
                     WorkerFootprint::Assigned
@@ -1244,17 +1285,16 @@ impl<
         );
         // A stopped member still reserves the pool's entire placement. Worker
         // actions, unlike reservations and listener snapshots, follow the footprint.
+        let operator_stopped = matches!(footprint, WorkerFootprint::KeepStopped);
         match footprint {
-            WorkerFootprint::KeepStopped if active_runtime_state.serving_generations.is_empty() => {
-                target_assigned_cores.clear();
-            }
+            WorkerFootprint::KeepStopped => target_assigned_cores.clear(),
             WorkerFootprint::Restore(cores) => {
                 target_assigned_cores.retain(|id| cores.contains(id))
             }
             _ => {}
         }
         let target_core_set: HashSet<_> = target_assigned_cores.iter().copied().collect();
-        let mut residual_instances = active_runtime_state.duplicates;
+        let mut residual_instances = active_runtime_state.residual_instances;
         // These instances have no committed predecessor to restore on rollback.
         // Remove them by exact generation, even on a core the new target will reuse.
         active_runtime_state
@@ -1334,13 +1374,17 @@ impl<
             };
             // A pool selector does not change a worker's runtime. Count only
             // explicitly promoted recoveries, never a fallback live candidate.
-            let healthy_footprint = if resolved_pipeline
+            let pooled = resolved_pipeline
                 .policies
                 .resources
                 .core_allocation
                 .pool
-                .is_some()
-            {
+                .is_some();
+            let retained_ready = !pooled
+                || common_assigned_cores
+                    .iter()
+                    .all(|id| !active_runtime_state.unready_cores.contains(id));
+            let healthy_footprint = if pooled {
                 !active_runtime_state.has_unpromoted_generation
                     && active_runtime_state.serving_generations.len() == target_core_set.len()
                     && target_core_set
@@ -1351,6 +1395,8 @@ impl<
                     && !active_runtime_state.has_foreign_active_generations
             };
             let identical_update = record.placement == target_pipeline_placement
+                && retained_ready
+                && !active_runtime_state.has_missing_serving_generation
                 && healthy_footprint
                 && residual_instances.is_empty()
                 && context_declarations_eq
@@ -1359,7 +1405,11 @@ impl<
                 && active_core_set == target_core_set
                 && runtime_matches();
             let resize_only = (current_core_set != target_core_set || cleanup_only)
+                && retained_ready
+                && !active_runtime_state.has_missing_serving_generation
                 && active_runtime_state.serving_generations.values().all(|generation| *generation == record.baseline_generation)
+                // Pool repair uses a new generation for a missing incumbent.
+                && (!pooled || resize_start_cores.iter().all(|id| !current_core_set.contains(id)))
                 && context_declarations_eq
                 // Listener snapshots are immutable per worker. Retained cores cannot
                 // participate in an in-place resize without keeping stale membership.
@@ -1469,6 +1519,7 @@ impl<
             target_listener_group_snapshot,
         );
         target_deployment.committed_rollout_id = Some(rollout_id.clone());
+        target_deployment.operator_stopped = operator_stopped;
 
         let rollout_core_ids = match action {
             RolloutAction::NoOp => Vec::new(),
@@ -1538,7 +1589,25 @@ impl<
             cores,
         );
 
+        let mut interrupted_repairs = HashMap::new();
+        if matches!(action, RolloutAction::Resize) && !resize_start_cores.is_empty() {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for &core_id in &resize_start_cores {
+                if current_core_set.contains(&core_id) {
+                    let key = DeployedPipelineKey {
+                        pipeline_group_id: pipeline_group_id.clone(),
+                        pipeline_id: pipeline_id.clone(),
+                        core_id,
+                        deployment_generation: target_generation,
+                    };
+                    if let Some(failure) = state.deferred_runtime_recoveries.get(&key) {
+                        _ = interrupted_repairs.insert(key, failure.clone());
+                    }
+                }
+            }
+        }
         Ok(CandidateRolloutPlan {
+            interrupted_repairs,
             defer_pool_declaration,
             pipeline_key,
             pipeline_group_id,
@@ -1861,7 +1930,19 @@ impl<
                     }
                 })
                 .collect();
-            if targets.is_empty() {
+            // Stopping a pool member also sets its intent for omitted pool
+            // updates. That change is meaningful even with every worker in backoff.
+            let member = &state.logical_pipelines[&pipeline_key];
+            if targets.is_empty()
+                && (member.operator_stopped
+                    || member
+                        .resolved
+                        .policies
+                        .resources
+                        .core_allocation
+                        .pool
+                        .is_none())
+            {
                 return Err(ControlPlaneError::InvalidRequest {
                     message: format!(
                         "pipeline {}:{} is already stopped",
@@ -2036,6 +2117,9 @@ impl<
             pipeline_id: pipeline_key.pipeline_id().clone(),
             active_generation: Some(record.baseline_generation),
             pipeline: record.resolved.pipeline.clone(),
+            effective_core_allocation: Some(
+                record.resolved.policies.resources.core_allocation.clone(),
+            ),
             rollout,
         }))
     }
@@ -2871,8 +2955,8 @@ impl<
         pipelines: &[ResolvedPipelineConfig],
         current: &Arc<CpuPoolPlacements>,
     ) -> Result<Arc<CpuPoolPlacements>, ControlPlaneError> {
-        let old_defs = live.policies.cpu_pools();
-        let new_defs = target.policies.cpu_pools();
+        let old_defs = live.policies.cpu_pools().filter(|defs| !defs.is_empty());
+        let new_defs = target.policies.cpu_pools().filter(|defs| !defs.is_empty());
         let members = CpuPoolPlacements::memberships(pipelines);
         let unsupported = || {
             ControlPlaneError::UnsupportedMutation {
@@ -3187,11 +3271,24 @@ impl<
                                 plan.pipeline_key.as_string()
                             ),
                         })?;
+                let footprint = if previous.operator_stopped {
+                    WorkerFootprint::KeepStopped
+                } else {
+                    // A missing worker still belongs in the restore when this
+                    // operation preempted its recovery rather than a shutdown.
+                    let mut cores: BTreeSet<_> =
+                        plan.current_serving_generations.keys().copied().collect();
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    cores.extend(
+                        state.pending_serving_recovery_cores(&plan.pipeline_key, &previous),
+                    );
+                    WorkerFootprint::Restore(cores)
+                };
                 Ok((
                     plan.pipeline_key.clone(),
                     plan.rollout.rollout_id.clone(),
                     previous,
-                    plan.current_serving_generations.keys().copied().collect(),
+                    footprint,
                 ))
             })
             .collect::<Result<Vec<_>, ControlPlaneError>>()?;
@@ -3212,13 +3309,25 @@ impl<
             // Individual rollouts commit independently. Restore members that already
             // committed before a sibling failed, under the same engine operation.
             let mut rollback_errors = Vec::new();
-            for (key, rollout_id, previous, serving_cores) in pool_rollouts {
+            for (key, rollout_id, previous, footprint) in pool_rollouts {
                 let (current, revision) = {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let Some(current) = state.logical_pipelines.get(&key) else {
                         continue;
                     };
                     if current.committed_rollout_id.as_ref() != Some(&rollout_id) {
+                        if let Some(rollout) = state.rollouts.get(&rollout_id)
+                            && matches!(rollout.state, RolloutLifecycleState::RollbackFailed)
+                        {
+                            rollback_errors.push(format!(
+                                "{}: {}",
+                                key.as_string(),
+                                rollout
+                                    .failure_reason
+                                    .as_deref()
+                                    .unwrap_or("member rollback failed")
+                            ));
+                        }
                         continue;
                     }
                     (current.clone(), state.config_revision)
@@ -3233,7 +3342,7 @@ impl<
                             pipeline: previous.resolved,
                             bindings: previous.context_bindings,
                             placement: previous.placement,
-                            footprint: WorkerFootprint::Restore(serving_cores),
+                            footprint,
                             defer_pool_declaration: true,
                         },
                         request.step_timeout_secs,

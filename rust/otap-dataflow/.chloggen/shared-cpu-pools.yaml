@@ -18,4 +18,4 @@ issues: [4869]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Set core_allocation to {type: core_set, pool: NAME} and declare its size under root policies.resources.cpu_pools, or use pool: auto for the remainder. Live configuration can rename or grow a fixed pool with the same members using only the additional free CPUs."
+subtext: "Set core_allocation to {type: core_set, pool: NAME} and declare its size under root policies.resources.cpu_pools, or use pool: auto for the remainder. A fixed pool can be renamed or grown live with the same members if enough CPUs are free. The TUI shows scaling guidance for inherited pools too."

@@ -245,6 +245,7 @@ impl<
                 first_error: None,
                 instance_wait_released: false,
                 global_shutdown_requested: false,
+                recovery_admission_closed: false,
                 global_shutdown_deadline: None,
                 global_shutdown_coordinators: 0,
                 controller_telemetry_pending: false,
@@ -328,14 +329,44 @@ impl<
         pipeline_key: &DeployedPipelineKey,
         exit: &RuntimeInstanceExit,
     ) -> bool {
-        if let Some(instance) = state.runtime_instances.get_mut(pipeline_key) {
-            instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
-        }
-        state.active_instances = state.active_instances.saturating_sub(1);
         let logical_pipeline_key = PipelineKey::new(
             pipeline_key.pipeline_group_id.clone(),
             pipeline_key.pipeline_id.clone(),
         );
+        if let Some(instance) = state.runtime_instances.get_mut(pipeline_key) {
+            instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
+            if let RuntimeInstanceExit::Error(error) = exit {
+                let bindings = Arc::clone(&instance.context_bindings);
+                if state.recovery_in_shutdown_context(&logical_pipeline_key) {
+                    _ = state
+                        .first_error
+                        .get_or_insert_with(|| error.message.clone());
+                } else {
+                    // A reconcile must see either the live worker or its queued
+                    // failure, even if it runs before recovery is dispatched.
+                    _ = state
+                        .deferred_runtime_recoveries
+                        .insert(pipeline_key.clone(), (bindings, error.clone()));
+                }
+            }
+        }
+        // A deferred exit may not be claimed until after a long rollout. Stop
+        // the serving clock here; time spent without a worker is never healthy uptime.
+        if let Some(recovery) = state
+            .runtime_recoveries
+            .get_mut(&(logical_pipeline_key.clone(), pipeline_key.core_id))
+            && recovery.serving_generation == pipeline_key.deployment_generation
+            && let Some(since) = recovery.ready_since.take()
+            && let Some(deployment) = state.logical_pipelines.get(&logical_pipeline_key)
+            && runtime::runtime_recovery_streak_expired(
+                Some(since),
+                deployment.resolved.policies.runtime_recovery.reset_after,
+                Instant::now(),
+            )
+        {
+            recovery.restart_count = 0;
+        }
+        state.active_instances = state.active_instances.saturating_sub(1);
         Self::prune_exited_runtime_instances_for_pipeline_locked(state, &logical_pipeline_key)
     }
 

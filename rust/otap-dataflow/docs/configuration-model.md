@@ -738,7 +738,7 @@ core_allocation:
 
 - `all_cores`: accepts no `count`, `set`, or `pool`. Uses every process-visible
   core and does not reserve cores from other pipelines.
-- `core_count`: requires `count` in YAML. Selects the requested number of
+- `core_count`: requires `count`. Selects the requested number of
   unreserved process-visible cores and reserves them against other `core_count`
   allocations. Explicit `core_set` cores are also excluded.
 - `core_set`: specify exactly one of `set` (non-empty inclusive ranges) or
@@ -778,11 +778,13 @@ members, or redistributing `auto` requires a restart. Stopping a member does
 not free its reservation. On restart, pools select from the CPUs visible then.
 `all_cores` and the system observability worker can still overlap reserved CPUs.
 
-`core_count` uses strict exhaustion behavior. A positive count fails if there
-are too few unreserved visible cores, and a count greater than the number of
-process-visible cores is always invalid. A count of `0`, or an omitted count in
-programmatically constructed configuration, selects all currently unreserved
-visible cores and fails if that set is empty.
+Pipeline details report `effectiveCoreAllocation` separately from the editable
+pipeline configuration. The TUI uses it to explain how to scale a pool even
+when a pipeline inherits its allocation from the group or engine.
+
+For `core_count`, a positive count fails if there are too few unreserved
+visible cores. Set `count: 0` to select all currently unreserved visible
+cores; this fails if that set is empty.
 
 Each `core_set` range requires `start <= end`; ranges in one allocation cannot
 overlap, every requested core must be process-visible, and the set cannot be

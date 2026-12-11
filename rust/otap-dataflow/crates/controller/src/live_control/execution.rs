@@ -190,16 +190,28 @@ impl<
         if plan.residual_instances.is_empty() {
             return Ok(());
         }
+        let mut by_core = BTreeMap::<_, Vec<_>>::new();
+        let to_drain = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            // These exact keys were live at planning. Exit may prune their
+            // records before admission; the active rollout now prevents pruning.
+            let mut to_drain = Vec::new();
+            for key in &plan.residual_instances {
+                _ = by_core.entry(key.core_id).or_default();
+                if state.runtime_instances.contains_key(key) {
+                    to_drain.push(key.clone());
+                }
+            }
+            to_drain
+        };
         let results = self.cleanup_instances(
-            &plan.residual_instances,
+            &to_drain,
             plan.drain_timeout_secs,
             "uncommitted worker cleanup",
         );
-        let mut by_core = BTreeMap::<_, Vec<_>>::new();
-        for (key, result) in plan.residual_instances.iter().zip(results) {
-            let errors = by_core.entry(key.core_id).or_default();
+        for (key, result) in to_drain.iter().zip(results) {
             if let Err(error) = result {
-                errors.push(format!(
+                by_core.entry(key.core_id).or_default().push(format!(
                     "could not retire core {} generation {}: {error}",
                     key.core_id, key.deployment_generation
                 ));
@@ -272,6 +284,17 @@ impl<
             });
         }
 
+        // All targets accepted the operator's stop. A late exit can still fail
+        // the completion deadline, but it must not undo the operator's intent.
+        if let Some(deployment) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .logical_pipelines
+            .get_mut(&plan.pipeline_key)
+        {
+            deployment.operator_stopped = true;
+        }
         let deadline = pipeline_shutdown_completion_deadline(drain_deadline);
         let mut remaining: HashSet<_> = plan.target_instances.iter().cloned().collect();
         while !remaining.is_empty() {
@@ -901,8 +924,8 @@ impl<
             );
         }
 
-        // Started cores have no previous instance to restore, so they are all
-        // stopped together under one drain deadline.
+        // Retire temporary workers under one deadline, then return interrupted
+        // incumbent failures to recovery under the original deployment.
         let started_keys = started_cores
             .iter()
             .rev()
@@ -933,6 +956,12 @@ impl<
                     &mut rollback_errors,
                 );
                 continue;
+            }
+            if let Some(failure) = plan.interrupted_repairs.get(new_key) {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                _ = state
+                    .deferred_runtime_recoveries
+                    .insert(new_key.clone(), failure.clone());
             }
             self.update_rollout_core_state(
                 &plan.pipeline_key,
@@ -971,7 +1000,21 @@ impl<
             .launch_regular_pipeline_instance(previous, core_id, previous_generation)
             .map_err(|err| err.to_string())?;
         let ready_deadline = Instant::now() + Duration::from_secs(plan.step_timeout_secs);
-        self.wait_for_pipeline_ready(&old_key, ready_deadline)
+        self.wait_for_pipeline_ready(&old_key, ready_deadline)?;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .runtime_instances
+            .get(&old_key)
+            .is_some_and(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
+            && let Some(recovery) = state
+                .runtime_recoveries
+                .get_mut(&(plan.pipeline_key.clone(), core_id))
+            && recovery.serving_generation == previous_generation
+        {
+            recovery.ready_since = Some(Instant::now());
+            recovery.rollback_candidate = false;
+        }
+        Ok(())
     }
 
     /// Restores the per-core serving view captured before a replace rollout.
@@ -1215,17 +1258,51 @@ impl<
         }
         self.restore_replace_rollback_serving_generations(plan, previous.baseline_generation);
         for core_id in kept_candidate_cores {
-            self.observed_state_store.set_pipeline_serving_generation(
-                plan.pipeline_key.clone(),
+            self.keep_rollback_candidate(
+                &plan.pipeline_key,
                 core_id,
                 target_generation,
+                Instant::now(),
             );
         }
         Self::rollback_outcome(failure_reason, rollback_errors)
     }
 
+    /// Keep serving the candidate without committing its config. If it fails,
+    /// restart the committed deployment with that deployment's context bindings.
+    pub(super) fn keep_rollback_candidate(
+        &self,
+        key: &PipelineKey,
+        core: usize,
+        generation: u64,
+        now: Instant,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let deployment = &state.logical_pipelines[key];
+        let bindings = Arc::clone(&deployment.context_bindings);
+        let active = state
+            .runtime_instances
+            .get(&DeployedPipelineKey {
+                pipeline_group_id: key.pipeline_group_id().clone(),
+                pipeline_id: key.pipeline_id().clone(),
+                core_id: core,
+                deployment_generation: generation,
+            })
+            .is_some_and(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active));
+        let recovery = state
+            .runtime_recoveries
+            .entry((key.clone(), core))
+            .or_insert_with(|| RuntimeRecoveryState::serving(generation, Arc::clone(&bindings)));
+        recovery.context_bindings = bindings;
+        recovery.serving_generation = generation;
+        recovery.ready_since = active.then_some(now);
+        recovery.rollback_candidate = true;
+        self.observed_state_store
+            .set_pipeline_serving_generation(key.clone(), core, generation);
+    }
+
     /// Stops one undesired instance and succeeds once its runtime is confirmed terminal.
-    fn cleanup_instance(
+    pub(super) fn cleanup_instance(
         &self,
         key: &DeployedPipelineKey,
         timeout_secs: u64,
