@@ -5,7 +5,7 @@ pub(crate) use super::super::partial_state::Partial;
 use super::super::partial_state::{self, Framing};
 use super::*;
 use crate::receivers::filelog_receiver::{
-    framer::{LineConfig, LineError, LineFramer, LineStart},
+    framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
 };
@@ -128,6 +128,12 @@ pub(crate) struct Step {
     pub error: Option<FramingFailure>,
 }
 
+pub(crate) struct Completion {
+    pub frame: Option<Frame>,
+    pub complete: bool,
+    pub error: Option<FramingFailure>,
+}
+
 impl Partial {
     pub(crate) fn next(&mut self, input: &[u8], matcher: &mut Option<BoundaryMatcher>) -> Step {
         let step = match &mut self.framer {
@@ -180,6 +186,45 @@ impl Partial {
         step
     }
 
+    pub(crate) fn complete_partial(
+        &mut self,
+        reason: PartialCompletion,
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Completion {
+        let step = match &mut self.framer {
+            Framing::Line(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Line),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(e) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Line(e.error)),
+                },
+            },
+            Framing::Multiline(f) => {
+                match f.complete_partial(reason, matcher.as_mut().expect("multiline matcher")) {
+                    Ok(s) => Completion {
+                        frame: s.frame.map(Frame::Multiline),
+                        complete: s.complete,
+                        error: None,
+                    },
+                    Err(e) => Completion {
+                        frame: None,
+                        complete: true,
+                        error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
+        };
+        if let Some(frame) = &step.frame {
+            self.continuing = !frame.complete_record();
+        }
+        step
+    }
+
     pub(crate) fn boundary(&self, offset: u64) -> Result<Window, Fault> {
         let behind = usize::try_from(
             self.history_end
@@ -207,13 +252,16 @@ impl Partial {
         Ok(result)
     }
 
-    pub(crate) fn unfinished(&self) -> bool {
-        self.continuing
-            || self.cursor < self.input.len()
+    pub(crate) fn has_pending_bytes(&self) -> bool {
+        self.cursor < self.input.len()
             || match &self.framer {
                 Framing::Line(f) => f.pending_source_start().is_some(),
                 Framing::Multiline(f) => f.pending_source_start().is_some(),
             }
+    }
+
+    pub(crate) fn unfinished(&self) -> bool {
+        self.continuing || self.has_pending_bytes()
     }
 
     pub(crate) fn used(&self) -> usize {

@@ -41,8 +41,16 @@ experimental receiver:
 | Setting | Required value | What it means |
 | --- | --- | --- |
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
-| `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
 | `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
+
+### Idle partial flush
+
+- **`framing.force_flush_period`** (default `0s`): When set to a nonzero
+  whole-millisecond duration strictly less than `rotation.rotate_wait`, an
+  EOF-gated idle timer flushes buffered multiline records and unterminated
+  physical lines after `force_flush_period` of inactivity. If new bytes arrive
+  before the deadline expires, the timer is cancelled and framing continues
+  normally. Leave at `0s` to disable idle flushes.
 
 ### Startup and readiness
 
