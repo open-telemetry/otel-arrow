@@ -614,6 +614,11 @@ pub(super) struct ControllerRuntimeState {
     /// extension failed at runtime -- so the main thread never blocks forever on
     /// a stalled drain.
     pub(super) instance_wait_released: bool,
+    /// One-shot acknowledgements sent under the state lock immediately before each wait.
+    #[cfg(test)]
+    pub(super) backoff_wait_started: Option<std_mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) producer_drain_wait_started: Option<std_mpsc::Sender<()>>,
 }
 
 impl ControllerRuntimeState {
@@ -636,9 +641,13 @@ impl ControllerRuntimeState {
             })
     }
 
-    /// Automatic producer drain must also wait for workers that can launch replacements.
+    /// Automatic drain must also wait for scheduled recovery, even while a rollout owns it.
     pub(super) fn has_pending_producer_work(&self) -> bool {
         self.active_producer_keys().next().is_some()
+            || self.deferred_runtime_recoveries.keys().any(|key| {
+                !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
+                    && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
+            })
             || self.runtime_recoveries.iter().any(|((key, _), recovery)| {
                 recovery.worker_id.is_some()
                     && !(key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID

@@ -145,7 +145,9 @@ pub use controller_monitor::{
     register_builtin_controller_extensions,
 };
 
-use live_control::{ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment};
+use live_control::{
+    ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment, PipelineLaunch,
+};
 use placement::{CorePlacement, PipelinePlacement, PlacementPlanner, PlacementSnapshot};
 
 use otel_arrow_dfe_engine::component_inventory;
@@ -1907,7 +1909,6 @@ impl<
                     placement_snapshot.generation,
                 )),
             );
-            runtime.register_committed_pipeline(&deployment);
             let num_cores = pipeline_placement.core_count();
 
             let core_allocation = pipeline_entry
@@ -1940,14 +1941,17 @@ impl<
                 resolved_numa_nodes = resolved_numa_nodes
             );
 
-            for placement in &pipeline_placement.cores {
+            for (index, placement) in pipeline_placement.cores.iter().enumerate() {
                 let launched = match runtime.launch_pipeline_thread(
                     &deployment,
                     placement.core_id.id,
                     placement_snapshot.generation,
-                    runtime.next_thread_id(),
                     telemetry_system.engine_tracing_setup(),
-                    None,
+                    if index == 0 {
+                        PipelineLaunch::FirstBootstrapCore
+                    } else {
+                        PipelineLaunch::Regular
+                    },
                 ) {
                     Ok(launched) => launched,
                     Err(Error::PipelineLaunchCancelled) => {
@@ -1980,12 +1984,18 @@ impl<
             let runtime = Arc::clone(&runtime);
             Arc::new(move || runtime.release_instance_wait())
         };
-        let controller_extension_handles = match Self::spawn_controller_extensions(
-            prepared_controller_extensions,
-            admin_tracing_setup.clone(),
-            Arc::clone(&control_plane),
-            release_instance_wait,
-        ) {
+        let bootstrap_cancelled = runtime.global_shutdown_requested();
+        let extension_start = if bootstrap_cancelled {
+            Ok(Vec::new())
+        } else {
+            Self::spawn_controller_extensions(
+                prepared_controller_extensions,
+                admin_tracing_setup.clone(),
+                Arc::clone(&control_plane),
+                release_instance_wait,
+            )
+        };
+        let controller_extension_handles = match extension_start {
             Ok(handles) => handles,
             Err(err) => {
                 if let Some(handle) = memory_limiter_handle
@@ -2026,7 +2036,7 @@ impl<
 
         let signal_control_plane = Arc::clone(&control_plane);
         let admin_control_plane = Arc::clone(&control_plane);
-        let admin_server_handle = if admin_settings.enabled {
+        let admin_server_handle = if !bootstrap_cancelled && admin_settings.enabled {
             // Snapshot the resolved resource map (config + auto-detected) for the admin
             // endpoint's target_info, mirroring the native ITS OTLP resource.
             let admin_resource = engine.telemetry.resource.clone();
@@ -2057,14 +2067,16 @@ impl<
         // In standard engine mode, keep the main thread blocked until an explicit
         // engine-wide shutdown drains every pipeline. An empty engine, or one whose
         // last pipeline stops independently, must remain available for live control.
-        let shutdown_signal_listener =
-            if run_mode == RunMode::ParkMainThread && options.handle_os_signals {
-                // Listen for SIGINT/SIGTERM and trigger graceful shutdown via the
-                // control plane.
-                Some(Self::spawn_shutdown_signal_listener(signal_control_plane)?)
-            } else {
-                None
-            };
+        let shutdown_signal_listener = if !bootstrap_cancelled
+            && run_mode == RunMode::ParkMainThread
+            && options.handle_os_signals
+        {
+            // Listen for SIGINT/SIGTERM and trigger graceful shutdown via the
+            // control plane.
+            Some(Self::spawn_shutdown_signal_listener(signal_control_plane)?)
+        } else {
+            None
+        };
 
         if run_mode == RunMode::ParkMainThread {
             runtime.wait_until_global_shutdown_drains_or_released();
@@ -2507,6 +2519,13 @@ impl<
         let num_cores = available_core_ids.len();
 
         match core_allocation.strategy {
+            CoreAllocationStrategy::AllCores if available_core_ids.is_empty() => {
+                Err(Error::InvalidCoreAllocation {
+                    alloc: core_allocation.clone(),
+                    message: "No CPU cores are visible to this process".to_owned(),
+                    available: Vec::new(),
+                })
+            }
             CoreAllocationStrategy::AllCores => Ok(available_core_ids),
             CoreAllocationStrategy::CoreCount => match core_allocation.count {
                 Some(count) => {
@@ -2822,9 +2841,8 @@ impl<
             deployment,
             observability_core,
             0,
-            0,
             tracing_setup,
-            Some((internal_telemetry_settings, startup_tx)),
+            PipelineLaunch::Observability(internal_telemetry_settings, startup_tx),
         )?;
 
         // Wait for the observability pipeline to signal successful startup.
@@ -2905,6 +2923,9 @@ impl<
             let _pipeline_entity_guard =
                 set_pipeline_entity_key(pipeline_context.metrics_registry(), pipeline_entity_key);
 
+            // Rollback can reuse a stopped core and generation. Start its new
+            // lifecycle before admission, even when its old status is retained.
+            obs_evt_reporter.report(EngineEvent::start_requested(pipeline_key.clone(), None));
             obs_evt_reporter.report(EngineEvent::admitted(
                 pipeline_key.clone(),
                 Some("Pipeline admission successful.".to_owned()),
@@ -3292,7 +3313,13 @@ groups: {{}}
             TEST_OBSERVABILITY_EXPORTERS,
             &[],
         );
-        let config = OtelDataflowSpec::from_yaml(
+        // A post-cancellation admin startup would overwrite the pipeline error with a bind error.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve admin address");
+        let address = listener.local_addr().expect("admin address");
+        let cores = core_affinity::get_core_ids().expect("process affinity");
+        let core =
+            Controller::<()>::process_visible_core_ids(&cores, &NumaTopology::detect())[0].id;
+        let config = OtelDataflowSpec::from_yaml(&format!(
             r#"
 version: otel_dataflow/v1
 policies:
@@ -3300,7 +3327,7 @@ policies:
     enabled: false
 engine:
   http_admin:
-    bind_address: "127.0.0.1:0"
+    bind_address: "{address}"
   telemetry:
     logs:
       providers:
@@ -3319,8 +3346,10 @@ groups:
         policies:
           resources:
             core_allocation:
-              type: core_count
-              count: 1
+              type: core_set
+              set:
+                - start: {core}
+                  end: {core}
         nodes:
           receiver:
             type: urn:test:receiver:example
@@ -3333,9 +3362,25 @@ groups:
             to: exporter
       second: *pipeline
 "#,
-        )
+        ))
         .expect("bootstrap failure config");
-        let (options, context_rx) = admin_shutdown_test_options();
+        let (context_tx, context_rx) = std_mpsc::channel();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let mut options = ControllerRunOptions::default();
+        options.extensions.register(
+            "urn:test:extension:observe_shutdown".into(),
+            move |context| {
+                context_tx.send(context).expect("capture prepared context");
+                let started_tx = started_tx.clone();
+                Ok(Box::new(move |_| {
+                    Box::pin(async move {
+                        started_tx.send(()).expect("record extension startup");
+                        Ok(())
+                    })
+                }))
+            },
+            otel_arrow_dfe_config::validation::no_config,
+        );
         let mut controller = Controller::new(&FACTORY);
         // Observe the fatal shutdown before bootstrap can attempt its next launch.
         // The subprocess deadline bounds this real controller lifecycle wait.
@@ -3351,6 +3396,13 @@ groups:
                     .contains("bootstrap receiver build failed"),
             "shutdown must preserve the original failure: {error}"
         );
+        assert!(
+            matches!(
+                started_rx.try_recv(),
+                Err(std_mpsc::TryRecvError::Disconnected)
+            ),
+            "bootstrap cancellation must drop prepared extensions without starting them"
+        );
         let context = context_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("controller context captured before bootstrap");
@@ -3359,6 +3411,12 @@ groups:
             "teardown must finish every instance and shutdown coordinator"
         );
         let snapshot = context.observed_state.snapshot();
+        assert!(
+            snapshot
+                .values()
+                .all(|status| !status.per_instance().is_empty()),
+            "cancelled pipelines must not be published as committed without an instance"
+        );
         let regular_instances: usize = snapshot
             .iter()
             .filter(|(key, _)| key.pipeline_group_id().as_ref() != SYSTEM_PIPELINE_GROUP_ID)
@@ -3380,8 +3438,8 @@ groups:
         );
     }
 
-    /// Scenario: bootstrap fails on its first producer before a second pipeline can launch.
-    /// Guarantees: shutdown mode stops admission, tears down observability, and returns the original failure.
+    /// Scenario: bootstrap fails before a second launch with an unavailable admin address.
+    /// Guarantees: teardown skips unlaunched pipelines and admin startup, preserving the producer failure.
     #[test]
     fn launch_bootstrap_failure_tears_down_and_preserves_error() {
         if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
@@ -3393,8 +3451,8 @@ groups:
         assert_bootstrap_failure_stops_launches_and_preserves_error(RunMode::ShutdownWhenDone);
     }
 
-    /// Scenario: a parked controller encounters a fatal producer failure during bootstrap.
-    /// Guarantees: fatal-wait release does not skip cleanup or replace the original failure with cancellation.
+    /// Scenario: a parked controller encounters a fatal bootstrap failure with an unavailable admin address.
+    /// Guarantees: the controller drains observability without publishing a skipped pipeline or masking the failure.
     #[test]
     fn launch_bootstrap_failure_tears_down_parked_controller() {
         if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
@@ -5380,6 +5438,25 @@ groups: {{}}
             Error::InvalidCoreAllocation { .. } => {}
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    /// Scenario: the affinity and topology snapshots have no process-visible CPU in common.
+    /// Guarantees: preflight identifies the all-cores pipeline as invalid instead of omitting it at launch.
+    #[test]
+    fn preflight_rejects_all_cores_without_a_visible_cpu() {
+        let allocation = CoreAllocation::all_cores();
+        let pipeline = resolved_pipeline_with_core_allocation("g1", "p1", allocation.clone());
+        let err = Controller::<()>::preflight_pipeline_placement(
+            &[pipeline],
+            &[CoreId { id: 0 }],
+            &synthetic_topology(&[(1, 0)]),
+        )
+        .expect_err("configured pipelines must not receive empty placements");
+        assert!(matches!(
+            err,
+            Error::InvalidCoreAllocation { alloc, message, available }
+            if alloc == allocation && message.contains("g1:p1") && available.is_empty()
+        ));
     }
 
     #[test]
