@@ -1766,6 +1766,10 @@ impl<
                     deployed_instance_label(deployed_key)
                 ));
             };
+            #[cfg(test)]
+            if let Some(started) = state.shutdown_exit_wait_started.take() {
+                let _ = started.send(deployed_key.clone());
+            }
             let (next_state, _) = self
                 .state_changed
                 .wait_timeout(state, remaining)

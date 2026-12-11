@@ -12805,6 +12805,94 @@ fn rollout_planning_cancels_scheduled_runtime_recovery() {
     assert_eq!(state.active_instances, 0);
     assert!(state.first_error.is_none());
 }
+/// Scenario: during global shutdown the last registered producer exits while another launch is reserved.
+/// Guarantees: observability receives shutdown only after the reserved producer registers, receives shutdown, and exits.
+#[test]
+fn global_shutdown_keeps_observability_alive_across_unregistered_launch() {
+    let runtime = test_runtime(&empty_engine_config());
+    let regular_key = deployed_key("g1", "p1", 0, 0);
+    let obs_key = deployed_key(
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        2,
+        0,
+    );
+    let (regular_sender, regular_rx) = notifying_admin_sender();
+    let (obs_sender, obs_rx) = notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        regular_key.clone(),
+        regular_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    register_runtime_instance_with_sender(
+        &runtime,
+        obs_key.clone(),
+        obs_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+
+    let mut late = launched_runtime_instance(&runtime, "g1", "p1", 1, 0);
+    let late_key = late.pipeline_key.clone();
+    let (late_sender, late_rx) = notifying_admin_sender();
+    late.control_sender = late_sender;
+    runtime
+        .reserve_instance_launch(
+            &late_key,
+            Arc::clone(&late.context_bindings),
+            Arc::clone(&late.startup_ready),
+        )
+        .expect("reserve before shutdown");
+
+    let timeout = Duration::from_secs(30);
+    let coordinator_wait_key = || {
+        let (tx, rx) = std_mpsc::channel();
+        {
+            let mut state = runtime.state.lock().expect("controller state");
+            state.shutdown_exit_wait_started = Some(tx);
+            // If already parked, have the coordinator recheck the same state and acknowledge its wait.
+            runtime.state_changed.notify_all();
+        }
+        rx.recv_timeout(timeout)
+    };
+
+    runtime.request_shutdown_all(60).expect("start shutdown");
+    let regular_shutdown = regular_rx.try_recv();
+    runtime.note_instance_exit(regular_key, RuntimeInstanceExit::Success);
+    let unregistered_wait = coordinator_wait_key();
+    runtime.register_launched_instance(late);
+    let late_shutdown = late_rx.try_recv();
+    let registered_wait = coordinator_wait_key();
+    let early_obs_shutdown = obs_rx.try_recv().ok();
+    runtime.note_instance_exit(late_key.clone(), RuntimeInstanceExit::Success);
+    let stopped_early = early_obs_shutdown.is_some();
+    let obs_shutdown = early_obs_shutdown.or_else(|| obs_rx.recv_timeout(timeout).ok());
+    runtime.note_instance_exit(obs_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+
+    assert_eq!(regular_shutdown.as_deref(), Ok("global shutdown"));
+    assert_eq!(
+        unregistered_wait.as_ref(),
+        Ok(&late_key),
+        "the reservation alone must hold observability open"
+    );
+    assert_eq!(
+        late_shutdown.as_deref(),
+        Ok("global shutdown (late registration)")
+    );
+    assert_eq!(
+        registered_wait.as_ref(),
+        Ok(&late_key),
+        "registration must not count as producer exit"
+    );
+    assert!(
+        !stopped_early,
+        "observability received shutdown before the late producer exited"
+    );
+    assert_eq!(obs_shutdown.as_deref(), Some("global shutdown"));
+    assert!(runtime.all_instances_exited());
+}
+
 /// Scenario: a pipeline instance registers with the controller *after* `request_shutdown_all`
 /// has already dispatched shutdown to all known instances and the original producer exits.
 /// Guarantees: the observability coordinator waits for the late-registered instance to exit

@@ -271,6 +271,8 @@ impl<
                 backoff_wait_started: None,
                 #[cfg(test)]
                 producer_drain_wait_started: None,
+                #[cfg(test)]
+                shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
                 global_shutdown_deadline: None,
                 global_shutdown_coordinators: 0,

@@ -619,6 +619,8 @@ pub(super) struct ControllerRuntimeState {
     pub(super) backoff_wait_started: Option<std_mpsc::Sender<()>>,
     #[cfg(test)]
     pub(super) producer_drain_wait_started: Option<std_mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) shutdown_exit_wait_started: Option<std_mpsc::Sender<DeployedPipelineKey>>,
 }
 
 impl ControllerRuntimeState {
