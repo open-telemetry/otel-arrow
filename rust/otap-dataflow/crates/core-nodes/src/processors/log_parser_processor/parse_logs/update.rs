@@ -269,7 +269,7 @@ impl Parser {
                     for (key, value) in &candidate.attributes {
                         let val_bytes = match value {
                             AttrValue::Str(s) => s.len(),
-                            AttrValue::Int(_) | AttrValue::Double(_) | AttrValue::Bool(_) => 0,
+                            _ => 0,
                         };
                         budget.consume(1, key.len() + val_bytes).await;
                     }
@@ -457,30 +457,26 @@ fn replace(batch: &RecordBatch, name: &str, array: ArrayRef) -> Result<RecordBat
     .map_err(arrow_error)
 }
 
+fn compute_err(msg: impl Into<String>) -> otel_arrow_dfe_pdata::error::Error {
+    arrow_error(arrow::error::ArrowError::ComputeError(msg.into()))
+}
+
 fn replace_with_field(batch: &RecordBatch, field: Field, array: ArrayRef) -> Result<RecordBatch> {
     let mut fields = batch.schema().fields().to_vec();
     let mut columns = batch.columns().to_vec();
-    match fields
-        .iter()
-        .position(|existing| existing.name() == field.name())
-    {
-        Some(index) => {
-            fields[index] = Arc::new(field);
-            columns[index] = array;
-        }
-        None => {
-            fields.push(Arc::new(field));
-            columns.push(array);
-        }
+    let field = Arc::new(field);
+    if let Some(index) = fields.iter().position(|f| f.name() == field.name()) {
+        fields[index] = field;
+        columns[index] = array;
+    } else {
+        fields.push(field);
+        columns.push(array);
     }
-    RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(
-            fields,
-            batch.schema().metadata().clone(),
-        )),
-        columns,
-    )
-    .map_err(arrow_error)
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new(schema, columns).map_err(arrow_error)
 }
 
 async fn resolve_log_ids(
@@ -489,51 +485,32 @@ async fn resolve_log_ids(
     budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Vec<Option<u16>>, Option<HashMap<u16, u16>>)> {
     let num_rows = output.num_rows();
-    let Some(id_col) = output.column_by_name(consts::ID) else {
-        if num_rows > usize::from(u16::MAX) + 1 {
-            return Err(arrow_error(arrow::error::ArrowError::ComputeError(
-                "log batch exceeds u16 id limit".into(),
-            )));
+    let (mut row_ids, needs_fill) = match output.column_by_name(consts::ID) {
+        Some(id_col) => {
+            let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+            let mut row_ids = Vec::with_capacity(num_rows);
+            let mut needs_fill = false;
+            for (row, candidate) in candidates.iter().enumerate() {
+                budget.consume(1, size_of::<u16>()).await;
+                let id = accessor.value_at(row);
+                needs_fill |= id.is_none() && !candidate.attributes.is_empty();
+                row_ids.push(id);
+            }
+            (row_ids, needs_fill)
         }
-        let mut builder = UInt16Builder::with_capacity(num_rows);
-        let mut row_ids = Vec::with_capacity(num_rows);
-        for row in 0..num_rows {
-            budget.consume(1, size_of::<u16>()).await;
-            let id = row as u16;
-            builder.append_value(id);
-            row_ids.push(Some(id));
-        }
-        let field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
-        let updated = replace_with_field(output, field, Arc::new(builder.finish()))?;
-        // No log rows had IDs previously, so any existing LogAttrs rows are orphaned and must be dropped.
-        return Ok((updated, row_ids, Some(HashMap::new())));
+        None => (Vec::new(), true),
     };
-
-    let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
-    let mut row_ids = Vec::with_capacity(num_rows);
-    let mut needs_fill = false;
-    for (row, candidate) in candidates.iter().enumerate() {
-        budget.consume(1, size_of::<u16>()).await;
-        let id = accessor.value_at(row);
-        if id.is_none() && !candidate.attributes.is_empty() {
-            needs_fill = true;
-        }
-        row_ids.push(id);
-    }
-
     if !needs_fill {
         return Ok((output.clone(), row_ids, None));
     }
-
     if num_rows > usize::from(u16::MAX) + 1 {
-        return Err(arrow_error(arrow::error::ArrowError::ComputeError(
-            "log batch exceeds u16 id limit".into(),
-        )));
+        return Err(compute_err("log batch exceeds u16 id limit"));
     }
+    row_ids.resize(num_rows, None);
 
     // Reassign monotonic 0..num_rows IDs so downstream root-batch sorting by
     // (resource_id, scope_id, id) preserves original log record order, and remap
-    // existing LogAttrs parent_id values accordingly.
+    // existing LogAttrs parent_id values accordingly (empty map drops orphans).
     let mut old_to_new = HashMap::new();
     let mut builder = UInt16Builder::with_capacity(num_rows);
     for (row, slot) in row_ids.iter_mut().enumerate() {
@@ -618,31 +595,16 @@ async fn update_log_attributes<'a>(
             }
         }
 
-        let parent_ids = MaybeDictArrayAccessor::<UInt16Array>::try_new(
-            existing.column_by_name(consts::PARENT_ID).ok_or_else(|| {
-                arrow_error(arrow::error::ArrowError::ComputeError(
-                    "LogAttrs missing parent_id column".into(),
-                ))
-            })?,
-        )?;
-        let keys = MaybeDictArrayAccessor::<StringArray>::try_new(
+        let req_col = |name: &str| {
             existing
-                .column_by_name(consts::ATTRIBUTE_KEY)
-                .ok_or_else(|| {
-                    arrow_error(arrow::error::ArrowError::ComputeError(
-                        "LogAttrs missing key column".into(),
-                    ))
-                })?,
-        )?;
-        let types = MaybeDictArrayAccessor::<UInt8Array>::try_new(
-            existing
-                .column_by_name(consts::ATTRIBUTE_TYPE)
-                .ok_or_else(|| {
-                    arrow_error(arrow::error::ArrowError::ComputeError(
-                        "LogAttrs missing type column".into(),
-                    ))
-                })?,
-        )?;
+                .column_by_name(name)
+                .ok_or_else(|| compute_err(format!("LogAttrs missing {name} column")))
+        };
+        let parent_ids =
+            MaybeDictArrayAccessor::<UInt16Array>::try_new(req_col(consts::PARENT_ID)?)?;
+        let keys = MaybeDictArrayAccessor::<StringArray>::try_new(req_col(consts::ATTRIBUTE_KEY)?)?;
+        let types =
+            MaybeDictArrayAccessor::<UInt8Array>::try_new(req_col(consts::ATTRIBUTE_TYPE)?)?;
         let strs = existing
             .column_by_name(consts::ATTRIBUTE_STR)
             .map(MaybeDictArrayAccessor::<StringArray>::try_new)
@@ -658,11 +620,9 @@ async fn update_log_attributes<'a>(
         let bools = existing
             .column_by_name(consts::ATTRIBUTE_BOOL)
             .map(|col| {
-                col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
-                    arrow_error(arrow::error::ArrowError::ComputeError(
-                        "LogAttrs bool column has unexpected type".into(),
-                    ))
-                })
+                col.as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| compute_err("LogAttrs bool column has unexpected type"))
             })
             .transpose()?;
         let bytes = existing
@@ -693,11 +653,8 @@ async fn update_log_attributes<'a>(
             if overridden.contains(&(parent_id, key)) {
                 continue;
             }
-            let value_type = AttributeValueType::try_from(raw_type).map_err(|_| {
-                arrow_error(arrow::error::ArrowError::ComputeError(format!(
-                    "unsupported LogAttrs value type {raw_type}"
-                )))
-            })?;
+            let value_type = AttributeValueType::try_from(raw_type)
+                .map_err(|_| compute_err(format!("unsupported LogAttrs value type {raw_type}")))?;
             key_budget.record(key.as_bytes())?;
             builder.append_parent_id(&parent_id);
             builder.append_key(key);
@@ -716,20 +673,17 @@ async fn update_log_attributes<'a>(
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_str(value.as_bytes());
                 }
-                AttributeValueType::Int => {
-                    let value = ints
+                AttributeValueType::Int => builder.any_values_builder.append_int(
+                    ints.as_ref()
+                        .and_then(|col| col.value_at(row))
+                        .unwrap_or_default(),
+                ),
+                AttributeValueType::Double => builder.any_values_builder.append_double(
+                    doubles
                         .as_ref()
                         .and_then(|col| col.value_at(row))
-                        .unwrap_or_default();
-                    builder.any_values_builder.append_int(value);
-                }
-                AttributeValueType::Double => {
-                    let value = doubles
-                        .as_ref()
-                        .and_then(|col| col.value_at(row))
-                        .unwrap_or_default();
-                    builder.any_values_builder.append_double(value);
-                }
+                        .unwrap_or_default(),
+                ),
                 AttributeValueType::Bool => {
                     if let Some(value) = bools
                         .filter(|col| col.is_valid(row))
@@ -749,20 +703,15 @@ async fn update_log_attributes<'a>(
                     budget.consume(0, value.len()).await;
                     builder.any_values_builder.append_bytes(value);
                 }
-                AttributeValueType::Map => {
+                AttributeValueType::Map | AttributeValueType::Slice => {
                     if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
                         ser_budget.record(value)?;
                         budget.consume(0, value.len()).await;
-                        builder.any_values_builder.append_map(value);
-                    } else {
-                        builder.any_values_builder.append_empty();
-                    }
-                }
-                AttributeValueType::Slice => {
-                    if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
-                        ser_budget.record(value)?;
-                        budget.consume(0, value.len()).await;
-                        builder.any_values_builder.append_slice(value);
+                        if matches!(value_type, AttributeValueType::Map) {
+                            builder.any_values_builder.append_map(value);
+                        } else {
+                            builder.any_values_builder.append_slice(value);
+                        }
                     } else {
                         builder.any_values_builder.append_empty();
                     }
@@ -799,12 +748,12 @@ async fn update_log_attributes<'a>(
     }
 
     let attrs_batch = builder.finish().map_err(arrow_error)?;
-    if attrs_batch.num_rows() == 0 {
-        return Ok((updated_output, None));
-    }
     // Downstream consumers (BatchSorter, OtapLogsView, transport_optimize_encode_attrs)
     // do not require LogAttrs sorted by parent_id, matching upsert_attributes.
-    Ok((updated_output, Some(attrs_batch)))
+    Ok((
+        updated_output,
+        (attrs_batch.num_rows() > 0).then_some(attrs_batch),
+    ))
 }
 
 fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error::Error {
@@ -1303,32 +1252,37 @@ mod tests {
         assert_eq!(counts.0, [0; 7]);
     }
 
+    fn rb(cols: Vec<(&str, bool, ArrayRef)>) -> RecordBatch {
+        let fields = cols
+            .iter()
+            .map(|(name, nullable, col)| Field::new(*name, col.data_type().clone(), *nullable))
+            .collect::<Vec<_>>();
+        let arrays = cols.into_iter().map(|(_, _, col)| col).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    fn cand(k: &str, v: AttrValue<Rc<str>>) -> StagedCandidate {
+        StagedCandidate {
+            attributes: vec![(Rc::from(k), v)],
+            ..StagedCandidate::default()
+        }
+    }
+
     /// Scenario: `resolve_log_ids` processes exact u16 boundaries (65536 and 65537 rows) and partial-null IDs with or without attribute needs.
     /// Guarantees: 65536 rows succeed, 65537 rows fail with a u16 limit error, and partial-null batches skip remapping when null rows have no attributes.
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_log_ids_enforces_u16_bounds_and_partial_null_paths() {
-        let make_batch_no_id = |rows: usize| {
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![Field::new(
-                    "dummy",
-                    DataType::UInt8,
-                    true,
-                )])),
-                vec![Arc::new(UInt8Array::from(vec![0u8; rows])) as ArrayRef],
-            )
-            .unwrap()
+        let no_id = |rows| {
+            rb(vec![(
+                "dummy",
+                true,
+                Arc::new(UInt8Array::from(vec![0u8; rows])),
+            )])
         };
-        let mut attr_candidate = StagedCandidate::default();
-        attr_candidate
-            .attributes
-            .push((Rc::from("k"), AttrValue::Int(1)));
-
-        // Exact 65536 rows without ID column succeeds (last ID is 65535) and returns empty remap.
         let max_rows = usize::from(u16::MAX) + 1;
-        let candidates: Vec<StagedCandidate> =
-            (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        let candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
         let (updated, ids, remap) = resolve_log_ids(
-            &make_batch_no_id(max_rows),
+            &no_id(max_rows),
             &candidates,
             &mut CooperativeBudget::default(),
         )
@@ -1339,13 +1293,12 @@ mod tests {
         assert_eq!(remap, Some(HashMap::new()));
         assert!(updated.column_by_name(consts::ID).is_some());
 
-        // 65537 rows without ID column fails cleanly.
         let over_rows = max_rows + 1;
-        let over_candidates: Vec<StagedCandidate> =
+        let mut over_candidates: Vec<_> =
             (0..over_rows).map(|_| StagedCandidate::default()).collect();
         assert!(
             resolve_log_ids(
-                &make_batch_no_id(over_rows),
+                &no_id(over_rows),
                 &over_candidates,
                 &mut CooperativeBudget::default(),
             )
@@ -1353,51 +1306,36 @@ mod tests {
             .is_err()
         );
 
-        // 65537 rows with partial-null ID needing fill fails cleanly.
         let mut id_vals = vec![Some(0u16); over_rows];
         id_vals[over_rows - 1] = None;
-        let over_with_null = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                consts::ID,
-                DataType::UInt16,
-                true,
-            )])),
-            vec![Arc::new(UInt16Array::from(id_vals)) as ArrayRef],
-        )
-        .unwrap();
-        let mut over_need_fill: Vec<StagedCandidate> =
-            (0..over_rows).map(|_| StagedCandidate::default()).collect();
-        over_need_fill[over_rows - 1]
-            .attributes
-            .push((Rc::from("k"), AttrValue::Int(1)));
+        let over_with_null = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(id_vals)),
+        )]);
+        over_candidates[over_rows - 1] = cand("k", AttrValue::Int(1));
         assert!(
             resolve_log_ids(
                 &over_with_null,
-                &over_need_fill,
+                &over_candidates,
                 &mut CooperativeBudget::default(),
             )
             .await
             .is_err()
         );
 
-        // Partial-null ID where only non-null rows have attributes keeps existing IDs without remapping.
-        let partial_null = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                consts::ID,
-                DataType::UInt16,
-                true,
-            )])),
-            vec![Arc::new(UInt16Array::from(vec![Some(10), None, Some(20)])) as ArrayRef],
-        )
-        .unwrap();
-        let mut c0 = StagedCandidate::default();
-        c0.attributes.push((Rc::from("a"), AttrValue::Bool(true)));
-        let c1 = StagedCandidate::default();
-        let mut c2 = StagedCandidate::default();
-        c2.attributes.push((Rc::from("b"), AttrValue::Int(2)));
+        let partial_null = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(vec![Some(10), None, Some(20)])),
+        )]);
         let (_, ids, remap) = resolve_log_ids(
             &partial_null,
-            &[c0, c1, c2],
+            &[
+                cand("a", AttrValue::Bool(true)),
+                StagedCandidate::default(),
+                cand("b", AttrValue::Int(2)),
+            ],
             &mut CooperativeBudget::default(),
         )
         .await
@@ -1412,47 +1350,38 @@ mod tests {
     async fn update_log_attributes_drops_orphans_handles_malformed_and_dict_columns() {
         use arrow::array::BinaryArray;
 
-        let make_cand = |k: &str, v: AttrValue<Rc<str>>| {
-            let mut c = StagedCandidate::default();
-            c.attributes.push((Rc::from(k), v));
-            c
-        };
-
         // 1. Orphan LogAttrs when Logs has no ID column must be dropped rather than attached to 0..N.
-        let logs_no_id = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "dummy",
-                DataType::UInt8,
+        let logs_no_id = rb(vec![(
+            "dummy",
+            true,
+            Arc::new(UInt8Array::from(vec![0u8; 2])),
+        )]);
+        let orphan_attrs = rb(vec![
+            (
+                consts::PARENT_ID,
+                false,
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+            ),
+            (
+                consts::ATTRIBUTE_KEY,
+                false,
+                Arc::new(StringArray::from(vec!["leaked", "secret"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                false,
+                Arc::new(UInt8Array::from(vec![AttributeValueType::Str as u8; 2])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
                 true,
-            )])),
-            vec![Arc::new(UInt8Array::from(vec![0u8, 0u8])) as ArrayRef],
-        )
-        .unwrap();
-        let orphan_attrs = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(consts::PARENT_ID, DataType::UInt16, false),
-                Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
-                Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
-                Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
-            ])),
-            vec![
-                Arc::new(UInt16Array::from(vec![0u16, 1u16])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["leaked", "secret"])) as ArrayRef,
-                Arc::new(UInt8Array::from(vec![
-                    AttributeValueType::Str as u8,
-                    AttributeValueType::Str as u8,
-                ])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["v0", "v1"])) as ArrayRef,
-            ],
-        )
-        .unwrap();
+                Arc::new(StringArray::from(vec!["v0", "v1"])),
+            ),
+        ]);
         let (_, result_attrs) = update_log_attributes(
             &logs_no_id,
             Some(&orphan_attrs),
-            &[
-                make_cand("new", AttrValue::Int(1)),
-                StagedCandidate::default(),
-            ],
+            &[cand("new", AttrValue::Int(1)), StagedCandidate::default()],
             &mut CooperativeBudget::default(),
         )
         .await
@@ -1472,15 +1401,6 @@ mod tests {
             Arc::new(UInt16Array::from(vec![5u16])),
         )
         .unwrap();
-        let logs_dict_id = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                consts::ID,
-                dict_log_ids.data_type().clone(),
-                true,
-            )])),
-            vec![Arc::new(dict_log_ids) as ArrayRef],
-        )
-        .unwrap();
         let dict_pids = DictionaryArray::<UInt8Type>::try_new(
             UInt8Array::from(vec![
                 Some(0),
@@ -1491,7 +1411,7 @@ mod tests {
                 Some(0),
                 Some(0),
             ]),
-            Arc::new(UInt16Array::from(vec![5u16, 99u16])),
+            Arc::new(UInt16Array::from(vec![5u16, 99])),
         )
         .unwrap();
         let dict_types = DictionaryArray::<UInt8Type>::try_new(
@@ -1511,20 +1431,11 @@ mod tests {
             Arc::new(Float64Array::from(vec![2.5f64])),
         )
         .unwrap();
-        let existing_mixed = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(consts::PARENT_ID, dict_pids.data_type().clone(), true),
-                Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, true),
-                Field::new(consts::ATTRIBUTE_TYPE, dict_types.data_type().clone(), true),
-                Field::new(
-                    consts::ATTRIBUTE_DOUBLE,
-                    dict_doubles.data_type().clone(),
-                    true,
-                ),
-                Field::new(consts::ATTRIBUTE_BYTES, DataType::Binary, true),
-            ])),
-            vec![
-                Arc::new(dict_pids) as ArrayRef,
+        let existing_mixed = rb(vec![
+            (consts::PARENT_ID, true, Arc::new(dict_pids)),
+            (
+                consts::ATTRIBUTE_KEY,
+                true,
                 Arc::new(StringArray::from(vec![
                     Some("d"),
                     Some("orphan"),
@@ -1533,9 +1444,13 @@ mod tests {
                     Some("null_map"),
                     Some("null_slice"),
                     Some("raw_bytes"),
-                ])) as ArrayRef,
-                Arc::new(dict_types) as ArrayRef,
-                Arc::new(dict_doubles) as ArrayRef,
+                ])),
+            ),
+            (consts::ATTRIBUTE_TYPE, true, Arc::new(dict_types)),
+            (consts::ATTRIBUTE_DOUBLE, true, Arc::new(dict_doubles)),
+            (
+                consts::ATTRIBUTE_BYTES,
+                true,
                 Arc::new(BinaryArray::from_opt_vec(vec![
                     None,
                     None,
@@ -1544,24 +1459,21 @@ mod tests {
                     None,
                     None,
                     Some(b"\x01\x02"),
-                ])) as ArrayRef,
-            ],
-        )
-        .unwrap();
+                ])),
+            ),
+        ]);
         let (_, merged) = update_log_attributes(
-            &logs_dict_id,
+            &rb(vec![(consts::ID, true, Arc::new(dict_log_ids))]),
             Some(&existing_mixed),
             &[
                 StagedCandidate::default(),
-                make_cand("added", AttrValue::Str(Rc::from("ok"))),
+                cand("added", AttrValue::Str(Rc::from("ok"))),
             ],
             &mut CooperativeBudget::default(),
         )
         .await
         .unwrap();
         let merged = merged.unwrap();
-        // Kept rows: d, null_bool, null_map, null_slice, raw_bytes (parent 0) + added (parent 1) = 6.
-        assert_eq!(merged.num_rows(), 6);
         let merged_keys = MaybeDictArrayAccessor::<StringArray>::try_new(
             merged.column_by_name(consts::ATTRIBUTE_KEY).unwrap(),
         )
@@ -1570,112 +1482,72 @@ mod tests {
             merged.column_by_name(consts::ATTRIBUTE_TYPE).unwrap(),
         )
         .unwrap();
-        let mut by_key = HashMap::new();
-        for row in 0..merged.num_rows() {
-            let _ = by_key.insert(
-                merged_keys.str_at(row).unwrap().to_owned(),
-                merged_types.value_at(row).unwrap(),
-            );
-        }
-        assert!(!by_key.contains_key("orphan"));
-        assert!(!by_key.contains_key("null_pid"));
-        assert_eq!(by_key.get("d"), Some(&(AttributeValueType::Double as u8)));
+        let by_key: HashMap<_, _> = (0..merged.num_rows())
+            .map(|r| {
+                (
+                    merged_keys.str_at(r).unwrap(),
+                    merged_types.value_at(r).unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(
-            by_key.get("null_bool"),
-            Some(&(AttributeValueType::Empty as u8))
+            by_key,
+            HashMap::from([
+                ("d", AttributeValueType::Double as u8),
+                ("null_bool", AttributeValueType::Empty as u8),
+                ("null_map", AttributeValueType::Empty as u8),
+                ("null_slice", AttributeValueType::Empty as u8),
+                ("raw_bytes", AttributeValueType::Bytes as u8),
+                ("added", AttributeValueType::Str as u8),
+            ])
         );
-        assert_eq!(
-            by_key.get("null_map"),
-            Some(&(AttributeValueType::Empty as u8))
-        );
-        assert_eq!(
-            by_key.get("null_slice"),
-            Some(&(AttributeValueType::Empty as u8))
-        );
-        assert_eq!(
-            by_key.get("raw_bytes"),
-            Some(&(AttributeValueType::Bytes as u8))
-        );
-        assert_eq!(by_key.get("added"), Some(&(AttributeValueType::Str as u8)));
 
         // 3. Malformed LogAttrs schemas return errors cleanly.
-        let logs_with_id = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                consts::ID,
-                DataType::UInt16,
-                true,
-            )])),
-            vec![Arc::new(UInt16Array::from(vec![Some(0u16)])) as ArrayRef],
-        )
-        .unwrap();
-        let one_cand = [make_cand("k", AttrValue::Int(1))];
+        let pid: ArrayRef = Arc::new(UInt16Array::from(vec![0u16]));
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+        let ty_str: ArrayRef = Arc::new(UInt8Array::from(vec![1u8]));
+        let logs_with_id = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(vec![Some(0u16)])),
+        )]);
+        let one_cand = [cand("k", AttrValue::Int(1))];
         let bad_batches = [
-            // Missing parent_id
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
-                    Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
-                    Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-            // Missing key
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new(consts::PARENT_ID, DataType::UInt16, false),
-                    Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
-                ])),
-                vec![
-                    Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef,
-                    Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-            // Missing type
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new(consts::PARENT_ID, DataType::UInt16, false),
-                    Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
-                ])),
-                vec![
-                    Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef,
-                    Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-            // Wrong bool column type
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new(consts::PARENT_ID, DataType::UInt16, false),
-                    Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
-                    Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
-                    Field::new(consts::ATTRIBUTE_BOOL, DataType::Int32, true),
-                ])),
-                vec![
-                    Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef,
-                    Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
-                    Arc::new(UInt8Array::from(vec![AttributeValueType::Bool as u8])) as ArrayRef,
-                    Arc::new(Int32Array::from(vec![1])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
-            // Unsupported AttributeValueType discriminant
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new(consts::PARENT_ID, DataType::UInt16, false),
-                    Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
-                    Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
-                ])),
-                vec![
-                    Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef,
-                    Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
-                    Arc::new(UInt8Array::from(vec![255u8])) as ArrayRef,
-                ],
-            )
-            .unwrap(),
+            rb(vec![
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+                (consts::ATTRIBUTE_TYPE, false, ty_str.clone()),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_TYPE, false, ty_str),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+                (
+                    consts::ATTRIBUTE_TYPE,
+                    false,
+                    Arc::new(UInt8Array::from(vec![AttributeValueType::Bool as u8])),
+                ),
+                (
+                    consts::ATTRIBUTE_BOOL,
+                    true,
+                    Arc::new(Int32Array::from(vec![1])),
+                ),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid),
+                (consts::ATTRIBUTE_KEY, false, key),
+                (
+                    consts::ATTRIBUTE_TYPE,
+                    false,
+                    Arc::new(UInt8Array::from(vec![255u8])),
+                ),
+            ]),
         ];
         for bad in &bad_batches {
             assert!(

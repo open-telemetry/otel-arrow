@@ -35,25 +35,13 @@ pub(super) enum AttrValue<S = String> {
     Bool(bool),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Candidate<S = String> {
     pub body: Option<S>,
     pub timestamp: Option<u64>,
     pub severity: Option<(S, u8)>,
     pub fallback: bool,
     pub attributes: Vec<(S, AttrValue<S>)>,
-}
-
-impl<S> Default for Candidate<S> {
-    fn default() -> Self {
-        Self {
-            body: None,
-            timestamp: None,
-            severity: None,
-            fallback: false,
-            attributes: Vec::new(),
-        }
-    }
 }
 
 /// Lazy DFA cache capacity for non-onepass regex patterns.
@@ -102,47 +90,36 @@ impl Parser {
         let mut regex_attr_groups = Vec::new();
         if let Some(regex) = &regex {
             let group_info = regex.group_info();
+            let group_index = |name: &str| {
+                group_info
+                    .to_index(PatternID::ZERO, name)
+                    .ok_or_else(|| "unknown regex capture".to_owned())
+            };
             for source in config.sources() {
-                if group_info.to_index(PatternID::ZERO, source).is_none() {
-                    return Err("unknown regex capture".into());
-                }
+                let _ = group_index(source)?;
             }
             if let Some(attrs) = &config.attributes {
                 for (source, target) in &attrs.mapping {
-                    let group_index = group_info
-                        .to_index(PatternID::ZERO, source)
-                        .ok_or_else(|| "unknown regex capture".to_owned())?;
-                    regex_attr_groups.push((group_index, target.clone()));
+                    regex_attr_groups.push((group_index(source)?, target.clone()));
                 }
                 for excluded in &attrs.exclude {
-                    if group_info.to_index(PatternID::ZERO, excluded).is_none() {
-                        return Err("unknown regex capture".into());
-                    }
+                    let _ = group_index(excluded)?;
                 }
                 if attrs.unpack_all {
-                    let consumed: HashSet<&str> = if attrs.skip_consumed.unwrap_or(true) {
-                        config.sources().collect()
-                    } else {
-                        HashSet::new()
-                    };
-                    let excluded: HashSet<&str> =
-                        attrs.exclude.iter().map(String::as_str).collect();
-                    let mapped_targets: HashSet<&str> =
-                        attrs.mapping.values().map(String::as_str).collect();
-                    for (group_index, name) in
-                        group_info.pattern_names(PatternID::ZERO).enumerate()
-                    {
-                        let Some(name) = name else {
-                            continue;
-                        };
-                        if attrs.mapping.contains_key(name)
-                            || excluded.contains(name)
-                            || consumed.contains(name)
-                            || mapped_targets.contains(name)
-                        {
-                            continue;
+                    let mut skip: HashSet<&str> = attrs
+                        .exclude
+                        .iter()
+                        .chain(attrs.mapping.keys())
+                        .chain(attrs.mapping.values())
+                        .map(String::as_str)
+                        .collect();
+                    if attrs.skip_consumed.unwrap_or(true) {
+                        skip.extend(config.sources());
+                    }
+                    for (idx, name) in group_info.pattern_names(PatternID::ZERO).enumerate() {
+                        if let Some(name) = name.filter(|name| !skip.contains(name)) {
+                            regex_attr_groups.push((idx, name.to_owned()));
                         }
-                        regex_attr_groups.push((group_index, name.to_owned()));
                     }
                 }
             }
@@ -255,51 +232,37 @@ impl Parser {
         }
         let slot_size = size_of::<(String, AttrValue)>()
             .max(size_of::<(std::rc::Rc<str>, AttrValue<std::rc::Rc<str>>)>());
+        fn sum_key_lens<T>(items: &[(T, String)]) -> Option<usize> {
+            items
+                .iter()
+                .try_fold(0usize, |acc, (_, k)| acc.checked_add(k.len()))
+        }
         match self.config.format {
             Format::Json => {
                 let entries = self.config.limits.max_entries.get().min(input_len);
-                let slots = self
-                    .json_attr_mappings
-                    .len()
-                    .checked_add(if self.json_unpack_all { entries } else { 0 })?;
-                let vec_bytes = slots.checked_mul(slot_size)?;
-                let mapping_keys = self
-                    .json_attr_mappings
-                    .iter()
-                    .try_fold(0usize, |acc, (_, key)| acc.checked_add(key.len()))?;
+                let mappings = self.json_attr_mappings.len();
+                let slots = mappings.checked_add(if self.json_unpack_all { entries } else { 0 })?;
+                let keys = sum_key_lens(&self.json_attr_mappings)?;
                 // Each JSON float node can expand up to 24 bytes when re-serialized via ryu;
                 // strings and punctuation never exceed raw JSON input bytes.
-                let float_expansion = entries.checked_mul(24)?;
-                let max_serialized = input_len.checked_add(float_expansion)?;
-                let passes = self
-                    .json_attr_mappings
-                    .len()
-                    .checked_add(usize::from(self.json_unpack_all))?;
-                let output_bytes = passes.checked_mul(max_serialized)?;
-                // Account for reusable json_buf growth overhead on float-heavy containers while
-                // keeping default 1 MiB unpack_all configs within the 8 MiB scratch default.
-                let buf_overhead = if passes > 0 {
-                    float_expansion.checked_mul(2)?
-                } else {
-                    0
-                };
-                vec_bytes
-                    .checked_add(mapping_keys)?
-                    .checked_add(output_bytes)?
+                let float_exp = entries.checked_mul(24)?;
+                let passes = mappings.checked_add(usize::from(self.json_unpack_all))?;
+                let output = passes.checked_mul(input_len.checked_add(float_exp)?)?;
+                // Cover reusable json_buf growth on float-heavy containers while keeping 1 MiB
+                // unpack_all configs within the 8 MiB default scratch budget.
+                let buf_overhead = float_exp.checked_mul(2 * usize::from(passes > 0))?;
+                slots
+                    .checked_mul(slot_size)?
+                    .checked_add(keys)?
+                    .checked_add(output)?
                     .checked_add(buf_overhead)
             }
             Format::Regex => {
                 let count = self.regex_attr_groups.len();
-                if count == 0 {
-                    return Some(0);
-                }
-                let vec_bytes = count.checked_mul(slot_size)?;
-                let key_bytes = self
-                    .regex_attr_groups
-                    .iter()
-                    .try_fold(0usize, |acc, (_, key)| acc.checked_add(key.len()))?;
-                let value_bytes = count.checked_mul(input_len)?;
-                vec_bytes.checked_add(key_bytes)?.checked_add(value_bytes)
+                let keys = sum_key_lens(&self.regex_attr_groups)?;
+                count
+                    .checked_mul(slot_size.checked_add(input_len)?)?
+                    .checked_add(keys)
             }
             Format::Csv => Some(0),
         }
@@ -315,7 +278,7 @@ impl Parser {
         self.parse_with(input, event, observed, &mut str::to_owned)
     }
 
-    pub(super) fn parse_with<S>(
+    pub(super) fn parse_with<S: Default>(
         &self,
         input: &str,
         event: u64,
@@ -458,7 +421,7 @@ impl Parser {
         }
     }
 
-    fn map<'input, S>(
+    fn map<'input, S: Default>(
         &self,
         mut lookup: impl FnMut(usize) -> Result<Option<&'input str>, ()>,
         event: u64,
@@ -514,13 +477,10 @@ impl Parser {
         attributes: &mut Vec<(S, AttrValue<S>)>,
         intern: &mut impl FnMut(&str) -> S,
     ) {
-        let reserve_count = self.json_attr_mappings.len()
-            + if self.json_unpack_all {
-                document.top_level_count()
-            } else {
-                0
-            };
-        attributes.reserve(reserve_count);
+        attributes.reserve(
+            self.json_attr_mappings.len()
+                + document.top_level_count * usize::from(self.json_unpack_all),
+        );
         let mut json_buf = Vec::new();
         for (tokens, target_key) in &self.json_attr_mappings {
             if let Some(value) = document.lookup_attr_with(tokens, &mut json_buf, intern) {
@@ -924,27 +884,25 @@ impl ParseConfig {
             }
             let mut excluded_keys = HashSet::with_capacity(attrs.exclude.len());
             for excluded in &attrs.exclude {
-                if self.format == Format::Json {
+                let key = if self.format == Format::Json {
                     if !valid_pointer(excluded) {
                         return Err("invalid JSON pointer".into());
                     }
-                    let tokens = parse_json_pointer(excluded);
+                    let mut tokens = parse_json_pointer(excluded);
                     if tokens.len() != 1 || tokens[0].is_empty() {
                         return Err(
                             "JSON attributes.exclude must be a non-empty top-level JSON pointer"
                                 .into(),
                         );
                     }
-                    if !excluded_keys.insert(tokens[0].clone()) {
-                        return Err("duplicate attributes.exclude entry".into());
-                    }
+                    tokens.swap_remove(0)
+                } else if excluded.is_empty() {
+                    return Err("attributes.exclude entry cannot be empty".into());
                 } else {
-                    if excluded.is_empty() {
-                        return Err("attributes.exclude entry cannot be empty".into());
-                    }
-                    if !excluded_keys.insert(excluded.clone()) {
-                        return Err("duplicate attributes.exclude entry".into());
-                    }
+                    excluded.clone()
+                };
+                if !excluded_keys.insert(key) {
+                    return Err("duplicate attributes.exclude entry".into());
                 }
             }
             let mut targets = HashSet::with_capacity(attrs.mapping.len());
@@ -1632,40 +1590,27 @@ mod tests {
     /// Guarantees: Mapping-only skips unmapped keys, mapping targets reserve keys consistently, escaped pointers unescape cleanly, and empty top-level keys are omitted.
     #[test]
     fn json_attributes_mapping_only_precedence_escaped_and_empty_keys() {
-        // Mapping-only mode (unpack_all defaults to false).
         let mut mapping_only = config("json");
         mapping_only["attributes"] = serde_json::json!({
-            "mapping": {
-                "/arr/0": "first",
-                "/missing": "absent",
-                "/nil": "null_target"
-            }
+            "mapping": {"/arr/0": "first", "/missing": "absent", "/nil": "null_target"}
         });
         let parser = Parser::new(serde_json::from_value(mapping_only).unwrap()).unwrap();
-        let candidate = parser
-            .parse(r#"{"arr":[7,8],"nil":null,"extra":"ignored"}"#, 0, 0)
-            .unwrap();
         assert_eq!(
-            candidate.attributes,
+            parser
+                .parse(r#"{"arr":[7,8],"nil":null,"extra":"ignored"}"#, 0, 0)
+                .unwrap()
+                .attributes,
             vec![("first".into(), AttrValue::Int(7))]
         );
 
-        // Combined unpack_all + mapping + escaped exclude + empty key + nested consumed body.
         let mut combined = config("json");
         combined["body"] = serde_json::json!({"source": "/nested/msg"});
         combined["attributes"] = serde_json::json!({
             "unpack_all": true,
             "exclude": ["/c~0d"],
-            "mapping": {
-                "/src": "dst",
-                "/a~1b": "slash.key",
-                "/nested/foo": "foo"
-            }
+            "mapping": {"/src": "dst", "/a~1b": "slash.key", "/nested/foo": "foo"}
         });
         let parser = Parser::new(serde_json::from_value(combined).unwrap()).unwrap();
-
-        // When /nested/foo is present, "foo" takes the mapped value; top-level "src", "a/b",
-        // excluded "c~d", and empty "" are not duplicated or emitted.
         let present = parser
             .parse(
                 r#"{"src":"renamed","a/b":"val","c~d":"drop","":"empty","foo":"top","nested":{"msg":"hi","foo":"mapped"},"keep":true}"#,
@@ -1673,19 +1618,21 @@ mod tests {
                 0,
             )
             .unwrap();
-        let map: BTreeMap<String, AttrValue> = present.attributes.into_iter().collect();
         assert_eq!(present.body.as_deref(), Some("hi"));
-        assert_eq!(map.get("dst"), Some(&AttrValue::Str("renamed".into())));
-        assert_eq!(map.get("slash.key"), Some(&AttrValue::Str("val".into())));
-        assert_eq!(map.get("foo"), Some(&AttrValue::Str("mapped".into())));
-        assert_eq!(map.get("keep"), Some(&AttrValue::Bool(true)));
-        assert!(map.contains_key("nested"));
-        for omitted in ["src", "a/b", "c~d", ""] {
-            assert!(!map.contains_key(omitted), "{omitted} must be omitted");
-        }
-
-        // When /nested/foo is absent and /src is null, target "foo" stays reserved (matching regex)
-        // and null "src" is not unpacked.
+        assert_eq!(
+            present.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("dst".into(), AttrValue::Str("renamed".into())),
+                ("foo".into(), AttrValue::Str("mapped".into())),
+                ("keep".into(), AttrValue::Bool(true)),
+                (
+                    "nested".into(),
+                    AttrValue::Str(r#"{"msg":"hi","foo":"mapped"}"#.into())
+                ),
+                ("slash.key".into(), AttrValue::Str("val".into())),
+            ])
+        );
+        // Absent mapped pointer keeps target key "foo" reserved (matching regex) and skips null "src".
         let absent = parser
             .parse(
                 r#"{"src":null,"foo":"top","nested":{"msg":"hi"},"keep":1}"#,
@@ -1693,11 +1640,13 @@ mod tests {
                 0,
             )
             .unwrap();
-        let map: BTreeMap<String, AttrValue> = absent.attributes.into_iter().collect();
-        assert!(!map.contains_key("foo"));
-        assert!(!map.contains_key("src"));
-        assert!(!map.contains_key("dst"));
-        assert_eq!(map.get("keep"), Some(&AttrValue::Int(1)));
+        assert_eq!(
+            absent.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("keep".into(), AttrValue::Int(1)),
+                ("nested".into(), AttrValue::Str(r#"{"msg":"hi"}"#.into())),
+            ])
+        );
     }
 
     /// Scenario: Regex combines unpack_all, skip_consumed=false, and explicit mapping colliding with another named capture.
@@ -1710,28 +1659,27 @@ mod tests {
         cfg["attributes"] = serde_json::json!({
             "unpack_all": true,
             "skip_consumed": false,
-            "mapping": {
-                "a": "b",
-                "c": "renamed_c"
-            }
+            "mapping": {"a": "b", "c": "renamed_c"}
         });
         let parser = Parser::new(serde_json::from_value(cfg).unwrap()).unwrap();
-
         let matched = parser.parse("alpha beta gamma hello", 0, 0).unwrap();
         assert_eq!(matched.body.as_deref(), Some("hello"));
-        let map: BTreeMap<String, AttrValue> = matched.attributes.into_iter().collect();
-        assert_eq!(map.get("b"), Some(&AttrValue::Str("alpha".into())));
-        assert_eq!(map.get("renamed_c"), Some(&AttrValue::Str("gamma".into())));
-        assert_eq!(map.get("message"), Some(&AttrValue::Str("hello".into())));
-        assert!(!map.contains_key("a"));
-        assert!(!map.contains_key("c"));
-
-        // Optional capture `a` does not match; capture `b` remains reserved by mapping target.
+        assert_eq!(
+            matched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("b".into(), AttrValue::Str("alpha".into())),
+                ("message".into(), AttrValue::Str("hello".into())),
+                ("renamed_c".into(), AttrValue::Str("gamma".into())),
+            ])
+        );
         let unmatched = parser.parse("beta gamma world", 0, 0).unwrap();
-        let map: BTreeMap<String, AttrValue> = unmatched.attributes.into_iter().collect();
-        assert!(!map.contains_key("b"));
-        assert_eq!(map.get("renamed_c"), Some(&AttrValue::Str("gamma".into())));
-        assert_eq!(map.get("message"), Some(&AttrValue::Str("world".into())));
+        assert_eq!(
+            unmatched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("message".into(), AttrValue::Str("world".into())),
+                ("renamed_c".into(), AttrValue::Str("gamma".into())),
+            ])
+        );
     }
 
     /// Scenario: Timestamp or severity mapping fails after body extraction.

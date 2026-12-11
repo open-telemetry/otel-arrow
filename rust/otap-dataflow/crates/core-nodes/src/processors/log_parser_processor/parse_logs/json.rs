@@ -42,7 +42,7 @@ pub(super) struct Document {
     key_hasher: RandomState,
     max_entries: usize,
     max_depth: usize,
-    top_level_count: usize,
+    pub(super) top_level_count: usize,
     limit_hit: bool,
 }
 
@@ -199,12 +199,6 @@ impl Document {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn lookup_attr(&self, tokens: &[String]) -> Option<AttrValue> {
-        let mut buf = Vec::new();
-        self.lookup_attr_with(tokens, &mut buf, &mut str::to_owned)
-    }
-
     pub(super) fn lookup_attr_with<S>(
         &self,
         tokens: &[String],
@@ -213,10 +207,6 @@ impl Document {
     ) -> Option<AttrValue<S>> {
         self.lookup_index(tokens)
             .and_then(|index| self.node_to_attr_with(index, json_buf, intern))
-    }
-
-    pub(super) fn top_level_count(&self) -> usize {
-        self.top_level_count
     }
 
     pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
@@ -228,40 +218,32 @@ impl Document {
             .map(|(index, node)| (&self.text[node.key.clone()], index))
     }
 
-    #[cfg(test)]
-    pub(super) fn node_to_attr(&self, index: usize) -> Option<AttrValue> {
-        let mut buf = Vec::new();
-        self.node_to_attr_with(index, &mut buf, &mut str::to_owned)
-    }
-
     pub(super) fn node_to_attr_with<S>(
         &self,
         index: usize,
         json_buf: &mut Vec<u8>,
         intern: &mut impl FnMut(&str) -> S,
     ) -> Option<AttrValue<S>> {
+        let mut from_buf = |write_fn: &dyn Fn(&mut Vec<u8>)| {
+            json_buf.clear();
+            write_fn(json_buf);
+            AttrValue::Str(intern(
+                std::str::from_utf8(json_buf).expect("JSON formatting produces valid UTF-8"),
+            ))
+        };
         match &self.nodes[index].value {
             Value::Null => None,
-            Value::Bool(value) => Some(AttrValue::Bool(*value)),
-            Value::Int(value) => Some(AttrValue::Int(*value)),
-            Value::UInt(value) => match i64::try_from(*value) {
-                Ok(int_val) => Some(AttrValue::Int(int_val)),
-                Err(_) => {
-                    json_buf.clear();
-                    let _ = write!(json_buf, "{value}");
-                    let s =
-                        std::str::from_utf8(json_buf).expect("u64 formatting produces valid UTF-8");
-                    Some(AttrValue::Str(intern(s)))
-                }
-            },
-            Value::Float(value) => Some(AttrValue::Double(*value)),
+            Value::Bool(v) => Some(AttrValue::Bool(*v)),
+            Value::Int(v) => Some(AttrValue::Int(*v)),
+            Value::UInt(v) => Some(
+                i64::try_from(*v)
+                    .map(AttrValue::Int)
+                    .unwrap_or_else(|_| from_buf(&|buf| _ = write!(buf, "{v}"))),
+            ),
+            Value::Float(v) => Some(AttrValue::Double(*v)),
             Value::String(range) => Some(AttrValue::Str(intern(&self.text[range.clone()]))),
             Value::Object | Value::Array => {
-                json_buf.clear();
-                let _ = self.write_json_node(index, json_buf);
-                let s =
-                    std::str::from_utf8(json_buf).expect("JSON serialization produces valid UTF-8");
-                Some(AttrValue::Str(intern(s)))
+                Some(from_buf(&|buf| _ = self.write_json_node(index, buf)))
             }
         }
     }
@@ -269,66 +251,32 @@ impl Document {
     // Serializes a subtree in a single O(subtree) pass by relying on DFS pre-order node layout.
     fn write_json_node(&self, index: usize, out: &mut Vec<u8>) -> usize {
         match &self.nodes[index].value {
-            Value::Null => {
-                out.extend_from_slice(b"null");
-                index + 1
-            }
-            Value::Bool(value) => {
-                out.extend_from_slice(if *value { b"true" } else { b"false" });
-                index + 1
-            }
-            Value::Int(value) => {
-                let _ = write!(out, "{value}");
-                index + 1
-            }
-            Value::UInt(value) => {
-                let _ = write!(out, "{value}");
-                index + 1
-            }
-            Value::Float(value) => {
-                if serde_json::to_writer(&mut *out, value).is_err() {
-                    out.extend_from_slice(b"null");
-                }
-                index + 1
-            }
-            Value::String(range) => {
-                let _ = serde_json::to_writer(&mut *out, &self.text[range.clone()]);
-                index + 1
-            }
-            Value::Object => {
-                out.push(b'{');
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(v) => out.extend_from_slice(if *v { b"true" } else { b"false" }),
+            Value::Int(v) => _ = write!(out, "{v}"),
+            Value::UInt(v) => _ = write!(out, "{v}"),
+            Value::Float(v) => _ = serde_json::to_writer(&mut *out, v),
+            Value::String(range) => _ = serde_json::to_writer(&mut *out, &self.text[range.clone()]),
+            Value::Object | Value::Array => {
+                let is_obj = matches!(self.nodes[index].value, Value::Object);
+                out.push(if is_obj { b'{' } else { b'[' });
                 let mut cursor = index + 1;
-                let mut first = true;
                 while cursor < self.nodes.len() && self.nodes[cursor].parent == index {
-                    if !first {
+                    if cursor > index + 1 {
                         out.push(b',');
                     }
-                    first = false;
-                    let _ = serde_json::to_writer(
-                        &mut *out,
-                        &self.text[self.nodes[cursor].key.clone()],
-                    );
-                    out.push(b':');
-                    cursor = self.write_json_node(cursor, out);
-                }
-                out.push(b'}');
-                cursor
-            }
-            Value::Array => {
-                out.push(b'[');
-                let mut cursor = index + 1;
-                let mut first = true;
-                while cursor < self.nodes.len() && self.nodes[cursor].parent == index {
-                    if !first {
-                        out.push(b',');
+                    if is_obj {
+                        let key = &self.text[self.nodes[cursor].key.clone()];
+                        let _ = serde_json::to_writer(&mut *out, key);
+                        out.push(b':');
                     }
-                    first = false;
                     cursor = self.write_json_node(cursor, out);
                 }
-                out.push(b']');
-                cursor
+                out.push(if is_obj { b'}' } else { b']' });
+                return cursor;
             }
         }
+        index + 1
     }
 }
 
@@ -761,88 +709,74 @@ mod tests {
     }
 
     /// Scenario: JSON contains nested containers with siblings, empty containers, escaped strings/keys, all scalar types, and u64 boundaries.
-    /// Guarantees: `node_to_attr` and `write_json_node` preserve exact scalar types, stringify `u64 > i64::MAX`, and advance DFS cursors cleanly.
+    /// Guarantees: `node_to_attr_with` and `write_json_node` preserve exact scalar types, stringify `u64 > i64::MAX`, and advance DFS cursors cleanly.
     #[test]
     fn node_to_attr_handles_all_scalars_and_nested_serialization() {
         let input = concat!(
             r#"{"min":-9223372036854775808,"max":9223372036854775807,"#,
             r#""over_i64":9223372036854775808,"max_u64":18446744073709551615,"#,
-            r#""flt":3.25,"t":true,"f":false,"nil":null,"#,
-            r#""empty_obj":{},"empty_arr":[],"#,
+            r#""flt":3.25,"t":true,"f":false,"nil":null,"empty_obj":{},"empty_arr":[],"#,
             r#""deep":{"inner":[null,true,false,-7,18446744073709551615,1.5,"a\"b\\c\n",{},[]],"#,
             r#""k\"\\n":{"x":1}},"after":"tail"}"#
         );
-        let document = Document::parse(input, 64, 8).unwrap();
-        let entries: std::collections::BTreeMap<&str, Option<AttrValue>> = document
+        let doc = Document::parse(input, 64, 8).unwrap();
+        let mut buf = Vec::new();
+        let entries: std::collections::BTreeMap<_, _> = doc
             .top_level_entries()
-            .map(|(key, idx)| (key, document.node_to_attr(idx)))
+            .map(|(k, i)| (k, doc.node_to_attr_with(i, &mut buf, &mut str::to_owned)))
             .collect();
-
-        assert_eq!(entries.get("min"), Some(&Some(AttrValue::Int(i64::MIN))));
-        assert_eq!(entries.get("max"), Some(&Some(AttrValue::Int(i64::MAX))));
-        assert_eq!(
-            entries.get("over_i64"),
-            Some(&Some(AttrValue::Str("9223372036854775808".into())))
-        );
-        assert_eq!(
-            entries.get("max_u64"),
-            Some(&Some(AttrValue::Str("18446744073709551615".into())))
-        );
-        assert_eq!(entries.get("flt"), Some(&Some(AttrValue::Double(3.25))));
-        assert_eq!(entries.get("t"), Some(&Some(AttrValue::Bool(true))));
-        assert_eq!(entries.get("f"), Some(&Some(AttrValue::Bool(false))));
-        assert_eq!(entries.get("nil"), Some(&None));
-        assert_eq!(
-            entries.get("empty_obj"),
-            Some(&Some(AttrValue::Str("{}".into())))
-        );
-        assert_eq!(
-            entries.get("empty_arr"),
-            Some(&Some(AttrValue::Str("[]".into())))
-        );
-        assert_eq!(
-            entries.get("deep"),
-            Some(&Some(AttrValue::Str(
-                r#"{"inner":[null,true,false,-7,18446744073709551615,1.5,"a\"b\\c\n",{},[]],"k\"\\n":{"x":1}}"#
-                    .into()
-            )))
-        );
-        assert_eq!(
-            entries.get("after"),
-            Some(&Some(AttrValue::Str("tail".into())))
-        );
+        let expected = std::collections::BTreeMap::from([
+            ("after", Some(AttrValue::Str("tail".into()))),
+            (
+                "deep",
+                Some(AttrValue::Str(
+                    r#"{"inner":[null,true,false,-7,18446744073709551615,1.5,"a\"b\\c\n",{},[]],"k\"\\n":{"x":1}}"#
+                        .into(),
+                )),
+            ),
+            ("empty_arr", Some(AttrValue::Str("[]".into()))),
+            ("empty_obj", Some(AttrValue::Str("{}".into()))),
+            ("f", Some(AttrValue::Bool(false))),
+            ("flt", Some(AttrValue::Double(3.25))),
+            ("max", Some(AttrValue::Int(i64::MAX))),
+            ("max_u64", Some(AttrValue::Str("18446744073709551615".into()))),
+            ("min", Some(AttrValue::Int(i64::MIN))),
+            ("nil", None),
+            ("over_i64", Some(AttrValue::Str("9223372036854775808".into()))),
+            ("t", Some(AttrValue::Bool(true))),
+        ]);
+        assert_eq!(entries, expected);
     }
 
-    /// Scenario: `lookup_attr` resolves root, nested array/object pointers, missing paths, null values, and scalar traversals.
+    /// Scenario: `lookup_attr_with` resolves root, nested array/object pointers, missing paths, null values, and scalar traversals.
     /// Guarantees: Valid pointers return typed attributes (or compact JSON for containers) while invalid traversals return `None`.
     #[test]
     fn lookup_attr_handles_pointers_and_traversal_edges() {
         let input = r#"{"num":42,"nil":null,"arr":[10,{"ok":false},null]}"#;
-        let document = Document::parse(input, 20, 4).unwrap();
-
-        assert_eq!(
-            document.lookup_attr(&[]),
-            Some(AttrValue::Str(input.into()))
-        );
-        assert_eq!(
-            document.lookup_attr(&["arr".into(), "0".into()]),
-            Some(AttrValue::Int(10))
-        );
-        assert_eq!(
-            document.lookup_attr(&["arr".into(), "1".into(), "ok".into()]),
-            Some(AttrValue::Bool(false))
-        );
-        assert_eq!(
-            document.lookup_attr(&["arr".into(), "1".into()]),
-            Some(AttrValue::Str(r#"{"ok":false}"#.into()))
-        );
-        // Null targets, missing keys, invalid/OOB array indices, and scalar traversals return None.
-        assert_eq!(document.lookup_attr(&["nil".into()]), None);
-        assert_eq!(document.lookup_attr(&["arr".into(), "2".into()]), None);
-        assert_eq!(document.lookup_attr(&["arr".into(), "3".into()]), None);
-        assert_eq!(document.lookup_attr(&["arr".into(), "01".into()]), None);
-        assert_eq!(document.lookup_attr(&["missing".into()]), None);
-        assert_eq!(document.lookup_attr(&["num".into(), "child".into()]), None);
-        assert_eq!(document.lookup_attr(&["nil".into(), "child".into()]), None);
+        let doc = Document::parse(input, 20, 4).unwrap();
+        let mut buf = Vec::new();
+        for (path, expected) in [
+            (&[][..], Some(AttrValue::Str(input.into()))),
+            (&["arr", "0"], Some(AttrValue::Int(10))),
+            (&["arr", "1", "ok"], Some(AttrValue::Bool(false))),
+            (
+                &["arr", "1"],
+                Some(AttrValue::Str(r#"{"ok":false}"#.into())),
+            ),
+            (&["nil"], None),
+            (&["arr", "2"], None),
+            (&["arr", "3"], None),
+            (&["arr", "01"], None),
+            (&["missing"], None),
+            (&["num", "child"], None),
+            (&["nil", "child"], None),
+        ] {
+            let tokens: Vec<String> = path.iter().map(|s| (*s).into()).collect();
+            assert_eq!(
+                doc.lookup_attr_with(&tokens, &mut buf, &mut str::to_owned),
+                expected,
+                "{path:?}"
+            );
+        }
     }
 }
