@@ -166,7 +166,7 @@ impl Partial {
             self.continuing = !frame.complete_record();
         }
         if step.consumed != 0 {
-            // A complete ASCII line may exceed the entire history window.
+            // A bulk UTF-8 prefix may exceed the entire history window.
             if self.history.capacity() < self.history_limit {
                 self.history
                     .reserve_exact(self.history_limit - self.history.len());

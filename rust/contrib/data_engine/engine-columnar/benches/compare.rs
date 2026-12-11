@@ -13,10 +13,7 @@ use std::{cell::RefCell, collections::HashMap, hint::black_box};
 
 use arrow::array::{BooleanArray, Int64Array, StringArray, UInt64Array};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{
-    AsValue, EqualToLogicalExpression, ExpressionError, LogicalExpression, NullScalarExpression,
-    PipelineExpression, QueryLocation, Value,
-};
+use otel_arrow_contrib_data_engine_expressions::*;
 
 mod common;
 
@@ -240,7 +237,6 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
         ConstantBoth,
     }
 
-    let pipeline = PipelineExpression::default();
     let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
         QueryLocation::new_fake(),
         common::source("left"),
@@ -336,13 +332,8 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
             ("left".into(), dictionary(0, false)),
             ("right".into(), dictionary(2, true)),
         ]));
-        let diagnostics = RefCell::new(Vec::new());
-        let context = execution_context::ExecutionContext::new(
-            ColumnarEngineDiagnosticLevel::Warn,
-            &diagnostics,
-            &pipeline,
-            Some(records),
-        );
+        let fixture = common::BenchmarkContext::default();
+        let context = fixture.context(ColumnarEngineDiagnosticLevel::Warn, records);
         let expected = (0..common::ROWS)
             .map(|row| {
                 if matches!(layout, PairLayout::ConstantBoth) {
@@ -367,14 +358,14 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
             logical_expressions::execute_logical_expression(&context, &expression),
             &expected,
         );
-        common::assert_diagnostics(&diagnostics, &[]);
+        fixture.assert_diagnostics(&[]);
         group.bench_function(BenchmarkId::new(name, common::ROWS), |b| {
             b.iter(|| {
                 black_box(logical_expressions::execute_logical_expression(
                     black_box(&context),
                     black_box(&expression),
                 ));
-                diagnostics.borrow_mut().clear();
+                fixture.clear_diagnostics();
             });
         });
     }
@@ -382,7 +373,6 @@ fn bench_compare_dictionaries(c: &mut Criterion) {
 }
 
 fn bench_compare_boolean_keys(c: &mut Criterion) {
-    let pipeline = PipelineExpression::default();
     let expression = LogicalExpression::EqualTo(EqualToLogicalExpression::new(
         QueryLocation::new_fake(),
         common::source("left"),
@@ -430,13 +420,8 @@ fn bench_compare_boolean_keys(c: &mut Criterion) {
                     ("left".into(), dictionary(false)),
                     ("right".into(), dictionary(true)),
                 ]));
-                let diagnostics = RefCell::new(Vec::new());
-                let context = execution_context::ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
-                );
+                let fixture = common::BenchmarkContext::default();
+                let context = fixture.context(ColumnarEngineDiagnosticLevel::Warn, records);
                 let expected = (1..=rows)
                     .map(|row| {
                         Some(match (key_index(row, false), key_index(row, true)) {
@@ -450,7 +435,7 @@ fn bench_compare_boolean_keys(c: &mut Criterion) {
                     logical_expressions::execute_logical_expression(&context, &expression),
                     &expected,
                 );
-                common::assert_diagnostics(&diagnostics, &[]);
+                fixture.assert_diagnostics(&[]);
                 group.throughput(Throughput::Elements(rows as u64));
                 group.bench_function(
                     BenchmarkId::new(
@@ -467,7 +452,7 @@ fn bench_compare_boolean_keys(c: &mut Criterion) {
                                 black_box(&context),
                                 black_box(&expression),
                             ));
-                            diagnostics.borrow_mut().clear();
+                            fixture.clear_diagnostics();
                         });
                     },
                 );
