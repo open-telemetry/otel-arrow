@@ -467,13 +467,15 @@ impl Parser {
     ) -> Result<Candidate<S>, DataError> {
         let mut result = Candidate::default();
         let mut index = 0;
-        if self.config.body.is_some() {
+        let body = if self.config.body.is_some() {
             let value = lookup(index)
                 .map_err(|_| DataError::Body)?
                 .ok_or(DataError::Body)?;
-            result.body = Some(intern(value));
             index += 1;
-        }
+            Some(value)
+        } else {
+            None
+        };
         if let Some(mapping) = &self.config.timestamp {
             let TimestampFormat::Rfc3339 = mapping.format;
             match lookup(index).map_err(|_| DataError::Timestamp)? {
@@ -501,6 +503,8 @@ impl Parser {
             let number = mapping.mapping.get(text).ok_or(DataError::Severity)?;
             result.severity = Some((intern(text), *number));
         }
+        // Intern body only after timestamp and severity succeed so failed rows do not pin copies in the batch interner.
+        result.body = body.map(intern);
         Ok(result)
     }
 
@@ -1728,5 +1732,27 @@ mod tests {
         assert!(!map.contains_key("b"));
         assert_eq!(map.get("renamed_c"), Some(&AttrValue::Str("gamma".into())));
         assert_eq!(map.get("message"), Some(&AttrValue::Str("world".into())));
+    }
+
+    /// Scenario: Timestamp or severity mapping fails after body extraction.
+    /// Guarantees: `parse_with` does not invoke the batch interner for failed rows.
+    #[test]
+    fn failed_mapping_does_not_intern_body() {
+        let parser = Parser::new(serde_json::from_value(parser_config("json")).unwrap()).unwrap();
+        for input in [
+            r#"{"message":"drop-me-ts","ts":"bad","sev":"INFO"}"#,
+            r#"{"message":"drop-me-sev","ts":"1970-01-01T00:00:02Z","sev":"UNKNOWN"}"#,
+        ] {
+            let mut interned = 0usize;
+            assert!(
+                parser
+                    .parse_with(input, 0, 0, &mut |s| {
+                        interned += 1;
+                        s.to_owned()
+                    })
+                    .is_err()
+            );
+            assert_eq!(interned, 0, "{input}");
+        }
     }
 }
