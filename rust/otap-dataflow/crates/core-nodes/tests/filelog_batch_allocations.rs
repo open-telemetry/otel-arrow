@@ -20,7 +20,7 @@ use otel_arrow_dfe_core_nodes::receivers::filelog_receiver::{
     framer::{LineBody, LineEnding, LineFrame},
     metadata::FileMetadataAttributes,
 };
-use otel_arrow_dfe_filelog_checkpoint::{AdvisoryPath, CommittedFrontierGuard, FileId};
+use otel_arrow_dfe_filelog_checkpoint::{AdvisoryPath, CommittedFrontierWindow, FileId};
 
 #[global_allocator]
 static ALLOC: ScopedAlloc = ScopedAlloc;
@@ -140,7 +140,7 @@ fn append_and_seal_have_no_per_record_staging_allocations() {
                 discarded_source_bytes: 0,
                 malformed_units: 0,
             }),
-            guard: CommittedFrontierGuard::compute(end, &[0; 64]).unwrap(),
+            frontier: CommittedFrontierWindow::new(end, &[0; 64]).unwrap(),
             observed_time_unix_nano: 123,
             metadata: Rc::clone(&metadata),
         }

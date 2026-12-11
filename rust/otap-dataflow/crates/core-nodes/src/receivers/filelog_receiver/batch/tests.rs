@@ -66,10 +66,16 @@ fn record(file: u128, start: u64, body: &str) -> Record {
             discarded_source_bytes: 0,
             malformed_units: 0,
         }),
-        guard: cp::CommittedFrontierGuard::compute(end, &vec![0; end.min(64) as usize]).unwrap(),
+        frontier: cp::CommittedFrontierWindow::new(end, &vec![0; end.min(64) as usize]).unwrap(),
         observed_time_unix_nano: 123,
         metadata: Rc::new(FileMetadataAttributes::default()),
     }
+}
+
+fn reset_frontier_to_frame_end(record: &mut Record) {
+    let end = record.frame.range().end;
+    record.frontier =
+        cp::CommittedFrontierWindow::new(end, &vec![0; end.min(64) as usize]).unwrap();
 }
 
 fn decode(batch: &Batch) -> ExportLogsServiceRequest {
@@ -87,25 +93,38 @@ fn decode(batch: &Batch) -> ExportLogsServiceRequest {
 fn projection_and_internal_progress_are_independent() {
     let mut builder = BatchBuilder::new(&inputs(10, 1024));
     let now = Instant::now();
-    let first = record(1, 0, "abc");
+    let mut first = record(1, 0, "abc");
     let first_id = first.file_id;
+    first.frontier = cp::CommittedFrontierWindow::new(4, b"file").unwrap();
     assert_eq!(builder.offer(first, now).unwrap(), Flow::Continue);
-    let mut binary = record(2, 0, "x");
+    let mut binary = record(2, 0, "xyz");
+    binary.frontier = cp::CommittedFrontierWindow::new(4, b"data").unwrap();
     let Frame::Line(frame) = &mut binary.frame else {
         unreachable!()
     };
     frame.body = LineBody::Bytes(vec![0xff]);
     binary.observed_time_unix_nano = 456;
     assert_eq!(builder.offer(binary, now).unwrap(), Flow::Continue);
-    let last = record(1, 4, "");
-    let guard = last.guard;
+    let mut last = record(1, 4, "");
+    last.frontier = cp::CommittedFrontierWindow::new(5, b"first").unwrap();
+    let guard = last.frontier.guard().unwrap();
     let _ = builder.offer(last, now).unwrap();
+    let mut other_last = record(2, 4, "");
+    other_last.frontier = cp::CommittedFrontierWindow::new(5, b"other").unwrap();
+    let other_guard = other_last.frontier.guard().unwrap();
+    let _ = builder.offer(other_last, now).unwrap();
+    assert_eq!(builder.guard_computations, 0);
     assert!(builder.unresolved(first_id, 7));
     builder.seal().unwrap();
+    assert_eq!(builder.guard_computations, 2);
     let batch = builder.retained().unwrap();
     assert_eq!(batch.progress.len(), 2);
-    assert_eq!(batch.provenance.len(), 3);
+    assert_eq!(batch.provenance.len(), 4);
     assert_eq!(batch.provenance[2].file_id, first_id);
+    assert_eq!(
+        batch.provenance[3].file_id,
+        cp::FileId::from_bytes(2u128.to_be_bytes())
+    );
     assert_eq!(
         batch.provenance[2].frame_range,
         SourceRange { start: 4, end: 5 }
@@ -114,10 +133,18 @@ fn projection_and_internal_progress_are_independent() {
     assert_eq!(p.expected_committed_offset, 0);
     assert_eq!(p.new_committed_offset, 5);
     assert_eq!(p.new_committed_frontier_guard, guard);
+    let other = &batch.progress[1];
+    assert_eq!(other.expected_committed_offset, 0);
+    assert_eq!(other.new_committed_offset, 5);
+    assert_eq!(other.new_committed_frontier_guard, other_guard);
+    assert_ne!(
+        p.new_committed_frontier_guard,
+        other.new_committed_frontier_guard
+    );
     assert_eq!(p.new_framing_resume, cp::FramingResume::Clean);
     let request = decode(batch);
     let logs = &request.resource_logs[0].scope_logs[0].log_records;
-    assert_eq!(logs.len(), 3);
+    assert_eq!(logs.len(), 4);
     assert_eq!(
         logs[0].body.as_ref().unwrap().value,
         Some(Value::StringValue("abc".into()))
@@ -128,6 +155,10 @@ fn projection_and_internal_progress_are_independent() {
     );
     assert_eq!(
         logs[2].body.as_ref().unwrap().value,
+        Some(Value::StringValue(String::new()))
+    );
+    assert_eq!(
+        logs[3].body.as_ref().unwrap().value,
         Some(Value::StringValue(String::new()))
     );
     assert_eq!(logs[0].observed_time_unix_nano, 123);
@@ -402,6 +433,7 @@ fn fragment_projection_and_resume_follow_owned_frames() {
         next_fragment_index: 1,
     });
     f.ending = LineEnding::Split;
+    reset_frontier_to_frame_end(&mut first);
     let _ = builder.offer(first, now).unwrap();
     assert!(matches!(
         builder.progress[0].new_framing_resume,
@@ -531,6 +563,7 @@ fn multiline_known_end_rejects_early_clean_resume() {
         discarded_source_bytes: 0,
         malformed_units: 2,
     });
+    reset_frontier_to_frame_end(&mut first);
     let _ = builder.offer(first, now).unwrap();
     assert_eq!(builder.provenance[0].malformed_units, 2);
     assert!(builder.provenance[0].pattern_not_matched);

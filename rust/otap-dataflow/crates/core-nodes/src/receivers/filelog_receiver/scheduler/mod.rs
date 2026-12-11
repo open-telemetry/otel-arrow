@@ -130,6 +130,9 @@ impl Window {
     fn guard(&self) -> CommittedFrontierGuard {
         CommittedFrontierGuard::compute(self.end, self.bytes()).expect("exact frontier window")
     }
+    fn checkpoint_window(&self) -> cp::CommittedFrontierWindow {
+        cp::CommittedFrontierWindow::new(self.end, self.bytes()).expect("exact frontier window")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1200,7 +1203,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         key: reader.key,
                         epoch: reader.epoch,
                         frame,
-                        guard: boundary.guard(),
+                        frontier: boundary.checkpoint_window(),
                     };
                     let offered = sink.offer(output);
                     let flow = match offered {
