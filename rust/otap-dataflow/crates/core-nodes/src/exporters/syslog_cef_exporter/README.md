@@ -10,12 +10,13 @@
 
 ## Overview
 
-The exporter forwards syslog and CEF log payloads over TCP, UDP, or Unix domain
-datagram sockets. It encodes incoming log payloads into the `syslog-batch`
-representation using the syslog codec, extracts each original syslog or CEF
-message, and adds transport framing (newline or octet counting for TCP, or
-datagram framing for UDP and Unix datagram sockets). The internal batch envelope
-is never sent. Non-log signals receive a permanent NACK.
+The exporter forwards syslog and CEF log payloads over TCP, UDP, Unix domain
+datagram sockets, or Unix domain stream sockets. It encodes incoming log payloads
+into the `syslog-batch` representation using the syslog codec, extracts each
+original syslog or CEF message, and adds transport framing (`newline` or
+`octet_counting` for TCP and Unix stream sockets, or datagram framing for UDP
+and Unix datagram sockets). The internal batch envelope is never sent. Non-log
+signals receive a permanent NACK.
 
 ## Configuration
 
@@ -61,6 +62,21 @@ config:
   batch_timeout: "30s"
 ```
 
+For local daemons listening on a Unix domain stream socket (`SOCK_STREAM`), use
+`unix_stream` (Unix targets only; `framing` defaults to `newline` and also
+supports `octet_counting`):
+
+```yaml
+type: exporter:syslog_cef
+config:
+  protocol:
+    unix_stream:
+      path: "/var/run/syslog.sock"
+      framing: newline
+  io_timeout: "5s"
+  batch_timeout: "30s"
+```
+
 Timeouts (`io_timeout` and `batch_timeout`) are optional human-readable durations
 that default to 5 seconds and 30 seconds respectively. TLS is not part of this phase.
 
@@ -68,25 +84,26 @@ that default to 5 seconds and 30 seconds respectively. TLS is not part of this p
 
 The exporter sends messages sequentially with one pipeline-local connection
 or connected datagram socket and no extra queue, so slow sends backpressure the
-upstream channel. Network operations time out after `io_timeout`, and an entire
-batch after `batch_timeout`. TCP connects on the first batch and reconnects after a failed write. UDP and
+upstream channel. Network and socket operations time out after `io_timeout`, and an entire
+batch after `batch_timeout`. TCP and Unix stream sockets connect on the first batch and reconnect after a failed write. UDP and
 Unix datagram sockets send one message per datagram and reconnect after transport
 errors; Unix datagram sends also retry transient buffer exhaustion (`ENOBUFS`)
 on the current datagram with bounded backoff under active timeouts.
 
-The exporter rejects empty messages. Newline framing rejects messages that
-contain LF or exceed the receiver's 16 KiB frame limit including the delimiter.
-UDP rejects messages that reach the receiver's 16 KiB receive buffer limit.
-Octet-counted TCP and Unix datagrams accept messages up to 16 KiB, or the OS
-Unix datagram socket send limit when smaller and known beforehand. These checks
-happen for the entire batch before the first send.
+The exporter rejects empty messages. Newline framing (TCP and `unix_stream`)
+rejects messages that contain LF or exceed the receiver's 16 KiB frame limit
+including the delimiter. UDP rejects messages that reach the receiver's 16 KiB
+receive buffer limit. Octet-counted TCP, octet-counted `unix_stream`, and Unix
+datagrams accept messages up to 16 KiB, or the OS Unix datagram socket send
+limit when smaller and known beforehand. These checks happen for the entire
+batch before the first send.
 
 Successful writes count as local transport acceptance, not receiver processing.
 The exporter ACKs a batch only after all its messages are written. On a send
 failure, it emits a retryable NACK (or a permanent `Refused` NACK if the OS
 reports `EMSGSIZE`); messages written earlier in that batch may be duplicated if
-an upstream retry resends it. TCP has no per-message delivery confirmation, and
-UDP may drop datagrams after a successful local send.
+an upstream retry resends it. TCP and Unix stream sockets have no per-message
+delivery confirmation, and UDP may drop datagrams after a successful local send.
 
 ## Telemetry
 
