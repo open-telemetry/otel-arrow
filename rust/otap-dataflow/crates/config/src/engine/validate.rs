@@ -4,8 +4,9 @@
 //! Validation phase for [`OtelDataflowSpec`].
 
 use crate::engine::{
-    ContextPolicyLayer, ENGINE_CONFIG_VERSION_V1, INTERNAL_TELEMETRY_RECEIVER_URN,
-    OtelDataflowSpec, SYSTEM_OBSERVABILITY_PIPELINE_ID, SYSTEM_PIPELINE_GROUP_ID,
+    ContextPolicyLayer, ENGINE_CONFIG_VERSION_V1, ExtensionScopeLayer,
+    INTERNAL_TELEMETRY_RECEIVER_URN, OtelDataflowSpec, SYSTEM_OBSERVABILITY_PIPELINE_ID,
+    SYSTEM_PIPELINE_GROUP_ID,
 };
 use crate::error::Error;
 
@@ -34,6 +35,34 @@ fn validate_context_entry_shadowing(layers: &[ContextPolicyLayer<'_>], errors: &
             errors.push(Error::InvalidUserConfig {
                 error: format!(
                     "{}.context.entries.{name} conflicts with visible declaration {previous_path}.context.entries.{name}; context entries cannot shadow one another",
+                    current.path
+                ),
+            });
+        }
+    }
+}
+
+/// Validates that extensions declared at the innermost scope (group or pipeline) do not shadow
+/// extensions already declared at a broader visible scope (engine or group).
+///
+/// `layers` must be ordered from broadest to narrowest scope (engine -> group -> pipeline).
+fn validate_extension_shadowing(layers: &[ExtensionScopeLayer<'_>], errors: &mut Vec<Error>) {
+    let Some((current, ancestors)) = layers.split_last() else {
+        return;
+    };
+    let mut names: Vec<_> = current.extensions.keys().collect();
+    names.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    for name in names {
+        let previous_path = ancestors.iter().rev().find_map(|layer| {
+            layer
+                .extensions
+                .contains_key(name.as_ref())
+                .then_some(layer.path.as_str())
+        });
+        if let Some(previous_path) = previous_path {
+            errors.push(Error::InvalidUserConfig {
+                error: format!(
+                    "{}.{name} conflicts with visible declaration {previous_path}.{name}; extensions cannot shadow one another",
                     current.path
                 ),
             });
@@ -205,7 +234,9 @@ impl OtelDataflowSpec {
                 });
                 continue;
             }
-            if let Err(e) = pipeline_group.validate(pipeline_group_id) {
+            if let Err(e) =
+                pipeline_group.validate_with_engine_extensions(pipeline_group_id, &self.extensions)
+            {
                 errors.push(e);
             }
             if pipeline_group
@@ -225,9 +256,17 @@ impl OtelDataflowSpec {
                 &self.context_policy_layers(pipeline_group_id, None),
                 &mut errors,
             );
+            validate_extension_shadowing(
+                &self.extension_scope_layers(pipeline_group_id, None),
+                &mut errors,
+            );
             for (pipeline_id, pipeline) in &pipeline_group.pipelines {
                 validate_context_entry_shadowing(
                     &self.context_policy_layers(pipeline_group_id, Some(pipeline_id)),
+                    &mut errors,
+                );
+                validate_extension_shadowing(
+                    &self.extension_scope_layers(pipeline_group_id, Some(pipeline_id)),
                     &mut errors,
                 );
                 if pipeline

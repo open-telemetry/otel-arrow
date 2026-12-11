@@ -1815,6 +1815,7 @@ impl<
             policies,
             codecs,
             topics,
+            extensions,
             engine,
             groups,
         } = desired_config.clone();
@@ -1823,18 +1824,21 @@ impl<
         target.policies = policies;
         target.codecs = codecs;
         target.topics = topics;
+        target.extensions = extensions;
         target.engine = engine;
         for (pipeline_group_id, desired_group) in groups {
             let PipelineGroupConfig {
                 policies,
                 codecs,
                 topics,
+                extensions,
                 pipelines,
             } = desired_group;
             let group = target.groups.entry(pipeline_group_id.clone()).or_default();
             group.policies = policies;
             group.codecs = codecs;
             group.topics = topics;
+            group.extensions = extensions;
             for (pipeline_id, pipeline) in pipelines {
                 _ = group.pipelines.insert(pipeline_id, pipeline);
             }
