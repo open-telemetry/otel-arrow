@@ -3466,6 +3466,52 @@ events:
         - crates/contrib-nodes/src/receivers/user_events_receiver/mod.rs
         availability:
         - all (feature = "user-events" , target_os = "linux")
+- name: wef.accept.failed
+  brief: The Windows Event Forwarding receiver failed to accept a connection and will retry after backoff.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
+- name: wef.connection.failed
+  brief: A Windows Event Forwarding connection ended with a TLS or HTTP transport error.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
 - name: wef.delivery.cleanup.failed
   brief: The Windows Event Forwarding receiver could not finish bookmark cleanup for a negatively acknowledged delivery.
   stability: development
@@ -3487,6 +3533,98 @@ events:
         - error
         sources:
         - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/delivery.rs
+        availability:
+        - feature = "windows-event-forwarding"
+- name: wef.delivery.failed
+  brief: The Windows Event Forwarding receiver rejected an event delivery without returning a SOAP acknowledgement.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
+- name: wef.feedback.invalid
+  brief: The Windows Event Forwarding receiver could not route downstream Ack or Nack feedback to its delivery state.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
+- name: wef.request.rejected
+  brief: The Windows Event Forwarding receiver rejected an HTTP request with the recorded numeric response status.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
+- name: wef.shutdown.failed
+  brief: The Windows Event Forwarding receiver encountered a delivery-state cleanup error while stopping.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
         availability:
         - feature = "windows-event-forwarding"
 - name: windows_perf_counters_receiver.batch.dropped
