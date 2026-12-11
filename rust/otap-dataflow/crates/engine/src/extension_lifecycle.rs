@@ -19,7 +19,8 @@ use crate::control::{ExtensionShutdownChannel, ShutdownPayload};
 use crate::error::Error;
 use crate::extension::ExtensionWrapper;
 use crate::extension_monitor::{
-    ExtensionKey, ExtensionLifecycleEvent, ExtensionMetricsMonitor, ExtensionOutcome,
+    ExtensionHostScope, ExtensionKey, ExtensionLifecycleEvent, ExtensionMetricsMonitor,
+    ExtensionOutcome,
 };
 use crate::terminal_state::TerminalMetricsDeadline;
 use futures::FutureExt;
@@ -68,14 +69,48 @@ pub(crate) struct ExtensionLifecycle {
 }
 
 impl ExtensionLifecycle {
-    /// Spawn active+background extensions, stash passive ones, register each
-    /// non-passive wrapper with `monitor`.
+    /// Spawn active+background extensions for a single pipeline scope, stash
+    /// passive ones, and register each non-passive wrapper with `monitor`.
     pub fn spawn(
         extensions: Vec<(ExtensionWrapper, EntityKey)>,
         local_runtime: &LocalRuntime,
         metrics_reporter: MetricsReporter,
         terminal_metrics_deadline: TerminalMetricsDeadline,
         ext_ctx: &ExtensionContext,
+        monitor: ExtensionMetricsMonitor,
+    ) -> Self {
+        let scoped = extensions
+            .into_iter()
+            .map(|(wrapper, entity_key)| {
+                (
+                    ExtensionHostScope::Pipeline,
+                    ext_ctx.clone(),
+                    wrapper,
+                    entity_key,
+                )
+            })
+            .collect();
+        Self::spawn_scoped(
+            scoped,
+            local_runtime,
+            metrics_reporter,
+            terminal_metrics_deadline,
+            monitor,
+        )
+    }
+
+    /// Spawn active+background extensions across one or more host scopes, stash
+    /// passive ones, and register each non-passive wrapper with `monitor`.
+    pub fn spawn_scoped(
+        extensions: Vec<(
+            ExtensionHostScope,
+            ExtensionContext,
+            ExtensionWrapper,
+            EntityKey,
+        )>,
+        local_runtime: &LocalRuntime,
+        metrics_reporter: MetricsReporter,
+        terminal_metrics_deadline: TerminalMetricsDeadline,
         mut monitor: ExtensionMetricsMonitor,
     ) -> Self {
         let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
@@ -88,18 +123,18 @@ impl ExtensionLifecycle {
             Vec::new();
         let (started_tx, started_rx) = mpsc::unbounded_channel::<ExtensionKey>();
 
-        for (mut ext_wrapper, entity_key) in extensions {
+        for (scope, ext_ctx, mut ext_wrapper, entity_key) in extensions {
             if ext_wrapper.is_passive() {
                 passive.push(ext_wrapper);
                 continue;
             }
             let ext_id = ext_wrapper.name();
-            let key = ExtensionKey::new(ext_id.clone(), ext_wrapper.variant());
+            let key = ExtensionKey::with_scope(scope, ext_id.clone(), ext_wrapper.variant());
             let control_sender = ext_wrapper.extension_control_sender();
             let shutdown_channel = ext_wrapper.take_shutdown_sender();
             let readiness_probe = ext_wrapper.take_readiness_probe();
             let telemetry_guard = ext_wrapper.take_telemetry_guard();
-            monitor.register(ext_ctx, key.clone(), entity_key, control_sender.as_ref());
+            monitor.register(&ext_ctx, key.clone(), entity_key, control_sender.as_ref());
             if let Some(channel) = shutdown_channel {
                 shutdown_channels.push((key.clone(), channel));
             }

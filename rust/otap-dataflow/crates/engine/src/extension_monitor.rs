@@ -9,7 +9,7 @@ use crate::clock::{self, Interval};
 use crate::context::ExtensionContext;
 use crate::control::{ExtensionControlMsg, ExtensionControlSender};
 use crate::extension::wrapper::ExtensionVariant;
-use otel_arrow_dfe_config::ExtensionId;
+use otel_arrow_dfe_config::{ExtensionId, PipelineGroupId};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge};
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
@@ -39,16 +39,38 @@ pub(crate) enum ExtensionOutcome {
     ShutdownTimeout,
 }
 
+/// Host scope differentiating extension instances managed by one lifecycle host.
+///
+/// Sibling pipeline groups may independently declare extensions with the same
+/// `ExtensionId`, so keying lifecycle tasks and monitor entries by scope prevents
+/// cross-group collisions inside the controller's scoped-extension runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ExtensionHostScope {
+    Pipeline,
+    Engine,
+    Group(PipelineGroupId),
+}
+
 /// Composite key identifying one extension instance at a scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ExtensionKey {
+    pub scope: ExtensionHostScope,
     pub id: ExtensionId,
     pub variant: ExtensionVariant,
 }
 
 impl ExtensionKey {
+    #[cfg(test)]
     pub(crate) fn new(id: ExtensionId, variant: ExtensionVariant) -> Self {
-        Self { id, variant }
+        Self::with_scope(ExtensionHostScope::Pipeline, id, variant)
+    }
+
+    pub(crate) fn with_scope(
+        scope: ExtensionHostScope,
+        id: ExtensionId,
+        variant: ExtensionVariant,
+    ) -> Self {
+        Self { scope, id, variant }
     }
 
     #[cfg(test)]

@@ -104,6 +104,7 @@ mod route_admission;
 pub(crate) mod runtime;
 pub use runtime::validate_local_runtime_settings;
 pub mod runtime_pipeline;
+pub mod scoped_extensions;
 pub mod shared;
 pub mod state_dir;
 pub mod terminal_state;
@@ -949,9 +950,26 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         // bodies run inside this same `build` call, so extension `start()`
         // side effects (which happen later, in `run_forever`) cannot be
         // observed by capability construction.
-        let known_extensions: HashSet<otel_arrow_dfe_config::ExtensionId> =
-            config.extensions().keys().cloned().collect();
+        let mut known_extensions: HashSet<otel_arrow_dfe_config::ExtensionId> = HashSet::new();
         let mut capability_registry = capability::registry::CapabilityRegistry::new();
+        // Seed enclosing engine- and group-scoped shared capabilities first so
+        // pipeline-scoped extensions are checked for shadowing and nodes can
+        // bind capabilities across all visible scopes.
+        if let Some(scoped) = pipeline_ctx.scoped_shared_capabilities() {
+            scoped.seed_into(&mut capability_registry, &mut known_extensions)?;
+        }
+        for ext_id in config.extensions().keys() {
+            if !known_extensions.insert(ext_id.clone()) {
+                return Err(Error::ConfigError(Box::new(
+                    otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                        error: format!(
+                            "pipeline extension '{}' conflicts with a visible enclosing extension; extensions cannot shadow one another",
+                            ext_id.as_ref()
+                        ),
+                    },
+                )));
+            }
+        }
         // Each entry tracks (extension id, bundle, is_background). The
         // `is_background` flag is captured here while we still have the
         // factory in hand -- Background extensions register zero

@@ -130,6 +130,14 @@ impl CapabilityRegistry {
             .get(capability_id)
             .is_some_and(|m| !m.is_empty())
     }
+
+    /// Consumes this registry and yields all registered shared capability entries.
+    pub(crate) fn into_shared_entries(self) -> Vec<(TypeId, SharedCapabilityEntry)> {
+        self.shared
+            .into_iter()
+            .flat_map(|(cap_id, by_ext)| by_ext.into_values().map(move |entry| (cap_id, entry)))
+            .collect()
+    }
 }
 
 impl Default for CapabilityRegistry {

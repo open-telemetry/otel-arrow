@@ -153,6 +153,8 @@ pub struct PipelineContext {
     compiled_context_bindings: Arc<CompiledContextBindings>,
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
+    /// Shared capabilities exported by enclosing engine- and group-scoped extensions.
+    scoped_shared_capabilities: Option<crate::capability::registry::ScopedSharedCapabilities>,
 }
 
 /// Registrar that binds generated metric-set registration to an existing entity.
@@ -326,6 +328,21 @@ impl ControllerContext {
     pub fn memory_pressure_state(&self) -> MemoryPressureState {
         self.memory_pressure_state.clone()
     }
+
+    /// Creates an [`ExtensionContext`] for engine-scoped shared extensions.
+    #[must_use]
+    pub fn engine_extension_context(&self) -> ExtensionContext {
+        ExtensionContext::new(self.clone(), ExtensionScopeAttributeSet::engine())
+    }
+
+    /// Creates an [`ExtensionContext`] for pipeline-group-scoped shared extensions.
+    #[must_use]
+    pub fn group_extension_context(&self, pipeline_group_id: PipelineGroupId) -> ExtensionContext {
+        ExtensionContext::new(
+            self.clone(),
+            ExtensionScopeAttributeSet::group(pipeline_group_id),
+        )
+    }
 }
 
 impl From<&PipelineContextParams> for PipelineKey {
@@ -376,6 +393,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
+            scoped_shared_capabilities: None,
         }
     }
 
@@ -871,6 +889,22 @@ impl PipelineContext {
         self.node_duration_distribution = tier;
     }
 
+    /// Sets the shared capabilities exported by enclosing engine- and group-scoped extensions.
+    pub fn set_scoped_shared_capabilities(
+        &mut self,
+        capabilities: crate::capability::registry::ScopedSharedCapabilities,
+    ) {
+        self.scoped_shared_capabilities = Some(capabilities);
+    }
+
+    /// Returns the shared capabilities exported by enclosing engine- and group-scoped extensions.
+    #[must_use]
+    pub fn scoped_shared_capabilities(
+        &self,
+    ) -> Option<&crate::capability::registry::ScopedSharedCapabilities> {
+        self.scoped_shared_capabilities.as_ref()
+    }
+
     /// Returns a new pipeline context with the given node identifiers.
     #[must_use]
     pub fn with_node_context(
@@ -899,6 +933,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
             codec_registry: self.codec_registry.clone(),
+            scoped_shared_capabilities: self.scoped_shared_capabilities.clone(),
         }
     }
 }
@@ -1088,6 +1123,12 @@ impl ExtensionContext {
     #[must_use]
     pub fn metrics_registry(&self) -> TelemetryRegistryHandle {
         self.controller_context.telemetry_registry_handle.clone()
+    }
+
+    /// Returns the hosting scope kind (`"engine"`, `"group"`, or `"pipeline"`).
+    #[must_use]
+    pub fn scope_kind(&self) -> &str {
+        self.extension_scope.kind.as_ref()
     }
 
     /// Returns the attribute set for an extension hosted at this scope.
