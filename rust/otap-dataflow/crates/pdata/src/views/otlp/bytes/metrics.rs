@@ -36,8 +36,9 @@ use crate::proto::consts::wire_types;
 use crate::schema::{SpanId, TraceId};
 use crate::views::otlp::bytes::common::{KeyValueIter, RawInstrumentationScope, RawKeyValue};
 use crate::views::otlp::bytes::decode::{
-    FieldRanges, ProtoBytesParser, RepeatedFieldEncodings, RepeatedFieldProtoBytesParser,
-    RepeatedFixed64Iter, RepeatedVarintIter, decode_sint32, from_option_nonzero_range_to_primitive,
+    FieldRanges, MergedFieldParser, MergedRepeatedFieldIter, ProtoBytesParser,
+    RepeatedFieldEncodings, RepeatedFieldProtoBytesParser, RepeatedFixed64Iter, RepeatedVarintIter,
+    decode_sint32, from_option_nonzero_range_to_primitive, metric_data_oneof_merge_start,
     read_len_delim, read_varint, to_nonzero_range, validate_message_wire_format,
 };
 use crate::views::otlp::bytes::resource::RawResource;
@@ -244,15 +245,41 @@ impl FieldRanges for MetricFieldRanges {
     }
 }
 
-/// Implementation of [`DataView`] backed by one of the buffers in Metric's "data" oneof field.
+/// Implementation of [`DataView`] backed by the Metric buffer and the winning "data" oneof
+/// variant.
+///
+/// Protobuf merge semantics require that repeated occurrences of the winning variant are
+/// merged (their repeated `data_points` concatenated, singular scalar sub-fields taking the
+/// last-set value). To support this the view keeps the whole Metric buffer and the winning
+/// field number rather than a single occurrence's slice, so the variant views can walk every
+/// occurrence of the winning field.
 pub struct RawData<'a> {
     field_num: u64,
-    buf: &'a [u8],
+    metric_buf: &'a [u8],
+}
+
+const METRIC_DATA_ONEOF_FIELDS: [u64; 5] = [
+    METRIC_GAUGE,
+    METRIC_SUM,
+    METRIC_HISTOGRAM,
+    METRIC_EXPONENTIAL_HISTOGRAM,
+    METRIC_SUMMARY,
+];
+
+impl<'a> RawData<'a> {
+    fn merged_byte_parser<T: FieldRanges>(&self) -> MergedFieldParser<'a, T> {
+        let merge_scan_start = metric_data_oneof_merge_start(
+            self.metric_buf,
+            self.field_num,
+            &METRIC_DATA_ONEOF_FIELDS,
+        );
+        MergedFieldParser::new(self.metric_buf, self.field_num, merge_scan_start)
+    }
 }
 
 /// Implementation of [`GaugeView`]
 pub struct RawGauge<'a> {
-    byte_parser: ProtoBytesParser<'a, GaugeFieldRanges>,
+    byte_parser: MergedFieldParser<'a, GaugeFieldRanges>,
 }
 
 /// Known field ranges for fields on Gauge messages
@@ -294,7 +321,7 @@ impl FieldRanges for GaugeFieldRanges {
 
 /// Implementation of [`SumView`] backed by buffer containing proto serialized `Sum` Message
 pub struct RawSum<'a> {
-    byte_parser: ProtoBytesParser<'a, SumFieldRanges>,
+    byte_parser: MergedFieldParser<'a, SumFieldRanges>,
 }
 
 /// Known field ranges for fields on `Sum` message
@@ -350,7 +377,7 @@ impl FieldRanges for SumFieldRanges {
 /// Implementation of [`HistogramView`] backed by byte buffer containing proto serialized
 /// `Histogram` message
 pub struct RawHistogram<'a> {
-    byte_parser: ProtoBytesParser<'a, HistogramFieldRanges>,
+    byte_parser: MergedFieldParser<'a, HistogramFieldRanges>,
 }
 
 /// Known field ranges for fields on `Histogram` message
@@ -400,7 +427,7 @@ impl FieldRanges for HistogramFieldRanges {
 /// Implementation of [`ExponentialHistogramView`] backed by byte buffer containing proto
 /// serialized `ExponentialHistogram` message
 pub struct RawExpHistogram<'a> {
-    byte_parser: ProtoBytesParser<'a, ExpHistogramFieldRanges>,
+    byte_parser: MergedFieldParser<'a, ExpHistogramFieldRanges>,
 }
 
 /// Known field ranges for fields on `ExponentialHistogram` message
@@ -449,7 +476,7 @@ impl FieldRanges for ExpHistogramFieldRanges {
 
 /// Implementation of [`SummaryView`] backed by byte buffer containing Summary message
 pub struct RawSummary<'a> {
-    byte_parser: ProtoBytesParser<'a, SummaryFieldRanges>,
+    byte_parser: MergedFieldParser<'a, SummaryFieldRanges>,
 }
 
 /// Known field ranges on Summary message
@@ -1102,10 +1129,14 @@ impl<'a> Iterator for MetricIter<'a> {
     }
 }
 
-/// Iterator of NumberDataPoint - produces implementation of [`NumberDataPointView`] from byte
-/// array containing a serialized metric data message
+/// Iterator of NumberDataPoint - produces implementation of [`NumberDataPointView`] from the
+/// merged data points of a Gauge or Sum metric data variant.
+///
+/// It is generic over the variant's occurrence [`FieldRanges`] (`GaugeFieldRanges` or
+/// `SumFieldRanges`) because it rides the variant view's shared merged cursor so that a partial
+/// walk resumes for later scalar reads.
 pub struct NumberDataPointIter<'a, T: FieldRanges> {
-    byte_parser: RepeatedFieldProtoBytesParser<'a, T>,
+    byte_parser: MergedRepeatedFieldIter<'a, T>,
 }
 
 impl<'a, T> Iterator for NumberDataPointIter<'a, T>
@@ -1123,9 +1154,9 @@ where
 }
 
 /// Iterator of HistogramDatapoint - produces implementation of [`HistogramDataPointView`]
-/// from byte array containing a serialized Histogram message
+/// from the merged data points of a Histogram metric data variant.
 pub struct HistogramDataPointIter<'a> {
-    byte_parser: RepeatedFieldProtoBytesParser<'a, HistogramFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, HistogramFieldRanges>,
 }
 
 impl<'a> Iterator for HistogramDataPointIter<'a> {
@@ -1140,10 +1171,10 @@ impl<'a> Iterator for HistogramDataPointIter<'a> {
 }
 
 /// Iterator of HistogramDatapoint - produces implementation of
-/// [`ExponentialHistogramDataPointView`] from byte array containing a serialized
-/// ExponentialHistogram message
+/// [`ExponentialHistogramDataPointView`] from the merged data points of an
+/// ExponentialHistogram metric data variant.
 pub struct ExpHistogramDataPointIter<'a> {
-    byte_parser: RepeatedFieldProtoBytesParser<'a, ExpHistogramFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, ExpHistogramFieldRanges>,
 }
 
 impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
@@ -1157,10 +1188,10 @@ impl<'a> Iterator for ExpHistogramDataPointIter<'a> {
     }
 }
 
-/// Iterator of SummaryDataPoint - produces implementation of [`SummaryDataPointView`] from byte
-/// array containing a serialized Summary message
+/// Iterator of SummaryDataPoint - produces implementation of [`SummaryDataPointView`] from the
+/// merged data points of a Summary metric data variant.
 pub struct SummaryDataPointIter<'a> {
-    byte_parser: RepeatedFieldProtoBytesParser<'a, SummaryFieldRanges>,
+    byte_parser: MergedRepeatedFieldIter<'a, SummaryFieldRanges>,
 }
 
 impl<'a> Iterator for SummaryDataPointIter<'a> {
@@ -1347,7 +1378,7 @@ impl MetricView for RawMetric<'_> {
     }
 
     fn data(&self) -> Option<Self::Data<'_>> {
-        let (slice, field_num) = self.byte_parser.advance_to_find_oneof(&[
+        let (_slice, field_num) = self.byte_parser.advance_to_find_oneof(&[
             METRIC_GAUGE,
             METRIC_SUM,
             METRIC_HISTOGRAM,
@@ -1357,7 +1388,7 @@ impl MetricView for RawMetric<'_> {
 
         Some(RawData {
             field_num,
-            buf: slice,
+            metric_buf: self.byte_parser.buf(),
         })
     }
 
@@ -1412,32 +1443,32 @@ impl DataView<'_> for RawData<'_> {
     }
 
     fn as_gauge(&self) -> Option<Self::Gauge<'_>> {
-        (self.field_num == METRIC_GAUGE).then_some(RawGauge {
-            byte_parser: ProtoBytesParser::new(self.buf),
+        (self.field_num == METRIC_GAUGE).then(|| RawGauge {
+            byte_parser: self.merged_byte_parser(),
         })
     }
 
     fn as_sum(&self) -> Option<Self::Sum<'_>> {
-        (self.field_num == METRIC_SUM).then_some(RawSum {
-            byte_parser: ProtoBytesParser::new(self.buf),
+        (self.field_num == METRIC_SUM).then(|| RawSum {
+            byte_parser: self.merged_byte_parser(),
         })
     }
 
     fn as_histogram(&self) -> Option<Self::Histogram<'_>> {
-        (self.field_num == METRIC_HISTOGRAM).then_some(RawHistogram {
-            byte_parser: ProtoBytesParser::new(self.buf),
+        (self.field_num == METRIC_HISTOGRAM).then(|| RawHistogram {
+            byte_parser: self.merged_byte_parser(),
         })
     }
 
     fn as_exponential_histogram(&self) -> Option<Self::ExponentialHistogram<'_>> {
-        (self.field_num == METRIC_EXPONENTIAL_HISTOGRAM).then_some(RawExpHistogram {
-            byte_parser: ProtoBytesParser::new(self.buf),
+        (self.field_num == METRIC_EXPONENTIAL_HISTOGRAM).then(|| RawExpHistogram {
+            byte_parser: self.merged_byte_parser(),
         })
     }
 
     fn as_summary(&self) -> Option<Self::Summary<'_>> {
-        (self.field_num == METRIC_SUMMARY).then_some(RawSummary {
-            byte_parser: ProtoBytesParser::new(self.buf),
+        (self.field_num == METRIC_SUMMARY).then(|| RawSummary {
+            byte_parser: self.merged_byte_parser(),
         })
     }
 }
@@ -1455,11 +1486,7 @@ impl GaugeView for RawGauge<'_> {
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            byte_parser: RepeatedFieldProtoBytesParser::from_byte_parser(
-                &self.byte_parser,
-                GAUGE_DATA_POINTS,
-                wire_types::LEN,
-            ),
+            byte_parser: self.byte_parser.repeated_field_iter(GAUGE_DATA_POINTS),
         }
     }
 }
@@ -1487,23 +1514,16 @@ impl SumView for RawSum<'_> {
     }
 
     fn is_monotonic(&self) -> bool {
-        let val = self
-            .byte_parser
+        self.byte_parser
             .advance_to_find_field(SUM_IS_MONOTONIC)
             .and_then(|slice| read_varint(slice, 0))
-            .map(|(val, _)| val)
-            .unwrap_or_default();
-
-        val != 0
+            .map(|(val, _)| val != 0)
+            .unwrap_or_default()
     }
 
     fn data_points(&self) -> Self::NumberDataPointIter<'_> {
         NumberDataPointIter {
-            byte_parser: RepeatedFieldProtoBytesParser::from_byte_parser(
-                &self.byte_parser,
-                GAUGE_DATA_POINTS,
-                wire_types::LEN,
-            ),
+            byte_parser: self.byte_parser.repeated_field_iter(SUM_DATA_POINTS),
         }
     }
 }
@@ -1531,11 +1551,7 @@ impl HistogramView for RawHistogram<'_> {
 
     fn data_points(&self) -> Self::HistogramDataPointIter<'_> {
         HistogramDataPointIter {
-            byte_parser: RepeatedFieldProtoBytesParser::from_byte_parser(
-                &self.byte_parser,
-                HISTOGRAM_DATA_POINTS,
-                wire_types::LEN,
-            ),
+            byte_parser: self.byte_parser.repeated_field_iter(HISTOGRAM_DATA_POINTS),
         }
     }
 }
@@ -1552,11 +1568,7 @@ impl SummaryView for RawSummary<'_> {
 
     fn data_points(&self) -> Self::SummaryDataPointIter<'_> {
         SummaryDataPointIter {
-            byte_parser: RepeatedFieldProtoBytesParser::from_byte_parser(
-                &self.byte_parser,
-                SUMMARY_DATA_POINTS,
-                wire_types::LEN,
-            ),
+            byte_parser: self.byte_parser.repeated_field_iter(SUMMARY_DATA_POINTS),
         }
     }
 }
@@ -1584,11 +1596,9 @@ impl ExponentialHistogramView for RawExpHistogram<'_> {
 
     fn data_points(&self) -> Self::ExponentialHistogramDataPointIter<'_> {
         ExpHistogramDataPointIter {
-            byte_parser: RepeatedFieldProtoBytesParser::from_byte_parser(
-                &self.byte_parser,
-                EXPONENTIAL_HISTOGRAM_DATA_POINTS,
-                wire_types::LEN,
-            ),
+            byte_parser: self
+                .byte_parser
+                .repeated_field_iter(EXPONENTIAL_HISTOGRAM_DATA_POINTS),
         }
     }
 }
@@ -2121,10 +2131,483 @@ mod test {
     use crate::{
         otlp::{ProtoBuffer, common::BoundedBuf},
         proto::opentelemetry::metrics::v1::{
-            Metric, NumberDataPoint, Sum, metric::Data, number_data_point,
+            ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
+            HistogramDataPoint, Metric, NumberDataPoint, Sum, Summary, SummaryDataPoint,
+            metric::Data, number_data_point,
         },
     };
     use prost::Message;
+
+    /// Encodes a `Metric` whose "data" oneof is written as the given sequence of raw
+    /// (field_num, encoded message body) occurrences, so ill-formed inputs with repeated or
+    /// mixed oneof variants can be expressed declaratively. Leaf values come from real prost
+    /// message structs, keeping each case readable and maintainable.
+    fn metric_with_oneof_occurrences(occurrences: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut proto = ProtoBuffer::default();
+        proto
+            .encode_string(METRIC_NAME, "metric1")
+            .expect("encode metric name");
+        for (field_num, body) in occurrences {
+            proto
+                .encode_len_delimited(*field_num, |p| p.extend_from_slice(body))
+                .expect("encode oneof occurrence");
+        }
+        proto.into_bytes().to_vec()
+    }
+
+    fn encoded<M: Message>(msg: &M) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        msg.encode(&mut bytes).expect("encode message");
+        bytes
+    }
+
+    fn gauge_occurrence(values: &[i64]) -> (u64, Vec<u8>) {
+        let data_points = values
+            .iter()
+            .map(|v| NumberDataPoint {
+                value: Some(number_data_point::Value::AsInt(*v)),
+                ..Default::default()
+            })
+            .collect();
+        (METRIC_GAUGE, encoded(&Gauge { data_points }))
+    }
+
+    fn sum_occurrence(values: &[i64], temporality: i32, is_monotonic: bool) -> (u64, Vec<u8>) {
+        let data_points = values
+            .iter()
+            .map(|v| NumberDataPoint {
+                value: Some(number_data_point::Value::AsInt(*v)),
+                ..Default::default()
+            })
+            .collect();
+        (
+            METRIC_SUM,
+            encoded(&Sum {
+                data_points,
+                aggregation_temporality: temporality,
+                is_monotonic,
+            }),
+        )
+    }
+
+    fn histogram_occurrence(counts: &[u64], temporality: i32) -> (u64, Vec<u8>) {
+        let data_points = counts
+            .iter()
+            .map(|c| HistogramDataPoint {
+                count: *c,
+                ..Default::default()
+            })
+            .collect();
+        (
+            METRIC_HISTOGRAM,
+            encoded(&Histogram {
+                data_points,
+                aggregation_temporality: temporality,
+            }),
+        )
+    }
+
+    fn exp_histogram_occurrence(counts: &[u64], temporality: i32) -> (u64, Vec<u8>) {
+        let data_points = counts
+            .iter()
+            .map(|c| ExponentialHistogramDataPoint {
+                count: *c,
+                ..Default::default()
+            })
+            .collect();
+        (
+            METRIC_EXPONENTIAL_HISTOGRAM,
+            encoded(&ExponentialHistogram {
+                data_points,
+                aggregation_temporality: temporality,
+            }),
+        )
+    }
+
+    fn summary_occurrence(counts: &[u64]) -> (u64, Vec<u8>) {
+        let data_points = counts
+            .iter()
+            .map(|c| SummaryDataPoint {
+                count: *c,
+                ..Default::default()
+            })
+            .collect();
+        (METRIC_SUMMARY, encoded(&Summary { data_points }))
+    }
+
+    fn metric_view(bytes: &[u8]) -> RawMetric<'_> {
+        RawMetric {
+            byte_parser: ProtoBytesParser::new(bytes),
+        }
+    }
+
+    /// Scenario: A Metric encodes two different "data" oneof variants in wire order
+    /// (gauge then sum).
+    /// Guarantees: The view reports the wire-order last variant (Sum), matching protobuf
+    /// "last one wins" oneof semantics rather than the first variant or caller list order.
+    #[test]
+    fn data_oneof_reports_wire_order_last_variant() {
+        let bytes = metric_with_oneof_occurrences(&[
+            gauge_occurrence(&[1]),
+            sum_occurrence(&[10], 0, false),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data present");
+
+        assert_eq!(data.value_type(), DataType::Sum);
+        assert!(data.as_gauge().is_none());
+        let sum = data.as_sum().expect("sum view");
+        let points: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(points, vec![Value::Integer(10)]);
+    }
+
+    /// Scenario: A Metric encodes the same "data" oneof variant more than once, each
+    /// occurrence carrying distinct data points, for every metric data variant.
+    /// Guarantees: The view concatenates the data points of every occurrence of the winning
+    /// variant, matching protobuf merge semantics for repeated embedded messages.
+    #[test]
+    fn repeated_same_variant_concatenates_data_points() {
+        // Gauge
+        let bytes =
+            metric_with_oneof_occurrences(&[gauge_occurrence(&[1]), gauge_occurrence(&[2, 3])]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let gauge = data.as_gauge().expect("gauge");
+        let values: Vec<_> = gauge
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![Value::Integer(1), Value::Integer(2), Value::Integer(3)]
+        );
+
+        // Sum
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence(&[1], 0, false),
+            sum_occurrence(&[2, 3], 0, false),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+        assert_eq!(sum.data_points().count(), 3);
+
+        // Histogram
+        let bytes = metric_with_oneof_occurrences(&[
+            histogram_occurrence(&[1], 0),
+            histogram_occurrence(&[2, 3], 0),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let hist = data.as_histogram().expect("histogram");
+        let counts: Vec<_> = hist.data_points().map(|dp| dp.count()).collect();
+        assert_eq!(counts, vec![1, 2, 3]);
+
+        // Exponential histogram
+        let bytes = metric_with_oneof_occurrences(&[
+            exp_histogram_occurrence(&[1], 0),
+            exp_histogram_occurrence(&[2, 3], 0),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let exp = data.as_exponential_histogram().expect("exp histogram");
+        let counts: Vec<_> = exp.data_points().map(|dp| dp.count()).collect();
+        assert_eq!(counts, vec![1, 2, 3]);
+
+        // Summary
+        let bytes =
+            metric_with_oneof_occurrences(&[summary_occurrence(&[1]), summary_occurrence(&[2, 3])]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let summary = data.as_summary().expect("summary");
+        let counts: Vec<_> = summary.data_points().map(|dp| dp.count()).collect();
+        assert_eq!(counts, vec![1, 2, 3]);
+    }
+
+    /// Scenario: A Metric encodes an earlier variant followed by a different, winning variant
+    /// (possibly after several variants), e.g. gauge, gauge, sum.
+    /// Guarantees: The view reports only the winning variant and its data points; the earlier
+    /// variants' data points are discarded, matching oneof "last one wins" semantics.
+    #[test]
+    fn variant_switch_discards_earlier_data_points() {
+        let bytes = metric_with_oneof_occurrences(&[
+            gauge_occurrence(&[1]),
+            gauge_occurrence(&[2]),
+            sum_occurrence(&[10], 0, false),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        assert_eq!(data.value_type(), DataType::Sum);
+        assert!(data.as_gauge().is_none());
+        let sum = data.as_sum().expect("sum");
+        let values: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(values, vec![Value::Integer(10)]);
+    }
+
+    /// Scenario: A Metric encodes gauge, then a different variant, then gauge again as the
+    /// wire-order last "data" oneof member.
+    /// Guarantees: Only the final run of the winning gauge variant contributes data points;
+    /// gauge occurrences before an intervening variant switch are discarded.
+    #[test]
+    fn variant_switch_back_to_gauge_keeps_only_final_gauge_run() {
+        let bytes = metric_with_oneof_occurrences(&[
+            gauge_occurrence(&[1]),
+            sum_occurrence(&[10], 0, false),
+            gauge_occurrence(&[2]),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        assert_eq!(data.value_type(), DataType::Gauge);
+        let gauge = data.as_gauge().expect("gauge");
+        let values: Vec<_> = gauge
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(values, vec![Value::Integer(2)]);
+    }
+
+    /// Scenario: A Metric has a valid gauge followed by a truncated description field.
+    /// Guarantees: `data()` still reports the winning gauge variant despite malformed trailing
+    /// framing after the last valid field.
+    #[test]
+    fn truncated_trailing_field_preserves_winning_gauge_data() {
+        let gauge_body = encoded(&Gauge {
+            data_points: vec![NumberDataPoint {
+                value: Some(number_data_point::Value::AsInt(42)),
+                ..Default::default()
+            }],
+        });
+        let mut proto = ProtoBuffer::default();
+        proto
+            .encode_string(METRIC_NAME, "metric1")
+            .expect("encode name");
+        proto
+            .encode_len_delimited(METRIC_GAUGE, |p| p.extend_from_slice(&gauge_body))
+            .expect("encode gauge");
+        // Field 2 (description), LEN=5, but only one payload byte follows (truncated wire).
+        let _ = proto.extend_from_slice(&[0x12, 0x05, 0x78]);
+
+        let view = metric_view(proto.as_ref());
+        let data = view
+            .data()
+            .expect("gauge data despite truncated trailing field");
+        assert_eq!(data.value_type(), DataType::Gauge);
+        let gauge = data.as_gauge().expect("gauge view");
+        let values: Vec<_> = gauge
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(values, vec![Value::Integer(42)]);
+    }
+
+    fn sum_occurrence_temporality_before_points(
+        values: &[i64],
+        temporality: i32,
+    ) -> (u64, Vec<u8>) {
+        let mut proto = ProtoBuffer::default();
+        proto
+            .encode_field_tag(SUM_AGGREGATION_TEMPORALITY, wire_types::VARINT)
+            .expect("encode temporality tag");
+        proto
+            .encode_varint(u64::try_from(temporality).expect("temporality fits in u64"))
+            .expect("encode temporality");
+        for value in values {
+            let dp = NumberDataPoint {
+                value: Some(number_data_point::Value::AsInt(*value)),
+                ..Default::default()
+            };
+            let mut dp_bytes = Vec::new();
+            dp.encode(&mut dp_bytes).expect("encode data point");
+            proto
+                .encode_len_delimited(SUM_DATA_POINTS, |p| p.extend_from_slice(&dp_bytes))
+                .expect("encode data point");
+        }
+        (METRIC_SUM, proto.into_bytes().to_vec())
+    }
+
+    /// Scenario: Repeated Sum occurrences with temporality encoded before data points; a scalar
+    /// read seals the parser, then a partial data-point walk restarts from the first occurrence.
+    /// Guarantees: A subsequent scalar read still returns the merged wire-order last value, not
+    /// a value from an earlier occurrence replayed into the shared cache.
+    #[test]
+    fn sealed_parser_survives_restarted_partial_data_point_walk() {
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence_temporality_before_points(&[1], AggregationTemporality::Delta as i32),
+            sum_occurrence_temporality_before_points(
+                &[2],
+                AggregationTemporality::Cumulative as i32,
+            ),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+
+        let mut points = sum.data_points();
+        let _ = points.next().expect("first data point");
+        drop(points);
+
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+    }
+
+    /// Scenario: Repeated occurrences of the winning Sum variant set the aggregation
+    /// temporality and is_monotonic sub-fields differently across occurrences.
+    /// Guarantees: Singular scalar sub-fields take the value from the last occurrence that
+    /// sets them; an occurrence leaving a field at its default (unset) does not override an
+    /// earlier non-default value.
+    #[test]
+    fn repeated_variant_scalar_sub_fields_take_last_set_value() {
+        // Second occurrence leaves temporality at the default (0 = unspecified, not encoded by
+        // prost), so the Delta from the first occurrence is retained.
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence(&[1], AggregationTemporality::Delta as i32, true),
+            sum_occurrence(&[2], AggregationTemporality::Unspecified as i32, false),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+        assert_eq!(sum.aggregation_temporality(), AggregationTemporality::Delta);
+        assert!(sum.is_monotonic());
+
+        // Second occurrence sets temporality to Cumulative, which wins over the earlier Delta.
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence(&[1], AggregationTemporality::Delta as i32, false),
+            sum_occurrence(&[2], AggregationTemporality::Cumulative as i32, false),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+
+        // Histogram temporality follows the same last-set-wins rule.
+        let bytes = metric_with_oneof_occurrences(&[
+            histogram_occurrence(&[1], AggregationTemporality::Cumulative as i32),
+            histogram_occurrence(&[2], AggregationTemporality::Delta as i32),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let hist = data.as_histogram().expect("histogram");
+        assert_eq!(
+            hist.aggregation_temporality(),
+            AggregationTemporality::Delta
+        );
+    }
+
+    /// Scenario: A caller partially iterates the data points of a repeated Sum variant and
+    /// then reads a singular scalar sub-field whose last-set value lives in a later occurrence.
+    /// Guarantees: Partially consuming data_points does not corrupt the merged scalar result;
+    /// the scalar read resumes the shared parse and still reports the wire-order last value.
+    #[test]
+    fn partial_data_point_walk_preserves_merged_scalar() {
+        // Two Sum occurrences; the winning (last-set) temporality is in the second occurrence,
+        // which a caller only reaches via the scalar read after consuming one data point.
+        let bytes = metric_with_oneof_occurrences(&[
+            sum_occurrence(&[1, 2], AggregationTemporality::Delta as i32, false),
+            sum_occurrence(&[3, 4], AggregationTemporality::Cumulative as i32, true),
+        ]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+
+        // Consume only the first data point, leaving the merged parse mid-stream.
+        let mut points = sum.data_points();
+        let first = points.next().expect("first data point");
+        assert_eq!(first.value(), Some(Value::Integer(1)));
+        drop(points);
+
+        // The scalar read resumes and reports the last-set value from the second occurrence.
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+        assert!(sum.is_monotonic());
+
+        // A fresh data_points iterator still yields every merged data point from the start.
+        let values: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(3),
+                Value::Integer(4),
+            ]
+        );
+    }
+
+    /// Scenario: A singular scalar sub-field of the winning variant is read, then the data
+    /// points are iterated, and then the same and sibling scalars are read again.
+    /// Guarantees: Reading a scalar first does not consume or hide any data points, and later
+    /// scalar reads remain correct (the shared field-range cache is primed, not invalidated).
+    #[test]
+    fn scalar_read_before_data_points_does_not_hide_points() {
+        let bytes = metric_with_oneof_occurrences(&[sum_occurrence(
+            &[5, 6, 7],
+            AggregationTemporality::Cumulative as i32,
+            true,
+        )]);
+        let view = metric_view(&bytes);
+        let data = view.data().expect("data");
+        let sum = data.as_sum().expect("sum");
+
+        assert_eq!(
+            sum.aggregation_temporality(),
+            AggregationTemporality::Cumulative
+        );
+
+        let values: Vec<_> = sum
+            .data_points()
+            .map(|dp| dp.value().expect("value"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![Value::Integer(5), Value::Integer(6), Value::Integer(7)]
+        );
+
+        // Sibling scalar read after the data-point walk is still correct.
+        assert!(sum.is_monotonic());
+    }
+
+    /// Scenario: The scalar "value" oneof of a NumberDataPoint is encoded more than once on
+    /// the wire (as_int then as_double).
+    /// Guarantees: The view reports the wire-order last value oneof member, matching protobuf
+    /// "last one wins" oneof semantics.
+    #[test]
+    fn number_data_point_value_oneof_reports_last() {
+        let mut proto = ProtoBuffer::default();
+        proto
+            .encode_field_tag(NUMBER_DP_AS_INT, wire_types::VARINT)
+            .unwrap();
+        proto.encode_varint(7).unwrap();
+        proto
+            .encode_field_tag(NUMBER_DP_AS_DOUBLE, wire_types::FIXED64)
+            .unwrap();
+        proto.extend_from_slice(&2.5f64.to_le_bytes()).unwrap();
+
+        let view = RawNumberDataPoint {
+            byte_parser: ProtoBytesParser::new(proto.as_ref()),
+        };
+        assert_eq!(view.value(), Some(Value::Double(2.5)));
+    }
 
     #[test]
     fn test_oneof_double_reads() {

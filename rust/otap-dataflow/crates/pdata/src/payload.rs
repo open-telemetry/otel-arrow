@@ -276,6 +276,12 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
 
                 let mut data_position = 0;
 
+                // Protobuf "data" oneof semantics: the wire-order last variant wins, and
+                // repeated occurrences of that winning variant are merged by concatenating
+                // their repeated data points. Track the winning field number and accumulate
+                // points only across occurrences of that variant, resetting whenever the
+                // variant switches so that earlier variants' points are discarded.
+                let mut winning_field: Option<u64> = None;
                 let mut data_count = 0;
 
                 while let Some((field, wire_type, data_bytes)) =
@@ -285,8 +291,12 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
                         continue;
                     }
 
-                    // Reset count for each found `oneof` message (under the `data` field) to keep the last one only
-                    data_count = 0;
+                    if winning_field != Some(field) {
+                        // Variant switch: discard any points counted for the previous variant.
+                        winning_field = Some(field);
+                        data_count = 0;
+                    }
+
                     let mut data_point_position = 0;
 
                     while let Some((field, wire_type, _data_point_bytes)) =
@@ -671,11 +681,14 @@ mod test {
         })
     }
 
-    /// Scenario: Ill-formed metrics encode several ordered combinations of oneof fields.
-    /// Guarantees: Standard decoding and byte-backed item counting use each case's final field.
+    /// Scenario: Ill-formed metrics encode several ordered combinations of repeated "data"
+    /// oneof fields, including the same variant appearing more than once.
+    /// Guarantees: Byte-backed item counting applies protobuf merge semantics: the wire-order
+    /// last variant wins, repeated occurrences of that variant concatenate their data points,
+    /// and a variant switch discards the data points of earlier variants.
     #[test]
     fn ill_formed_metric_uses_last_oneof_field() {
-        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 3] = [
+        let specs: [(fn(&mut ProtoBuffer) -> Result<(), EncodeFailure>, usize); 5] = [
             (
                 |proto| {
                     proto_encode_sum(proto)?;
@@ -698,6 +711,25 @@ mod test {
                     proto_encode_summary(proto)
                 },
                 2,
+            ),
+            // Repeated occurrences of the winning variant merge: both gauges' data points
+            // (4 + 4) are concatenated.
+            (
+                |proto| {
+                    proto_encode_gauge(proto)?;
+                    proto_encode_gauge(proto)
+                },
+                8,
+            ),
+            // A variant switch discards earlier occurrences, but the winning variant's
+            // repeated occurrences still merge: two summaries (2 + 2) after an earlier gauge.
+            (
+                |proto| {
+                    proto_encode_gauge(proto)?;
+                    proto_encode_summary(proto)?;
+                    proto_encode_summary(proto)
+                },
+                4,
             ),
         ];
 
