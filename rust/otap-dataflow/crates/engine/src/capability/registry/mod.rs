@@ -22,6 +22,7 @@
 mod capabilities;
 mod entry;
 mod resolve;
+mod scoped;
 mod storage;
 mod tracker;
 
@@ -35,6 +36,7 @@ pub type Error = crate::error::Error;
 
 pub use capabilities::Capabilities;
 pub use entry::{LocalCapabilityEntry, SharedCapabilityEntry};
+pub use scoped::{ScopedExtensionCatalog, ScopedSharedCapabilities};
 pub use storage::CapabilityRegistry;
 
 // -- Crate-internal re-exports ------------------------------------------------

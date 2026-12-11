@@ -261,6 +261,56 @@ mod tests {
         assert_eq!(decoded, config);
     }
 
+    /// Scenario: the committed engine configuration contains credential headers in top-level
+    /// engine-scoped and per-group `extensions`.
+    /// Guarantees: `GET /api/v1/config` redacts both before returning the JSON snapshot.
+    #[tokio::test]
+    async fn show_config_redacts_engine_and_group_scoped_extension_headers() {
+        let config = OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+extensions:
+  eng_auth:
+    type: "urn:test:extension:auth"
+    config:
+      headers:
+        authorization: "Bearer top-level-secret"
+engine: {}
+groups:
+  g1:
+    extensions:
+      grp_auth:
+        type: "urn:test:extension:auth"
+        config:
+          headers:
+            authorization: "Bearer group-level-secret"
+    pipelines: {}
+"#,
+        )
+        .expect("config should parse");
+        let response = show_config(State(test_app_state(stub(
+            Ok(config),
+            Ok(reconcile_status(EngineConfigReconcileState::Succeeded)),
+        ))))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body should collect");
+        let body_str = std::str::from_utf8(&body).expect("valid utf8");
+        assert!(
+            !body_str.contains("top-level-secret"),
+            "engine-scoped extension secret leaked in /api/v1/config: {body_str}"
+        );
+        assert!(
+            !body_str.contains("group-level-secret"),
+            "group-scoped extension secret leaked in /api/v1/config: {body_str}"
+        );
+        assert!(body_str.contains(otel_arrow_dfe_config::node::REDACTED_HEADER_VALUE));
+    }
+
     /// Scenario: a node config contains credential header values.
     /// Guarantees: `show_config` redacts them so the raw credential never
     /// appears in the response body.

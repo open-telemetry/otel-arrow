@@ -382,6 +382,163 @@ struct PreparedControllerExtension {
     task_factory: ControllerExtensionTaskFactory,
 }
 
+/// Handle to the dedicated controller Tokio runtime thread hosting engine- and
+/// pipeline-group-scoped `Shared` capability extensions.
+struct ScopedExtensionsThreadHandle {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    join_handle: Option<thread::JoinHandle<Result<(), Error>>>,
+}
+
+impl ScopedExtensionsThreadHandle {
+    /// Spawns the dedicated `"scoped-extensions"` Tokio runtime thread,
+    /// constructs all engine- and group-scoped `Shared` extensions once per
+    /// scope, spawns active tasks, and waits for spawn and readiness barriers
+    /// before returning the handle and shared capability catalog.
+    fn start(
+        engine_config: OtelDataflowSpec,
+        extension_factories: &'static HashMap<
+            &'static str,
+            otel_arrow_dfe_engine::ExtensionFactory,
+        >,
+        controller_ctx: ControllerContext,
+        metrics_reporter: MetricsReporter,
+        tracing_setup: TracingSetup,
+        control_plane: Arc<dyn ControlPlane>,
+        release_instance_wait: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<
+        (
+            Self,
+            otel_arrow_dfe_engine::capability::registry::ScopedExtensionCatalog,
+        ),
+        Error,
+    > {
+        let (startup_tx, startup_rx) = std_mpsc::sync_channel::<
+            Result<otel_arrow_dfe_engine::capability::registry::ScopedExtensionCatalog, Error>,
+        >(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let join_handle = thread::Builder::new()
+            .name("scoped-extensions".to_owned())
+            .spawn(move || {
+                tracing_setup.with_subscriber(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .name("scoped-extensions")
+                        .build_local(tokio::runtime::LocalOptions::default())
+                        .map_err(|err| Error::PipelineRuntimeError {
+                            source: Box::new(std::io::Error::other(format!(
+                                "failed to create scoped-extensions Tokio runtime: {err}"
+                            ))),
+                        });
+                    let rt = match rt {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            let _ = startup_tx.send(Err(err));
+                            return Ok(());
+                        }
+                    };
+
+                    let host = match otel_arrow_dfe_engine::scoped_extensions::ScopedExtensionHost::build(
+                        &engine_config,
+                        extension_factories,
+                        &controller_ctx,
+                    ) {
+                        Ok(host) => host,
+                        Err(err) => {
+                            let _ = startup_tx.send(Err(Error::PipelineRuntimeError {
+                                source: Box::new(err),
+                            }));
+                            return Ok(());
+                        }
+                    };
+                    let catalog = host.catalog();
+                    let running = match host.spawn_and_await_ready(&rt, metrics_reporter) {
+                        Ok(running) => running,
+                        Err(err) => {
+                            let _ = startup_tx.send(Err(Error::PipelineRuntimeError {
+                                source: Box::new(err),
+                            }));
+                            return Ok(());
+                        }
+                    };
+
+                    let _ = startup_tx.send(Ok(catalog));
+
+                    let result = rt.block_on(running.run_until_shutdown(shutdown_rx, |err| {
+                        let error = err.to_string();
+                        otel_error!(
+                            "controller.extension_runtime_failed",
+                            extension_id = "scoped-extensions",
+                            error = error.as_str(),
+                            message = "Scoped shared extension failed at runtime; requesting engine shutdown"
+                        );
+                        if let Err(shutdown_err) = control_plane.shutdown_all(10) {
+                            otel_warn!(
+                                "controller.extension_runtime_shutdown_failed",
+                                extension_id = "scoped-extensions",
+                                error = format!("{shutdown_err:?}"),
+                                message = "Failed to shut down pipelines after scoped extension runtime failure"
+                            );
+                        }
+                        release_instance_wait();
+                    }));
+
+                    result.map_err(|err| Error::PipelineRuntimeError {
+                        source: Box::new(err),
+                    })
+                })
+            })
+            .map_err(|source| Error::ThreadSpawnError {
+                thread_name: "scoped-extensions".to_owned(),
+                source,
+            })?;
+
+        match startup_rx.recv() {
+            Ok(Ok(catalog)) => Ok((
+                Self {
+                    shutdown_tx: Some(shutdown_tx),
+                    join_handle: Some(join_handle),
+                },
+                catalog,
+            )),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = join_handle.join();
+                Err(Error::PipelineRuntimeError {
+                    source: Box::new(err),
+                })
+            }
+        }
+    }
+
+    fn shutdown_and_join(mut self) -> Result<(), Error> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send("controller pipelines drained".to_owned());
+        }
+        match self.join_handle.take().expect("join handle missing").join() {
+            Ok(res) => res,
+            Err(panic) => Err(Error::ThreadJoinPanic {
+                thread_name: "scoped-extensions".to_owned(),
+                panic_message: format!("{panic:?}"),
+            }),
+        }
+    }
+}
+
+impl Drop for ScopedExtensionsThreadHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send("controller teardown".to_owned());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct DeclaredTopics<PData: 'static + Clone + Send + Sync + std::fmt::Debug> {
     bindings_by_scope: HashMap<TopicScope, HashMap<TopicName, PipelineTopicBinding<PData>>>,
     inferred_mode_reports: Vec<InferredTopicModeReport>,
@@ -1886,6 +2043,61 @@ impl<
 
         runtime.register_launched_instance(observability_pipeline_handle);
 
+        // Wake handle for a fatal extension failure (scoped shared extension or
+        // controller extension): release the main thread's wait even if graceful
+        // drain stalls, so the controller always proceeds to teardown and
+        // surfaces the error instead of hanging.
+        let release_instance_wait: Arc<dyn Fn() + Send + Sync> = {
+            let runtime = Arc::clone(&runtime);
+            Arc::new(move || runtime.release_instance_wait())
+        };
+
+        // Construct and start engine- and group-scoped `Shared` extensions on
+        // their dedicated controller Tokio runtime before launching any regular
+        // pipeline threads, so consumers resolve `require_shared()` against
+        // already-started instances and never admit traffic ahead of readiness.
+        let mut scoped_extensions_handle = if engine_config.has_scoped_extensions() {
+            match ScopedExtensionsThreadHandle::start(
+                engine_config.clone(),
+                self.pipeline_factory.get_extension_factory_map(),
+                controller_ctx.clone(),
+                metrics_reporter.clone(),
+                telemetry_system.engine_tracing_setup(),
+                Arc::clone(&control_plane),
+                Arc::clone(&release_instance_wait),
+            ) {
+                Ok((handle, catalog)) => {
+                    runtime.set_scoped_extension_catalog(catalog);
+                    Some(handle)
+                }
+                Err(err) => {
+                    if let Some(handle) = memory_limiter_handle
+                        && let Err(stop_err) = handle.shutdown_and_join()
+                    {
+                        otel_warn!(
+                            "controller.extension_startup_memory_limiter_shutdown_failed",
+                            error = stop_err.to_string()
+                        );
+                    }
+                    match engine_metrics_handle.shutdown_and_join() {
+                        Ok(report) => *final_console_report = Some(report),
+                        Err(stop_err) => {
+                            otel_warn!(
+                                "controller.extension_startup_engine_metrics_shutdown_failed",
+                                error = stop_err.to_string()
+                            );
+                        }
+                    }
+                    drop(controller_telemetry_guard);
+                    let _ = control_plane.shutdown_all(10);
+                    let _ = runtime.wait_for_global_shutdown_completion();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         for (pipeline_entry, pipeline_placement) in
             pipelines.iter().zip(placement_snapshot.pipelines.iter())
         {
@@ -1948,14 +2160,6 @@ impl<
 
         drop(metrics_reporter);
 
-        // Wake handle for a fatal controller-extension failure: release the main
-        // thread's `wait_until_all_instances_exit` even if the graceful drain
-        // stalls, so the controller always proceeds to teardown and surfaces the
-        // error instead of hanging.
-        let release_instance_wait: Arc<dyn Fn() + Send + Sync> = {
-            let runtime = Arc::clone(&runtime);
-            Arc::new(move || runtime.release_instance_wait())
-        };
         let controller_extension_handles = match Self::spawn_controller_extensions(
             prepared_controller_extensions,
             admin_tracing_setup.clone(),
@@ -1981,7 +2185,6 @@ impl<
                         );
                     }
                 }
-                drop(controller_telemetry_guard);
                 if let Err(shutdown_err) = control_plane.shutdown_all(10) {
                     otel_warn!(
                         "controller.extension_startup_shutdown_failed",
@@ -1989,6 +2192,17 @@ impl<
                         message = "Failed to shut down launched pipelines after controller extension startup failed"
                     );
                 }
+                runtime.wait_until_all_producer_instances_exit();
+                if let Some(handle) = scoped_extensions_handle.take()
+                    && let Err(stop_err) = handle.shutdown_and_join()
+                {
+                    otel_warn!(
+                        "controller.extension_startup_shutdown_failed",
+                        error = stop_err.to_string(),
+                        message = "Failed to shut down scoped shared extensions after controller extension startup failed"
+                    );
+                }
+                drop(controller_telemetry_guard);
                 let _ = runtime.wait_for_global_shutdown_completion();
                 if !runtime.all_instances_exited() {
                     otel_warn!(
@@ -2060,6 +2274,12 @@ impl<
                 controller_extension_error = Some(err);
             }
         }
+        // Drain engine- and group-scoped shared extensions only after all
+        // consumer pipelines have stopped, while observability is still alive
+        // to capture their terminal metrics.
+        let scoped_extension_error = scoped_extensions_handle
+            .take()
+            .and_then(|handle| handle.shutdown_and_join().err());
 
         match engine_metrics_handle.shutdown_and_join() {
             Ok(report) => *final_console_report = Some(report),
@@ -2132,6 +2352,10 @@ impl<
         let _ = shutdown_signal_result?;
 
         if let Some(err) = controller_extension_error {
+            return Err(err);
+        }
+
+        if let Some(err) = scoped_extension_error {
             return Err(err);
         }
 
@@ -6577,5 +6801,1012 @@ groups:
             let signals = TerminationSignals::register();
             drop(signals);
         });
+    }
+
+    mod scoped_extension_tests {
+        use super::*;
+        use otel_arrow_dfe_engine::config::{ExporterConfig, ExtensionConfig, ReceiverConfig};
+        use otel_arrow_dfe_engine::context::ExtensionContext;
+        use otel_arrow_dfe_engine::control::ExtensionControlMsg;
+        use otel_arrow_dfe_engine::exporter::ExporterWrapper;
+        use otel_arrow_dfe_engine::extension::{EffectHandler, ExtensionBundle, ExtensionWrapper};
+        use otel_arrow_dfe_engine::local::extension as local_ext;
+        use otel_arrow_dfe_engine::message::ExporterInbox;
+        use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
+        use otel_arrow_dfe_engine::shared::extension as shared_ext;
+        use otel_arrow_dfe_engine::terminal_state::TerminalState;
+        use otel_arrow_dfe_engine::testing::capability::no_op_stateless::{
+            LocalNoOpStateless, NoOpStateless, SharedNoOpStateless,
+        };
+        use otel_arrow_dfe_engine::{
+            ExporterFactory, ExtensionFactory, ReceiverFactory, extension_capabilities,
+        };
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{LazyLock, Mutex};
+
+        const SCOPED_EXT_URN: &str = "urn:test:extension:controller_scoped_shared";
+        const SCOPED_LOCAL_ONLY_URN: &str = "urn:test:extension:controller_scoped_local_only";
+        const SCOPED_CRASH_URN: &str = "urn:test:extension:controller_scoped_crash";
+        const SCOPED_RECV_URN: &str = "urn:test:receiver:controller_scoped_oneshot";
+        const SCOPED_EXP_URN: &str = "urn:test:exporter:controller_scoped_consumer";
+
+        #[derive(Default)]
+        struct RecordedRun {
+            events: Vec<String>,
+            extension_threads: Vec<String>,
+            create_count: usize,
+        }
+
+        static RECORDED: LazyLock<Mutex<RecordedRun>> =
+            LazyLock::new(|| Mutex::new(RecordedRun::default()));
+        static SCOPED_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+        fn reset_recorded() {
+            *RECORDED.lock().unwrap_or_else(|p| p.into_inner()) = RecordedRun::default();
+        }
+
+        fn record(event: String) {
+            RECORDED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .events
+                .push(event);
+        }
+
+        fn accept_any_config(
+            _: &serde_json::Value,
+        ) -> Result<(), otel_arrow_dfe_config::error::Error> {
+            Ok(())
+        }
+
+        fn validate_tag_config(
+            config: &serde_json::Value,
+        ) -> Result<(), otel_arrow_dfe_config::error::Error> {
+            if let Some(obj) = config.as_object()
+                && obj.get("invalid").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: "invalid flag set in scoped extension config".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        #[derive(Clone)]
+        struct ScopedSharedExt {
+            tag: Arc<String>,
+            instance_id: usize,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SharedNoOpStateless for ScopedSharedExt {
+            fn name(&self) -> &str {
+                self.tag.as_str()
+            }
+
+            fn echo(&self, _value: u64) -> u64 {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                (self.instance_id as u64) * 100 + n as u64
+            }
+
+            async fn ping(&self) -> u64 {
+                self.instance_id as u64
+            }
+
+            async fn echo_async(&self, value: String) -> String {
+                value
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl shared_ext::Extension for ScopedSharedExt {
+            async fn start(
+                self: Box<Self>,
+                mut ctrl_chan: shared_ext::ControlChannel,
+                effect_handler: EffectHandler,
+            ) -> Result<TerminalState, EngineError> {
+                let thread_name = thread::current().name().unwrap_or("<unnamed>").to_owned();
+                {
+                    let mut rec = RECORDED.lock().unwrap_or_else(|p| p.into_inner());
+                    rec.extension_threads.push(thread_name);
+                    rec.events.push(format!("ext:started:{}", self.tag));
+                }
+                effect_handler.signal_ready();
+                while let Ok(msg) = ctrl_chan.recv().await {
+                    if let ExtensionControlMsg::Shutdown { .. } = msg {
+                        record(format!("ext:shutdown:{}", self.tag));
+                        break;
+                    }
+                }
+                Ok(TerminalState::default())
+            }
+        }
+
+        #[derive(Clone)]
+        struct LocalOnlyTestExt;
+
+        #[async_trait::async_trait(?Send)]
+        impl LocalNoOpStateless for LocalOnlyTestExt {
+            fn name(&self) -> &str {
+                "local"
+            }
+
+            fn echo(&self, value: u64) -> u64 {
+                value
+            }
+
+            async fn ping(&self) -> u64 {
+                0
+            }
+
+            async fn echo_async(&self, value: String) -> String {
+                value
+            }
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl local_ext::Extension for LocalOnlyTestExt {
+            async fn start(
+                self: Rc<Self>,
+                mut ctrl_chan: local_ext::ControlChannel,
+                _eh: EffectHandler,
+            ) -> Result<TerminalState, EngineError> {
+                while let Ok(msg) = ctrl_chan.recv().await {
+                    if msg.is_shutdown() {
+                        break;
+                    }
+                }
+                Ok(TerminalState::default())
+            }
+        }
+
+        #[derive(Clone)]
+        struct CrashingScopedExt;
+
+        #[async_trait::async_trait]
+        impl SharedNoOpStateless for CrashingScopedExt {
+            fn name(&self) -> &str {
+                "crash"
+            }
+
+            fn echo(&self, value: u64) -> u64 {
+                value
+            }
+
+            async fn ping(&self) -> u64 {
+                0
+            }
+
+            async fn echo_async(&self, value: String) -> String {
+                value
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl shared_ext::Extension for CrashingScopedExt {
+            async fn start(
+                self: Box<Self>,
+                _ctrl_chan: shared_ext::ControlChannel,
+                effect_handler: EffectHandler,
+            ) -> Result<TerminalState, EngineError> {
+                effect_handler.signal_ready();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Err(EngineError::InternalError {
+                    message: "scoped controller crash test".to_owned(),
+                })
+            }
+        }
+
+        struct OneshotReceiver {
+            hold_until_shutdown: bool,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl receiver::Receiver<()> for OneshotReceiver {
+            async fn start(
+                self: Box<Self>,
+                mut ctrl_chan: receiver::ControlChannel<()>,
+                effect_handler: receiver::EffectHandler<()>,
+            ) -> Result<TerminalState, EngineError> {
+                if self.hold_until_shutdown {
+                    while let Ok(msg) = ctrl_chan.recv().await {
+                        match msg {
+                            NodeControlMsg::DrainIngress { deadline, .. } => {
+                                effect_handler.notify_receiver_drained().await?;
+                                return Ok(TerminalState::new::<[MetricSetSnapshot; 0]>(
+                                    deadline,
+                                    [],
+                                ));
+                            }
+                            NodeControlMsg::Shutdown { deadline, .. } => {
+                                return Ok(TerminalState::new::<[MetricSetSnapshot; 0]>(
+                                    deadline,
+                                    [],
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(TerminalState::default());
+                }
+                effect_handler
+                    .send_message(())
+                    .await
+                    .map_err(|e| EngineError::InternalError {
+                        message: e.to_string(),
+                    })?;
+                Ok(TerminalState::default())
+            }
+        }
+
+        struct ConsumerExporter {
+            label: String,
+            cap: Box<dyn SharedNoOpStateless>,
+            exit_after_one: bool,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl exporter::Exporter<()> for ConsumerExporter {
+            async fn start(
+                self: Box<Self>,
+                mut inbox: ExporterInbox<()>,
+                _effect_handler: exporter::EffectHandler<()>,
+            ) -> Result<TerminalState, EngineError> {
+                let token = self.cap.echo(0);
+                record(format!(
+                    "node:start:{}:{}:{}:{}",
+                    self.label,
+                    self.cap.name(),
+                    token / 100,
+                    token % 100
+                ));
+                while let Ok(msg) = inbox.recv().await {
+                    match msg {
+                        Message::PData(()) if self.exit_after_one => break,
+                        Message::Control(NodeControlMsg::Shutdown { .. }) => break,
+                        _ => {}
+                    }
+                }
+                record(format!("node:stop:{}", self.label));
+                Ok(TerminalState::default())
+            }
+        }
+
+        fn create_scoped_shared(
+            ext_ctx: &ExtensionContext,
+            name: ExtensionId,
+            user_config: Arc<ExtensionUserConfig>,
+            runtime_config: &ExtensionConfig,
+        ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
+            let tag = user_config
+                .config
+                .get("tag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("default")
+                .to_owned();
+            let instance_id = {
+                let mut rec = RECORDED.lock().unwrap_or_else(|p| p.into_inner());
+                rec.create_count += 1;
+                let id = rec.create_count;
+                rec.events
+                    .push(format!("ext:create:{}:{}", ext_ctx.scope_kind(), tag));
+                id
+            };
+            let ext = ScopedSharedExt {
+                tag: Arc::new(tag),
+                instance_id,
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            ExtensionWrapper::builder(name, user_config, runtime_config)
+                .active()
+                .with_readiness_probe()
+                .shared(ext)
+                .build()
+                .map_err(|e| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: e.to_string(),
+                })
+        }
+
+        fn create_local_only(
+            _ext_ctx: &ExtensionContext,
+            name: ExtensionId,
+            user_config: Arc<ExtensionUserConfig>,
+            runtime_config: &ExtensionConfig,
+        ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
+            ExtensionWrapper::builder(name, user_config, runtime_config)
+                .active()
+                .local(Rc::new(LocalOnlyTestExt))
+                .build()
+                .map_err(|e| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: e.to_string(),
+                })
+        }
+
+        fn create_crashing_scoped(
+            _ext_ctx: &ExtensionContext,
+            name: ExtensionId,
+            user_config: Arc<ExtensionUserConfig>,
+            runtime_config: &ExtensionConfig,
+        ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
+            ExtensionWrapper::builder(name, user_config, runtime_config)
+                .active()
+                .with_readiness_probe()
+                .shared(CrashingScopedExt)
+                .build()
+                .map_err(|e| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: e.to_string(),
+                })
+        }
+
+        fn create_oneshot_receiver(
+            _ctx: PipelineContext,
+            node: otel_arrow_dfe_engine::node::NodeId,
+            node_config: Arc<NodeUserConfig>,
+            receiver_config: &ReceiverConfig,
+            _caps: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+        ) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+            let hold_until_shutdown = node_config
+                .config
+                .get("hold")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Ok(ReceiverWrapper::local(
+                OneshotReceiver {
+                    hold_until_shutdown,
+                },
+                node,
+                node_config,
+                receiver_config,
+            ))
+        }
+
+        fn create_consumer_exporter(
+            ctx: PipelineContext,
+            node: otel_arrow_dfe_engine::node::NodeId,
+            node_config: Arc<NodeUserConfig>,
+            exporter_config: &ExporterConfig,
+            caps: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+        ) -> Result<ExporterWrapper<()>, otel_arrow_dfe_config::error::Error> {
+            let cap = caps.require_shared::<NoOpStateless>().map_err(|e| {
+                otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: e.to_string(),
+                }
+            })?;
+            let label = format!("{}/{}", ctx.pipeline_group_id(), ctx.pipeline_id());
+            let exit_after_one = node_config
+                .config
+                .get("exit_after_one")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            Ok(ExporterWrapper::local(
+                ConsumerExporter {
+                    label,
+                    cap,
+                    exit_after_one,
+                },
+                node,
+                node_config,
+                exporter_config,
+            ))
+        }
+
+        static SCOPED_RECEIVERS: [ReceiverFactory<()>; 2] = [
+            ReceiverFactory {
+                name: "urn:otel:receiver:internal_telemetry",
+                create: create_test_observability_receiver,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: accept_any_test_config,
+            },
+            ReceiverFactory {
+                name: SCOPED_RECV_URN,
+                create: create_oneshot_receiver,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: accept_any_config,
+            },
+        ];
+
+        static SCOPED_EXPORTERS: [ExporterFactory<()>; 3] = [
+            ExporterFactory {
+                name: "urn:otel:exporter:console",
+                create: create_test_observability_exporter,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: accept_any_test_config,
+            },
+            ExporterFactory {
+                name: "urn:otel:exporter:noop",
+                create: create_test_observability_exporter,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: accept_any_test_config,
+            },
+            ExporterFactory {
+                name: SCOPED_EXP_URN,
+                create: create_consumer_exporter,
+                context_declarations: None,
+                wiring_contract: WiringContract::UNRESTRICTED,
+                validate_config: accept_any_config,
+            },
+        ];
+
+        static SCOPED_EXTENSIONS: [ExtensionFactory; 3] = [
+            ExtensionFactory {
+                name: SCOPED_EXT_URN,
+                description: "test scoped shared extension",
+                documentation_url: "",
+                capabilities: Some(
+                    extension_capabilities!(shared: ScopedSharedExt => [NoOpStateless]),
+                ),
+                create: create_scoped_shared,
+                validate_config: validate_tag_config,
+            },
+            ExtensionFactory {
+                name: SCOPED_LOCAL_ONLY_URN,
+                description: "test local-only extension",
+                documentation_url: "",
+                capabilities: Some(
+                    extension_capabilities!(local: LocalOnlyTestExt => [NoOpStateless]),
+                ),
+                create: create_local_only,
+                validate_config: accept_any_config,
+            },
+            ExtensionFactory {
+                name: SCOPED_CRASH_URN,
+                description: "test crashing scoped extension",
+                documentation_url: "",
+                capabilities: Some(
+                    extension_capabilities!(shared: CrashingScopedExt => [NoOpStateless]),
+                ),
+                create: create_crashing_scoped,
+                validate_config: accept_any_config,
+            },
+        ];
+
+        static SCOPED_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+            &SCOPED_RECEIVERS,
+            TEST_OBSERVABILITY_PROCESSORS,
+            &SCOPED_EXPORTERS,
+            &SCOPED_EXTENSIONS,
+        );
+
+        /// Scenario: engine-scoped and group-scoped shared extensions are declared alongside
+        /// pipelines in two groups, and run to completion under `Controller::run_till_shutdown`.
+        /// Guarantees: each scoped extension is constructed once on the dedicated
+        /// `scoped-extensions` Tokio runtime, started before consumer nodes run, shared across
+        /// pipelines in scope while isolated across sibling groups, and shut down via
+        /// `ExtensionControlMsg::Shutdown` only after all consumers stop.
+        #[test]
+        fn scoped_extensions_start_before_consumers_share_state_and_drain_after_consumers_stop() {
+            let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            reset_recorded();
+
+            let yaml = format!(
+                r#"
+version: otel_dataflow/v1
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+extensions:
+  eng_ext:
+    type: "{SCOPED_EXT_URN}"
+    config:
+      tag: engine
+engine:
+  http_admin:
+    enabled: false
+  controller:
+    extensions:
+      shutdown_driver:
+        type: "urn:test:extension:scoped_shutdown_driver"
+groups:
+  g1:
+    extensions:
+      grp_ext:
+        type: "{SCOPED_EXT_URN}"
+        config:
+          tag: group_one
+    pipelines:
+      p1:
+        nodes:
+          r:
+            type: "{SCOPED_RECV_URN}"
+            config:
+              hold: true
+          e:
+            type: "{SCOPED_EXP_URN}"
+            capabilities:
+              no_op_stateless: eng_ext
+        connections:
+          - from: r
+            to: e
+      p2:
+        nodes:
+          r:
+            type: "{SCOPED_RECV_URN}"
+            config:
+              hold: true
+          e:
+            type: "{SCOPED_EXP_URN}"
+            capabilities:
+              no_op_stateless: eng_ext
+        connections:
+          - from: r
+            to: e
+      p3:
+        nodes:
+          r:
+            type: "{SCOPED_RECV_URN}"
+            config:
+              hold: true
+          e:
+            type: "{SCOPED_EXP_URN}"
+            capabilities:
+              no_op_stateless: grp_ext
+        connections:
+          - from: r
+            to: e
+  g2:
+    extensions:
+      grp_ext:
+        type: "{SCOPED_EXT_URN}"
+        config:
+          tag: group_two
+    pipelines:
+      p4:
+        nodes:
+          r:
+            type: "{SCOPED_RECV_URN}"
+            config:
+              hold: true
+          e:
+            type: "{SCOPED_EXP_URN}"
+            capabilities:
+              no_op_stateless: grp_ext
+        connections:
+          - from: r
+            to: e
+"#
+            );
+            let spec = OtelDataflowSpec::from_yaml(&yaml).expect("valid scoped config");
+            let mut registry = ControllerExtensionRegistry::empty();
+            registry.register(
+                "urn:test:extension:scoped_shutdown_driver".into(),
+                |ctx| {
+                    Ok(Box::new(move |_cancel| {
+                        Box::pin(async move {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            loop {
+                                let started = RECORDED
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .events
+                                    .iter()
+                                    .filter(|e| e.starts_with("node:start:"))
+                                    .count();
+                                if started >= 4 || Instant::now() >= deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            let _ = ctx.control_plane.shutdown_all(5);
+                            Ok(())
+                        })
+                    }))
+                },
+                accept_any_config,
+            );
+            Controller::new(&SCOPED_FACTORY)
+                .run_till_shutdown_with_options(
+                    spec,
+                    ControllerRunOptions {
+                        extensions: registry,
+                        ..Default::default()
+                    },
+                )
+                .expect("controller run with scoped extensions should succeed");
+
+            let rec = RECORDED.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(rec.create_count, 3, "expected 1 engine + 2 group instances");
+            assert_eq!(rec.extension_threads.len(), 3);
+            assert!(
+                rec.extension_threads
+                    .iter()
+                    .all(|name| name == "scoped-extensions"),
+                "scoped extensions must run on the dedicated controller runtime thread, got: {:?}",
+                rec.extension_threads
+            );
+
+            let last_ext_started = rec
+                .events
+                .iter()
+                .rposition(|e| e.starts_with("ext:started:"))
+                .expect("all scoped extensions started");
+            let first_node_started = rec
+                .events
+                .iter()
+                .position(|e| e.starts_with("node:start:"))
+                .expect("all consumer nodes started");
+            assert!(
+                last_ext_started < first_node_started,
+                "scoped extensions must start before any consumer runs: {:?}",
+                rec.events
+            );
+
+            let last_node_stopped = rec
+                .events
+                .iter()
+                .rposition(|e| e.starts_with("node:stop:"))
+                .expect("all consumer nodes stopped");
+            let first_ext_shutdown = rec
+                .events
+                .iter()
+                .position(|e| e.starts_with("ext:shutdown:"))
+                .expect("all scoped extensions received Shutdown");
+            assert!(
+                last_node_stopped < first_ext_shutdown,
+                "scoped extensions must drain after all consumers stop: {:?}",
+                rec.events
+            );
+
+            // Both g1/p1 and g1/p2 hit the single engine instance (#1), producing call #1 and #2.
+            let engine_hits: Vec<&String> = rec
+                .events
+                .iter()
+                .filter(|e| e.contains(":engine:1:"))
+                .collect();
+            assert_eq!(
+                engine_hits.len(),
+                2,
+                "both pipelines must share engine instance #1: {:?}",
+                rec.events
+            );
+            assert!(
+                rec.events
+                    .iter()
+                    .any(|e| e == "node:start:g1/p3:group_one:2:1"),
+                "g1/p3 must bind g1's group instance: {:?}",
+                rec.events
+            );
+            assert!(
+                rec.events
+                    .iter()
+                    .any(|e| e == "node:start:g2/p4:group_two:3:1"),
+                "g2/p4 must bind g2's isolated group instance: {:?}",
+                rec.events
+            );
+            assert_eq!(
+                rec.events
+                    .iter()
+                    .filter(|e| e.starts_with("ext:shutdown:"))
+                    .count(),
+                3
+            );
+        }
+
+        /// Scenario: a scoped shared extension fails while the controller is parked in
+        /// `run_forever` mode.
+        /// Guarantees: the failure triggers engine shutdown, releases the main-thread wait, and
+        /// surfaces the error from `run_forever`.
+        #[test]
+        fn scoped_extension_runtime_failure_stops_parked_controller() {
+            let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            reset_recorded();
+
+            let yaml = format!(
+                r#"
+version: otel_dataflow/v1
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+extensions:
+  crasher:
+    type: "{SCOPED_CRASH_URN}"
+engine:
+  http_admin:
+    enabled: false
+groups:
+  g1:
+    pipelines:
+      p1:
+        nodes:
+          r:
+            type: "{SCOPED_RECV_URN}"
+            config:
+              hold: true
+          e:
+            type: "{SCOPED_EXP_URN}"
+            capabilities:
+              no_op_stateless: crasher
+        connections:
+          - from: r
+            to: e
+"#
+            );
+            let spec = OtelDataflowSpec::from_yaml(&yaml).expect("valid config");
+            let err = Controller::new(&SCOPED_FACTORY)
+                .run_forever(spec)
+                .expect_err("crashing scoped extension must stop controller with error");
+            assert!(
+                err.to_string().contains("scoped controller crash test"),
+                "unexpected error: {err}"
+            );
+        }
+
+        /// Scenario: static component validation inspects engine- and group-scoped extensions.
+        /// Guarantees: unknown URNs, invalid configs, and local-only capability extensions fail
+        /// static validation before startup (including on empty groups).
+        #[test]
+        fn static_validation_rejects_invalid_and_local_only_scoped_extensions() {
+            let unknown_engine = OtelDataflowSpec::from_yaml(
+                r#"
+version: otel_dataflow/v1
+extensions:
+  missing:
+    type: "urn:test:extension:does_not_exist"
+engine: {}
+groups: {}
+"#,
+            )
+            .expect("parses");
+            let err = startup::validate_engine_components(&unknown_engine, &SCOPED_FACTORY)
+                .expect_err("unknown engine extension must fail")
+                .to_string();
+            assert!(err.contains("Unknown extension component"), "{err}");
+
+            let local_group = OtelDataflowSpec::from_yaml(&format!(
+                r#"
+version: otel_dataflow/v1
+engine: {{}}
+groups:
+  empty_group:
+    extensions:
+      bad:
+        type: "{SCOPED_LOCAL_ONLY_URN}"
+    pipelines: {{}}
+"#
+            ))
+            .expect("parses");
+            let err = startup::validate_engine_components(&local_group, &SCOPED_FACTORY)
+                .expect_err("local-only group extension must fail")
+                .to_string();
+            assert!(err.contains("shared variant"), "{err}");
+
+            let invalid_cfg = OtelDataflowSpec::from_yaml(&format!(
+                r#"
+version: otel_dataflow/v1
+extensions:
+  bad_cfg:
+    type: "{SCOPED_EXT_URN}"
+    config:
+      invalid: true
+engine: {{}}
+groups: {{}}
+"#
+            ))
+            .expect("parses");
+            let err = startup::validate_engine_components(&invalid_cfg, &SCOPED_FACTORY)
+                .expect_err("invalid extension config must fail")
+                .to_string();
+            assert!(err.contains("invalid flag set"), "{err}");
+        }
+
+        /// Scenario: live control attempts to mutate scoped extension declarations, create a group
+        /// with extensions, delete a group owning startup extensions, or add a live pipeline that
+        /// binds an existing startup-hosted scoped extension.
+        /// Guarantees: declaration mutations and group deletion are rejected, while adding a new
+        /// pipeline binding an existing scoped extension succeeds and shares the live instance.
+        #[test]
+        fn live_control_guards_scoped_extension_mutations_and_binds_new_pipelines() {
+            let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            reset_recorded();
+
+            let initial_yaml = format!(
+                r#"
+version: otel_dataflow/v1
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+extensions:
+  eng_ext:
+    type: "{SCOPED_EXT_URN}"
+    config:
+      tag: engine_live
+engine:
+  http_admin:
+    enabled: false
+  controller:
+    extensions:
+      driver:
+        type: "urn:test:extension:scoped_live_driver"
+groups:
+  g1:
+    extensions:
+      grp_ext:
+        type: "{SCOPED_EXT_URN}"
+        config:
+          tag: group_live
+    pipelines: {{}}
+"#
+            );
+            let spec = OtelDataflowSpec::from_yaml(&initial_yaml).expect("initial spec parses");
+            let driver_results: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let driver_results_cb = Arc::clone(&driver_results);
+
+            let mut registry = ControllerExtensionRegistry::empty();
+            registry.register(
+                "urn:test:extension:scoped_live_driver".into(),
+                move |ctx| {
+                    let results = Arc::clone(&driver_results_cb);
+                    Ok(Box::new(move |_cancel| {
+                        Box::pin(async move {
+                            // 1. Reject create_group with extensions.
+                            let mut new_group = PipelineGroupConfig::new();
+                            new_group
+                                .extensions
+                                .insert("x".into(), ExtensionUserConfig::with_type(SCOPED_EXT_URN));
+                            let create_err = ctx
+                                .control_plane
+                                .create_group("g2", new_group)
+                                .expect_err("create_group with extensions must fail");
+                            results
+                                .lock()
+                                .unwrap()
+                                .push(format!("create_group:{create_err:?}"));
+
+                            // 2. Reject delete_group for group declaring startup extensions.
+                            let delete_err = ctx
+                                .control_plane
+                                .delete_group("g1", 5)
+                                .expect_err("delete_group with extensions must fail");
+                            results
+                                .lock()
+                                .unwrap()
+                                .push(format!("delete_group:{delete_err:?}"));
+
+                            // 3. Reject reconcile changing engine extensions.
+                            let mut mutated = ctx.engine_config.clone();
+                            mutated.extensions.insert(
+                                "extra".into(),
+                                ExtensionUserConfig::with_type(SCOPED_EXT_URN),
+                            );
+                            let reconcile_err = ctx
+                                .control_plane
+                                .reconcile_engine_config(
+                                    otel_arrow_dfe_admin::EngineConfigReconcileRequest {
+                                        config: mutated,
+                                        step_timeout_secs: 5,
+                                        drain_timeout_secs: 5,
+                                        delete_timeout_secs: 5,
+                                        delete_missing: false,
+                                    },
+                                )
+                                .expect_err("reconcile mutating scoped extensions must fail");
+                            results
+                                .lock()
+                                .unwrap()
+                                .push(format!("reconcile:{reconcile_err:?}"));
+
+                            // 4. Add a new live pipeline binding the existing group-scoped ext.
+                            let live_pipeline_yaml = format!(
+                                r#"
+nodes:
+  r:
+    type: "{SCOPED_RECV_URN}"
+    config:
+      hold: true
+  e:
+    type: "{SCOPED_EXP_URN}"
+    capabilities:
+      no_op_stateless: grp_ext
+connections:
+  - from: r
+    to: e
+"#
+                            );
+                            let mut live_pipeline: PipelineConfig =
+                                serde_yaml::from_str(&live_pipeline_yaml)
+                                    .expect("live pipeline parses");
+                            // Canonicalize via full config parse check isn't needed for canonical URNs.
+                            let _ = &mut live_pipeline;
+                            let rollout = ctx
+                                .control_plane
+                                .reconfigure_pipeline(
+                                    "g1",
+                                    "live_p",
+                                    otel_arrow_dfe_admin::ReconfigureRequest {
+                                        pipeline: live_pipeline,
+                                        step_timeout_secs: 5,
+                                        drain_timeout_secs: 5,
+                                    },
+                                )
+                                .expect("live pipeline binding existing group ext must succeed");
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            let mut final_state = rollout.state;
+                            while matches!(
+                                final_state,
+                                otel_arrow_dfe_admin::PipelineRolloutState::Pending
+                                    | otel_arrow_dfe_admin::PipelineRolloutState::Running
+                            ) && Instant::now() < deadline
+                            {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                if let Ok(Some(status)) = ctx.control_plane.rollout_status(
+                                    "g1",
+                                    "live_p",
+                                    &rollout.rollout_id,
+                                ) {
+                                    final_state = status.state;
+                                }
+                            }
+                            while !RECORDED
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .events
+                                .iter()
+                                .any(|e| e.starts_with("node:start:g1/live_p:"))
+                                && Instant::now() < deadline
+                            {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            results
+                                .lock()
+                                .unwrap()
+                                .push(format!("rollout:{final_state:?}"));
+
+                            let _ = ctx.control_plane.shutdown_all(5);
+                            Ok(())
+                        })
+                    }))
+                },
+                accept_any_config,
+            );
+
+            Controller::new(&SCOPED_FACTORY)
+                .run_forever_with_options(
+                    spec,
+                    ControllerRunOptions {
+                        extensions: registry,
+                        ..Default::default()
+                    },
+                )
+                .expect("controller should finish cleanly after live-control checks");
+
+            let checks = driver_results.lock().unwrap();
+            assert!(
+                checks[0].contains("InvalidRequest"),
+                "expected InvalidRequest for create_group: {:?}",
+                *checks
+            );
+            assert!(
+                checks[1].contains("UnsupportedMutation"),
+                "expected UnsupportedMutation for delete_group: {:?}",
+                *checks
+            );
+            assert!(
+                checks[2].contains("UnsupportedMutation"),
+                "expected UnsupportedMutation for reconcile: {:?}",
+                *checks
+            );
+            assert_eq!(checks[3], "rollout:Succeeded", "checks: {:?}", *checks);
+
+            let rec = RECORDED.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(rec.create_count, 2, "scoped extensions constructed once");
+            assert!(
+                rec.events
+                    .iter()
+                    .any(|e| e == "node:start:g1/live_p:group_live:2:1"),
+                "live pipeline must bind startup-hosted group extension: {:?}",
+                rec.events
+            );
+        }
     }
 }

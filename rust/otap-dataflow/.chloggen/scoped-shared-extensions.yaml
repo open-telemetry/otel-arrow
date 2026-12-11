@@ -1,0 +1,5 @@
+change_type: enhancement
+component: engine
+note: Add engine-scoped and pipeline-group-scoped shared capability extensions hosted once per scope on a dedicated controller runtime.
+issues: [5106]
+subtext: Declare shared extensions under top-level extensions or groups.<id>.extensions and bind them from pipeline nodes; inner scopes cannot shadow enclosing extension IDs, and credential headers are redacted in /api/v1/config.

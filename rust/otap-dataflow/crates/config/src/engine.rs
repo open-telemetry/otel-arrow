@@ -59,6 +59,13 @@ pub struct OtelDataflowSpec {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub topics: HashMap<TopicName, TopicSpec>,
 
+    /// Engine-wide shared capability extensions visible to all pipeline groups.
+    ///
+    /// Separate from `engine.controller.extensions`, which are bootstrap-only
+    /// controller hooks not exposed to pipeline nodes as capabilities.
+    #[serde(default, skip_serializing_if = "PipelineExtensions::is_empty")]
+    pub extensions: PipelineExtensions,
+
     /// Engine-wide runtime declarations.
     #[serde(default)]
     pub engine: EngineConfig,
@@ -80,11 +87,56 @@ impl OtelDataflowSpec {
     #[must_use]
     pub fn redacted_for_snapshot(&self) -> OtelDataflowSpec {
         let mut redacted = self.clone();
+        redacted.extensions = redacted.extensions.redacted_for_snapshot();
         redacted.engine = redacted.engine.redacted_for_snapshot();
         for group in redacted.groups.values_mut() {
             *group = group.redacted_for_snapshot();
         }
         redacted
+    }
+
+    /// Returns `true` if any engine-scoped or group-scoped capability extension is declared.
+    #[must_use]
+    pub fn has_scoped_extensions(&self) -> bool {
+        !self.extensions.is_empty()
+            || self
+                .groups
+                .values()
+                .any(|group| !group.extensions.is_empty())
+    }
+
+    /// Returns extension declaration layers ordered broadest-to-narrowest:
+    /// engine, then group, and optionally pipeline.
+    fn extension_scope_layers<'a>(
+        &'a self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: Option<&PipelineId>,
+    ) -> Vec<ExtensionScopeLayer<'a>> {
+        let pipeline_group = self
+            .groups
+            .get(pipeline_group_id)
+            .expect("requested extension scope group must exist");
+        let mut layers = vec![
+            ExtensionScopeLayer {
+                path: "extensions".to_owned(),
+                extensions: &self.extensions,
+            },
+            ExtensionScopeLayer {
+                path: format!("groups.{pipeline_group_id}.extensions"),
+                extensions: &pipeline_group.extensions,
+            },
+        ];
+        if let Some(pipeline_id) = pipeline_id {
+            let pipeline = pipeline_group
+                .pipelines
+                .get(pipeline_id)
+                .expect("requested extension scope pipeline must exist");
+            layers.push(ExtensionScopeLayer {
+                path: format!("groups.{pipeline_group_id}.pipelines.{pipeline_id}.extensions"),
+                extensions: pipeline.extensions(),
+            });
+        }
+        layers
     }
 
     /// Returns layers ordered broadest-to-narrowest: engine, then group, then pipeline.
@@ -139,6 +191,17 @@ struct ContextPolicyLayer<'a> {
     /// declaration site.
     path: String,
     context: Option<&'a ContextPolicy>,
+}
+
+/// A single tier in the extension declaration hierarchy.
+///
+/// Capability extensions can be declared at three nesting levels in the config:
+/// - engine-wide (`extensions`)
+/// - per-group (`groups.<id>.extensions`)
+/// - per-pipeline (`groups.<id>.pipelines.<id>.extensions`).
+struct ExtensionScopeLayer<'a> {
+    path: String,
+    extensions: &'a PipelineExtensions,
 }
 
 /// Top-level engine configuration section.
@@ -3922,5 +3985,290 @@ groups: {}
         let config1 = OtelDataflowSpec::from_yaml(&yaml1).expect("should parse");
         let config2 = OtelDataflowSpec::from_yaml(&yaml2).expect("should parse");
         assert_eq!(config1, config2);
+    }
+
+    /// Scenario: an engine spec declares engine-scoped and group-scoped extensions and nodes bind them.
+    /// Guarantees: validation accepts bindings to visible engine, group, and pipeline extensions,
+    /// and sibling groups may independently reuse the same extension ID.
+    #[test]
+    fn scoped_extensions_validate_visible_bindings_and_allow_sibling_groups() {
+        let yaml = r#"
+version: otel_dataflow/v1
+extensions:
+  engine_ext:
+    type: "urn:test:extension:shared"
+engine: {}
+groups:
+  g1:
+    extensions:
+      group_ext:
+        type: "urn:test:extension:shared"
+    pipelines:
+      p1:
+        extensions:
+          pipe_ext:
+            type: "urn:test:extension:local"
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          proc:
+            type: "urn:test:processor:example"
+            capabilities:
+              cap_engine: engine_ext
+              cap_group: group_ext
+              cap_pipe: pipe_ext
+          exp:
+            type: "urn:test:exporter:example"
+        connections:
+          - from: recv
+            to: proc
+          - from: proc
+            to: exp
+  g2:
+    extensions:
+      group_ext:
+        type: "urn:test:extension:shared"
+    pipelines:
+      p2:
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          exp:
+            type: "urn:test:exporter:example"
+            capabilities:
+              cap_engine: engine_ext
+              cap_group: group_ext
+        connections:
+          - from: recv
+            to: exp
+"#;
+        let config = OtelDataflowSpec::from_yaml(yaml).expect("valid scoped extensions config");
+        assert!(config.has_scoped_extensions());
+        assert!(config.extensions.contains_key("engine_ext"));
+        assert!(config.groups["g1"].extensions.contains_key("group_ext"));
+        assert!(config.groups["g2"].extensions.contains_key("group_ext"));
+    }
+
+    /// Scenario: a pipeline attempts to bind an extension declared in a sibling group or under
+    /// `engine.controller.extensions`.
+    /// Guarantees: cross-group bindings and bindings to bootstrap-only controller extensions fail
+    /// config validation.
+    #[test]
+    fn scoped_extensions_reject_cross_group_and_controller_extension_bindings() {
+        let cross_group = r#"
+version: otel_dataflow/v1
+engine: {}
+groups:
+  g1:
+    extensions:
+      only_in_g1:
+        type: "urn:test:extension:shared"
+    pipelines: {}
+  g2:
+    pipelines:
+      p2:
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          exp:
+            type: "urn:test:exporter:example"
+            capabilities:
+              cap: only_in_g1
+        connections:
+          - from: recv
+            to: exp
+"#;
+        let err = OtelDataflowSpec::from_yaml(cross_group).expect_err("cross-group must fail");
+        assert!(err.to_string().contains("only_in_g1"), "{err}");
+
+        let controller_only = r#"
+version: otel_dataflow/v1
+engine:
+  controller:
+    extensions:
+      bootstrap_ext:
+        type: "urn:test:extension:controller"
+groups:
+  g1:
+    pipelines:
+      p1:
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          exp:
+            type: "urn:test:exporter:example"
+            capabilities:
+              cap: bootstrap_ext
+        connections:
+          - from: recv
+            to: exp
+"#;
+        let err = OtelDataflowSpec::from_yaml(controller_only)
+            .expect_err("binding to controller.extensions must fail");
+        assert!(err.to_string().contains("bootstrap_ext"), "{err}");
+    }
+
+    /// Scenario: inner scopes (group or pipeline) redeclare an extension ID visible from an
+    /// enclosing engine or group scope.
+    /// Guarantees: strict no-shadowing validation rejects all three combinations and names both
+    /// conflicting config paths, even when the shadowing group has no pipelines.
+    #[test]
+    fn scoped_extensions_reject_shadowing_across_visible_scopes() {
+        let group_shadows_engine = r#"
+version: otel_dataflow/v1
+extensions:
+  shared_id:
+    type: "urn:test:extension:shared"
+engine: {}
+groups:
+  g1:
+    extensions:
+      shared_id:
+        type: "urn:test:extension:shared"
+    pipelines: {}
+"#;
+        let err = OtelDataflowSpec::from_yaml(group_shadows_engine)
+            .expect_err("group shadowing engine must fail")
+            .to_string();
+        assert!(err.contains("cannot shadow one another"), "{err}");
+        assert!(err.contains("extensions.shared_id"), "{err}");
+        assert!(err.contains("groups.g1.extensions.shared_id"), "{err}");
+
+        let pipeline_shadows_group = r#"
+version: otel_dataflow/v1
+engine: {}
+groups:
+  g1:
+    extensions:
+      shared_id:
+        type: "urn:test:extension:shared"
+    pipelines:
+      p1:
+        extensions:
+          shared_id:
+            type: "urn:test:extension:shared"
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          exp:
+            type: "urn:test:exporter:example"
+        connections:
+          - from: recv
+            to: exp
+"#;
+        let err = OtelDataflowSpec::from_yaml(pipeline_shadows_group)
+            .expect_err("pipeline shadowing group must fail")
+            .to_string();
+        assert!(err.contains("groups.g1.extensions.shared_id"), "{err}");
+        assert!(
+            err.contains("groups.g1.pipelines.p1.extensions.shared_id"),
+            "{err}"
+        );
+
+        let pipeline_shadows_engine = r#"
+version: otel_dataflow/v1
+extensions:
+  shared_id:
+    type: "urn:test:extension:shared"
+engine: {}
+groups:
+  g1:
+    pipelines:
+      p1:
+        extensions:
+          shared_id:
+            type: "urn:test:extension:shared"
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+          exp:
+            type: "urn:test:exporter:example"
+        connections:
+          - from: recv
+            to: exp
+"#;
+        let err = OtelDataflowSpec::from_yaml(pipeline_shadows_engine)
+            .expect_err("pipeline shadowing engine must fail")
+            .to_string();
+        assert!(err.contains("extensions.shared_id"), "{err}");
+        assert!(
+            err.contains("groups.g1.pipelines.p1.extensions.shared_id"),
+            "{err}"
+        );
+    }
+
+    /// Scenario: engine-scoped and group-scoped extensions contain credential headers in `config`.
+    /// Guarantees: `OtelDataflowSpec::redacted_for_snapshot()` masks both while keeping the original
+    /// spec intact.
+    #[test]
+    fn redacted_for_snapshot_masks_engine_and_group_extension_headers() {
+        let yaml = r#"
+version: otel_dataflow/v1
+extensions:
+  engine_auth:
+    type: "urn:test:extension:auth"
+    config:
+      headers:
+        authorization: "Bearer engine-ext-secret"
+engine: {}
+groups:
+  g1:
+    extensions:
+      group_auth:
+        type: "urn:test:extension:auth"
+        config:
+          headers:
+            authorization: "Bearer group-ext-secret"
+    pipelines: {}
+"#;
+        let spec = OtelDataflowSpec::from_yaml(yaml).expect("valid spec");
+        let redacted = spec.redacted_for_snapshot();
+        let redacted_json = serde_json::to_string(&redacted).expect("redacted serializes");
+        assert!(
+            !redacted_json.contains("engine-ext-secret"),
+            "engine extension secret leaked: {redacted_json}"
+        );
+        assert!(
+            !redacted_json.contains("group-ext-secret"),
+            "group extension secret leaked: {redacted_json}"
+        );
+        assert!(redacted_json.contains(crate::node::REDACTED_HEADER_VALUE));
+
+        let original_json = serde_json::to_string(&spec).expect("original serializes");
+        assert!(original_json.contains("engine-ext-secret"));
+        assert!(original_json.contains("group-ext-secret"));
+    }
+
+    /// Scenario: engine-scoped or group-scoped `extensions` repeats the same extension key.
+    /// Guarantees: YAML deserialization rejects duplicate keys instead of silently overwriting.
+    #[test]
+    fn scoped_extensions_reject_duplicate_keys() {
+        let dup_engine = r#"
+version: otel_dataflow/v1
+extensions:
+  dup:
+    type: "urn:test:extension:a"
+  dup:
+    type: "urn:test:extension:b"
+engine: {}
+groups: {}
+"#;
+        let err = OtelDataflowSpec::from_yaml(dup_engine).expect_err("duplicate key must fail");
+        assert!(err.to_string().contains("duplicate extension key"), "{err}");
+
+        let dup_group = r#"
+version: otel_dataflow/v1
+engine: {}
+groups:
+  g1:
+    extensions:
+      dup:
+        type: "urn:test:extension:a"
+      dup:
+        type: "urn:test:extension:b"
+    pipelines: {}
+"#;
+        let err = OtelDataflowSpec::from_yaml(dup_group).expect_err("duplicate key must fail");
+        assert!(err.to_string().contains("duplicate extension key"), "{err}");
     }
 }

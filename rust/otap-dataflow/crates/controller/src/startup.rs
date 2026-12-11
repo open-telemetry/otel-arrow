@@ -297,6 +297,48 @@ pub(crate) fn validate_empty_group_codecs(
         })
 }
 
+fn validate_scoped_extension_map<PData: 'static + Clone + Debug>(
+    scope_desc: &str,
+    extensions: &otel_arrow_dfe_config::pipeline::PipelineExtensions,
+    factory: &PipelineFactory<PData>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut entries: Vec<_> = extensions.iter().collect();
+    entries.sort_unstable_by(|(left, _), (right, _)| left.as_ref().cmp(right.as_ref()));
+    for (ext_id, ext_cfg) in entries {
+        let urn_str = ext_cfg.r#type.as_str();
+        let Some(ext_factory) = factory.get_extension_factory_map().get(urn_str) else {
+            return Err(std::io::Error::other(format!(
+                "Unknown extension component `{}` in {} extension={}",
+                urn_str,
+                scope_desc,
+                ext_id.as_ref()
+            ))
+            .into());
+        };
+        if let Some(caps) = ext_factory.capabilities.as_ref()
+            && caps.shared.is_empty()
+        {
+            return Err(std::io::Error::other(format!(
+                "Extension `{}` in {} extension={} does not provide any shared capabilities; engine- and group-scoped extensions must provide a shared variant",
+                urn_str,
+                scope_desc,
+                ext_id.as_ref()
+            ))
+            .into());
+        }
+        (ext_factory.validate_config)(&ext_cfg.config).map_err(|e| {
+            std::io::Error::other(format!(
+                "Invalid config for extension `{}` in {} extension={}: {}",
+                urn_str,
+                scope_desc,
+                ext_id.as_ref(),
+                e
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Returns a validated snapshot with canonical codec settings for rollout comparisons.
 ///
 /// Validate even unused definitions and no-op updates. Codec preparation is
@@ -306,9 +348,18 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
     factory: &PipelineFactory<PData>,
 ) -> Result<ResolvedOtelDataflowSpec, Box<dyn std::error::Error>> {
     otel_arrow_dfe_engine::validate_local_runtime_settings(&engine_cfg.engine.runtime.tokio)?;
+    validate_scoped_extension_map("extensions", &engine_cfg.extensions, factory)?;
+    let mut group_ids: Vec<_> = engine_cfg.groups.keys().collect();
+    group_ids.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
     // Empty groups have no resolved pipeline, but unused definitions and bindings
     // still need startup validation, including inherited root declarations.
-    for (group_id, group) in &engine_cfg.groups {
+    for group_id in group_ids {
+        let group = &engine_cfg.groups[group_id];
+        validate_scoped_extension_map(
+            &format!("pipeline_group={}", group_id.as_ref()),
+            &group.extensions,
+            factory,
+        )?;
         if group.pipelines.is_empty() {
             validate_empty_group_codecs(group_id, group, engine_cfg.codecs.as_ref())?;
         }

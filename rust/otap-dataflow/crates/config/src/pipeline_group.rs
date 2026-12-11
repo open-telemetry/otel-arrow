@@ -5,7 +5,7 @@
 
 use crate::codecs::CodecsConfig;
 use crate::error::Error;
-use crate::pipeline::PipelineConfig;
+use crate::pipeline::{PipelineConfig, PipelineExtensions};
 use crate::policy::Policies;
 use crate::topic::TopicSpec;
 use crate::{PipelineGroupId, PipelineId, TopicName};
@@ -30,6 +30,10 @@ pub struct PipelineGroupConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub topics: HashMap<TopicName, TopicSpec>,
 
+    /// Group-scoped shared capability extensions visible only to pipelines in this group.
+    #[serde(default, skip_serializing_if = "PipelineExtensions::is_empty")]
+    pub extensions: PipelineExtensions,
+
     /// All pipelines belonging to this pipeline group, keyed by pipeline ID.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pipelines: HashMap<PipelineId, PipelineConfig>,
@@ -43,6 +47,7 @@ impl PipelineGroupConfig {
             policies: None,
             codecs: None,
             topics: HashMap::new(),
+            extensions: PipelineExtensions::default(),
             pipelines: HashMap::new(),
         }
     }
@@ -55,6 +60,7 @@ impl PipelineGroupConfig {
     #[must_use]
     pub fn redacted_for_snapshot(&self) -> PipelineGroupConfig {
         let mut redacted = self.clone();
+        redacted.extensions = redacted.extensions.redacted_for_snapshot();
         for pipeline in redacted.pipelines.values_mut() {
             *pipeline = pipeline.redacted_for_snapshot();
         }
@@ -74,8 +80,19 @@ impl PipelineGroupConfig {
         Ok(())
     }
 
-    /// Validates the pipeline group configuration.
+    /// Validates the pipeline group configuration without engine-scoped extensions.
     pub fn validate(&self, pipeline_group_id: &PipelineGroupId) -> Result<(), Error> {
+        let empty = PipelineExtensions::default();
+        self.validate_with_engine_extensions(pipeline_group_id, &empty)
+    }
+
+    /// Validates the pipeline group configuration with engine-scoped extensions visible to
+    /// pipelines in this group.
+    pub(crate) fn validate_with_engine_extensions(
+        &self,
+        pipeline_group_id: &PipelineGroupId,
+        engine_extensions: &PipelineExtensions,
+    ) -> Result<(), Error> {
         let mut errors = Vec::new();
 
         if let Some(policies) = &self.policies {
@@ -98,6 +115,7 @@ impl PipelineGroupConfig {
             );
         }
 
+        let visible_extensions = [&self.extensions, engine_extensions];
         for (pipeline_id, pipeline) in &self.pipelines {
             if let Some(policies) = pipeline.policies() {
                 let path = format!("groups.{pipeline_group_id}.pipelines.{pipeline_id}.policies");
@@ -108,7 +126,11 @@ impl PipelineGroupConfig {
                         .map(|error| Error::InvalidUserConfig { error }),
                 );
             }
-            if let Err(e) = pipeline.validate(pipeline_group_id, pipeline_id) {
+            if let Err(e) = pipeline.validate_with_visible_extensions(
+                pipeline_group_id,
+                pipeline_id,
+                &visible_extensions,
+            ) {
                 errors.push(e);
             }
         }
@@ -138,6 +160,12 @@ mod tests {
         // Deserialize directly (no validation) to keep the test focused on
         // redaction.
         let yaml = r#"
+            extensions:
+              group_auth:
+                type: "urn:otap:extension:headers_setter"
+                config:
+                  headers:
+                    authorization: "Bearer group-ext-super-secret"
             pipelines:
               main:
                 nodes:
@@ -159,6 +187,10 @@ mod tests {
 
         let redacted_json = serde_json::to_string(&redacted).expect("redacted serializes");
         assert!(
+            !redacted_json.contains("group-ext-super-secret"),
+            "group extension credential must not survive redaction: {redacted_json}"
+        );
+        assert!(
             !redacted_json.contains("node-super-secret"),
             "node credential must not survive redaction: {redacted_json}"
         );
@@ -173,6 +205,7 @@ mod tests {
 
         // Redaction returns a copy; the original group keeps the cleartext.
         let original_json = serde_json::to_string(&group).expect("original serializes");
+        assert!(original_json.contains("group-ext-super-secret"));
         assert!(original_json.contains("node-super-secret"));
         assert!(original_json.contains("ext-super-secret"));
     }

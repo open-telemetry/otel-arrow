@@ -784,6 +784,42 @@ impl ExtensionBundle {
         Ok(())
     }
 
+    /// Register only this bundle's shared capabilities into `registry`.
+    ///
+    /// Used by engine- and group-scoped extension hosts where only the `Shared`
+    /// variant is retained (any `Local` variant on a dual-variant extension is
+    /// discarded before registration). No-op when `capabilities` is `None`.
+    pub(crate) fn register_shared_into(
+        &self,
+        capabilities: Option<&crate::capability::ExtensionCapabilities>,
+        registry: &mut crate::capability::registry::CapabilityRegistry,
+    ) -> Result<(), crate::capability::registry::Error> {
+        let Some(capabilities) = capabilities else {
+            return Ok(());
+        };
+        let bundle_name = self
+            .shared
+            .as_ref()
+            .or(self.local.as_ref())
+            .map(|w| w.name().to_string())
+            .unwrap_or_else(|| "<empty bundle>".to_string());
+        if !capabilities.shared.is_empty() && self.shared.is_none() {
+            return Err(crate::capability::registry::Error::InternalError {
+                message: format!(
+                    "extension '{bundle_name}': extension_capabilities! advertises shared \
+                     capabilities {caps:?} but the ExtensionBundle has no shared variant",
+                    caps = capabilities.shared,
+                ),
+            });
+        }
+        if let Some(shared) = self.shared.as_ref()
+            && let Some(factory) = shared.shared_instance_factory()
+        {
+            (capabilities.register_shared)(shared.name(), factory.clone(), registry)?;
+        }
+        Ok(())
+    }
+
     /// Wire entity telemetry and control-channel metrics onto each variant
     /// present in this bundle. Local and Shared variants of the same
     /// `ExtensionId` get **distinct** entity registrations so their

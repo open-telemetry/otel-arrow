@@ -841,6 +841,17 @@ impl PipelineConfig {
         pipeline_group_id: &PipelineGroupId,
         pipeline_id: &PipelineId,
     ) -> Result<(), Error> {
+        self.validate_with_visible_extensions(pipeline_group_id, pipeline_id, &[])
+    }
+
+    /// Validates the pipeline specification while allowing node capability bindings to reference
+    /// extensions declared in enclosing group or engine scopes.
+    pub fn validate_with_visible_extensions(
+        &self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+        visible_extension_scopes: &[&PipelineExtensions],
+    ) -> Result<(), Error> {
         let mut errors = Vec::new();
 
         for (node_name, node_config) in self.nodes.iter() {
@@ -855,7 +866,7 @@ impl PipelineConfig {
             &mut errors,
         );
 
-        self.validate_capability_bindings(&mut errors);
+        self.validate_capability_bindings(visible_extension_scopes, &mut errors);
 
         if !errors.is_empty() {
             Err(Error::InvalidConfiguration { errors })
@@ -864,19 +875,25 @@ impl PipelineConfig {
         }
     }
 
-    /// Validates that every capability binding references an extension that
-    /// exists in the `extensions:` section, and that extensions themselves
-    /// do not declare capability bindings (they provide capabilities, not
-    /// consume them).
-    fn validate_capability_bindings(&self, errors: &mut Vec<Error>) {
-        // Check that capability bindings on nodes reference valid extensions
+    /// Validates that every capability binding references an extension visible to this pipeline
+    /// (pipeline-scoped, or in one of the enclosing `visible_extension_scopes`).
+    fn validate_capability_bindings(
+        &self,
+        visible_extension_scopes: &[&PipelineExtensions],
+        errors: &mut Vec<Error>,
+    ) {
+        // Check that capability bindings on nodes reference valid visible extensions.
         for (node_id, node_config) in self.nodes.iter() {
             for (capability_name, extension_name) in &node_config.capabilities {
-                if !self.extensions.contains_key(extension_name.as_ref()) {
+                let exists = self.extensions.contains_key(extension_name.as_ref())
+                    || visible_extension_scopes
+                        .iter()
+                        .any(|scope| scope.contains_key(extension_name.as_ref()));
+                if !exists {
                     errors.push(Error::InvalidUserConfig {
                         error: format!(
                             "Node '{}' binds capability '{}' to extension '{}', \
-                             but no extension with that name exists in the `extensions` section.",
+                             but no extension with that name exists in any visible `extensions` section.",
                             node_id.as_ref(),
                             capability_name,
                             extension_name,
@@ -3166,10 +3183,10 @@ connections:
         );
     }
 
+    /// Scenario: a pipeline group declares a group-scoped extension alongside its pipelines.
+    /// Guarantees: group-level `extensions:` deserializes and validates cleanly.
     #[test]
-    fn test_extensions_at_group_level_rejected_by_serde() {
-        // PipelineGroupConfig uses #[serde(deny_unknown_fields)],
-        // so `extensions:` at the group level is rejected by deserialization.
+    fn test_extensions_at_group_level_accepted_by_serde() {
         let yaml = r#"
 pipelines:
   main:
@@ -3178,6 +3195,8 @@ pipelines:
         type: "urn:test:receiver:example"
       exp:
         type: "urn:test:exporter:example"
+        capabilities:
+          bearer_token_provider: auth
     connections:
       - from: recv
         to: exp
@@ -3185,12 +3204,12 @@ extensions:
   auth:
     type: "urn:test:extension:auth"
 "#;
-        let result: Result<crate::pipeline_group::PipelineGroupConfig, _> =
-            serde_yaml::from_str(yaml);
-        assert!(
-            result.is_err(),
-            "extensions at group level should be rejected by serde"
-        );
+        let group: crate::pipeline_group::PipelineGroupConfig =
+            serde_yaml::from_str(yaml).expect("group-level extensions should deserialize");
+        assert!(group.extensions.contains_key("auth"));
+        group
+            .validate(&"g".into())
+            .expect("group-level extension binding should validate");
     }
 
     #[test]

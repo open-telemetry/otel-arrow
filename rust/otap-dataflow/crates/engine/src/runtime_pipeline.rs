@@ -55,11 +55,11 @@ use tokio::sync::watch;
 
 /// Cadence at which the per-pipeline extension monitor reports its
 /// lifecycle and aggregate metric sets.
-const EXTENSION_MONITOR_TICK_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const EXTENSION_MONITOR_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Cadence at which the extension monitor fans `CollectTelemetry` out
 /// to active extensions so they can refresh their own metric sets.
-const EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Build output-message metric sets indexed by sorted output port name,
 /// matching the `output_port_index` layout used in `RouteData`.
@@ -324,11 +324,31 @@ pub(crate) async fn report_terminal_metrics(
     .await;
 }
 
+/// Performs the final extension monitor tick and reports remaining extension
+/// lifecycle metrics before `deadline`.
+pub(crate) async fn finish_extension_lifecycle_metrics(
+    extension_lifecycle: &mut crate::extension_lifecycle::ExtensionLifecycle,
+    metrics_reporter: &MetricsReporter,
+    deadline: std::time::Instant,
+) {
+    let mut final_monitor_reporter = metrics_reporter.clone();
+    extension_lifecycle.monitor_tick(std::time::Instant::now(), &mut final_monitor_reporter);
+    if let Err(err) = extension_lifecycle
+        .finish_metrics_reporting_until(&final_monitor_reporter, deadline)
+        .await
+    {
+        otel_arrow_dfe_telemetry::otel_warn!(
+            "extension.lifecycle.metrics.final_reporting.fail",
+            error = err.to_string()
+        );
+    }
+}
+
 /// Best-effort reports a sequence of snapshots and flushes the collector.
 ///
 /// Reporting continues after individual failures, but every operation shares
 /// one absolute `deadline` so a long sequence cannot extend shutdown.
-async fn report_metric_snapshots(
+pub(crate) async fn report_metric_snapshots(
     metrics_reporter: &MetricsReporter,
     snapshots: impl IntoIterator<Item = MetricSetSnapshot>,
     phase: &'static str,
@@ -1131,21 +1151,12 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                     extension_lifecycle.drain_until_deadline().await;
                     // Final monitor flush so per-extension counters reflect
                     // any terminal `ShutdownTimeout` entries on the way out.
-                    let mut final_monitor_reporter = metrics_reporter.clone();
-                    extension_lifecycle
-                        .monitor_tick(std::time::Instant::now(), &mut final_monitor_reporter);
-                    if let Err(err) = extension_lifecycle
-                        .finish_metrics_reporting_until(
-                            &final_monitor_reporter,
-                            terminal_metrics_deadline.get(),
-                        )
-                        .await
-                    {
-                        otel_arrow_dfe_telemetry::otel_warn!(
-                            "extension.lifecycle.metrics.final_reporting.fail",
-                            error = err.to_string()
-                        );
-                    }
+                    finish_extension_lifecycle_metrics(
+                        &mut extension_lifecycle,
+                        &metrics_reporter,
+                        terminal_metrics_deadline.get(),
+                    )
+                    .await;
 
                     let final_snapshots = snapshot_node_metrics_with_handles(
                         &final_node_metric_handles,

@@ -5,7 +5,7 @@
 
 use crate::engine::{ENGINE_CONFIG_VERSION_V1, EngineConfig, OtelDataflowSpec};
 use crate::error::{Context, Error};
-use crate::pipeline::PipelineConfig;
+use crate::pipeline::{PipelineConfig, PipelineExtensions};
 use crate::pipeline_group::PipelineGroupConfig;
 use crate::policy::Policies;
 use crate::{PipelineGroupId, PipelineId};
@@ -101,6 +101,7 @@ impl OtelDataflowSpec {
             policies: Policies::default(),
             codecs: None,
             topics: HashMap::new(),
+            extensions: PipelineExtensions::default(),
             engine,
             groups,
         };

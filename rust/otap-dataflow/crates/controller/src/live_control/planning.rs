@@ -758,6 +758,38 @@ impl<
         Ok(())
     }
 
+    fn validate_live_scoped_extensions_unchanged(
+        current_config: &OtelDataflowSpec,
+        desired_config: &OtelDataflowSpec,
+    ) -> Result<(), ControlPlaneError> {
+        let engine_changed = current_config.extensions != desired_config.extensions;
+        let group_ids: HashSet<&PipelineGroupId> = current_config
+            .groups
+            .keys()
+            .chain(desired_config.groups.keys())
+            .collect();
+        let group_changed = group_ids.into_iter().any(|group_id| {
+            let current = current_config
+                .groups
+                .get(group_id)
+                .map(|g| &g.extensions)
+                .filter(|exts| !exts.is_empty());
+            let desired = desired_config
+                .groups
+                .get(group_id)
+                .map(|g| &g.extensions)
+                .filter(|exts| !exts.is_empty());
+            current != desired
+        });
+        if engine_changed || group_changed {
+            return Err(ControlPlaneError::UnsupportedMutation {
+                message: "live reconciliation does not support changing engine- or group-scoped extension declarations; restart required"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Rejects target changes that do not have a complete live-apply path.
     fn validate_reconcile_capabilities(
         current_config: &OtelDataflowSpec,
@@ -765,6 +797,7 @@ impl<
     ) -> Result<(), ControlPlaneError> {
         Self::validate_live_engine_config_supported(current_config, target_config)?;
         Self::validate_topic_profiles_unchanged(current_config, target_config)?;
+        Self::validate_live_scoped_extensions_unchanged(current_config, target_config)?;
         Self::validate_live_memory_limiter_unchanged(current_config, target_config)?;
         Self::validate_live_shared_policies_unchanged(current_config, target_config)
     }
@@ -918,16 +951,31 @@ impl<
         };
 
         let candidate_pipeline = request.pipeline.clone();
-        candidate_pipeline
-            .validate(&pipeline_group_id, &pipeline_id)
-            .map_err(|err| ControlPlaneError::InvalidRequest {
-                message: err.to_string(),
-            })?;
-
         let mut candidate_config = planning_config
             .cloned()
             .unwrap_or_else(|| live_config.clone());
         Self::validate_live_state_dir_unchanged(&live_config, &candidate_config)?;
+        {
+            let group_cfg = candidate_config
+                .groups
+                .get(&pipeline_group_id)
+                .ok_or_else(|| ControlPlaneError::Internal {
+                    message: format!(
+                        "group `{}` disappeared while preparing rollout plan",
+                        pipeline_group_id.as_ref()
+                    ),
+                })?;
+            let visible_extensions = [&group_cfg.extensions, &candidate_config.extensions];
+            candidate_pipeline
+                .validate_with_visible_extensions(
+                    &pipeline_group_id,
+                    &pipeline_id,
+                    &visible_extensions,
+                )
+                .map_err(|err| ControlPlaneError::InvalidRequest {
+                    message: err.to_string(),
+                })?;
+        }
         let group_cfg = candidate_config
             .groups
             .get_mut(&pipeline_group_id)
@@ -1738,6 +1786,12 @@ impl<
                     .to_owned(),
             });
         }
+        if !group.extensions.is_empty() {
+            return Err(ControlPlaneError::InvalidRequest {
+                message: "pipeline group creation with extension declarations is not supported yet"
+                    .to_owned(),
+            });
+        }
         group
             .validate(&pipeline_group_id)
             .map_err(|err| ControlPlaneError::InvalidRequest {
@@ -1815,6 +1869,7 @@ impl<
             policies,
             codecs,
             topics,
+            extensions,
             engine,
             groups,
         } = desired_config.clone();
@@ -1823,18 +1878,21 @@ impl<
         target.policies = policies;
         target.codecs = codecs;
         target.topics = topics;
+        target.extensions = extensions;
         target.engine = engine;
         for (pipeline_group_id, desired_group) in groups {
             let PipelineGroupConfig {
                 policies,
                 codecs,
                 topics,
+                extensions,
                 pipelines,
             } = desired_group;
             let group = target.groups.entry(pipeline_group_id.clone()).or_default();
             group.policies = policies;
             group.codecs = codecs;
             group.topics = topics;
+            group.extensions = extensions;
             for (pipeline_id, pipeline) in pipelines {
                 _ = group.pipelines.insert(pipeline_id, pipeline);
             }
@@ -2294,6 +2352,14 @@ impl<
             let Some(group) = state.live_config.groups.get(&pipeline_group_id) else {
                 return Err(ControlPlaneError::GroupNotFound);
             };
+            if !group.extensions.is_empty() {
+                return Err(ControlPlaneError::UnsupportedMutation {
+                    message: format!(
+                        "cannot delete group `{}` because it declares startup-hosted group-scoped extensions; restart required",
+                        pipeline_group_id.as_ref()
+                    ),
+                });
+            }
             if !group.pipelines.contains_key(&pipeline_id)
                 && !state.logical_pipelines.contains_key(&pipeline_key)
             {
@@ -2442,6 +2508,14 @@ impl<
             let Some(group) = state.live_config.groups.get(&pipeline_group_id) else {
                 return Err(ControlPlaneError::GroupNotFound);
             };
+            if !group.extensions.is_empty() {
+                return Err(ControlPlaneError::UnsupportedMutation {
+                    message: format!(
+                        "cannot delete group `{}` because it declares startup-hosted group-scoped extensions; restart required",
+                        pipeline_group_id.as_ref()
+                    ),
+                });
+            }
             let mut ids: Vec<_> = group.pipelines.keys().cloned().collect();
             for pipeline_key in state.logical_pipelines.keys() {
                 if pipeline_key.pipeline_group_id() == &pipeline_group_id
@@ -2491,6 +2565,14 @@ impl<
             let Some(group) = state.live_config.groups.get(&pipeline_group_id) else {
                 return Err(ControlPlaneError::GroupNotFound);
             };
+            if !group.extensions.is_empty() {
+                return Err(ControlPlaneError::UnsupportedMutation {
+                    message: format!(
+                        "cannot delete group `{}` because it declares startup-hosted group-scoped extensions; restart required",
+                        pipeline_group_id.as_ref()
+                    ),
+                });
+            }
             if !group.pipelines.is_empty() {
                 return Err(ControlPlaneError::InvalidRequest {
                     message: format!(

@@ -140,6 +140,29 @@ impl Default for ExtensionScopeAttributeSet {
 }
 
 impl ExtensionScopeAttributeSet {
+    /// Engine-host scope. Carries `scope.kind = "engine"` with empty pipeline
+    /// attributes so engine-scoped extensions have a distinct telemetry identity.
+    #[must_use]
+    pub fn engine() -> Self {
+        Self {
+            kind: Cow::Borrowed("engine"),
+            pipeline: PipelineAttributeSet::default(),
+        }
+    }
+
+    /// Pipeline-group-host scope. Carries `scope.kind = "group"` and the
+    /// owning `pipeline.group.id` so sibling groups' extensions never collide.
+    #[must_use]
+    pub fn group(pipeline_group_id: otel_arrow_dfe_config::PipelineGroupId) -> Self {
+        Self {
+            kind: Cow::Borrowed("group"),
+            pipeline: PipelineAttributeSet {
+                pipeline_group_id,
+                ..PipelineAttributeSet::default()
+            },
+        }
+    }
+
     /// Pipeline-host scope. The full pipeline attribute set (group id,
     /// pipeline id, engine id, generation, resource attrs, ...) is composed
     /// into the resulting scope so two distinct `(group, pipeline)` pairs
@@ -312,6 +335,32 @@ mod tests {
              flattening `{{group}}/{{pipeline}}` into one opaque string allows \
              two real scopes to register the same telemetry entity"
         );
+    }
+
+    /// Scenario: engine, distinct group, and pipeline extension scopes are constructed.
+    /// Guarantees: every scope identity produces distinct telemetry attribute values.
+    #[test]
+    fn extension_scope_ids_are_distinct_across_engine_group_and_pipeline() {
+        let engine = ExtensionScopeAttributeSet::engine();
+        let group_a = ExtensionScopeAttributeSet::group("group_a".into());
+        let group_b = ExtensionScopeAttributeSet::group("group_b".into());
+        let pipeline_a = ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
+            pipeline_group_id: "group_a".into(),
+            pipeline_id: "p1".into(),
+            ..PipelineAttributeSet::default()
+        });
+
+        let values = [
+            engine.attribute_values().into_owned(),
+            group_a.attribute_values().into_owned(),
+            group_b.attribute_values().into_owned(),
+            pipeline_a.attribute_values().into_owned(),
+        ];
+        for i in 0..values.len() {
+            for j in (i + 1)..values.len() {
+                assert_ne!(values[i], values[j], "scopes {i} and {j} collided");
+            }
+        }
     }
 
     /// Scenario: Channel entity dimensions are represented by closed enum value sets.

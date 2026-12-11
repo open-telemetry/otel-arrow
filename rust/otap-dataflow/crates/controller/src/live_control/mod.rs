@@ -36,7 +36,7 @@ use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod execution;
@@ -98,6 +98,9 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     metrics_reporter: MetricsReporter,
     /// Topic registry shared by all runtime instances.
     declared_topics: DeclaredTopics<PData>,
+    /// Startup-hosted engine- and group-scoped shared extension capabilities.
+    scoped_extension_catalog:
+        OnceLock<otel_arrow_dfe_engine::capability::registry::ScopedExtensionCatalog>,
     /// Immutable engine-wide requirements for transport-header representation.
     context_runtime_requirements: ContextRuntimeRequirements,
     /// Controller-wide core ids available for policy-based allocation.
@@ -205,6 +208,7 @@ impl<
             engine_event_reporter,
             metrics_reporter,
             declared_topics,
+            scoped_extension_catalog: OnceLock::new(),
             context_runtime_requirements,
             available_core_ids,
             topology,
@@ -292,6 +296,22 @@ impl<
     /// Returns the declared-topic registry shared with launched pipelines.
     pub(super) fn declared_topics(&self) -> &DeclaredTopics<PData> {
         &self.declared_topics
+    }
+
+    /// Installs the startup-hosted scoped shared extension catalog before regular
+    /// pipelines are launched.
+    pub(super) fn set_scoped_extension_catalog(
+        &self,
+        catalog: otel_arrow_dfe_engine::capability::registry::ScopedExtensionCatalog,
+    ) {
+        let _ = self.scoped_extension_catalog.set(catalog);
+    }
+
+    /// Returns the startup-hosted scoped shared extension catalog, if configured.
+    pub(super) fn scoped_extension_catalog(
+        &self,
+    ) -> Option<&otel_arrow_dfe_engine::capability::registry::ScopedExtensionCatalog> {
+        self.scoped_extension_catalog.get()
     }
 
     /// Exposes the runtime as the admin control-plane trait object.
