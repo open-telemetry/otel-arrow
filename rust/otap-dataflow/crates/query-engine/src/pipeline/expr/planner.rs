@@ -2871,14 +2871,15 @@ mod test {
             .unwrap(),
         };
 
-        let two_columns = planner.compare_using_udf(Operator::Eq, collapsed(col("event_name")));
+        let two_columns =
+            planner.compare_using_udf(Operator::Eq, collapsed(col("event_name")), false);
         assert!(matches!(two_columns, ScopedExpr::Eval { .. }));
 
         let substr = Expr::ScalarFunction(ScalarFunction::new_udf(
             substring(),
             vec![col("event_name"), lit(0i64), lit(1i64)],
         ));
-        let function_wrapped = planner.compare_using_udf(Operator::Eq, collapsed(substr));
+        let function_wrapped = planner.compare_using_udf(Operator::Eq, collapsed(substr), false);
         assert!(matches!(function_wrapped, ScopedExpr::JoinAndEval { .. }));
     }
 
