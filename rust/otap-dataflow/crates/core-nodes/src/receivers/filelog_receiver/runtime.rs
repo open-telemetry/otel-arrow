@@ -46,11 +46,6 @@ fn compile(
     node: &str,
 ) -> Result<CompiledConfig, ConfigError> {
     let config = Config::from_json(value.clone()).map_err(invalid)?;
-    if !config.framing.force_flush_period.is_zero() {
-        return Err(invalid(
-            "experimental filelog supports only framing.force_flush_period: 0s; idle partial records are retained until more bytes arrive",
-        ));
-    }
     if config.rotation.on_truncate == super::config::TruncatePolicy::ReadNew {
         return Err(invalid(
             "experimental filelog supports only rotation.on_truncate: fail; restarting a truncated file at a new epoch is unsupported",
@@ -341,7 +336,7 @@ impl local::Receiver<OtapPdata> for Receiver {
 }
 
 /// Scenario: the experimental factory validates idle-flush and truncate settings for a literal file.
-/// Guarantees: default and explicit zero idle flush are accepted, while unsupported behavior names the required setting.
+/// Guarantees: default, explicit zero, and valid nonzero idle flush are accepted, while invalid idle flush or unsupported truncate names the offending setting.
 #[cfg(test)]
 #[test]
 fn experimental_config_rejects_unsupported_behavior() {
@@ -351,11 +346,13 @@ fn experimental_config_rejects_unsupported_behavior() {
     value["framing"] = serde_json::json!({"force_flush_period":"0s"});
     validate(&value).unwrap();
     value["framing"]["force_flush_period"] = "100ms".into();
+    validate(&value).unwrap();
+    value["framing"]["force_flush_period"] = "5s".into();
     assert!(
         validate(&value)
             .unwrap_err()
             .to_string()
-            .contains("framing.force_flush_period: 0s")
+            .contains("framing.force_flush_period")
     );
     value["framing"]["force_flush_period"] = "0s".into();
     value["rotation"] = serde_json::json!({"on_truncate":"read_new"});

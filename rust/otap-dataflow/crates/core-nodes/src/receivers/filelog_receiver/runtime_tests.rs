@@ -2985,3 +2985,37 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
 }
+
+/// Scenario: a multiline record reaches EOF with nonzero force_flush_period driven by SyncClock.
+/// Guarantees: the record stays buffered before the virtual deadline, flushes on expiry, and advances the checkpoint only after Ack.
+#[test]
+fn force_flush_period_flushes_multiline_after_idle_deadline() {
+    let initial = b"START alpha\n  detail line\n";
+    let start = Instant::now();
+    let (time, now) = tokio::sync::watch::channel(start);
+    let (synced, _barriers) = flume::bounded(16);
+    let mut fixture = Fixture::new(initial);
+    fixture.sync_clock = Some(SyncClock { now, synced });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "200ms"});
+    fixture.config["framing"] = serde_json::json!({
+        "force_flush_period": "50ms",
+        "multiline": {"line_start_pattern": "^START "},
+    });
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.eof.recv_timeout(LIMIT).expect("observed EOF");
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(49)).unwrap();
+    assert_eq!(pipeline.snapshot(), (0, 0));
+    time.send(start + Duration::from_millis(50)).unwrap();
+    let rec = pipeline.next("START alpha\n  detail line");
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    rec.reply.send(true).unwrap();
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).unwrap(),
+        initial.len() as u64
+    );
+    pipeline.shutdown();
+    pipeline.join();
+    drop(time);
+    assert_eq!(fixture.saved_offset(), initial.len() as u64);
+}
