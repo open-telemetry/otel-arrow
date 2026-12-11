@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::{CompiledConfig, Config, literal_include_target},
+    config::{CompiledConfig, Config},
     delivery::{Correlation, send_attempt},
     runtime_worker::{self, Command},
     startup::{StartupError, WorkerInputs},
@@ -24,18 +24,12 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
-use std::{
-    num::NonZeroUsize,
-    os::fd::AsFd,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{num::NonZeroUsize, os::fd::AsFd, path::Path, sync::Arc};
 use tokio::sync::oneshot;
 
 struct Receiver {
     config: CompiledConfig,
     root: StateDirectory,
-    file: PathBuf,
     pressure: LocalReceiverAdmissionState,
 }
 
@@ -50,7 +44,7 @@ fn compile(
     group: &str,
     pipeline: &str,
     node: &str,
-) -> Result<(CompiledConfig, PathBuf), ConfigError> {
+) -> Result<CompiledConfig, ConfigError> {
     let config = Config::from_json(value.clone()).map_err(invalid)?;
     if !config.framing.force_flush_period.is_zero() {
         return Err(invalid(
@@ -66,14 +60,12 @@ fn compile(
         .compile(group, pipeline, node, Path::new(""))
         .map_err(invalid)?;
     let config = compiled.inputs().settings();
-    if config.follow_symlinks || config.include.len() != 1 {
+    if config.follow_symlinks {
         return Err(invalid(
-            "experimental filelog requires one absolute literal file and follow_symlinks: false",
+            "experimental filelog requires follow_symlinks: false",
         ));
     }
-    let file = literal_include_target(&compiled.paths().include_roots()[0], &config.include[0])
-        .ok_or_else(|| invalid("experimental filelog requires a literal include path"))?;
-    Ok((compiled, file))
+    Ok(compiled)
 }
 
 #[allow(unsafe_code)]
@@ -89,7 +81,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             .state_directory()
             .cloned()
             .ok_or_else(|| invalid("filelog requires a durable state directory"))?;
-        let (config, file) = compile(
+        let config = compile(
             &user.config,
             pipeline.pipeline_group_id().as_ref(),
             pipeline.pipeline_id().as_ref(),
@@ -101,7 +93,6 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             Receiver {
                 config,
                 root,
-                file,
                 pressure,
             },
             node,
@@ -135,7 +126,6 @@ impl local::Receiver<OtapPdata> for Receiver {
         let Receiver {
             root,
             config,
-            file,
             pressure,
         } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
@@ -159,16 +149,13 @@ impl local::Receiver<OtapPdata> for Receiver {
         let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
-                if let Ok((scanner, interval, jitter)) = scanner_rx.blocking_recv() {
-                    runtime_worker::discover(
-                        scanner,
-                        observations,
-                        discovery_intake,
-                        cancel,
-                        interval,
-                        jitter,
-                        &file,
-                    );
+                if let Ok(setup) = scanner_rx.blocking_recv()
+                    && let Err(error) =
+                        runtime_worker::discover(setup, observations, discovery_intake, cancel)
+                {
+                    // The worker group propagates termination to the receiver.
+                    // Preserve the concrete discovery failure in its join report.
+                    panic!("filelog discovery stopped: {error}");
                 }
             })
             .map_err(|e| error(e.to_string()))?;
