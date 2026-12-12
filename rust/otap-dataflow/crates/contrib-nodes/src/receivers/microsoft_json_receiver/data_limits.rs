@@ -101,13 +101,13 @@ impl Budget {
     }
 }
 
-/// Inspect caller-owned JSON before the mapper recursively clones or serializes it.
+/// Inspect caller-owned JSON and return its node count before cloning or serialization.
 /// This does not limit the caller's earlier parsing or allocation of the value.
 pub fn inspect_json(
     value: &Value,
     limits: Limits,
     budget: &mut Budget,
-) -> Result<(), DataLimitError> {
+) -> Result<usize, DataLimitError> {
     fn visit(
         value: &Value,
         depth: usize,
@@ -140,7 +140,9 @@ pub fn inspect_json(
         }
         Ok(())
     }
-    visit(value, 1, &mut 0, limits, budget)
+    let mut nodes = 0;
+    visit(value, 1, &mut nodes, limits, budget)?;
+    Ok(nodes)
 }
 
 /// Counts serialized bytes without constructing an unbounded temporary string.

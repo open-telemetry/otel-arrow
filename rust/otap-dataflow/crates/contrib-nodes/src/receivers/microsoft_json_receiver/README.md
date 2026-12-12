@@ -66,9 +66,11 @@ The orchestration entry points are deliberately separated by lifecycle stage:
    merges and validates overrides, compiles iKey policy, resolves environment
    attributes and normalizes protocol settings. Field-path matching helpers
    remain in the compiler module; filesystem operations do not.
-3. `CompiledEndpoint::map_event` inspects the parsed input and normalizes
-   headers, selects overrides from the base event name, then applies iKey
-   policy. It injects selected-rule defaults, maps fields into per-event
+3. `MappingContext::new` normalizes decoded headers once per request and rejects
+   case-insensitive duplicates. Reuse this immutable context for its events.
+4. `CompiledEndpoint::map_event` inspects the parsed input and charges the cached
+   request-metadata cost, selects overrides from the base event name, then
+   applies iKey policy. It injects selected-rule defaults, maps fields into per-event
    staging, and checks the emitted name and final size before acceptance.
    `Mapper` and the value helpers implement that field traversal; they do not
    load configuration or perform I/O.
@@ -136,6 +138,40 @@ measures compact JSON after parsing, not the original wire size. Runtime
 integration must limit encoded and decompressed bytes and enforce parser
 depth/node limits while decoding, before invoking the mapper. Post-parse
 inspection is still needed for caller-owned values and injected defaults.
+
+### Allocation and performance expectations
+
+The mapper is not allocation-free. Request-context construction moves header
+values into reusable JSON strings and normalizes their names once. Endpoint
+compilation normalizes configured header names and caches the combined
+override/drop-pattern comparison cost. The iKey validator already caches its
+comparison cost; its verdict cannot be cached per request because events can
+have different iKeys or names.
+
+Each event owns its intermediate log and emitted values. Header/resource values
+are therefore copied into each log, preserving environment < header < event
+precedence. An `apikey` header mapping must use that event's remapped key, not
+a request-wide verdict. Output accounting still charges every copy and overwrite.
+
+Missing defaults trigger at most one copy of the input event. Injection inspects
+only added defaults and accounts for new parent nodes and their actual depth,
+rather than inspecting and serializing the entire growing event per default.
+Exact-path lookup tries the longest complete dotted representation and charges
+each lookup, including fallback from incomplete prefixes.
+
+For M matcher invocations and maximum rule depth D, the matcher allocates three
+scratch buffers per invocation: `O(M)` allocation events and `O(M * D)` cumulative
+scratch elements, with `O(D)` live scratch elements per invocation. Without
+ancestor constraints, N visited fields and R active rules imply at most
+`N * R` matcher calls; ancestor constraints and precedence checks add calls.
+There are also source/default copies, sorted child-entry buffers and owned
+output. Attribute fan-out and retained-size tracking add further copies.
+A request containing K comparable events repeats the per-event work K times;
+only request metadata is prepared once. Traversal and output budgets bound
+these costs, not throughput or allocation counts. This PR does not include
+hot-path profiling or HTTP load-test evidence. Profiling representative batches,
+allocation counts and runtime responsiveness remains necessary before runtime
+integration.
 
 ## Ingestion modes
 
