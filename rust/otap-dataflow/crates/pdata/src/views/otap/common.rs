@@ -339,198 +339,101 @@ pub(crate) fn get_attribute_value<'a>(
 // CBOR without copying, so text and bytes point back into the buffer, like the OTLP RawAnyValue
 // view does for protobuf. serde_cbor writes indefinite-length maps and arrays, so both are handled.
 
-const CBOR_MAJOR_UINT: u8 = 0;
-const CBOR_MAJOR_NINT: u8 = 1;
-const CBOR_MAJOR_BYTES: u8 = 2;
-const CBOR_MAJOR_TEXT: u8 = 3;
-const CBOR_MAJOR_ARRAY: u8 = 4;
-const CBOR_MAJOR_MAP: u8 = 5;
-const CBOR_MAJOR_SIMPLE: u8 = 7;
-const CBOR_INDEFINITE: u8 = 31;
-const CBOR_BREAK: u8 = 0xff;
-const CBOR_NULL: u8 = 0xf6;
-// Maximum CBOR nesting depth scanned while measuring item boundaries. Matches serde_cbor's own
-// recursion limit.
-const CBOR_MAX_DEPTH: usize = 128;
+use crate::cbor::{
+    CBOR_BREAK, CBOR_MAJOR_ARRAY, CBOR_MAJOR_BYTES, CBOR_MAJOR_MAP, CBOR_MAJOR_NINT,
+    CBOR_MAJOR_SIMPLE, CBOR_MAJOR_TEXT, CBOR_MAJOR_UINT, CBOR_NULL, CborArg, CborCursor,
+    CborReadError, CborSimple,
+};
 
-/// Read the argument (length or immediate value) that follows a CBOR head byte, returning the
-/// argument and the number of bytes the head occupies. Indefinite heads are handled by callers.
-fn cbor_arg(buf: &[u8]) -> Option<(u64, usize)> {
-    match *buf.first()? & 0x1f {
-        info @ 0..=23 => Some((info as u64, 1)),
-        24 => Some((*buf.get(1)? as u64, 2)),
-        25 => Some((
-            u16::from_be_bytes(buf.get(1..3)?.try_into().ok()?) as u64,
-            3,
-        )),
-        26 => Some((
-            u32::from_be_bytes(buf.get(1..5)?.try_into().ok()?) as u64,
-            5,
-        )),
-        27 => Some((u64::from_be_bytes(buf.get(1..9)?.try_into().ok()?), 9)),
-        _ => None,
-    }
-}
-
-/// Whether the CBOR item at `buf[0]` uses indefinite-length encoding (as serde_cbor writes).
-fn cbor_is_indefinite(buf: &[u8]) -> bool {
-    matches!(buf.first().copied(), Some(b) if (b & 0x1f) == CBOR_INDEFINITE)
-}
-
-/// Total byte length of the single CBOR item that starts at `buf[0]`.
-fn cbor_item_len(buf: &[u8]) -> Option<usize> {
-    cbor_item_len_at_depth(buf, 0)
-}
-
-fn cbor_item_len_at_depth(buf: &[u8], depth: usize) -> Option<usize> {
-    if depth > CBOR_MAX_DEPTH {
-        return None;
-    }
-    let first = *buf.first()?;
-    let major = first >> 5;
-    let info = first & 0x1f;
-
-    if info == CBOR_INDEFINITE {
-        return match major {
-            CBOR_MAJOR_ARRAY | CBOR_MAJOR_MAP => {
-                let mut pos = 1;
-                loop {
-                    if *buf.get(pos)? == CBOR_BREAK {
-                        return pos.checked_add(1);
-                    }
-                    pos = pos.checked_add(cbor_item_len_at_depth(buf.get(pos..)?, depth + 1)?)?;
-                    if major == CBOR_MAJOR_MAP {
-                        pos =
-                            pos.checked_add(cbor_item_len_at_depth(buf.get(pos..)?, depth + 1)?)?;
-                    }
-                }
-            }
-            _ => None,
-        };
-    }
-
-    let (arg, head) = cbor_arg(buf)?;
-    match major {
-        CBOR_MAJOR_UINT | CBOR_MAJOR_NINT | CBOR_MAJOR_SIMPLE => Some(head),
-        CBOR_MAJOR_BYTES | CBOR_MAJOR_TEXT => head.checked_add(usize::try_from(arg).ok()?),
-        CBOR_MAJOR_ARRAY => {
-            let mut pos = head;
-            for _ in 0..arg {
-                pos = pos.checked_add(cbor_item_len_at_depth(buf.get(pos..)?, depth + 1)?)?;
-            }
-            Some(pos)
-        }
-        CBOR_MAJOR_MAP => {
-            let mut pos = head;
-            for _ in 0..arg {
-                pos = pos.checked_add(cbor_item_len_at_depth(buf.get(pos..)?, depth + 1)?)?;
-                pos = pos.checked_add(cbor_item_len_at_depth(buf.get(pos..)?, depth + 1)?)?;
-            }
-            Some(pos)
-        }
-        _ => None,
-    }
-}
-
-/// The `ValueType` of the CBOR item that starts at `buf[0]`. Kept consistent with
-/// `cbor_to_any_value` so values it cannot represent are reported as `Empty`.
+/// The `ValueType` of a composite CBOR value stored in `OtapAnyValueView::Serialized`.
+///
+/// Only arrays and maps are classified, matching `OtapAnyValueView`'s `as_array`/`as_kvlist`
+/// accessors so `value_type()` never contradicts `as_*()`.
 fn cbor_value_type(buf: &[u8]) -> ValueType {
-    let Some(first) = buf.first().copied() else {
+    let mut cursor = CborCursor::new(buf);
+    let Ok((major, ai)) = cursor.read_head() else {
         return ValueType::Empty;
     };
-    match first >> 5 {
-        // Only advertise Int64 when the value fits an i64, matching cbor_to_any_value.
-        CBOR_MAJOR_UINT | CBOR_MAJOR_NINT => cbor_arg(buf)
-            .and_then(|(v, _)| i64::try_from(v).ok())
-            .map_or(ValueType::Empty, |_| ValueType::Int64),
-        CBOR_MAJOR_BYTES => ValueType::Bytes,
-        CBOR_MAJOR_TEXT => ValueType::String,
-        CBOR_MAJOR_ARRAY => ValueType::Array,
-        CBOR_MAJOR_MAP => ValueType::KeyValueList,
-        CBOR_MAJOR_SIMPLE => match first & 0x1f {
-            20 | 21 => ValueType::Bool,
-            26 | 27 => ValueType::Double,
-            _ => ValueType::Empty,
-        },
+    match major {
+        CBOR_MAJOR_ARRAY if cursor.read_arg(ai).is_ok() => ValueType::Array,
+        CBOR_MAJOR_MAP if cursor.read_arg(ai).is_ok() => ValueType::KeyValueList,
         _ => ValueType::Empty,
     }
 }
 
-/// Borrow the length-prefixed byte/text payload of the CBOR item at `buf[0]`.
-fn cbor_slice(buf: &[u8]) -> Option<&[u8]> {
-    let (len, head) = cbor_arg(buf)?;
-    let len = usize::try_from(len).ok()?;
-    buf.get(head..head.checked_add(len)?)
-}
-
-/// Decode the single CBOR item at `buf[0]` into an `OtapAnyValueView`. Nested maps and arrays are
-/// returned as `Serialized` so they decode lazily on the next `as_kvlist`/`as_array` call.
-fn cbor_to_any_value(buf: &[u8]) -> OtapAnyValueView<'_> {
-    let Some(first) = buf.first().copied() else {
+/// Decode a single already-validated CBOR item slice into an `OtapAnyValueView`. Nested maps and
+/// arrays are returned as `Serialized` so they decode lazily on the next `as_kvlist`/`as_array`
+/// call without re-scanning their subtrees.
+fn decode_validated_cbor_item(buf: &[u8]) -> OtapAnyValueView<'_> {
+    let mut cursor = CborCursor::new(buf);
+    let Ok((major, ai)) = cursor.read_head() else {
         return OtapAnyValueView::Empty;
     };
-    match first >> 5 {
-        CBOR_MAJOR_UINT => cbor_arg(buf)
-            .and_then(|(v, _)| i64::try_from(v).ok())
-            .map(OtapAnyValueView::Int)
-            .unwrap_or(OtapAnyValueView::Empty),
-        CBOR_MAJOR_NINT => cbor_arg(buf)
-            .and_then(|(v, _)| i64::try_from(v).ok())
-            .and_then(|n| (-1i64).checked_sub(n))
-            .map(OtapAnyValueView::Int)
-            .unwrap_or(OtapAnyValueView::Empty),
-        CBOR_MAJOR_BYTES => cbor_slice(buf)
-            .map(OtapAnyValueView::Bytes)
-            .unwrap_or(OtapAnyValueView::Empty),
-        CBOR_MAJOR_TEXT => cbor_slice(buf)
-            .map(OtapAnyValueView::Str)
-            .unwrap_or(OtapAnyValueView::Empty),
-        CBOR_MAJOR_ARRAY | CBOR_MAJOR_MAP => cbor_item_len(buf)
-            .and_then(|len| buf.get(..len))
-            .map(OtapAnyValueView::Serialized)
-            .unwrap_or(OtapAnyValueView::Empty),
-        CBOR_MAJOR_SIMPLE => match first & 0x1f {
-            20 => OtapAnyValueView::Bool(false),
-            21 => OtapAnyValueView::Bool(true),
-            26 => buf
-                .get(1..5)
-                .and_then(|b| b.try_into().ok())
-                .map(|b| OtapAnyValueView::Double(f32::from_be_bytes(b) as f64))
-                .unwrap_or(OtapAnyValueView::Empty),
-            27 => buf
-                .get(1..9)
-                .and_then(|b| b.try_into().ok())
-                .map(|b| OtapAnyValueView::Double(f64::from_be_bytes(b)))
-                .unwrap_or(OtapAnyValueView::Empty),
+    match major {
+        CBOR_MAJOR_UINT => cursor
+            .read_uint_i64(ai)
+            .ok()
+            .flatten()
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int),
+        CBOR_MAJOR_NINT => cursor
+            .read_nint_i64(ai)
+            .ok()
+            .flatten()
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int),
+        CBOR_MAJOR_BYTES => cursor
+            .read_borrowed_bytes(ai)
+            .ok()
+            .flatten()
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Bytes),
+        CBOR_MAJOR_TEXT => cursor
+            .read_borrowed_text(ai)
+            .ok()
+            .flatten()
+            .map_or(OtapAnyValueView::Empty, |s| {
+                OtapAnyValueView::Str(s.as_bytes())
+            }),
+        CBOR_MAJOR_ARRAY | CBOR_MAJOR_MAP => OtapAnyValueView::Serialized(buf),
+        CBOR_MAJOR_SIMPLE => match cursor.read_simple_or_float(ai) {
+            Ok(CborSimple::False) => OtapAnyValueView::Bool(false),
+            Ok(CborSimple::True) => OtapAnyValueView::Bool(true),
+            Ok(CborSimple::Float(f)) => OtapAnyValueView::Double(f),
             _ => OtapAnyValueView::Empty,
         },
         _ => OtapAnyValueView::Empty,
     }
 }
 
+#[cfg(test)]
+fn cbor_to_any_value(buf: &[u8]) -> OtapAnyValueView<'_> {
+    let mut cursor = CborCursor::new(buf);
+    if cursor.skip_item().is_err() {
+        return OtapAnyValueView::Empty;
+    }
+    buf.get(..cursor.position())
+        .map_or(OtapAnyValueView::Empty, decode_validated_cbor_item)
+}
+
 /// Iterator over the elements of a CBOR-encoded array in the `ser` column.
 pub struct CborArrayIter<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    cursor: CborCursor<'a>,
     remaining: Option<u64>,
 }
 
 impl<'a> CborArrayIter<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        if cbor_is_indefinite(buf) {
-            Self {
-                buf,
-                pos: 1,
-                remaining: None,
+        let mut cursor = CborCursor::new(buf);
+        let remaining = match cursor.read_head().and_then(|(major, ai)| {
+            if major == CBOR_MAJOR_ARRAY {
+                cursor.read_arg(ai)
+            } else {
+                Err(CborReadError)
             }
-        } else {
-            let (count, head) = cbor_arg(buf).unwrap_or((0, 1));
-            Self {
-                buf,
-                pos: head,
-                remaining: Some(count),
-            }
-        }
+        }) {
+            Ok(CborArg::Indefinite) => None,
+            Ok(CborArg::Val(count)) if count <= cursor.remaining_len() as u64 => Some(count),
+            _ => Some(0),
+        };
+        Self { cursor, remaining }
     }
 }
 
@@ -541,16 +444,21 @@ impl<'a> Iterator for CborArrayIter<'a> {
         match self.remaining {
             Some(0) => return None,
             None => {
-                if *self.buf.get(self.pos)? == CBOR_BREAK {
+                if self.cursor.peek_byte()? == CBOR_BREAK {
+                    self.remaining = Some(0);
                     return None;
                 }
             }
             Some(_) => {}
         }
-        let item = self.buf.get(self.pos..)?;
-        let len = cbor_item_len(item)?;
-        let value = cbor_to_any_value(item.get(..len)?);
-        self.pos += len;
+        let start = self.cursor.position();
+        let item = self.cursor.remaining();
+        if self.cursor.skip_item_at(1).is_err() {
+            self.remaining = Some(0);
+            return None;
+        }
+        let len = self.cursor.position() - start;
+        let value = decode_validated_cbor_item(item.get(..len)?);
         if let Some(remaining) = self.remaining.as_mut() {
             *remaining -= 1;
         }
@@ -560,27 +468,25 @@ impl<'a> Iterator for CborArrayIter<'a> {
 
 /// Iterator over the entries of a CBOR-encoded key-value list in the `ser` column.
 pub struct CborMapIter<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    cursor: CborCursor<'a>,
     remaining: Option<u64>,
 }
 
 impl<'a> CborMapIter<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        if cbor_is_indefinite(buf) {
-            Self {
-                buf,
-                pos: 1,
-                remaining: None,
+        let mut cursor = CborCursor::new(buf);
+        let remaining = match cursor.read_head().and_then(|(major, ai)| {
+            if major == CBOR_MAJOR_MAP {
+                cursor.read_arg(ai)
+            } else {
+                Err(CborReadError)
             }
-        } else {
-            let (count, head) = cbor_arg(buf).unwrap_or((0, 1));
-            Self {
-                buf,
-                pos: head,
-                remaining: Some(count),
-            }
-        }
+        }) {
+            Ok(CborArg::Indefinite) => None,
+            Ok(CborArg::Val(pairs)) if pairs <= (cursor.remaining_len() / 2) as u64 => Some(pairs),
+            _ => Some(0),
+        };
+        Self { cursor, remaining }
     }
 }
 
@@ -591,26 +497,44 @@ impl<'a> Iterator for CborMapIter<'a> {
         match self.remaining {
             Some(0) => return None,
             None => {
-                if *self.buf.get(self.pos)? == CBOR_BREAK {
+                if self.cursor.peek_byte()? == CBOR_BREAK {
+                    self.remaining = Some(0);
                     return None;
                 }
             }
             Some(_) => {}
         }
-        let key_buf = self.buf.get(self.pos..)?;
-        let key_len = cbor_item_len(key_buf)?;
-        // Only text keys are supported. Any other key type would corrupt the name, so fail closed.
-        let key = match key_buf.first().copied() {
-            Some(first) if first >> 5 == CBOR_MAJOR_TEXT => cbor_slice(key_buf.get(..key_len)?)?,
-            Some(CBOR_NULL) => &[],
-            _ => return None,
+        // Only definite text keys (and null as empty key) are supported; fail closed otherwise.
+        let key = if self.cursor.peek_byte() == Some(CBOR_NULL) {
+            if self.cursor.read_byte().is_err() {
+                self.remaining = Some(0);
+                return None;
+            }
+            &[][..]
+        } else {
+            match self.cursor.read_head() {
+                Ok((CBOR_MAJOR_TEXT, ai)) => match self.cursor.read_borrowed_text(ai) {
+                    Ok(Some(s)) => s.as_bytes(),
+                    _ => {
+                        self.remaining = Some(0);
+                        return None;
+                    }
+                },
+                _ => {
+                    self.remaining = Some(0);
+                    return None;
+                }
+            }
         };
-        self.pos += key_len;
 
-        let value_buf = self.buf.get(self.pos..)?;
-        let value_len = cbor_item_len(value_buf)?;
-        let value = cbor_to_any_value(value_buf.get(..value_len)?);
-        self.pos += value_len;
+        let start = self.cursor.position();
+        let value_rem = self.cursor.remaining();
+        if self.cursor.skip_item_at(1).is_err() {
+            self.remaining = Some(0);
+            return None;
+        }
+        let len = self.cursor.position() - start;
+        let value = decode_validated_cbor_item(value_rem.get(..len)?);
 
         if let Some(remaining) = self.remaining.as_mut() {
             *remaining -= 1;
@@ -1006,27 +930,73 @@ mod tests {
         assert_eq!(cbor_to_any_value(&under).value_type(), ValueType::Empty);
     }
 
-    /// Scenario: values that cbor_to_any_value cannot represent are queried for their type.
-    /// Guarantees: cbor_value_type reports Empty so it agrees with the decoded value.
+    /// Scenario: CBOR scalars, truncated items, out-of-range integers, and indefinite strings are wrapped in `OtapAnyValueView::Serialized` or decoded as elements of a CBOR array.
+    /// Guarantees: `OtapAnyValueView::Serialized` reports `ValueType::Empty` for non-composite CBOR items so `value_type()` never contradicts `as_*()`, while decoded array elements satisfy `value_type()` <-> `as_*()` parity (including binary16 floats).
     #[test]
     fn test_cbor_value_type_matches_decoding() {
-        // Unsigned i64::MAX + 1 cannot be an i64.
+        // Non-composite CBOR values wrapped directly in Serialized report Empty so callers
+        // matching on value_type() never observe a scalar type whose as_*() returns None.
+        let in_range_int = [0x0a];
         let over = [0x1b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(cbor_value_type(&over), ValueType::Empty);
-        assert_eq!(cbor_to_any_value(&over).value_type(), ValueType::Empty);
-
-        // An in-range integer is still Int64.
-        assert_eq!(cbor_value_type(&[0x0a]), ValueType::Int64);
-
-        // Half precision floats are classified but never decoded, so they are Empty.
         let half = [0xf9, 0x3c, 0x00];
-        assert_eq!(cbor_value_type(&half), ValueType::Empty);
-        assert_eq!(cbor_to_any_value(&half).value_type(), ValueType::Empty);
-
-        // A 64-bit float is still Double.
+        let truncated_half = [0xf9, 0x3c];
         let double = [0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(cbor_value_type(&double), ValueType::Double);
-        assert_eq!(cbor_to_any_value(&double).as_double(), Some(1.0));
+        let indef_bytes = [0x5f, 0x41, 0x01, 0xff];
+        let indef_text = [0x7f, 0x61, b'a', 0xff];
+        for scalar in [
+            in_range_int.as_slice(),
+            over.as_slice(),
+            half.as_slice(),
+            truncated_half.as_slice(),
+            double.as_slice(),
+            indef_bytes.as_slice(),
+            indef_text.as_slice(),
+        ] {
+            let view = OtapAnyValueView::Serialized(scalar);
+            assert_eq!(view.value_type(), ValueType::Empty);
+            assert!(view.as_int64().is_none());
+            assert!(view.as_double().is_none());
+            assert!(view.as_string().is_none());
+            assert!(view.as_bytes().is_none());
+            assert!(view.as_bool().is_none());
+            assert!(view.as_array().is_none());
+            assert!(view.as_kvlist().is_none());
+        }
+
+        // Decoded scalar items preserve value_type() <-> as_*() parity.
+        let decoded_over = cbor_to_any_value(&over);
+        assert_eq!(decoded_over.value_type(), ValueType::Empty);
+        assert!(decoded_over.as_int64().is_none());
+
+        let decoded_half = cbor_to_any_value(&half);
+        assert_eq!(decoded_half.value_type(), ValueType::Double);
+        assert_eq!(decoded_half.as_double(), Some(1.0));
+
+        let decoded_truncated_half = cbor_to_any_value(&truncated_half);
+        assert_eq!(decoded_truncated_half.value_type(), ValueType::Empty);
+        assert!(decoded_truncated_half.as_double().is_none());
+
+        let decoded_double = cbor_to_any_value(&double);
+        assert_eq!(decoded_double.value_type(), ValueType::Double);
+        assert_eq!(decoded_double.as_double(), Some(1.0));
+
+        // Indefinite byte and text strings cannot be borrowed contiguously, so both decode as Empty.
+        for indef in [indef_bytes.as_slice(), indef_text.as_slice()] {
+            let decoded = cbor_to_any_value(indef);
+            assert_eq!(decoded.value_type(), ValueType::Empty);
+            assert!(decoded.as_bytes().is_none());
+            assert!(decoded.as_string().is_none());
+        }
+
+        // CBOR array containing 1.5 encoded as a 16-bit float decodes to Double(1.5).
+        let half_array = [0x81, 0xf9, 0x3e, 0x00];
+        let items: Vec<_> = OtapAnyValueView::Serialized(&half_array)
+            .as_array()
+            .expect("array")
+            .collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value_type(), ValueType::Double);
+        assert_eq!(items[0].as_double(), Some(1.5));
     }
 
     /// Scenario: a serialized CBOR map uses a non-text (integer) key.
@@ -1037,19 +1007,74 @@ mod tests {
         let cbor = [0xa1, 0x01, 0x02];
         let value = OtapAnyValueView::Serialized(&cbor);
         assert_eq!(value.value_type(), ValueType::KeyValueList);
-        assert!(value.as_kvlist().expect("kvlist").next().is_none());
+        let mut iter = value.as_kvlist().expect("kvlist");
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
     }
 
-    /// Scenario: a valid but pathologically deep CBOR value is scanned.
-    /// Guarantees: boundary scanning stops at the depth cap and fails closed rather than
-    /// recursing until the worker stack overflows.
+    /// Scenario: Iterate an indefinite CBOR array containing an invalid UTF-8 string followed by a valid integer.
+    /// Guarantees: `CborArrayIter` yields valid items before the malformed element and stays fused at `None` once the malformed element is encountered.
+    #[test]
+    fn test_cbor_array_iter_stays_fused_after_malformed_item() {
+        let malformed = [0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff];
+        let mut iter = OtapAnyValueView::Serialized(&malformed)
+            .as_array()
+            .expect("array");
+        assert_eq!(iter.next().and_then(|v| v.as_int64()), Some(1));
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
+    }
+
+    /// Scenario: Nested CBOR arrays and maps at `DEFAULT_MAX_DEPTH` vs `DEFAULT_MAX_DEPTH + 1` (and deeper) are iterated via `as_array()` / `as_kvlist()`.
+    /// Guarantees: Items at `DEFAULT_MAX_DEPTH` yield normally, while items at `DEFAULT_MAX_DEPTH + 1` or deeper fail closed to `None` without exceeding the depth cap.
     #[test]
     fn test_cbor_deep_nesting_fails_closed() {
-        // More nested single-element arrays than CBOR_MAX_DEPTH, wrapping a final integer.
-        let mut deep = vec![0x81u8; CBOR_MAX_DEPTH + 50];
-        deep.push(0x00);
-        let value = OtapAnyValueView::Serialized(&deep);
-        assert_eq!(value.value_type(), ValueType::Array);
-        assert!(value.as_array().expect("array").next().is_none());
+        // Exact boundary for arrays: DEFAULT_MAX_DEPTH - 1 array wrappers + scalar = DEFAULT_MAX_DEPTH.
+        let mut array_at_limit = vec![0x81u8; crate::cbor::DEFAULT_MAX_DEPTH - 1];
+        array_at_limit.push(0x00);
+        let at_limit_view = OtapAnyValueView::Serialized(&array_at_limit);
+        assert_eq!(at_limit_view.value_type(), ValueType::Array);
+        assert!(at_limit_view.as_array().expect("array").next().is_some());
+
+        // One past the limit: DEFAULT_MAX_DEPTH array wrappers + scalar = DEFAULT_MAX_DEPTH + 1.
+        let mut array_over_limit = vec![0x81u8; crate::cbor::DEFAULT_MAX_DEPTH];
+        array_over_limit.push(0x00);
+        let over_limit_view = OtapAnyValueView::Serialized(&array_over_limit);
+        assert_eq!(over_limit_view.value_type(), ValueType::Array);
+        assert!(over_limit_view.as_array().expect("array").next().is_none());
+
+        // Exact boundary for maps: outer map (1) + (DEFAULT_MAX_DEPTH - 2) arrays + scalar = DEFAULT_MAX_DEPTH.
+        let mut map_at_limit = vec![0xa1u8, 0x61, b'k'];
+        map_at_limit.extend(std::iter::repeat_n(
+            0x81u8,
+            crate::cbor::DEFAULT_MAX_DEPTH - 2,
+        ));
+        map_at_limit.push(0x00);
+        let map_at_limit_view = OtapAnyValueView::Serialized(&map_at_limit);
+        assert_eq!(map_at_limit_view.value_type(), ValueType::KeyValueList);
+        assert!(
+            map_at_limit_view
+                .as_kvlist()
+                .expect("kvlist")
+                .next()
+                .is_some()
+        );
+
+        // One past the limit for maps: outer map (1) + (DEFAULT_MAX_DEPTH - 1) arrays + scalar = DEFAULT_MAX_DEPTH + 1.
+        let mut map_over_limit = vec![0xa1u8, 0x61, b'k'];
+        map_over_limit.extend(std::iter::repeat_n(
+            0x81u8,
+            crate::cbor::DEFAULT_MAX_DEPTH - 1,
+        ));
+        map_over_limit.push(0x00);
+        let map_over_limit_view = OtapAnyValueView::Serialized(&map_over_limit);
+        assert_eq!(map_over_limit_view.value_type(), ValueType::KeyValueList);
+        assert!(
+            map_over_limit_view
+                .as_kvlist()
+                .expect("kvlist")
+                .next()
+                .is_none()
+        );
     }
 }
