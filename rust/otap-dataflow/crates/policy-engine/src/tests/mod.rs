@@ -3,6 +3,7 @@
 
 mod bitset;
 mod columnar;
+mod engine;
 mod helpers;
 mod model;
 mod otap_ops;

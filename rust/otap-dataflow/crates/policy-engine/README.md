@@ -4,11 +4,10 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 `OtapArrowRecords` log batches (tracked in [issue #4726][i4726] and
 [issue #4718][i4718]).
 
-> **Work in progress:** This crate currently provides the policy data model,
-> core matching helpers, pooled dense bitsets, the per-field required n-gram
-> string index, OTAP Arrow accessors with a streaming RFC 8949 CBOR reader,
-> and columnar SIMD predicate kernels. Policy compilation, filter orchestration,
-> and log transforms are not yet implemented.
+> **Work in progress:** This crate currently implements the policy data model,
+> policy compilation and validation, columnar predicate evaluation, and log
+> filter orchestration (`PolicyEngine`). 4-stage log transforms (`rename`,
+> `add`, `remove`, `redact`) are not yet implemented.
 
 ## Implemented
 
@@ -35,6 +34,18 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   `AnyValue` typed scalars, `logs.body` existence, root string existence,
   `SeverityNumber` (treating `0` as absent), and fixed-size `TraceId`/`SpanId`
   columns with IEEE-754 `NaN`/`-0.0` and exact `i64`/`f64` precision.
+- Atomic policy compilation (`PolicyEngine::compile`) with canonical predicate
+  deduplication, per-policy compile error isolation, and order-independent
+  duplicate policy ID rejection.
+- Per-field columnar evaluation (`field_eval`) across root log fields,
+  structured `logs.body`, and `LogAttrs`/`ResourceAttrs`/`ScopeAttrs` using
+  dictionary memoization, a 20% selectivity gate for attribute tables,
+  single-pass CBOR array streaming (`visit_cbor_path_status`), and per-policy
+  fail-open `CborReadError` tracking (including under `negate: true`).
+- Filter orchestration (`PolicyEngine::evaluate` and
+  `PolicyEngine::evaluate_filter`) with `ACTION_KEEP` overriding `ACTION_DROP`,
+  compact resource/scope ID-space conjunctions, short-circuit evaluation,
+  reusable `EvaluationScratch`, and exact `PolicyMatchStats` (`hit`/`miss`).
 - No C/C++ dependencies added by the policy matcher itself, relying only on
   crates already in `rust/otap-dataflow/Cargo.lock` (`otel-arrow-dfe-pdata`
   transitively enables `arrow-ipc` and `tonic`'s workspace `zstd` features /
@@ -42,8 +53,9 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 
 ## Not Yet Implemented & Limitations
 
-- **Evaluation engine**: Policy compilation, filter orchestration, and 4-stage
-  log transforms are not yet implemented.
+- **Log transforms**: 4-stage log transforms (`rename`, `add`, `remove`,
+  `redact`) are not yet implemented; `PolicyDefinition::LogTransform` policies
+  are currently rejected at compile time and kept inert.
 - **Unsupported policy types**: Per `policy.md` ("Conformance"),
   `MetricFilterPolicy`, `SpanSamplingPolicy`, and `Policy.custom_policy`
   (`CustomPolicy`) are modeled for compile-time rejection rather than

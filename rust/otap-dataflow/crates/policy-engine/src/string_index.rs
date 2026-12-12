@@ -4,10 +4,6 @@
 //! Per-field HIR / glob n-gram inverted index (`AhoCorasick`) and generation-stamped
 //! scan scratch buffers.
 
-// Crate-internal string index and scan scratch are exercised by unit tests until downstream engine
-// modules wire them up.
-#![allow(dead_code)]
-
 use ahash::{AHashMap, AHashSet};
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex_automata::meta::Regex as MetaRegex;
