@@ -54,12 +54,27 @@ Under those conditions, this RFC:
 
 ## Guide-level explanation
 
+### Ambient and internal entities
+
+The DFE distinguishes between two kinds of entities:
+
+- Ambient - Entities that define the environment the DFE runs in: the host,
+  container, process, service instance, NUMA nodes, cores, and so on. The DFE
+  does not create or own them. They are discovered by resource detectors or the
+  engine, provided through [entity propagation][otel-entity-propagation]
+  (`OTEL_ENTITIES`), or configured explicitly under `engine.telemetry.resource`.
+- Internal - Entities that are created, owned, and deleted by the DFE: the
+  engine, pipeline groups, pipelines, pipeline instances, nodes, ports,
+  channels, and extensions.
+
 ### DFE entity model
 
-The DFE keeps a registry of every entity it knows about. Each entity is
-described by a small set of common fields. Every other representation in this
-RFC (signal resources and scopes, data point attributes, entity events, and the
-`/api/v1/entities` API) is a projection of these fields.
+The DFE entity model describes internal entities, along with the ambient
+entities they have relationships with, such as cores. The DFE keeps a registry
+of these entities. Each entity is described by a small set of common fields.
+Every other representation in this RFC (signal resources and scopes, data point
+attributes, entity events, and the `/api/v1/entities` API) is a projection of
+these fields.
 
 #### Entity fields
 
@@ -82,18 +97,42 @@ How the `uid` maps onto the OpenTelemetry notion of entity identity is an
 
 Attributes are immutable properties about entities defined per entity type. For
 example, most entities have a navigational `id` attribute. How attributes are
-presented in OpenTelemetry signals is described in future sections.
-
-TODO(agent): Place an appropriate link to how attributes are mapped here.
+presented in OpenTelemetry signals is described in
+[Signal modeling](#signal-modeling).
 
 A status that changes over time, such as the lifecycle phase of a pipeline
 instance, its conditions, or its last heartbeat time, is not an entity
 attribute. It is reported through [Entity Events](#entity-events) and
 `/api/v1/status`.
 
+#### Containment
+
+Internal entities form a hierarchy of containment where each entity is
+`part_of` exactly one containing entity. This containment tree is rooted at the
+engine:
+
+```text
+engine
+  +-- controller_extension
+  +-- pipeline_group
+        +-- pipeline
+              +-- pipeline_instance
+                    +-- node
+                    |     +-- port
+                    +-- channel
+                    +-- pipeline_extension
+```
+
+The **containment chain** of an entity is the path from the engine to that
+entity. For example the containment chain for a node is
+`engine -> pipeline_group -> pipeline -> pipeline_instance -> node`.
+
+An entity's name is only unique within its containing entity.
+
 #### Lifetime
 
-Every entity type has a lifetime of `stable` or `ephemeral`:
+Every entity type has a lifetime of `stable` or `ephemeral`, which describes its
+lifetime relative to its containing entity:
 
 - `stable` - The entity cannot be recreated under the same name while its
   containing entity exists, so its name is unambiguous within the containing
@@ -132,81 +171,32 @@ could reasonably be grouped by it. `connected_to` fails this test and is never
 projected. Metric sets that measure a connection add the peer themselves (see
 [Data point attributes](#data-point-attributes)).
 
-#### Ambient and internal entities
-
-TODO(agent): Move this section to the top of the guide level explaination.
-The DFE entity model covers internal entities which is something that we can
-state in the DFE entity model section after we introduce this concept.
-
-The DFE distinguishes between two kinds of entities:
-
-- Ambient - Entities that define the environment the DFE runs in: the host,
-  container, process, service instance, NUMA nodes, cores, and so on. The DFE
-  does not create or own them. They are discovered by resource detectors or the
-  engine, provided through [entity propagation][otel-entity-propagation]
-  (`OTEL_ENTITIES`), or configured explicitly under `engine.telemetry.resource`.
-- Internal - Entities that are created, owned, and deleted by the DFE: the
-  engine, pipeline groups, pipelines, pipeline instances, nodes, ports,
-  channels, and extensions.
-
 #### Entity types
 
 This section contains a sample of engine entity types.
 
-TODO(agent): Remove the On scope section below.
-TODO(agent): Introduce the concept of containment tree and hierarchy separate
-from this section and before the Lifetime section. Lifetime should be explained
-in the context of containment
-
-| Type                   | Lifetime    | On scope                                  | `part_of`           | Other relationships                                    | Description                                                                                    |
-| ---------------------- | ----------- | ----------------------------------------- | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `engine`               | `ephemeral` | `engine.uid`                              | Ambient entities    |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
-| `controller_extension` | `stable`    | `controller_extension.id`                 | `engine`            |                                                        | An extension run by the engine's controller.                                                   |
-| `pipeline_group`       | `ephemeral` | `pipeline_group.uid`, `pipeline_group.id` | `engine`            |                                                        | A named group of pipelines.                                                                    |
-| `pipeline`             | `ephemeral` | `pipeline.uid`, `pipeline.id`             | `pipeline_group`    |                                                        | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.  |
-| `pipeline_instance`    | `ephemeral` | `pipeline_instance.uid`                   | `pipeline`          | `runs_on` `core`                                       | A runtime instance of a logical pipeline. Replaced on every rollout that changes the pipeline. |
-| `pipeline_extension`   | `stable`    | `pipeline_extension.id`                   | `pipeline_instance` |                                                        | An extension running inside a pipeline instance.                                               |
-| `node`                 | `stable`    | `node.id`                                 | `pipeline_instance` |                                                        | A receiver, processor, or exporter running inside a pipeline instance.                         |
-| `port`                 | `stable`    | `port.id`                                 | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
-| `channel`              | `stable`    | `channel.id`                              | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
-| `numa_node` (ambient)  | `stable`    |                                           | `host`              |                                                        | A NUMA node of the host.                                                                       |
-| `core` (ambient)       | `stable`    | `core.id`                                 | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
-
-The internal entities form a containment tree rooted at the engine:
-
-```text
-engine
-  +-- controller_extension
-  +-- pipeline_group
-        +-- pipeline
-              +-- pipeline_instance
-                    +-- node
-                    |     +-- port
-                    +-- channel
-                    +-- pipeline_extension
-```
-
-The **containment chain** of an entity is the path from the engine to that
-entity. For example the containment chain for a node is
-`engine -> pipeline_group -> pipeline -> pipeline_instance -> node`.
-
-TODO(agent): Remove the information here about pdata flows and channels.
-
-Pdata flows from a node's output port, through a channel, to the input port of
-each destination node:
-
-```text
-port (output) --connected_to--> channel --connected_to--> port (input)
-```
-
-Ports exist only to carry these connections; no signals belong to a port. A
-control channel has no sending port. It is fed by the pipeline instance's
-runtime controller and is `connected_to` the node or extension it controls.
+| Type                   | Lifetime    | `part_of`           | Other relationships                                    | Description                                                                                    |
+| ---------------------- | ----------- | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `engine`               | `ephemeral` | Ambient entities    |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
+| `controller_extension` | `stable`    | `engine`            |                                                        | An extension run by the engine's controller.                                                   |
+| `pipeline_group`       | `ephemeral` | `engine`            |                                                        | A named group of pipelines.                                                                    |
+| `pipeline`             | `ephemeral` | `pipeline_group`    |                                                        | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.  |
+| `pipeline_instance`    | `ephemeral` | `pipeline`          | `runs_on` `core`                                       | A runtime instance of a logical pipeline. Replaced on every rollout that changes the pipeline. |
+| `pipeline_extension`   | `stable`    | `pipeline_instance` |                                                        | An extension running inside a pipeline instance.                                               |
+| `node`                 | `stable`    | `pipeline_instance` |                                                        | A receiver, processor, or exporter running inside a pipeline instance.                         |
+| `port`                 | `stable`    | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
+| `channel`              | `stable`    | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
+| `numa_node` (ambient)  | `stable`    | `host`              |                                                        | A NUMA node of the host.                                                                       |
+| `core` (ambient)       | `stable`    | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
 
 ### Signal modeling
 
 Every signal belongs to exactly one entity. Its resource, scope, and data point
 attributes are derived from that entity.
+
+Entity attribute keys are prefixed with the entity type when projected onto
+signals, and an entity's `uid` is projected as `<type>.uid`. For example, the
+`id` attribute of a `port` becomes `port.id`.
 
 #### Resource
 
@@ -352,7 +342,7 @@ LogRecord:
     entity.id:
       pipeline_instance.uid: 0193a1d7-...
     entity.description:
-      deployment.generation: 2       # metadata
+      deployment_generation: 2       # metadata
       phase: Running                 # status
       conditions: [...]              # status
     entity.relationships:
@@ -432,123 +422,123 @@ periodic state events will be sent.
 
 ### `/api/v1/entities`
 
-A new `/api/v1/entities` admin endpoint returns the full list of entities in the
-registry. Each entity is reported as a flat record of its
-[entity fields](#entity-fields), with attributes grouped by their marking and
-relationships referencing their target by `uid`. Status is not included and
-remains available through `/api/v1/status`.
+A new `/api/v1/entities` admin endpoint returns every entity in the registry as
+a stream of JSON objects separated by newlines, one per entity. Each object is a
+flat record of the entity's [entity fields](#entity-fields), with a single
+attribute map and relationships referencing their target by `uid`. Attribute
+keys are not prefixed with the entity type. Status is not included and remains
+available through `/api/v1/status`.
 
 For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
 
-TODO(agent): We should remove entity type prefixes from attributes here i.e.
-change `port.id` to `id`. Transforming `id` to `port.id` should be done
-automatically as a part of the otel signal modeling process.
-
-TODO(agent): This API should report entities in a JSONL style format where each
-entity is one json object separated by newlines. No overarching object or 
-json list.
-
 ```json
 {
-  "generatedAt": "2026-12-11T18:02:06.017451374+00:00",
-  "entities": [
-    {
-      "type": "engine",
-      "uid": "0193a1c0-...",
-      "attributes": {},
-      "relationships": []
-    },
-    {
-      "type": "numa_node",
-      "uid": "0193a1c1-...",
-      "attributes": {
-        "metadata": { "numa_node.id": 0 }
-      },
-      "relationships": []
-    },
-    {
-      "type": "core",
-      "uid": "0193a1c2-...",
-      "attributes": {
-        "scope": { "core.id": 3 }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c1-..." }]
-    },
-    {
-      "type": "pipeline_group",
-      "uid": "0193a1c3-...",
-      "attributes": {
-        "scope": { "pipeline_group.id": "default" }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c0-..." }]
-    },
-    {
-      "type": "pipeline",
-      "uid": "0193a1c4-...",
-      "attributes": {
-        "scope": { "pipeline.id": "main" }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c3-..." }]
-    },
-    {
-      "type": "pipeline_instance",
-      "uid": "0193a1c5-...",
-      "attributes": {
-        "metadata": { "deployment.generation": 2 }
-      },
-      "relationships": [
-        { "type": "part_of", "uid": "0193a1c4-..." },
-        { "type": "runs_on", "uid": "0193a1c2-..." }
-      ]
-    },
-    {
-      "type": "node",
-      "uid": "0193a1c6-...",
-      "attributes": {
-        "scope": { "node.id": "recv" },
-        "metadata": { "node.urn": "urn:otel:receiver:otlp" }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c5-..." }]
-    },
-    {
-      "type": "port",
-      "uid": "0193a1c7-...",
-      "attributes": {
-        "scope": { "port.id": "default" }
-      },
-      "relationships": [
-        { "type": "part_of", "uid": "0193a1c6-..." },
-        { "type": "connected_to", "uid": "0193a1ca-..." }
-      ]
-    },
-    {
-      "type": "node",
-      "uid": "0193a1c8-...",
-      "attributes": {
-        "scope": { "node.id": "exp" },
-        "metadata": { "node.urn": "urn:otel:exporter:otlp_grpc" }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c5-..." }]
-    },
-    {
-      "type": "port",
-      "uid": "0193a1c9-...",
-      "attributes": {
-        "scope": { "port.id": "input" }
-      },
-      "relationships": [{ "type": "part_of", "uid": "0193a1c8-..." }]
-    },
-    {
-      "type": "channel",
-      "uid": "0193a1ca-...",
-      "attributes": {
-        "scope": { "channel.id": "c1" }
-      },
-      "relationships": [
-        { "type": "part_of", "uid": "0193a1c5-..." },
-        { "type": "connected_to", "uid": "0193a1c9-..." }
-      ]
-    }
+  "type": "engine",
+  "uid": "0193a1c0-...",
+  "attributes": {},
+  "relationships": []
+}
+{
+  "type": "numa_node",
+  "uid": "0193a1c1-...",
+  "attributes": {
+    "id": 0
+  },
+  "relationships": []
+}
+{
+  "type": "core",
+  "uid": "0193a1c2-...",
+  "attributes": {
+    "id": 3
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c1-..." }
+  ]
+}
+{
+  "type": "pipeline_group",
+  "uid": "0193a1c3-...",
+  "attributes": {
+    "id": "default"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c0-..." }
+  ]
+}
+{
+  "type": "pipeline",
+  "uid": "0193a1c4-...",
+  "attributes": {
+    "id": "main"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c3-..." }
+  ]
+}
+{
+  "type": "pipeline_instance",
+  "uid": "0193a1c5-...",
+  "attributes": {
+    "deployment_generation": 2
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c4-..." },
+    { "type": "runs_on", "uid": "0193a1c2-..." }
+  ]
+}
+{
+  "type": "node",
+  "uid": "0193a1c6-...",
+  "attributes": {
+    "id": "recv",
+    "urn": "urn:otel:receiver:otlp"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c5-..." }
+  ]
+}
+{
+  "type": "port",
+  "uid": "0193a1c7-...",
+  "attributes": {
+    "id": "default"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c6-..." },
+    { "type": "connected_to", "uid": "0193a1ca-..." }
+  ]
+}
+{
+  "type": "node",
+  "uid": "0193a1c8-...",
+  "attributes": {
+    "id": "exp",
+    "urn": "urn:otel:exporter:otlp_grpc"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c5-..." }
+  ]
+}
+{
+  "type": "port",
+  "uid": "0193a1c9-...",
+  "attributes": {
+    "id": "input"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c8-..." }
+  ]
+}
+{
+  "type": "channel",
+  "uid": "0193a1ca-...",
+  "attributes": {
+    "id": "c1"
+  },
+  "relationships": [
+    { "type": "part_of", "uid": "0193a1c5-..." },
+    { "type": "connected_to", "uid": "0193a1c9-..." }
   ]
 }
 ```
@@ -566,9 +556,10 @@ this RFC as an orthogonal concern, each of which can be evaluated independently.
 ### Entity declarations
 
 Entity types are declared with an `#[entity]` attribute macro. Fields are either
-attributes, marked `#[scope]` or `#[metadata]`, or relationships, marked with
-their relationship type and holding the target's `Uid`. The `uid` itself is not
-declared; it is assigned by the registry.
+attributes or relationships, marked with their relationship type and holding the
+target's `Uid`. Attributes are tagged `#[scope]` or `#[metadata]`; the tags only
+determine how an attribute maps onto OTel signals and are not part of the
+entity itself. The `uid` itself is not declared; it is assigned by the registry.
 
 ```rust
 #[entity(type = "engine", lifetime = "ephemeral")]
@@ -771,6 +762,15 @@ could later be reported as relationships if topics become entities.
   signals, which for `stable` entities do not include their `uid`.
 - Where should an entity's name (`<type>.id`) appear in entity events and
   `/api/v1/entities` output?
+- Where should descriptive attributes that do not identify a timeseries, such as
+  a pipeline instance's `deployment_generation`, be placed on signals? They are
+  tracked on the DFE entity either way. Possibilities:
+  - Scope attributes - Determined by the entity's identity, so they do not
+    change stream cardinality, but they are not identifying.
+  - `Metric.metadata` - Intended for non-identifying metadata, but repeated on
+    every metric of the entity and only available for metrics.
+  - Data point attributes - Also cardinality neutral, but repeated on every
+    data point.
 - Do contained entities (nodes, channels) get their own delete events when their
   pipeline instance is deleted, or do consumers infer their deletion through the
   containment relationship?
