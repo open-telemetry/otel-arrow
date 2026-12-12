@@ -24,6 +24,7 @@
 //! produce a result preserving the input order of the right side input, to avoid losing any rows
 //! and to also avoid having ambiguity about the result.
 //!
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -53,7 +54,7 @@ use crate::pipeline::planner::AttributesIdentifier;
 
 /// Input to the join module, representing an evaluated expression result with its scope
 /// and ID columns needed for joining.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct JoinInput {
     /// The computed values.
     pub values: ColumnarValue,
@@ -965,24 +966,25 @@ impl JoinExec for ScalarJoin {
             (&right.values, &left.values)
         };
 
+        let mut left = Cow::Borrowed(left);
+        let mut right = Cow::Borrowed(right);
+
         // When both sides are scalar there are no rows to align, so drop the ID columns and
         // produce a unit-length batch.
         if let ColumnarValue::Scalar(_) = array_col {
-            let record_side = if self.left_is_scalar { right } else { left };
-            let id_free = JoinInput {
-                values: record_side.values.clone(),
-                data_scope: record_side.data_scope.clone(),
+            let id_strip_side = if self.left_is_scalar {
+                &mut right
+            } else {
+                &mut left
+            };
+            *id_strip_side = Cow::Owned(JoinInput {
+                values: id_strip_side.values.clone(),
+                data_scope: id_strip_side.data_scope.clone(),
                 ids: None,
-                parent_ids: None,
                 scope_ids: None,
                 resource_ids: None,
-            };
-            let rb = to_join_result(&id_free, scalar_col.to_array(1)?)?;
-            return Ok(if self.left_is_scalar {
-                flip_left_right(rb)
-            } else {
-                rb
-            });
+                parent_ids: None,
+            })
         }
 
         let rows = match array_col {
@@ -991,10 +993,10 @@ impl JoinExec for ScalarJoin {
         };
 
         if self.left_is_scalar {
-            let rb = to_join_result(right, scalar_col.to_array(rows)?)?;
+            let rb = to_join_result(right.as_ref(), scalar_col.to_array(rows)?)?;
             Ok(flip_left_right(rb))
         } else {
-            to_join_result(left, scalar_col.to_array(rows)?)
+            to_join_result(left.as_ref(), scalar_col.to_array(rows)?)
         }
     }
 }
