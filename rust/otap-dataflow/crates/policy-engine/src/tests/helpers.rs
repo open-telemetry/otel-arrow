@@ -16,7 +16,18 @@ use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::{FieldExt, consts};
 
-use crate::model::ScalarValue;
+use crate::PolicyEngine;
+use crate::model::{Policy, ScalarValue};
+
+pub(super) fn compile_engine(policies: &[Policy]) -> PolicyEngine {
+    let out = PolicyEngine::compile(policies).expect("PolicyEngine compile");
+    assert!(
+        out.errors.is_empty(),
+        "unexpected policy compile errors: {:?}",
+        out.errors
+    );
+    out.engine
+}
 
 pub(super) fn encode_cbor(val: &ciborium::Value) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -233,4 +244,24 @@ pub(super) fn build_custom_test_batch(
     records.set(ArrowPayloadType::Logs, root_rb).unwrap();
     records.set(ArrowPayloadType::LogAttrs, attr_rb).unwrap();
     records
+}
+
+pub(super) fn encode_otlp_logs(
+    logs: &otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData,
+) -> OtapArrowRecords {
+    otel_arrow_dfe_pdata::encode::encode_logs_otap_batch(logs).expect("encode_logs_otap_batch")
+}
+
+pub(super) fn decode_otlp_logs(
+    records: OtapArrowRecords,
+) -> otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData {
+    use otel_arrow_dfe_pdata::TryIntoWithOptions;
+    use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
+    use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+
+    let bytes: OtlpProtoBytes = records.try_into_with_default().expect("OTAP to OTLP bytes");
+    match OtlpProtoMessage::try_from(bytes).expect("OTLP bytes to message") {
+        OtlpProtoMessage::Logs(logs) => logs,
+        other => panic!("expected LogsData, got {other:?}"),
+    }
 }
