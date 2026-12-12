@@ -78,9 +78,6 @@ Internal Entity types are major components of the dataflow engine that are
 present at runtime. An entity model is an abstraction like any other and care
 must be exercised in choosing what to model and what not to.
 
-- TODO: Add more concrete rules for entity types. Some ideas for changes are
-  proposed in the reference guide but they're not explicit rules.
-
 Entity types consisting of more than one word should join those words with an
 underscore rather than a period e.g. `pipeline_instance`.
 
@@ -93,8 +90,8 @@ Example internal entity types:
 | `pipeline`          | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.                                                                                                                |
 | `pipeline_instance` | A runtime instance of a logical pipeline. Replaced on every rollout that changes the pipeline.                                                                                                               |
 | `node`              | A receiver, processor, or exporter running inside a pipeline instance.                                                                                                                                       |
-| `port`              | An output port of a node. It exists so that each port's connection to a channel can be reported. It has no metrics of its own: the node records per-port metrics with `node.port` as a data point attribute. |
-| `channel`           | A resolved runtime channel (one queue) contained by a pipeline instance. Its endpoints are not entities of their own (see [Channels and their endpoints](#channels-and-their-endpoints)).                    |
+| `port`              | An output port of a node. It exists so that each port's connection to a channel can be reported.                                                                                                             |
+| `channel`           | A resolved runtime channel (one queue) contained by a pipeline instance.                                                                                                                                     |
 
 #### Entity hierarchy
 
@@ -135,7 +132,8 @@ next entity in its containment chain.
 
 For example, if a pipeline is deleted and recreated under the same name in the
 same pipeline group, these are different entities and need to be distinguished
-from each other.
+from each other (but note that it is a common and valid spatial re-aggregation
+to treat them as the same!).
 
 For these entities, we assign an `<entity>.uid` (a [UUID v7][uuid-v7]) when the
 entity is created. This allows us to track different incarnations of entities
@@ -239,8 +237,8 @@ Every signal belongs to an entity. The scope attributes for a signal are the
 engine-level identity of the owning entity plus the entity's navigational
 attributes.
 
-Additionally we set the scope name to the type of entity being described and all
-metric sets registered to that entity type are merged under one scope when
+Additionally, we set the scope name to the type of entity being described and
+all metric sets registered to that entity type are merged under one scope when
 reported.
 
 For example, a metric from any of a node's metric sets carries:
@@ -273,7 +271,7 @@ stream.
 ### Entity Events
 
 Logs and metrics give each internal entity's identity and stable description,
-but they leave three things out:
+but they do not handle:
 
 - State attributes
 - Explicit relationships, including other than containment
@@ -329,16 +327,15 @@ LogRecord:
     entity.report.interval: 60
 ```
 
-Note that the attributes under `entity.id` differ from scope attributes on
-signals which are a union of identifying attributes for the containment chain as
-well as descriptive navigational attributes.
+Note that the id reported under `entity.id` is the **engine-level** identity of
+the entity which is unambiguous.
+
+Note that this differs from scope attributes on signals which are a union of
+identifying attributes for the containment chain as well as descriptive
+navigational attributes.
 
 Resource attributes are also not represented here and entity events inherit the
 resource attributes from the signal resource they are contained within.
-
-- TODO: Decide whether the description should include only the entity's own
-  stable attributes, or the entity's attributes plus all attributes inherited
-  along its containment chain.
 
 #### Entity delete events
 
@@ -354,11 +351,11 @@ reasons include:
 | `failed`   | A pipeline instance stopped because of an unrecoverable error.                 |
 | `shutdown` | The engine is shutting down.                                                   |
 
-Deleting an entity implicitly deletes all relationships that involve it.
-
-- TODO: Decide whether contained entities (nodes, channels) get their own delete
-  events when their pipeline instance is deleted, or whether consumers infer
-  their deletion through a containment relationship.
+Deleting an entity implicitly deletes all relationships that involve it. 
+Whether contained entities (nodes, channels) get their own delete events when
+their pipeline instance is deleted, or whether consumers infer their deletion
+through a containment relationship is not defined in this RFC and will be
+answered separately.
 
 Note that the OpenTelemetry specification [does not
 guarantee][otel-entity-delete] that delete events are delivered. For example,
@@ -380,16 +377,12 @@ its containing entity:
 | ------------------- | ------------ | ------------------- |
 | `pipeline_group`    | `part_of`    | `engine`            |
 | `pipeline`          | `part_of`    | `pipeline_group`    |
-| `pipeline.instance` | `part_of`    | `pipeline`          |
-| `node`              | `part_of`    | `pipeline.instance` |
+| `pipeline_instance` | `part_of`    | `pipeline`          |
+| `node`              | `part_of`    | `pipeline_instance` |
 | `port`              | `part_of`    | `node`              |
-| `channel`           | `part_of`    | `pipeline.instance` |
-
-- TODO: Decide which ambient entity the `engine` relates to (`service.instance`,
-  `process`, or both), given that `service.instance.id` can be overridden by
-  users.
-- TODO: Decide whether to report relationships to cores or NUMA nodes
-- TODO: Add different extension types to this table
+| `channel`           | `part_of`    | `pipeline_instance` |
+| `controller_extension` | `part_of` | `engine` |
+| `pipeline_extension`| `part_of` | node |
 
 Connections describe how data moves between nodes, in the direction it flows.
 They are reported as `connected_to` relationships:
@@ -432,9 +425,154 @@ The configured value is reported in each state event as
 `entity.report.interval`. A value of `0` matches the OpenTelemetry meaning: no
 periodic state events will be sent.
 
-The way periodic events are spread over the interval, the behavior under
-backpressure, and the ordering guarantees are described in the
-[Reference-level explanation](#reference-level-explanation).
+### `/api/v1/entities`
+
+A new `/api/v1/entities` api will be introduced to enumerate full entity
+information. Entities are reported hierarchically according to the containment
+chain:
+
+Option 1: Flat
+
+```jsonl
+{
+    "type": "engine",
+    "uid": "0",
+    "relationships": []
+}
+{
+    "type": "pipeline_group",
+    "uid": "1",
+    "metadata": {
+        "id": "group1",    
+    },
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "0"
+        }
+    ]
+}
+{
+    "type": "pipeline",
+    "id": "pipeline1",
+    "uid": "2",
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "1"
+        }
+    ]
+}
+{
+    "type": "pipeline_instance",
+    "id": "foo",
+    "uid": "3",
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "2"
+        },
+        {
+            "type": "member_of",
+            "uid": "7",
+        }
+    ]
+}
+{
+    "type": "node",
+    "uid": "4",
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "3"
+        }
+    ]
+}
+{
+    "type": "port",
+    "uid": "5",
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "4"
+        }
+    ]
+}
+{
+    "type": "channel",
+    "uid": "6",
+    "relationships": [
+        {
+            "type": "part_of",
+            "uid": "3"
+        }
+    ]
+}
+{
+    "type": "core",
+    "uid": "7",
+    "relationships": []
+}
+```
+
+Option 2: Hierarchical
+
+```json
+{
+    "engine": {
+        "extensions": [
+            {
+                "id": "foo"
+            }
+        ],
+        "pipeline_groups": [
+            {
+                "id": "pipeline_group1",
+                "uid": "0000-..."
+                "generatedAt": "2026-12-11T18:02:06.017451374+00:00",
+                "extensions": [
+
+                ],
+                "pipelines": [
+                    {
+                        "id": "pipeline1",
+                        "uid": "0000-",
+                        "status": {
+                            ...
+                        },
+                        "nodes": [
+                            {
+                                "id": "node1",
+                                "type": "urn:otel:processor:attribute",
+                                "ports": [
+                                    "default":  
+                                ]
+                            }
+                        ],
+                        "channels": [
+                            {
+                                "id": "",
+                                "inputs": [
+                                    {
+                                        "node.id": "node1",
+                                        "node.port": "default",
+                                    }
+                                ],
+                                "outputs": [
+                                    {
+                                        "node.id": "node2",
+                                        "node.port": "input"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    },
+}
+```
 
 ### `/api/v1/status`
 
@@ -443,64 +581,6 @@ backpressure, and the ordering guarantees are described in the
   maybe be in the "unresolved questions" or "future possibilities" section
 
 ## Reference-level explanation
-
-The technical portion of the RFC. Explain the design in enough detail that:
-
-- Its interaction with existing features (crates, macros, factories, the engine,
-  xtask, CI) is clear.
-- It is reasonably clear how the feature would be implemented, and in which
-  crates.
-- Corner cases are covered by example.
-
-Return to the examples from the guide-level section and show how the detailed
-design makes them work.
-
-- TODO: UUID generation and storage. Describe where `uid`s are generated and
-  stored (attribute sets, entity registry, controller state for logical
-  pipelines and groups). Cover how a `pipeline.uid` survives rollouts while a
-  `pipeline.instance.uid` does not.
-- TODO: Event sources. Map entity registry register and unregister calls, and
-  observed state store transitions, to `entity.state` and `entity.delete`
-  events.
-- TODO: Sweeping strategy. Spread periodic state events across the report
-  interval (for example with a cursor over the entity registry) rather than
-  emitting every entity at once. Give rough volume estimates for large
-  deployments (many cores times pipelines times nodes and channels).
-- TODO: Configuration plumbing and validation for `engine.telemetry.entities`,
-  and its interaction with the internal telemetry
-
-### Merging Entity-typed scopes
-
-Today the OTLP encoder emits one scope per registered metric set:
-
-- The scope `name` is the metric set name, for example `node.output`.
-- The scope attributes are the attributes of the entity the metric set is
-  registered against.
-- Each metric name is the bare field name, for example `messages`.
-- Scopes are keyed by metric set descriptor and entity, so an entity with N
-  metric sets is reported in N scopes that repeat the same attributes. Metric
-  sets that share a name do not merge either: a node's `node.output` messages,
-  items, and size metric sets produce three scopes with identical names and
-  attributes.
-
-Instead this RFC proposes:
-
-- An entity attribute set declares its entity type:
-  `#[attribute_set(scope, name = "node.attrs", entity = "node")]`. The type is
-  exposed through `AttributeSetHandler::entity_type()` and is not part of the
-  entity's identity in the entity registry.
-- The encoder names each scope after the entity type and keys scopes by entity
-  instance, so every metric set registered against one entity is reported in one
-  scope.
-- All metric sets for the same entity type are merged under a single scope
-- Each metric name is qualified with its metric set name, for example
-  `node.output.messages`.
-
-Measured impact for this change in a pipeline with five nodes and four edges:
-
-| Raw bytes                 | Gzip bytes             | Scopes   | Data points |
-| ------------------------- | ---------------------- | -------- | ----------- |
-| 58,212 -> 42,921 (-26.3%) | 8,409 -> 8,056 (-4.2%) | 61 -> 19 | 164 -> 164  |
 
 ### Changes to existing entities and metric sets
 
@@ -511,14 +591,10 @@ this RFC as an orthogonal concern, each of which can be evaluated independently.
 
 - The reporting methods of ambient and internal entities are different and
   consumers have to interpret events to get internal DFE entities.
-- Entity events have to be interpreted in the context of their containing
-  resource. This is not documented in OpenTelemetry entities today
 - Scopes still contain some amount of redundant information that could be
   communicated by relationships instead, though it's not clear how to do this
   using existing signals.
 - Using scope name as the entity is our own invention and undocumented
-- Additional bytes for UUIDs which every entity has at least one and up to three
-  of in their containment chain.
 - Every metric name and scope name changes with
   [Entity-typed scopes](#entity-typed-scopes). This is a breaking change for
   existing dashboards and alerts on every internal metric.
@@ -528,22 +604,18 @@ this RFC as an orthogonal concern, each of which can be evaluated independently.
 
 ## Rationale and alternatives
 
-### A `uid` on every entity
-
-An earlier draft of this RFC assigned a `uid` to every internal entity,
-including nodes, channels, and extensions. This was rejected for three reasons.
-This was rejected to maintain a minimal unique id.
-
-- TODO: Explain whether `engine.uid` is necessary. It is kept because the
-  engine's containing entities are ambient and `service.instance.id` can be
-  overridden, and because it lets consumers track engine restarts over time.
-
 ### Other considerations
 
-- TODO: We should consider prefixing our entities with `dfe.` or some other
+- We should consider prefixing our entities with `dfe.` or some other
   prefix based on the final name given to the engine. There is a compelling
   reason in a lot of systems where a dfe and an otc, both with "pipelines"
   exists.
+- This RFC places every navigational attribute on the scope. A deployment could
+  instead choose to send only the identifying attributes and rely on entity events
+  to join the navigational attributes back in. That would mean moving toward the
+  UUID-only end of the [telescoping identity][otel-telescoping] spectrum. Should
+  this be configurable, and at what granularity?
+-  
 
 ## Prior art
 
@@ -557,19 +629,6 @@ prior art, say so -- new ideas are welcome.
   before merge?
 - What related issues are out of scope for this RFC and could be addressed
   independently later?
-
-### Telescoping identity on the wire
-
-This RFC places every navigational attribute on the scope. A deployment could
-instead choose to send only the identifying attributes and rely on entity events
-to join the navigational attributes back in. That would mean moving toward the
-UUID-only end of the [telescoping identity][otel-telescoping] spectrum. Should
-this be configurable, and at what granularity?
-
-## Future possibilities
-
-What natural extensions or follow-ups does this enable? This is a place to
-record ideas that are out of scope now but worth remembering.
 
 [dfe-entity-model]: ../docs/telemetry/entity-model.md
 [dfe-attributes-guide]: ../docs/telemetry/attributes-guide.md
