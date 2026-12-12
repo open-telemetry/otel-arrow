@@ -7737,6 +7737,7 @@ dependencies = [
  "otel-arrow-dfe-telemetry",
  "otel-arrow-dfe-telemetry-macros",
  "otel-arrow-dfe-test-tls-certs",
+ "parquet",
  "paste",
  "pretty_assertions",
  "prost 0.14.6",
@@ -8682,6 +8683,7 @@ dependencies = [
  "seq-macro",
  "tokio",
  "twox-hash 2.1.5",
+ "zstd 0.13.5",
 ]
 
 [[package]]
