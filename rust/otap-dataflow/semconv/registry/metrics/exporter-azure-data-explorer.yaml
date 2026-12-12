@@ -22,3 +22,23 @@ metrics:
       - otap.node.custom
       metric_set: exporter.azure_data_explorer
       availability: feature = "azure-data-explorer"
+- name: exporter.azure_data_explorer.row_too_large
+  brief: Number of source messages refused because a serialized row exceeded its byte limit.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: exporter.azure_data_explorer
+      availability: feature = "azure-data-explorer"
