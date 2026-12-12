@@ -31,8 +31,12 @@
 //! - [`config`] -- receiver-level [`Config`](config::Config) and
 //!   [`MicrosoftJsonReceiverMetrics`](config::MicrosoftJsonReceiverMetrics),
 //!   endpoint configuration, and field-mapping deserialization types.
-//! - `field_mapping` (planned) -- YAML-driven field-mapping engine: compiled
+//! - `config_files` -- shared receiver-local path confinement and capped file reads.
+//! - `startup` -- standalone route-set loading and compilation orchestration.
+//! - `data_limits` -- receiver-local traversal and serialization safeguards.
+//! - `field_mapping` -- YAML-driven field-mapping engine: compiled
 //!   representation, event overrides, and validation.
+//! - `event_mapping` -- bounded JSON-to-log mapping, independent of Arrow and HTTP.
 //! - `arrow_builder` (planned) -- config-driven Arrow record-batch builder that
 //!   converts JSON events into OTel log records.
 //! - `handler` (planned) -- per-connection HTTP request handler, CORS helpers, and
@@ -64,8 +68,15 @@ use otel_arrow_dfe_otap::pdata::OtapPdata;
 use std::sync::Arc;
 
 pub mod config;
+mod config_files;
+mod data_limits;
 mod error;
+mod event_mapping;
+mod field_mapping;
 mod ikey_filter;
+#[cfg(test)]
+mod mapping_tests;
+mod startup;
 
 pub use config::Config;
 pub use error::Error;
@@ -185,6 +196,35 @@ mod tests {
             }
         }))
         .expect("valid receiver config");
+    }
+
+    /// Scenario: engine preflight receives 64 endpoint references and then a 65th reference.
+    /// Guarantees: the route cap is checked without opening files or constructing the receiver.
+    #[test]
+    fn factory_validation_enforces_endpoint_count_before_loading() {
+        let mut endpoints: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|index| {
+                (
+                    format!("/route{index}"),
+                    json!({"config_file": "not-opened.yaml"}),
+                )
+            })
+            .collect();
+        (MICROSOFT_JSON_RECEIVER.validate_config)(&json!({
+            "listening_addr": "127.0.0.1:4319",
+            "endpoints": endpoints,
+        }))
+        .expect("64 routes validate without filesystem access");
+        _ = endpoints.insert(
+            "/overflow".into(),
+            json!({"config_file": "not-opened.yaml"}),
+        );
+        let error = (MICROSOFT_JSON_RECEIVER.validate_config)(&json!({
+            "listening_addr": "127.0.0.1:4319",
+            "endpoints": endpoints,
+        }))
+        .expect_err("65 routes must fail preflight");
+        assert!(error.to_string().contains("endpoint count"), "{error}");
     }
 
     /// Scenario: factory validation receives a configuration with no listener address.
