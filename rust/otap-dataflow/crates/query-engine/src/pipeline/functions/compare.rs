@@ -193,13 +193,17 @@ mod test {
         ];
 
         let logs_data = LogsData {
-            resource_logs: vec![otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ResourceLogs {
-                scope_logs: vec![otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ScopeLogs {
-                    log_records,
+            resource_logs: vec![
+                otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ResourceLogs {
+                    scope_logs: vec![
+                        otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ScopeLogs {
+                            log_records,
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }],
+                },
+            ],
         };
 
         // this query exercises scalar-scalar comparison (contains((now() as String), "t") ==
