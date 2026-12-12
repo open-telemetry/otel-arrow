@@ -859,6 +859,68 @@ mod test {
         test_simple_attrs_filter::<OplParser>().await;
     }
 
+    /// Scenario: filter multiple log records with an expression where one side evaluates against
+    /// the record scope and the other calls the zero-arg `now()` UDF, which yields a scalar at
+    /// runtime, with `now()` on either side of the comparison.
+    /// Guarantees: a scalar value joins against a per-row column by broadcasting rather than
+    /// failing the join when there is more than one row.
+    /// Regression test for https://github.com/open-telemetry/otel-arrow/issues/5122.
+    #[tokio::test]
+    async fn test_filter_expression_with_now_scalar_opl_parser() {
+        let log_records = vec![
+            LogRecord::build()
+                .time_unix_nano(1u64)
+                .event_name("1")
+                .attributes(vec![KeyValue::new("int", AnyValue::new_int(1))])
+                .finish(),
+            LogRecord::build()
+                .time_unix_nano(2u64)
+                .event_name("2")
+                .attributes(vec![KeyValue::new("int", AnyValue::new_int(2))])
+                .finish(),
+            LogRecord::build()
+                .time_unix_nano(3u64)
+                .event_name("3")
+                .attributes(vec![KeyValue::new("int", AnyValue::new_int(3))])
+                .finish(),
+        ];
+
+        // now() dwarfs each record's tiny timestamp-plus-attribute sum, so every row passes. now()
+        // is on the right here.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where ((time_unix_nano as Integer) + attributes["int"]) < (now() as Integer)"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            result.resource_logs[0].scope_logs[0].log_records.len(),
+            log_records.len()
+        );
+
+        // Same comparison with now() on the left.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where (now() as Integer) > ((time_unix_nano as Integer) + attributes["int"])"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            result.resource_logs[0].scope_logs[0].log_records.len(),
+            log_records.len()
+        );
+
+        // The same root cause is reachable through an arithmetic expression; evaluating it over
+        // multiple rows must also succeed.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where ((time_unix_nano as Integer) + attributes["int"]) + (now() as Integer) > 0"#,
+            to_logs_data(log_records.clone()),
+        )
+        .await;
+        assert_eq!(
+            result.resource_logs[0].scope_logs[0].log_records.len(),
+            log_records.len()
+        );
+    }
+
     #[tokio::test]
     async fn test_simple_filter_logs_body() {
         let input = vec![

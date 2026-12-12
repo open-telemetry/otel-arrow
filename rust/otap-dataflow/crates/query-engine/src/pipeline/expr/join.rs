@@ -144,6 +144,13 @@ pub fn join<'a>(
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
+        (_, _) if matches!(right.values, ColumnarValue::Scalar(_)) => {
+            let join_exec = ScalarJoin {
+                left_is_scalar: false,
+            };
+            let join_result = join_exec.join(left, right, otap_batch)?;
+            Ok((join_result, left.data_scope.clone()))
+        }
         (DataScope::StaticScalar, _) => {
             let join_exec = ScalarJoin {
                 left_is_scalar: true,
@@ -151,7 +158,13 @@ pub fn join<'a>(
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, right.data_scope.clone()))
         }
-
+        (_, _) if matches!(left.values, ColumnarValue::Scalar(_)) => {
+            let join_exec = ScalarJoin {
+                left_is_scalar: true,
+            };
+            let join_result = join_exec.join(left, right, otap_batch)?;
+            Ok((join_result, right.data_scope.clone()))
+        }
         // handle special case where both sides have same source/row order
         (left_scope, right_scope) if left_scope == right_scope => {
             let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;

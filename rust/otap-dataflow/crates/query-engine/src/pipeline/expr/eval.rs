@@ -1444,7 +1444,7 @@ pub(crate) fn align_value_to_record(
     otap_batch: &OtapArrowRecords,
 ) -> Result<ScopedValue> {
     let left_input = JoinInput::new(
-        ColumnarValue::Scalar(ScalarValue::Null),
+        ColumnarValue::Array(Arc::new(NullArray::new(record_rb.num_rows()))),
         Rc::new(DataScope::Record(record_scope)),
         record_rb,
     );
