@@ -1698,6 +1698,89 @@ fn onecollector_trace_context_and_allowed_keys() {
     }
 }
 
+/// Scenario: the shipped OneCollector mapping receives valid, zero, or overlong trace context.
+/// Guarantees: truncation cannot turn an invalid identifier into a different valid identifier; zero IDs remain absent.
+#[test]
+fn onecollector_identifiers_are_checked_before_truncation() {
+    let ep = endpoint(include_str!("onecollector-1ds-endpoint.yaml"));
+    for (field, digits) in [("traceId", 32), ("spanId", 16)] {
+        for raw in ["1".repeat(digits + 1), format!("{}z", "1".repeat(digits))] {
+            let event = json!({"name": "Test.Event", "ext": {"dt": {field: raw}}});
+            assert!(matches!(
+                ep.map_event(&event, &MappingContext::default()),
+                Err(MappingError::Rejected(_))
+            ));
+        }
+        let valid = accepted(
+            &ep,
+            json!({"name": "Test.Event", "ext": {"dt": {field: "1".repeat(digits)}}}),
+        );
+        if field == "traceId" {
+            assert_eq!(valid.trace_id, Some([0x11; 16]));
+        } else {
+            assert_eq!(valid.span_id, Some([0x11; 8]));
+        }
+        let zero = accepted(
+            &ep,
+            json!({"name": "Test.Event", "ext": {"dt": {field: "0".repeat(digits)}}}),
+        );
+        assert_eq!(zero.trace_id, None);
+        assert_eq!(zero.span_id, None);
+    }
+}
+
+/// Scenario: a longer dotted prefix lacks a required browser field that exists under a shorter nested prefix.
+/// Guarantees: required-field lookup tries shorter prefixes and accepts the longest complete representation.
+#[test]
+fn browser_required_lookup_falls_back_from_incomplete_dotted_prefixes() {
+    let ep = endpoint(include_str!("azure-monitor-browser-events.yaml"));
+    let log = accepted(
+        &ep,
+        json!({
+            "name": "Microsoft.ApplicationInsights.Message",
+            "data.baseData": {"ver": 2},
+            "data": {"baseData": {"message": "hello"}}
+        }),
+    );
+    assert_eq!(log.attributes["ai.baseData.message"], "hello");
+}
+
+/// Scenario: trace or span identifiers are emitted by an additional target, with or without a transform.
+/// Guarantees: field truncation cannot silently alter an additional identifier before semantic validation.
+#[test]
+fn additional_identifiers_cannot_use_truncated_source_strings() {
+    for (kind, digits) in [("trace_id", 32), ("span_id", 16)] {
+        for transform in [None, Some(json!({"kind": "format", "template": "{value}"}))] {
+            let mut also = json!({"target": {"kind": kind}});
+            if let Some(transform) = transform {
+                also["transform"] = transform;
+            }
+            let config = serde_json::from_value(json!({
+                "rules": [{
+                    "path": "id",
+                    "validate": {"expected_type": "string", "max_length": digits},
+                    "also": [also]
+                }]
+            }))
+            .expect("config");
+            let ep = CompiledEndpoint::compile(&config, None, &no_environment).expect("compile");
+            assert!(matches!(
+                ep.map_event(
+                    &json!({"id": "1".repeat(digits + 1)}),
+                    &MappingContext::default(),
+                ),
+                Err(MappingError::Rejected(_))
+            ));
+            let valid = accepted(&ep, json!({"id": "1".repeat(digits)}));
+            if kind == "trace_id" {
+                assert_eq!(valid.trace_id, Some([0x11; 16]));
+            } else {
+                assert_eq!(valid.span_id, Some([0x11; 8]));
+            }
+        }
+    }
+}
+
 /// Scenario: exact and overlapping glob overrides replace and overlay nested base rules.
 /// Guarantees: exact wins, then longest prefix; metadata overlays preserve targets and inheritance can be disabled.
 #[test]
@@ -1785,10 +1868,12 @@ rules:
         _ => no_environment(name),
     })
     .expect("compile");
-    let context = MappingContext {
-        headers: BTreeMap::from([("x-SERVICE".into(), "header".into())]),
-        origin: None,
-    };
+    let context = MappingContext::new(
+        BTreeMap::from([("x-SERVICE".into(), "header".into())]),
+        None,
+        ep.limits,
+    )
+    .expect("request context");
     let MappingOutcome::Accepted(log) = ep.map_event(&json!({}), &context).expect("header") else {
         panic!("accepted");
     };
@@ -1820,6 +1905,7 @@ header_mappings:
 ikey_filter:
   keys:
     old: { action: accept, remap_ikey: new }
+    different: { action: accept, remap_ikey: other }
     ignore: { action: ignore }
     reject: { action: reject }
     origin: { action: accept, require_origin: true, allowed_origins: ["https://example.com"] }
@@ -1828,11 +1914,26 @@ ikey_filter:
     let log = accepted(&ep, json!({"name": "M.AI.old.Event", "iKey": "old"}));
     assert_eq!(log.event_name.as_deref(), Some("M.AI.Event"));
     assert_eq!(log.resource["ms.iKey"], "new");
-    let context = MappingContext {
-        headers: BTreeMap::from([("APIKEY".into(), "old".into())]),
-        origin: None,
-    };
+    let context = MappingContext::new(
+        BTreeMap::from([("APIKEY".into(), "old".into())]),
+        None,
+        ep.limits,
+    )
+    .expect("request context");
     let MappingOutcome::Accepted(log) = ep.map_event(&json!({}), &context).expect("header key")
+    else {
+        panic!("accepted");
+    };
+    assert_eq!(log.attributes["header.key"], "new");
+    let MappingOutcome::Accepted(log) = ep
+        .map_event(&json!({"iKey": "different"}), &context)
+        .expect("event key takes precedence")
+    else {
+        panic!("accepted");
+    };
+    assert_eq!(log.attributes["header.key"], "other");
+    assert_eq!(log.resource["ms.iKey"], "other");
+    let MappingOutcome::Accepted(log) = ep.map_event(&json!({}), &context).expect("reuse context")
     else {
         panic!("accepted");
     };
@@ -2470,13 +2571,12 @@ rules:
 /// Guarantees: ambiguous headers and invalid environment values are surfaced rather than silently selecting or omitting data.
 #[test]
 fn context_errors_are_not_hidden() {
-    let ep = endpoint("{}");
-    let context = MappingContext {
-        headers: BTreeMap::from([("X-Key".into(), "a".into()), ("x-key".into(), "b".into())]),
-        origin: None,
-    };
     assert!(matches!(
-        ep.map_event(&json!({}), &context),
+        MappingContext::new(
+            BTreeMap::from([("X-Key".into(), "a".into()), ("x-key".into(), "b".into())]),
+            None,
+            Limits::default(),
+        ),
         Err(MappingError::Rejected(_))
     ));
     let config = serde_yaml::from_str("env_resource_attrs: { ENV: resource }").expect("config");
@@ -2680,6 +2780,115 @@ rules:
         ep.map_event(&json!({}), &MappingContext::default()),
         Err(MappingError::Limit("value nodes"))
     );
+    let ep = CompiledEndpoint::with_limits(
+        &config,
+        None,
+        &no_environment,
+        Limits {
+            nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .expect("compile");
+    assert_eq!(
+        accepted(&ep, json!({})).body,
+        Some(json!({"a": [1], "b": [2]}))
+    );
+}
+
+/// Scenario: many required defaults are injected alongside a large unmapped source field.
+/// Guarantees: default work is incremental, not a full source rescan per default, and the caller's event stays unchanged.
+#[test]
+fn defaults_do_not_reinspect_the_entire_event() {
+    let config = serde_json::from_value(json!({
+        "unmapped": {"mode": "drop"},
+        "rules": (0..16).map(|i| json!({
+            "path": format!("field{i}"),
+            "required": {"on_missing": "default", "default_value": i},
+            "target": {"kind": "attribute"}
+        })).collect::<Vec<_>>()
+    }))
+    .expect("config");
+    let ep = CompiledEndpoint::with_limits(
+        &config,
+        None,
+        &no_environment,
+        Limits {
+            work: 1024 * 1024,
+            ..Limits::default()
+        },
+    )
+    .expect("compile");
+    let event = json!({"payload": "x".repeat(64 * 1024)});
+    let MappingOutcome::Accepted(log) = ep
+        .map_event(&event, &MappingContext::default())
+        .expect("incremental default work")
+    else {
+        panic!("accepted");
+    };
+    assert_eq!(log.attributes.len(), 16);
+    for i in 0..16 {
+        assert_eq!(log.attributes[&format!("field{i}")], i);
+    }
+    assert_eq!(event.as_object().expect("source object").len(), 1);
+}
+
+/// Scenario: defaults introduce intermediate parents or use an existing literal dotted parent.
+/// Guarantees: new parents count toward the node limit, and depth follows actual JSON nesting rather than path segments.
+#[test]
+fn default_parent_nodes_and_depth_are_bounded() {
+    let config = serde_yaml::from_str(
+        "rules: [{ path: a.b.c, required: { on_missing: default, default_value: 1 } }]",
+    )
+    .expect("config");
+    for (limits, source, expected) in [
+        (
+            Limits {
+                nodes: 3,
+                ..Limits::default()
+            },
+            json!({}),
+            Err(MappingError::Limit("value nodes")),
+        ),
+        (
+            Limits {
+                depth: 3,
+                ..Limits::default()
+            },
+            json!({}),
+            Err(MappingError::Limit("nesting depth")),
+        ),
+        (
+            Limits {
+                nodes: 3,
+                depth: 3,
+                ..Limits::default()
+            },
+            json!({"a.b": {}}),
+            Ok(json!({"a.b": {"c": 1}})),
+        ),
+        (
+            Limits {
+                nodes: 4,
+                depth: 4,
+                ..Limits::default()
+            },
+            json!({}),
+            Ok(json!({"a": {"b": {"c": 1}}})),
+        ),
+    ] {
+        let ep =
+            CompiledEndpoint::with_limits(&config, None, &no_environment, limits).expect("compile");
+        let actual = ep
+            .map_event(&source, &MappingContext::default())
+            .map(|outcome| {
+                let MappingOutcome::Accepted(log) = outcome else {
+                    panic!("accepted");
+                };
+                log.body.expect("default body")
+            });
+        assert_eq!(actual, expected);
+    }
 }
 
 /// Scenario: an input contains a dotted key with more virtual path segments than allowed.

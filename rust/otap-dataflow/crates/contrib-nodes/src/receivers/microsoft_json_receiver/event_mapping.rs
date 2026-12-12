@@ -55,11 +55,42 @@ pub(crate) enum MappingOutcome {
     Dropped(DropReason),
 }
 
-/// Headers have already been decoded by the caller; names are case-insensitive.
+/// Immutable request metadata, normalized once and reused for all request events.
 #[derive(Debug, Default)]
 pub(crate) struct MappingContext {
-    pub headers: BTreeMap<String, String>,
-    pub origin: Option<String>,
+    headers: BTreeMap<String, Value>,
+    origin: Option<String>,
+    work: usize,
+}
+
+impl MappingContext {
+    /// Normalize decoded header names, rejecting duplicates before event processing.
+    /// Cache their byte cost; every event still consumes its own work allowance.
+    pub fn new(
+        headers: BTreeMap<String, String>,
+        origin: Option<String>,
+        limits: Limits,
+    ) -> Result<Self, MappingError> {
+        let mut budget = Budget::new(limits.work);
+        let mut normalized = BTreeMap::new();
+        for (mut key, value) in headers {
+            budget.charge(key.len() + value.len() + 1)?;
+            key.make_ascii_lowercase();
+            if normalized.insert(key, Value::String(value)).is_some() {
+                return Err(MappingError::Rejected(
+                    "duplicate case-insensitive header".into(),
+                ));
+            }
+        }
+        if let Some(origin) = &origin {
+            budget.charge(origin.len())?;
+        }
+        Ok(Self {
+            headers: normalized,
+            origin,
+            work: limits.work - budget.remaining(),
+        })
+    }
 }
 
 impl CompiledEndpoint {
@@ -67,7 +98,7 @@ impl CompiledEndpoint {
     ///
     /// The caller must bound encoded/decompressed input and parsing allocations.
     /// Processing order:
-    /// 1. Inspect the input and normalize caller-supplied headers.
+    /// 1. Inspect the input and charge the prepared request metadata.
     /// 2. Select overrides from the base event name, then apply iKey policy.
     /// 3. Inject selected-rule defaults and map fields into disposable staging.
     /// 4. Check the emitted name and final size before returning an accepted log.
@@ -80,7 +111,7 @@ impl CompiledEndpoint {
         context: &MappingContext,
     ) -> Result<MappingOutcome, MappingError> {
         let mut budget = Budget::new(self.limits.work);
-        inspect_json(event, self.limits, &mut budget)?;
+        let mut nodes = inspect_json(event, self.limits, &mut budget)?;
         if !event.is_object() {
             return Err(MappingError::Rejected("expected a JSON object".into()));
         }
@@ -92,27 +123,12 @@ impl CompiledEndpoint {
         let event_bytes = json_size(event, event_limit)?;
         budget.charge(event_bytes)?;
 
-        let mut headers = BTreeMap::new();
-        for (key, value) in &context.headers {
-            budget.charge(key.len() + value.len() + 1)?;
-            if headers
-                .insert(key.to_ascii_lowercase(), value.as_str())
-                .is_some()
-            {
-                return Err(MappingError::Rejected(
-                    "duplicate case-insensitive header".into(),
-                ));
-            }
-        }
-        if let Some(origin) = &context.origin {
-            budget.charge(origin.len())?;
-        }
+        budget.charge(context.work)?;
         // Select overrides from the base event-name transform, before key remapping.
         let mut selector = None;
         for rule in &self.rules {
-            budget.charge(path_work(&rule.path))?;
             if let Some(target @ MappingTarget::EventName { .. }) = &rule.rule.target
-                && let Some(value) = resolve(event, &rule.path)
+                && let Some(value) = resolve(event, &rule.path, &mut budget)?
             {
                 let value = validate(value, rule.rule.validate.as_ref(), &mut budget)?;
                 if let Some(value) = value {
@@ -121,12 +137,7 @@ impl CompiledEndpoint {
                 }
             }
         }
-        for entry in &self.overrides {
-            budget.charge(entry.pattern.len() + 1)?;
-        }
-        for pattern in &self.config.drop_events {
-            budget.charge(pattern.len() + 1)?;
-        }
+        budget.charge(self.event_pattern_work)?;
         let selected = selector.as_deref().and_then(|name| {
             self.overrides
                 .iter()
@@ -142,7 +153,7 @@ impl CompiledEndpoint {
         let key = event
             .get("iKey")
             .and_then(Value::as_str)
-            .or_else(|| headers.get("apikey").copied());
+            .or_else(|| context.headers.get("apikey").and_then(Value::as_str));
         let remap = if let Some(validator) = &self.ikey_validator {
             budget.charge(validator.comparison_work())?;
             match validator.check(key, selector.as_deref(), context.origin.as_deref()) {
@@ -167,9 +178,8 @@ impl CompiledEndpoint {
         // Inject defaults before the single mapping pass, so nested defaults
         // obey the same validation, allowed-key and unmapped policies.
         for rule in rules {
-            budget.charge(path_work(&rule.path))?;
             if let Some(required) = &rule.rule.required
-                && resolve(&logical, &rule.path).is_none()
+                && resolve(&logical, &rule.path, &mut budget)?.is_none()
             {
                 match required.on_missing {
                     OnMissing::Reject => {
@@ -184,14 +194,22 @@ impl CompiledEndpoint {
                             .as_ref()
                             .ok_or_else(|| MappingError::Config("missing default value".into()))?;
                         budget.charge(json_size(default, self.limits.output_bytes)?)?;
-                        insert_default(logical.to_mut(), &rule.path, default)?;
-                        inspect_json(&logical, self.limits, &mut budget)?;
-                        budget.charge(json_size(&logical, budget.remaining())?)?;
+                        if matches!(logical, Cow::Borrowed(_)) {
+                            budget.charge(event_bytes)?;
+                        }
+                        insert_default(
+                            logical.to_mut(),
+                            &rule.path,
+                            default,
+                            self.limits,
+                            &mut budget,
+                            &mut nodes,
+                            1,
+                        )?;
                     }
                 }
             }
         }
-        inspect_json(&logical, self.limits, &mut budget)?;
         let mut state = Mapper {
             endpoint: self,
             ancestor_constraints,
@@ -210,19 +228,18 @@ impl CompiledEndpoint {
             state.attribute(true, key, value)?;
         }
         for mapping in &self.config.header_mappings {
-            let header = mapping.header.to_ascii_lowercase();
-            if let Some(value) = headers.get(&header) {
-                let value = if header == "apikey" {
-                    remap.as_deref().unwrap_or(value)
+            let header = &mapping.header;
+            if let Some(value) = context.headers.get(header) {
+                let replacement;
+                let value = if header == "apikey"
+                    && let Some(remap) = &remap
+                {
+                    replacement = Value::String(remap.clone());
+                    &replacement
                 } else {
                     value
                 };
-                state.target(
-                    &mapping.target,
-                    &Value::String(value.to_string()),
-                    &[header],
-                    None,
-                )?;
+                state.target(&mapping.target, value, std::slice::from_ref(header), None)?;
             }
         }
         let (body, _) = state.walk(&logical, &mut Vec::new(), rules, false)?;
@@ -375,6 +392,26 @@ impl Mapper<'_> {
                     if !allowed_child(keys, key, &mut self.budget)? {
                         return Err(MappingError::Rejected(format!("unlisted child key {key}")));
                     }
+                }
+            }
+            // Truncation must not change an identifier, including before an
+            // additional target's transform gets to inspect the source.
+            if rule
+                .validate
+                .as_ref()
+                .and_then(|v| v.max_length)
+                .is_some_and(|max| value.as_str().is_some_and(|raw| raw.len() > max))
+            {
+                self.budget.charge(rule.also.len() + 1)?;
+                if rule
+                    .target
+                    .iter()
+                    .chain(rule.also.iter().map(|also| &also.target))
+                    .any(|target| matches!(target, MappingTarget::TraceId | MappingTarget::SpanId))
+                {
+                    return Err(MappingError::Rejected(
+                        "identifier field length limit".into(),
+                    ));
                 }
             }
             validated = validate(value, rule.validate.as_ref(), &mut self.budget)?;
@@ -787,13 +824,10 @@ fn event_name(
         let match_path = strip
             .match_field()
             .map(|p| p.split('.').map(str::to_owned).collect::<Vec<_>>());
-        if let Some(path) = &match_path {
-            budget.charge(path_work(path))?;
-        }
-        let field = match_path
-            .as_ref()
-            .and_then(|path| resolve(event, path))
-            .and_then(Value::as_str);
+        let field = match &match_path {
+            Some(path) => resolve(event, path, budget)?.and_then(Value::as_str),
+            None => None,
+        };
         let mut offset = 0;
         for (index, segment) in raw.split('.').enumerate() {
             if index == strip.index() {
@@ -873,29 +907,37 @@ fn hex_id<const N: usize>(value: &Value) -> Result<Option<[u8; N]>, MappingError
     Ok(id.iter().any(|byte| *byte != 0).then_some(id))
 }
 
-/// Literal dotted keys take precedence over nested traversal at each level.
-fn resolve<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+/// Prefer the longest complete dotted-key match, falling back from dead ends.
+/// Charge every attempted lookup, including backtracking, before allocating keys.
+fn resolve<'a>(
+    value: &'a Value,
+    path: &[String],
+    budget: &mut Budget,
+) -> Result<Option<&'a Value>, MappingError> {
+    budget.charge(1)?;
     if path.is_empty() {
-        return Some(value);
+        return Ok(Some(value));
     }
     for length in (1..=path.len()).rev() {
-        if let Some(child) = value.get(path[..length].join(".")) {
-            return resolve(child, &path[length..]);
+        budget.charge(path[..length].iter().map(|part| part.len() + 1).sum())?;
+        if let Some(child) = value.get(path[..length].join("."))
+            && let Some(found) = resolve(child, &path[length..], budget)?
+        {
+            return Ok(Some(found));
         }
     }
-    None
+    Ok(None)
 }
 
-fn path_work(path: &[String]) -> usize {
-    path.iter()
-        .map(String::len)
-        .sum::<usize>()
-        .saturating_add(path.len())
-        .saturating_mul(path.len().saturating_add(1))
-        .saturating_add(1)
-}
-
-fn insert_default(value: &mut Value, path: &[String], default: &Value) -> Result<(), MappingError> {
+fn insert_default(
+    value: &mut Value,
+    path: &[String],
+    default: &Value,
+    limits: Limits,
+    budget: &mut Budget,
+    nodes: &mut usize,
+    depth: usize,
+) -> Result<(), MappingError> {
     if path.is_empty() {
         return Err(MappingError::Config("empty default path".into()));
     }
@@ -903,15 +945,81 @@ fn insert_default(value: &mut Value, path: &[String], default: &Value) -> Result
         .as_object_mut()
         .ok_or_else(|| MappingError::Rejected("default field has a non-object parent".into()))?;
     if path.len() == 1 {
+        budget.charge(path[0].len() + 1)?;
+        let added = inspect_json(
+            default,
+            Limits {
+                nodes: limits.nodes.saturating_sub(*nodes),
+                depth: limits.depth.saturating_sub(depth),
+                ..limits
+            },
+            budget,
+        )?;
+        *nodes += added;
         _ = map.insert(path[0].clone(), default.clone());
         return Ok(());
     }
     // Honor dotted literal parent keys using the same precedence as lookup.
-    let length = (1..path.len())
-        .rev()
-        .find(|n| map.contains_key(&path[..*n].join(".")))
-        .unwrap_or(1);
+    let mut length = 1;
+    for candidate in (1..path.len()).rev() {
+        budget.charge(path[..candidate].iter().map(|part| part.len() + 1).sum())?;
+        if map.contains_key(&path[..candidate].join(".")) {
+            length = candidate;
+            break;
+        }
+    }
+    budget.charge(path[..length].iter().map(|part| part.len() + 1).sum())?;
     let key = path[..length].join(".");
-    let child = map.entry(key).or_insert_with(|| Value::Object(Map::new()));
-    insert_default(child, &path[length..], default)
+    let child = match map.entry(key) {
+        serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
+        serde_json::map::Entry::Vacant(entry) => {
+            if depth >= limits.depth {
+                return Err(MappingError::Limit("nesting depth"));
+            }
+            if *nodes >= limits.nodes {
+                return Err(MappingError::Limit("value nodes"));
+            }
+            budget.charge(1)?;
+            *nodes += 1;
+            entry.insert(Value::Object(Map::new()))
+        }
+    };
+    insert_default(
+        child,
+        &path[length..],
+        default,
+        limits,
+        budget,
+        nodes,
+        depth + 1,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Scenario: a longer dotted prefix succeeds or is a dead end before a shorter prefix resolves.
+    /// Guarantees: complete dotted matches win and fallback lookups consume additional bounded traversal work.
+    #[test]
+    fn complete_path_lookup_precedence_and_work() {
+        let path = vec!["a".into(), "b".into(), "c".into()];
+        let direct = json!({"a.b": {"c": 1}, "a": {"b": {"c": 2}}});
+        let fallback = json!({"a.b": {"other": 1}, "a": {"b": {"c": 2}}});
+        let mut budget = Budget::new(1024);
+        assert_eq!(
+            resolve(&direct, &path, &mut budget).expect("direct lookup"),
+            Some(&json!(1))
+        );
+        let direct_work = 1024 - budget.remaining();
+        assert_eq!(
+            resolve(&fallback, &path, &mut Budget::new(direct_work)),
+            Err(MappingError::Limit("traversal work"))
+        );
+        assert_eq!(
+            resolve(&fallback, &path, &mut Budget::new(1024)).expect("fallback"),
+            Some(&json!(2))
+        );
+    }
 }

@@ -146,6 +146,7 @@ pub(crate) struct CompiledEndpoint {
     pub overrides: Vec<CompiledOverride>,
     pub ikey_validator: Option<IkeyValidator>,
     pub env_resource_attrs: BTreeMap<String, serde_json::Value>,
+    pub event_pattern_work: usize,
     pub limits: Limits,
 }
 
@@ -277,6 +278,13 @@ impl CompiledEndpoint {
         for pattern in &config.drop_events {
             validate_pattern(pattern)?;
         }
+        let event_pattern_work = overrides
+            .iter()
+            .map(|entry| entry.pattern.as_str())
+            .chain(config.drop_events.iter().map(String::as_str))
+            .fold(0usize, |work, pattern| {
+                work.saturating_add(pattern.len()).saturating_add(1)
+            });
         for mapping in &config.header_mappings {
             if mapping.header.is_empty()
                 || !mapping.header.bytes().all(is_http_token_byte)
@@ -322,6 +330,9 @@ impl CompiledEndpoint {
             }
         }
         let mut config = config.clone();
+        for mapping in &mut config.header_mappings {
+            mapping.header.make_ascii_lowercase();
+        }
         if config.allowed_methods.is_empty() {
             config.allowed_methods.push("POST".into());
         }
@@ -377,6 +388,7 @@ impl CompiledEndpoint {
             overrides,
             ikey_validator,
             env_resource_attrs,
+            event_pattern_work,
             limits,
         })
     }
@@ -576,7 +588,7 @@ fn flatten(
                     ));
                 }
                 if let Some(value) = &required.default_value {
-                    inspect_json(value, limits, budget)?;
+                    _ = inspect_json(value, limits, budget)?;
                 }
             }
             if let Some(target) = &rule.target {

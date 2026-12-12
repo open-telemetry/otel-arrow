@@ -203,7 +203,8 @@ keys. Wildcards can consume one actual object key;
 `tags.*` captures the entire literal key, including dots. Attribute keys default
 to the full source path for exact rules and the suffix beginning at the first
 wildcard for wildcard rules. A configured prefix is prepended to that key.
-Required-field lookup prefers a literal dotted key over nested traversal.
+Required-field lookup prefers the longest complete dotted-key match over nested
+traversal, trying shorter prefixes when a longer one is a dead end.
 `allowed_keys` accepts an immediate literal child name or its first dotted
 segment. Listing `foo.bar` accepts that literal key but does not permit a
 separate nested `foo` object; listing `foo` permits both forms. The same check
@@ -324,6 +325,8 @@ validate:
   Invalid semantic destinations (timestamps, identifiers, flags or event names)
   and inapplicable additional-target transforms explicitly reject the event.
   They are not converted into successful records with missing OTel fields.
+  Trace and span identifiers are checked at their original string length before
+  field truncation; an overlong identifier cannot become a different valid ID.
 
   Missing required defaults are injected into the logical event and pass through
   the ordinary mapper, including child rules and allowed-key constraints.
