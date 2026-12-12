@@ -70,35 +70,23 @@ RFC (signal resources and scopes, data point attributes, entity events, and the
 | `attributes`    | Key/value pairs that never change during the lifetime of the entity.                                       |
 | `relationships` | Typed, directed edges to other entities, referenced by `uid`.                                              |
 
-Entities are always referenced by `uid` and never looked up by their attribute
-values. Since UUID v7 embeds a millisecond timestamp, consumers can also order
-entities by creation time without an extra attribute.
+Since UUID v7 embeds a millisecond timestamp, consumers can also approximately
+order entities by creation time.
 
-Note: The existing telemetry registry deduplicates entities by their attribute
-values, so two distinct entities with equal attributes silently merge into one.
-Identifying entities by `uid` removes this hazard.
+TODO(jakedern): Resolve the below statement
 
 How the `uid` maps onto the OpenTelemetry notion of entity identity is an
 [unresolved question](#unresolved-questions).
 
 #### Attributes
 
-Each attribute is marked as one of:
+Attributes are immutable properties about entities defined per entity type. For
+example, most entities have a navigational `id` attribute. How attributes are
+presented in OpenTelemetry signals is described in future sections.
 
-- `scope` - Placed on the instrumentation scope of every signal belonging to the
-  entity or to an entity it contains (see [Scope](#scope)).
-- `metadata` - Descriptive information reported only in entity events and
-  `/api/v1/entities`. Example: the `deployment.generation` of a pipeline
-  instance.
+TODO(agent): Place an appropriate link to how attributes are mapped here.
 
-By convention, most entities have a human-friendly name `<type>.id` marked
-`scope`. It is only unique within the containing entity.
-
-An entity may be registered with additional scope attributes, such as
-user-configured node attributes. They are carried on the scope like any other
-scope attribute.
-
-Status that changes over time, such as the lifecycle phase of a pipeline
+A status that changes over time, such as the lifecycle phase of a pipeline
 instance, its conditions, or its last heartbeat time, is not an entity
 attribute. It is reported through [Entity Events](#entity-events) and
 `/api/v1/status`.
@@ -146,6 +134,10 @@ projected. Metric sets that measure a connection add the peer themselves (see
 
 #### Ambient and internal entities
 
+TODO(agent): Move this section to the top of the guide level explaination.
+The DFE entity model covers internal entities which is something that we can
+state in the DFE entity model section after we introduce this concept.
+
 The DFE distinguishes between two kinds of entities:
 
 - Ambient - Entities that define the environment the DFE runs in: the host,
@@ -159,8 +151,12 @@ The DFE distinguishes between two kinds of entities:
 
 #### Entity types
 
-An entity model is an abstraction like any other and care must be exercised in
-choosing what to model and what not to.
+This section contains a sample of engine entity types.
+
+TODO(agent): Remove the On scope section below.
+TODO(agent): Introduce the concept of containment tree and hierarchy separate
+from this section and before the Lifetime section. Lifetime should be explained
+in the context of containment
 
 | Type                   | Lifetime    | On scope                                  | `part_of`           | Other relationships                                    | Description                                                                                    |
 | ---------------------- | ----------- | ----------------------------------------- | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
@@ -193,6 +189,8 @@ engine
 The **containment chain** of an entity is the path from the engine to that
 entity. For example the containment chain for a node is
 `engine -> pipeline_group -> pipeline -> pipeline_instance -> node`.
+
+TODO(agent): Remove the information here about pdata flows and channels.
 
 Pdata flows from a node's output port, through a channel, to the input port of
 each destination node:
@@ -247,8 +245,7 @@ sets registered to an entity are merged under one scope when reported.
 
 The scope attributes are built by walking the containment chain from below the
 resource down to the entity. Each entity in the chain contributes its `uid` if
-it is `ephemeral`, and its scope attributes. Together these make up the entity's
-[telescoping identity][otel-telescoping].
+it is `ephemeral`, and its scope attributes.
 
 For example, a metric from any of a node's metric sets carries:
 
@@ -270,10 +267,6 @@ InstrumentationScope:
     # node (stable)
     node.id: batch
 ```
-
-Status is never placed on the scope. Scopes identify the entity attached to a
-signal, and in the case of metrics, the scope attributes are a part of the
-identity of the metric stream.
 
 #### Data point attributes
 
@@ -447,6 +440,14 @@ remains available through `/api/v1/status`.
 
 For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
 
+TODO(agent): We should remove entity type prefixes from attributes here i.e.
+change `port.id` to `id`. Transforming `id` to `port.id` should be done
+automatically as a part of the otel signal modeling process.
+
+TODO(agent): This API should report entities in a JSONL style format where each
+entity is one json object separated by newlines. No overarching object or 
+json list.
+
 ```json
 {
   "generatedAt": "2026-12-11T18:02:06.017451374+00:00",
@@ -554,12 +555,6 @@ For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
 
 A hierarchical view is derived by grouping entities on their `part_of`
 relationships.
-
-### `/api/v1/status`
-
-- TODO: Explain how we're going to represent status. Should we change the shape
-  of engine status to be aligned to the entity model more explicitly? This could
-  maybe be in the "unresolved questions" or "future possibilities" section
 
 ## Reference-level explanation
 
@@ -767,35 +762,8 @@ could later be reported as relationships if topics become entities.
   interval for the consumer to use to expire an entity. So if the delete event
   is lost it's not clear how the consumer will expire it.
 
-## Rationale and alternatives
 
-### Hierarchical `/api/v1/entities`
-
-`/api/v1/entities` could instead nest entities under their containing entity.
-This duplicates the containment relationships in the document structure and
-cannot express relationships outside the containment tree, such as
-`connected_to` and `runs_on`. A flat list keeps one representation for every
-relationship type.
-
-### Other considerations
-
-- We should consider prefixing our entities with `dfe.` or some other prefix
-  based on the final name given to the engine. There is a compelling reason in a
-  lot of systems where a dfe and an otc, both with "pipelines" exists.
-- This RFC places every scope attribute of the containment chain on the scope. A
-  deployment could instead choose to send only the `uid` of the entity and rely
-  on entity events to join the remaining attributes back in. That would mean
-  moving toward the UUID-only end of the [telescoping
-  identity][otel-telescoping] spectrum. Should this be configurable, and at what
-  granularity?
-
-## Prior art
-
-Discuss prior art, both good and bad. What can we learn from how other projects
-(Rust, OpenDAL, the OpenTelemetry Collector, etc.) solved this? If there is no
-prior art, say so -- new ideas are welcome.
-
-## Unresolved questions
+### Unresolved questions
 
 - How does an entity's `uid` and attributes map onto the OpenTelemetry
   `entity.id` and `entity.description` of entity events? Whatever the mapping,
@@ -806,6 +774,20 @@ prior art, say so -- new ideas are welcome.
 - Do contained entities (nodes, channels) get their own delete events when their
   pipeline instance is deleted, or do consumers infer their deletion through the
   containment relationship?
+
+### Future possibilities
+
+- We can consider prefixing our entities with `dfe.` or allowing a namespace
+  prefix to be configured. There is a compelling reason in a lot of systems
+  where a dfe and an otc, both with "pipelines" exists.
+- This RFC places every scope attribute of the containment chain on the scope. A
+  deployment could instead choose to send only the `uid` of the entity and rely
+  on entity events to join the remaining attributes back in. That would mean
+  moving toward the UUID-only end of the [telescoping
+  identity][otel-telescoping] spectrum. Should this be configurable, and at what
+  granularity?
+- 
+
 
 [dfe-entity-model]: ../docs/telemetry/entity-model.md
 [dfe-attributes-guide]: ../docs/telemetry/attributes-guide.md
