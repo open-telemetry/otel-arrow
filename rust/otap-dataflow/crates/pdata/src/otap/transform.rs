@@ -24,6 +24,7 @@ use arrow::util::bit_iterator::{BitIndexIterator, BitSliceIterator};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
 use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
 
 use crate::OtapArrowRecords;
 use crate::arrays::{
@@ -956,19 +957,36 @@ impl AttributesTransform {
         self
     }
 
-    fn may_create_new_attributes(&self) -> bool {
-        let does_inserts = self
-            .insert
-            .as_ref()
-            .map(|i| !i.is_empty())
-            .unwrap_or_default();
-        let does_upserts = self
-            .upsert
-            .as_ref()
-            .map(|u| !u.is_empty())
-            .unwrap_or_default();
-
-        does_inserts || does_upserts
+    /// Resolves each value action exactly once.
+    ///
+    /// Omitted actions consume no per-message storage. Keys and unchanged literals
+    /// remain borrowed; replacement values may be owned by the returned plan.
+    /// Applying the result validates all configured keys, including omitted actions.
+    pub fn try_resolve_values<'a, E>(
+        &'a self,
+        mut resolve_value: impl FnMut(
+            &str,
+            &'a LiteralValue,
+        ) -> std::result::Result<Option<Cow<'a, LiteralValue>>, E>,
+    ) -> std::result::Result<ResolvedAttributesTransform<'a>, E> {
+        let mut resolve = |entries: Option<&'a BTreeMap<String, LiteralValue>>|
+         -> std::result::Result<ResolvedValueActions<'a>, E> {
+            let mut active = SmallVec::new();
+            if let Some(entries) = entries {
+                for (key, configured) in entries {
+                    if let Some(value) = resolve_value(key, configured)? {
+                        active.push((key.as_str(), value));
+                    }
+                }
+            }
+            Ok(active)
+        };
+        Ok(ResolvedAttributesTransform {
+            transform: self,
+            insert: resolve(self.insert.as_ref().map(|t| &t.entries))?,
+            upsert: resolve(self.upsert.as_ref().map(|t| &t.entries))?,
+            update: resolve(self.update.as_ref().map(|t| &t.entries))?,
+        })
     }
 
     /// Validates the attribute transform operation. The current rule is that no key can be
@@ -1097,6 +1115,92 @@ pub fn apply_attribute_transform(
     transform: &AttributesTransform,
     compute_stats: bool,
 ) -> Result<Option<TransformStats>> {
+    apply_attribute_transform_with_values(
+        otap_batch,
+        attrs_payload_type,
+        transform,
+        |_, value| Some(value),
+        compute_stats,
+    )
+}
+
+/// Applies a compiled transform with borrowed per-message value resolution.
+///
+/// The resolver returns a replacement literal or `None` to omit a value action.
+/// Keys and non-value rules remain borrowed from `transform`; no transform maps
+/// are copied. The resolver is called once per configured value action.
+/// All configured keys, including omitted
+/// actions, must satisfy [`AttributesTransform::validate`].
+pub fn apply_attribute_transform_with_values<'a>(
+    otap_batch: &mut OtapArrowRecords,
+    attrs_payload_type: ArrowPayloadType,
+    transform: &'a AttributesTransform,
+    resolve_value: impl Fn(&str, &'a LiteralValue) -> Option<&'a LiteralValue>,
+    compute_stats: bool,
+) -> Result<Option<TransformStats>> {
+    transform
+        .try_resolve_values::<Error>(|key, value| Ok(resolve_value(key, value).map(Cow::Borrowed)))?
+        .apply(otap_batch, attrs_payload_type, compute_stats)
+}
+
+type ResolvedValueActions<'a> = SmallVec<[(&'a str, Cow<'a, LiteralValue>); 4]>;
+
+/// Per-message active actions borrowing an immutable compiled transform.
+///
+/// Resolution is reusable across attribute domains and payloads without looking
+/// up values again or visiting omitted actions.
+pub struct ResolvedAttributesTransform<'a> {
+    transform: &'a AttributesTransform,
+    insert: ResolvedValueActions<'a>,
+    upsert: ResolvedValueActions<'a>,
+    update: ResolvedValueActions<'a>,
+}
+
+impl ResolvedAttributesTransform<'_> {
+    /// Returns whether no value or non-value actions are active.
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        self.insert.is_empty()
+            && self.upsert.is_empty()
+            && self.update.is_empty()
+            && self
+                .transform
+                .rename
+                .as_ref()
+                .is_none_or(|t| t.map.is_empty())
+            && self
+                .transform
+                .delete
+                .as_ref()
+                .is_none_or(|t| t.set.is_empty())
+            && self
+                .transform
+                .hash
+                .as_ref()
+                .is_none_or(HashTransform::is_empty)
+    }
+
+    /// Applies the already-resolved actions to one attributes payload.
+    pub fn apply(
+        &self,
+        otap_batch: &mut OtapArrowRecords,
+        attrs_payload_type: ArrowPayloadType,
+        compute_stats: bool,
+    ) -> Result<Option<TransformStats>> {
+        self.transform.validate()?;
+        apply_resolved_attribute_transform(otap_batch, attrs_payload_type, self, compute_stats)
+    }
+}
+
+fn apply_resolved_attribute_transform(
+    otap_batch: &mut OtapArrowRecords,
+    attrs_payload_type: ArrowPayloadType,
+    resolved: &ResolvedAttributesTransform<'_>,
+    compute_stats: bool,
+) -> Result<Option<TransformStats>> {
+    if resolved.is_noop() {
+        return Ok(compute_stats.then_some(TransformStats::default()));
+    }
     // try to get the record batch which is the parent of the attributes
     let parent_payload_type = match attrs_payload_type {
         ArrowPayloadType::LogAttrs
@@ -1132,7 +1236,8 @@ pub fn apply_attribute_transform(
 
     // If we're going to be applying insert/upsert, then we'll need an ID column and we'll need it
     // not to be delta encoded so we can get the plain IDs for which attributes need to be inserted
-    if transform.may_create_new_attributes() {
+    let may_create_new_attributes = !resolved.insert.is_empty() || !resolved.upsert.is_empty();
+    if may_create_new_attributes {
         let parent_batch_delta_removed =
             remove_transport_optimized_encodings(parent_payload_type, parent_batch)?;
         otap_batch.set(parent_payload_type, parent_batch_delta_removed)?;
@@ -1168,7 +1273,7 @@ pub fn apply_attribute_transform(
     // However in the case of resource/scope, if the ID column is null it means there were
     // no resource/scope on the record, meaning there's nothing to assign the IDs to, so we
     // skip filling in the ID column if that's the case.
-    let id_column: ArrayRef = if transform.may_create_new_attributes() && !is_struct_id_column {
+    let id_column: ArrayRef = if may_create_new_attributes && !is_struct_id_column {
         match id_column.as_ref() {
             Some(existing_id_col) => {
                 if existing_id_col.null_count() > 0 {
@@ -1222,10 +1327,7 @@ pub fn apply_attribute_transform(
     };
 
     let mut attrs_record_batch = otap_batch.get(attrs_payload_type);
-    if attrs_record_batch.is_none()
-        && !id_column.is_empty()
-        && transform.may_create_new_attributes()
-    {
+    if attrs_record_batch.is_none() && !id_column.is_empty() && may_create_new_attributes {
         // we need to insert some new attributes, but the current attribute record
         // batch doesn't exist! pass in a placeholder ...
         attrs_record_batch = Some(if id_column.data_type() == &DataType::UInt16 {
@@ -1237,8 +1339,12 @@ pub fn apply_attribute_transform(
 
     let stats = if let Some(attrs_record_batch) = attrs_record_batch {
         // apply the transformation
-        let (new_attrs_record_batch, stats) =
-            transform_attributes_impl(attrs_record_batch, &id_column, transform, compute_stats)?;
+        let (new_attrs_record_batch, stats) = transform_attributes_impl_with_values(
+            attrs_record_batch,
+            &id_column,
+            resolved,
+            compute_stats,
+        )?;
 
         if new_attrs_record_batch.num_rows() > 0 {
             // replace the attribute record batch
@@ -1416,10 +1522,21 @@ pub fn transform_attributes_impl(
     compute_stats: bool,
 ) -> Result<(RecordBatch, TransformStats)> {
     transform.validate()?;
+    let resolved =
+        transform.try_resolve_values::<Error>(|_, value| Ok(Some(Cow::Borrowed(value))))?;
+    transform_attributes_impl_with_values(attrs_record_batch, id_column, &resolved, compute_stats)
+}
 
-    let has_insert = transform.insert.as_ref().is_some_and(|i| !i.is_empty());
-    let has_upsert = transform.upsert.as_ref().is_some_and(|u| !u.is_empty());
-    let has_update = transform.update.as_ref().is_some_and(|u| !u.is_empty());
+fn transform_attributes_impl_with_values(
+    attrs_record_batch: &RecordBatch,
+    id_column: &ArrayRef,
+    resolved: &ResolvedAttributesTransform<'_>,
+    compute_stats: bool,
+) -> Result<(RecordBatch, TransformStats)> {
+    let transform = resolved.transform;
+    let has_insert = !resolved.insert.is_empty();
+    let has_upsert = !resolved.upsert.is_empty();
+    let has_update = !resolved.update.is_empty();
     // Hashing rewrites scalar value columns. Two rows of different scalar types whose hash inputs
     // collide (e.g. Bool(true) and Bytes([1]) both feed [1] into the hasher) become identical
     // (type, key, value) tuples after hashing. If the parent_id column is still delta-encoded
@@ -1728,38 +1845,15 @@ pub fn transform_attributes_impl(
     };
 
     // handle upserts or inserts
-    let insert_transform = transform.insert.as_ref();
-    let needs_insert = insert_transform.map(|i| !i.is_empty()).unwrap_or_default();
-    let upsert_transform = transform.upsert.as_ref();
-    let needs_upsert = upsert_transform.map(|u| !u.is_empty()).unwrap_or_default();
-    let update_transform = transform.update.as_ref();
-    let needs_update = update_transform.map(|u| !u.is_empty()).unwrap_or_default();
-
     let hash_transform = transform.hash.as_ref();
     let needs_hash = hash_transform.map(|h| !h.is_empty()).unwrap_or_default();
 
-    if needs_insert || needs_upsert || needs_update || needs_hash {
+    if has_insert || has_upsert || has_update || needs_hash {
         let parent_ids_col = get_required_array(attrs_record_batch, consts::PARENT_ID)?;
         rb = if parent_ids_col.data_type() == &DataType::UInt16 {
-            apply_inserts_upserts_and_updates::<UInt16Type>(
-                insert_transform,
-                upsert_transform,
-                update_transform,
-                hash_transform,
-                id_column,
-                rb,
-                &mut stats,
-            )?
+            apply_inserts_upserts_and_updates::<UInt16Type>(resolved, id_column, rb, &mut stats)?
         } else {
-            apply_inserts_upserts_and_updates::<UInt32Type>(
-                insert_transform,
-                upsert_transform,
-                update_transform,
-                hash_transform,
-                id_column,
-                rb,
-                &mut stats,
-            )?
+            apply_inserts_upserts_and_updates::<UInt32Type>(resolved, id_column, rb, &mut stats)?
         }
     }
 
@@ -3679,32 +3773,19 @@ pub(crate) fn sort_to_indices(sort_columns: &[SortColumn]) -> arrow::error::Resu
 }
 
 fn apply_inserts_upserts_and_updates<T: ArrowPrimitiveType>(
-    insert_transform: Option<&InsertTransform>,
-    upsert_transform: Option<&UpsertTransform>,
-    update_transform: Option<&UpdateTransform>,
-    hash_transform: Option<&HashTransform>,
+    resolved: &ResolvedAttributesTransform<'_>,
     id_column: &ArrayRef,
     attrs_record_batch: RecordBatch,
     stats: &mut TransformStats,
 ) -> Result<RecordBatch> {
-    let num_inserts = insert_transform
-        .as_ref()
-        .map(|i| i.entries.len())
-        .unwrap_or(0);
-    let num_upserts = upsert_transform
-        .as_ref()
-        .map(|u| u.entries.len())
-        .unwrap_or(0);
-    let num_updates = update_transform
-        .as_ref()
-        .map(|u| u.entries.len())
-        .unwrap_or(0);
+    let hash_transform = resolved.transform.hash.as_ref();
     let num_hashes = hash_transform
         .as_ref()
         .map(|h| h.entries.len())
         .unwrap_or(0);
-    let mut attr_upsert_args =
-        Vec::with_capacity(num_inserts + num_upserts + num_updates + num_hashes);
+    let mut attr_upsert_args = Vec::with_capacity(
+        resolved.insert.len() + resolved.upsert.len() + resolved.update.len() + num_hashes,
+    );
 
     let mut parent_id_set = IdBitmap::new();
     parent_id_set.try_populate_from_id_column(id_column)?;
@@ -3713,103 +3794,98 @@ fn apply_inserts_upserts_and_updates<T: ArrowPrimitiveType>(
 
     let mut existing_id_set = IdBitmap::new();
 
-    if let Some(inserts) = insert_transform {
-        for (attrs_key, insert_literal) in &inserts.entries {
-            let existing_key_mask =
-                eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
-                    Error::UnsupportedStringColumnType {
-                        data_type: key_column.data_type().clone(),
-                    }
-                })?;
-            let existing_parent_ids = filter(&parent_ids_col, &existing_key_mask)
-                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
-
-            let mut parent_ids =
-                Vec::with_capacity((parent_id_set.len() - existing_id_set.len()) as usize);
-            for id in parent_id_set.iter() {
-                if existing_id_set.contains(id) {
-                    continue;
+    for (attrs_key, insert_literal) in &resolved.insert {
+        let existing_key_mask =
+            eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
+                Error::UnsupportedStringColumnType {
+                    data_type: key_column.data_type().clone(),
                 }
-                // safety: we're converting a value that would have been one of the existing IDs
-                // into the type of the ID, which means this value can fit so this shouldn't error
-                parent_ids.push(
-                    T::Native::from_usize(id as usize).expect("can convert usize to ID type"),
-                );
-            }
+            })?;
+        let existing_parent_ids = filter(&parent_ids_col, &existing_key_mask)
+            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
 
-            stats.inserted_entries += parent_ids.len() as u64;
-
-            attr_upsert_args.push(AttributeUpsert {
-                attrs_key,
-                existing_key_mask: BooleanArray::new(
-                    BooleanBuffer::new_unset(existing_key_mask.len()),
-                    None,
-                ),
-                new_values: ColumnarValue::Scalar(insert_literal.into()),
-                upsert_parent_ids: PrimitiveArray::<T>::from_iter_values(parent_ids),
-            })
-        }
-    }
-
-    if let Some(upserts) = upsert_transform {
-        for (attrs_key, upsert_literal) in &upserts.entries {
-            let existing_key_mask =
-                eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
-                    Error::UnsupportedStringColumnType {
-                        data_type: key_column.data_type().clone(),
-                    }
-                })?;
-            let existing_parent_ids = filter(&parent_ids_col, &existing_key_mask)
-                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
-
-            let mut parent_ids = Vec::with_capacity(parent_id_set.len() as usize);
-            populate_parent_id_vec::<T>(&mut parent_ids, &existing_parent_ids)?;
-            for id in parent_id_set.iter() {
-                if existing_id_set.contains(id) {
-                    continue;
-                }
-                // safety: we're converting a value that would have been one of the existing IDs
-                // into the type of the ID, which means this value can fit so this shouldn't error
-                parent_ids.push(
-                    T::Native::from_usize(id as usize).expect("can convert usize to ID type"),
-                );
-            }
-
-            stats.upserted_entries += parent_ids.len() as u64;
-
-            attr_upsert_args.push(AttributeUpsert {
-                attrs_key,
-                existing_key_mask,
-                new_values: ColumnarValue::Scalar(upsert_literal.into()),
-                upsert_parent_ids: PrimitiveArray::<T>::from_iter_values(parent_ids),
-            })
-        }
-    }
-
-    if let Some(updates) = update_transform {
-        for (attrs_key, update_literal) in &updates.entries {
-            let existing_key_mask =
-                eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
-                    Error::UnsupportedStringColumnType {
-                        data_type: key_column.data_type().clone(),
-                    }
-                })?;
-            let num_updates = existing_key_mask.true_count();
-            if num_updates == 0 {
+        let mut parent_ids =
+            Vec::with_capacity((parent_id_set.len() - existing_id_set.len()) as usize);
+        for id in parent_id_set.iter() {
+            if existing_id_set.contains(id) {
                 continue;
             }
-
-            stats.updated_entries += num_updates as u64;
-
-            attr_upsert_args.push(AttributeUpsert {
-                attrs_key,
-                existing_key_mask,
-                new_values: ColumnarValue::Scalar(update_literal.into()),
-                upsert_parent_ids: PrimitiveArray::<T>::new_null(num_updates),
-            })
+            // safety: we're converting a value that would have been one of the existing IDs
+            // into the type of the ID, which means this value can fit so this shouldn't error
+            parent_ids
+                .push(T::Native::from_usize(id as usize).expect("can convert usize to ID type"));
         }
+
+        if parent_ids.is_empty() {
+            continue;
+        }
+        stats.inserted_entries += parent_ids.len() as u64;
+
+        attr_upsert_args.push(AttributeUpsert {
+            attrs_key,
+            existing_key_mask: BooleanArray::new(
+                BooleanBuffer::new_unset(existing_key_mask.len()),
+                None,
+            ),
+            new_values: ColumnarValue::Scalar(insert_literal.as_ref().into()),
+            upsert_parent_ids: PrimitiveArray::<T>::from_iter_values(parent_ids),
+        })
+    }
+
+    for (attrs_key, upsert_literal) in &resolved.upsert {
+        let existing_key_mask =
+            eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
+                Error::UnsupportedStringColumnType {
+                    data_type: key_column.data_type().clone(),
+                }
+            })?;
+        let existing_parent_ids = filter(&parent_ids_col, &existing_key_mask)
+            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
+
+        let mut parent_ids = Vec::with_capacity(parent_id_set.len() as usize);
+        populate_parent_id_vec::<T>(&mut parent_ids, &existing_parent_ids)?;
+        for id in parent_id_set.iter() {
+            if existing_id_set.contains(id) {
+                continue;
+            }
+            // safety: we're converting a value that would have been one of the existing IDs
+            // into the type of the ID, which means this value can fit so this shouldn't error
+            parent_ids
+                .push(T::Native::from_usize(id as usize).expect("can convert usize to ID type"));
+        }
+
+        stats.upserted_entries += parent_ids.len() as u64;
+
+        attr_upsert_args.push(AttributeUpsert {
+            attrs_key,
+            existing_key_mask,
+            new_values: ColumnarValue::Scalar(upsert_literal.as_ref().into()),
+            upsert_parent_ids: PrimitiveArray::<T>::from_iter_values(parent_ids),
+        })
+    }
+
+    for (attrs_key, update_literal) in &resolved.update {
+        let existing_key_mask =
+            eq(&key_column, &StringArray::new_scalar(attrs_key)).map_err(|_| {
+                Error::UnsupportedStringColumnType {
+                    data_type: key_column.data_type().clone(),
+                }
+            })?;
+        let num_updates = existing_key_mask.true_count();
+        if num_updates == 0 {
+            continue;
+        }
+
+        stats.updated_entries += num_updates as u64;
+
+        attr_upsert_args.push(AttributeUpsert {
+            attrs_key,
+            existing_key_mask,
+            new_values: ColumnarValue::Scalar(update_literal.as_ref().into()),
+            upsert_parent_ids: PrimitiveArray::<T>::new_null(num_updates),
+        })
     }
 
     if let Some(hashes) = hash_transform {
@@ -4905,6 +4981,288 @@ mod test {
                 KeyValue::new("b", AnyValue::new_int(5))
             ]
         );
+    }
+
+    /// Scenario: One compiled transform mixes literals, replacements, and omitted value actions.
+    /// Guarantees: Insert/upsert/update resolve in one pass with exact counts and preserve skipped attributes in plain and transport encodings.
+    #[test]
+    fn test_resolved_value_actions_apply_in_one_pass() {
+        let transform = AttributesTransform::default()
+            .with_insert(InsertTransform::new(
+                [
+                    ("literal".into(), LiteralValue::Str("compiled".into())),
+                    ("insert".into(), LiteralValue::Int(0)),
+                    ("missing_insert".into(), LiteralValue::Int(0)),
+                ]
+                .into(),
+            ))
+            .with_upsert(UpsertTransform::new(
+                [
+                    ("upsert".into(), LiteralValue::Int(0)),
+                    ("missing_upsert".into(), LiteralValue::Int(0)),
+                ]
+                .into(),
+            ))
+            .with_update(UpdateTransform::new(
+                [
+                    ("update".into(), LiteralValue::Int(0)),
+                    ("missing_update".into(), LiteralValue::Int(0)),
+                ]
+                .into(),
+            ));
+        let resolved = LiteralValue::Str("resolved".into());
+        let resolutions = std::cell::Cell::new(0);
+        let active = transform
+            .try_resolve_values::<Error>(|key, configured| {
+                resolutions.set(resolutions.get() + 1);
+                Ok(if key.starts_with("missing_") {
+                    None
+                } else if key == "literal" {
+                    Some(Cow::Borrowed(configured))
+                } else {
+                    Some(Cow::Borrowed(&resolved))
+                })
+            })
+            .unwrap();
+        for transport_optimized in [false, true] {
+            let input = (0..2)
+                .map(|_| {
+                    LogRecord::build()
+                        .event_name("event")
+                        .attributes(
+                            ["upsert", "update", "missing_upsert", "missing_update"]
+                                .map(|key| KeyValue::new(key, AnyValue::new_string("old"))),
+                        )
+                        .finish()
+                })
+                .collect();
+            let mut otap = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(input)));
+            if transport_optimized {
+                otap.encode_transport_optimized().unwrap();
+            }
+            let stats = active
+                .apply(&mut otap, ArrowPayloadType::LogAttrs, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolutions.get(), 7);
+            assert_eq!(stats.inserted_entries, 4);
+            assert_eq!(stats.upserted_entries, 2);
+            assert_eq!(stats.updated_entries, 2);
+            let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&otap) else {
+                panic!("expected logs");
+            };
+            for log in &logs.resource_logs[0].scope_logs[0].log_records {
+                assert_eq!(log.attributes.len(), 6);
+                for (key, text) in [
+                    ("literal", "compiled"),
+                    ("insert", "resolved"),
+                    ("upsert", "resolved"),
+                    ("update", "resolved"),
+                    ("missing_upsert", "old"),
+                    ("missing_update", "old"),
+                ] {
+                    assert!(
+                        log.attributes
+                            .contains(&KeyValue::new(key, AnyValue::new_string(text)))
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Every value action is missing with absent, explicitly empty, or populated native attributes.
+    /// Guarantees: No-op resolution preserves batches, schemas, and encoded IDs without mutations, while invalid configured keys still fail.
+    #[test]
+    fn test_resolved_missing_values_preserve_ids_and_attributes() {
+        let transform = AttributesTransform::default()
+            .with_insert(InsertTransform::new(
+                [("insert".into(), LiteralValue::Int(0))].into(),
+            ))
+            .with_upsert(UpsertTransform::new(
+                [("upsert".into(), LiteralValue::Int(0))].into(),
+            ))
+            .with_update(UpdateTransform::new(
+                [("update".into(), LiteralValue::Int(0))].into(),
+            ));
+        for attribute_rows in [None, Some(0), Some(2)] {
+            for transport_optimized in [false, true] {
+                let input = (0..2)
+                    .map(|_| {
+                        LogRecord::build()
+                            .event_name("event")
+                            .attributes(if attribute_rows.is_some_and(|rows| rows > 0) {
+                                vec![KeyValue::new("update", AnyValue::new_string("old"))]
+                            } else {
+                                Vec::new()
+                            })
+                            .finish()
+                    })
+                    .collect();
+                let mut otap = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(input)));
+                if transport_optimized {
+                    otap.encode_transport_optimized().unwrap();
+                }
+                if attribute_rows == Some(0) {
+                    otap.set(
+                        ArrowPayloadType::LogAttrs,
+                        EMPTY_U16_ATTRS_RECORD_BATCH.deref().clone(),
+                    )
+                    .unwrap();
+                }
+                let parent = otap.get(ArrowPayloadType::Logs).unwrap().clone();
+                let attributes = otap.get(ArrowPayloadType::LogAttrs).cloned();
+                let stats = apply_attribute_transform_with_values(
+                    &mut otap,
+                    ArrowPayloadType::LogAttrs,
+                    &transform,
+                    |_, _| None,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(otap.get(ArrowPayloadType::Logs), Some(&parent));
+                assert_eq!(otap.get(ArrowPayloadType::LogAttrs), attributes.as_ref());
+                assert_eq!(stats.inserted_entries, 0);
+                assert_eq!(stats.upserted_entries, 0);
+                assert_eq!(stats.updated_entries, 0);
+            }
+        }
+        let invalid = transform.with_delete(DeleteTransform::new(["insert".into()].into()));
+        let mut otap = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+            LogRecord::default(),
+        ])));
+        assert!(matches!(
+            apply_attribute_transform_with_values(
+                &mut otap,
+                ArrowPayloadType::LogAttrs,
+                &invalid,
+                |_, _| None,
+                true,
+            ),
+            Err(Error::InvalidAttributeTransform { .. })
+        ));
+    }
+
+    /// Scenario: Twenty missing inserts accompany one active update reused across native batches.
+    /// Guarantees: Resolution runs once per configured action, retains only active actions, and mutation never revisits missing values.
+    #[test]
+    fn test_sparse_resolved_actions_are_reused() {
+        let transform = AttributesTransform::default()
+            .with_insert(InsertTransform::new(
+                (0..20)
+                    .map(|index| (format!("missing_{index}"), LiteralValue::Int(0)))
+                    .collect(),
+            ))
+            .with_update(UpdateTransform::new(
+                [("existing".into(), LiteralValue::Str("updated".into()))].into(),
+            ));
+        let resolutions = std::cell::Cell::new(0);
+        let active = transform
+            .try_resolve_values::<Error>(|key, configured| {
+                resolutions.set(resolutions.get() + 1);
+                Ok((key == "existing").then_some(Cow::Borrowed(configured)))
+            })
+            .unwrap();
+        assert!(active.insert.is_empty());
+        assert!(!active.insert.spilled());
+        assert_eq!(active.update.len(), 1);
+        assert!(std::ptr::eq(active.transform, &transform));
+        let Cow::Borrowed(literal) = &active.update[0].1 else {
+            panic!("compiled literal must stay borrowed");
+        };
+        assert!(std::ptr::eq(
+            *literal,
+            transform
+                .update
+                .as_ref()
+                .unwrap()
+                .entries
+                .get("existing")
+                .unwrap(),
+        ));
+        for transport_optimized in [false, true] {
+            let mut otap = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                LogRecord::build()
+                    .attributes(vec![KeyValue::new("existing", AnyValue::new_string("old"))])
+                    .finish(),
+            ])));
+            if transport_optimized {
+                otap.encode_transport_optimized().unwrap();
+            }
+            let stats = active
+                .apply(&mut otap, ArrowPayloadType::LogAttrs, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stats.inserted_entries, 0);
+            assert_eq!(stats.updated_entries, 1);
+            assert_eq!(resolutions.get(), 21);
+            let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&otap) else {
+                panic!("expected logs");
+            };
+            assert_eq!(
+                logs.resource_logs[0].scope_logs[0].log_records[0].attributes,
+                vec![KeyValue::new("existing", AnyValue::new_string("updated"))]
+            );
+        }
+    }
+
+    /// Scenario: A resolved insert targets the only log, which already has the destination key.
+    /// Guarantees: The existing value survives and the unused claim is absent from the native string dictionary, including after transport encoding.
+    #[test]
+    fn test_unused_resolved_insert_is_absent_from_native_dictionary() {
+        let mut otap = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+            LogRecord::build()
+                .attributes(vec![KeyValue::new(
+                    "tenant.id",
+                    AnyValue::new_string("existing"),
+                )])
+                .finish(),
+        ])));
+        let transform = AttributesTransform::default().with_insert(InsertTransform::new(
+            [("tenant.id".into(), LiteralValue::Int(0))].into(),
+        ));
+        let claim = LiteralValue::Str("verified-sensitive-tenant".into());
+        let stats = apply_attribute_transform_with_values(
+            &mut otap,
+            ArrowPayloadType::LogAttrs,
+            &transform,
+            |_, _| Some(&claim),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stats.inserted_entries, 0);
+        for transport_optimized in [false, true] {
+            if transport_optimized {
+                otap.encode_transport_optimized().unwrap();
+            }
+            let batch = otap.get(ArrowPayloadType::LogAttrs).unwrap();
+            let strings = get_required_array(batch, consts::ATTRIBUTE_STR).unwrap();
+            let dictionary = if let Some(strings) = strings
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt8Type>>()
+            {
+                strings.values()
+            } else {
+                strings
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<UInt16Type>>()
+                    .unwrap()
+                    .values()
+            };
+            let dictionary = dictionary.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(
+                dictionary.iter().collect::<Vec<_>>(),
+                vec![Some("existing")]
+            );
+            let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&otap) else {
+                panic!("expected logs");
+            };
+            assert_eq!(
+                logs.resource_logs[0].scope_logs[0].log_records[0].attributes,
+                vec![KeyValue::new("tenant.id", AnyValue::new_string("existing"))]
+            );
+        }
     }
 
     #[test]
@@ -9155,6 +9513,8 @@ mod insert_tests {
         assert_eq!(keys.value(0), "new");
     }
 
+    /// Scenario: An insert targets an existing key on a u16 parent.
+    /// Guarantees: Skipping the insert preserves the original value and plain-string encoding.
     #[test]
     fn test_insert_does_not_overwrite_existing_key() {
         // According to OTel collector spec, `insert` only inserts if the key does not already exist.
@@ -9213,9 +9573,7 @@ mod insert_tests {
             .column_by_name(consts::ATTRIBUTE_STR)
             .unwrap()
             .as_any()
-            .downcast_ref::<DictionaryArray<UInt16Type>>()
-            .unwrap()
-            .downcast_dict::<StringArray>()
+            .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(vals.value(0), "original_value");
     }
@@ -9851,6 +10209,8 @@ mod insert_tests {
         assert_eq!(parent_col.data_type(), &DataType::UInt32);
     }
 
+    /// Scenario: An insert targets an existing key on a u32 parent.
+    /// Guarantees: Skipping the insert preserves the original value and plain-string encoding.
     #[test]
     fn test_insert_with_u32_parent_ids_respects_existing() {
         // Test that insert with u32 parent IDs doesn't overwrite existing keys
@@ -9900,9 +10260,7 @@ mod insert_tests {
             .column_by_name(consts::ATTRIBUTE_STR)
             .unwrap()
             .as_any()
-            .downcast_ref::<DictionaryArray<UInt16Type>>()
-            .unwrap()
-            .downcast_dict::<StringArray>()
+            .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(vals.value(0), "original");
     }
