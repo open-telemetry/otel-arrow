@@ -58,6 +58,16 @@ pub(crate) use self::state::{
     LogicalPipelineDeployment, PanicReport, RuntimeInstanceError, RuntimeInstanceExit,
 };
 
+/// Cold start hands launched instances to runtime recovery. Live Creates
+/// instead own their candidates until they are ready or have rolled back.
+enum CreateMode<T: Send + Sync + 'static> {
+    Startup {
+        topics: HashMap<usize, TopicSet<T>>,
+        admission_closed: Arc<std::sync::atomic::AtomicBool>,
+    },
+    Live,
+}
+
 /// Bounded time for a runtime thread to finish after its graceful drain deadline.
 ///
 /// The engine uses the drain deadline to force-stop unresolved node work, so the
@@ -116,6 +126,8 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    #[cfg(test)]
+    fail_pipeline_launch: Option<DeployedPipelineKey>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -195,6 +207,7 @@ impl<
         telemetry_reporting_interval: Duration,
         memory_pressure_tx: tokio::sync::watch::Sender<MemoryPressureChanged>,
         live_config: OtelDataflowSpec,
+        #[cfg(test)] fail_pipeline_launch: Option<DeployedPipelineKey>,
     ) -> Self {
         log_filter_handle.apply(live_config.engine.telemetry.logs.level.as_ref());
         Self {
@@ -246,10 +259,13 @@ impl<
                 controller_telemetry_pending: false,
             }),
             state_changed: Condvar::new(),
+            #[cfg(test)]
+            fail_pipeline_launch,
         }
     }
 
-    /// Seeds the runtime registry with a pipeline already committed at startup.
+    /// Seeds a committed deployment for tests without starting a rollout.
+    #[cfg(test)]
     pub(super) fn register_committed_pipeline(&self, deployment: &LogicalPipelineDeployment) {
         let pipeline_key = PipelineKey::new(
             deployment.resolved.pipeline_group_id.clone(),
