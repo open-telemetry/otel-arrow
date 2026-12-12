@@ -1018,6 +1018,10 @@ attributes:
   type: string
   stability: development
   brief: The file value recorded by OTAP Dataflow internal telemetry.
+- key: file_id
+  type: string
+  stability: development
+  brief: The opaque checkpoint file identity encoded as 32 hexadecimal characters.
 - key: file_size
   type: int
   stability: development

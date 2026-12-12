@@ -85,9 +85,11 @@ mod tests {
                         ScalarExpression::Static(selector.clone()),
                     ]),
                 );
-                run_scalar_expression_test(
-                    records,
-                    ScalarExpression::Source(expression),
+                run_scalar_expression_test_with_state(
+                    ExecutionContextState::new()
+                        .with_records(records)
+                        .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                    &ScalarExpression::Source(expression),
                     |result, diagnostics| {
                         let ResolvedScalarValue::Dictionary(actual) = result else {
                             panic!("expected dictionary, got {result:?}");
@@ -112,12 +114,7 @@ mod tests {
                                 actual.keys(),
                             );
                         }
-                        assert!(
-                            diagnostics.iter().all(|d| {
-                                d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn
-                            }),
-                            "{diagnostics:?}",
-                        );
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
                     },
                 );
             }
@@ -171,26 +168,22 @@ mod tests {
             SourceScalarExpression::new(QueryLocation::new_fake(), ValueAccessor::new());
 
         run_scalar_expression_test_with_state(
-            ExecutionContextState::new(),
-            ScalarExpression::Source(expression),
+            ExecutionContextState::new().with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+            &ScalarExpression::Source(expression),
             |result, diagnostics| {
                 assert!(matches!(
                     result,
                     ResolvedScalarValue::Single(ValueOrRef::Null)
                 ));
-                let warnings: Vec<_> = diagnostics
-                    .iter()
-                    .filter(|d| d.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn)
-                    .collect();
-                assert_eq!(1, warnings.len());
+                assert_eq!(1, diagnostics.len());
                 assert_eq!(
                     ColumnarEngineDiagnosticLevel::Warn,
-                    warnings[0].get_diagnostic_level(),
+                    diagnostics[0].get_diagnostic_level(),
                 );
-                assert_eq!("Source could not be found", warnings[0].get_message());
+                assert_eq!("Source could not be found", diagnostics[0].get_message());
                 assert_eq!(
                     "SourceScalarExpression",
-                    warnings[0].get_expression().get_name()
+                    diagnostics[0].get_expression().get_name()
                 );
             },
         );
@@ -278,7 +271,7 @@ mod tests {
                         ),
                     ),
                 ])),
-                expression,
+                &expression,
                 |result, _| match result {
                     ResolvedScalarValue::Dictionary(actual) => {
                         assert_eq!(key_type, actual.keys().data_type());
@@ -381,9 +374,11 @@ mod tests {
                 ("column".into(), selector),
                 ("right".into(), column.clone()),
             ]));
-            run_scalar_expression_test(
-                records,
-                ScalarExpression::Source(expression),
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &ScalarExpression::Source(expression),
                 |result, diagnostics| {
                     let ResolvedScalarValue::Dictionary(actual) = result else {
                         panic!("expected dictionary, got {result:?}");
@@ -397,12 +392,7 @@ mod tests {
                         );
                     }
                     assert_eq!(expected_type, actual.keys().data_type());
-                    assert!(
-                        diagnostics.iter().all(|d| {
-                            d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn
-                        }),
-                        "{diagnostics:?}",
-                    );
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
                 },
             );
         }
@@ -464,7 +454,7 @@ mod tests {
                 ("values".into(), values),
                 ("index".into(), indexes),
             ])),
-            expression,
+            &expression,
             |result, _| {
                 let ResolvedScalarValue::Dictionary(actual) = result else {
                     panic!("expected dictionary, got {result:?}");
@@ -519,7 +509,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_valid_key),
+            &ScalarExpression::Source(select_valid_key),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(values_dictionary, actual)
@@ -540,7 +530,7 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Source(select_invalid_key),
+            &ScalarExpression::Source(select_invalid_key),
             |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Single(ValueOrRef::Null)));
             },
@@ -551,7 +541,7 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Source(select_root),
+            &ScalarExpression::Source(select_root),
             |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Table(_)));
             },
@@ -574,7 +564,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_key),
+            &ScalarExpression::Source(select_sub_key),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
@@ -606,7 +596,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_key_invalid),
+            &ScalarExpression::Source(select_sub_key_invalid),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(Dictionary::new_null(DictionaryKeyType::UInt16, 6), actual);
@@ -650,24 +640,25 @@ mod tests {
                 ]),
             ));
 
-            run_scalar_expression_test(records, expression, |result, diagnostics| {
-                let ResolvedScalarValue::Dictionary(actual) = result else {
-                    panic!("expected dictionary, got {result:?}");
-                };
-                assert_eq!(actual.len(), 2);
-                for row in 0..2 {
-                    assert_eq!(
-                        actual.get_value(row).expect("valid row"),
-                        ValueOrRef::Integer(7)
-                    );
-                }
-                assert!(
-                    diagnostics
-                        .iter()
-                        .all(|d| d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn),
-                    "{diagnostics:?}",
-                );
-            });
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(actual.len(), 2);
+                    for row in 0..2 {
+                        assert_eq!(
+                            actual.get_value(row).expect("valid row"),
+                            ValueOrRef::Integer(7)
+                        );
+                    }
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
+            );
         }
     }
 
@@ -723,27 +714,27 @@ mod tests {
                 ]),
             ));
 
-            run_scalar_expression_test(records, expression, |result, diagnostics| {
-                let ResolvedScalarValue::Dictionary(actual) = result else {
-                    panic!("expected dictionary, got {result:?}");
-                };
-                assert_eq!(actual.len(), 2);
-                for row in 0..actual.len() {
-                    assert_eq!(actual.get_value(row).expect("valid row"), ValueOrRef::Null);
-                }
-                let warnings = diagnostics
-                    .iter()
-                    .filter(|diagnostic| {
-                        diagnostic.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(warnings.len(), 1);
-                assert_eq!(
-                    warnings[0].get_diagnostic_level(),
-                    ColumnarEngineDiagnosticLevel::Warn
-                );
-                assert_eq!(warnings[0].get_message(), message);
-            });
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(actual.len(), 2);
+                    for row in 0..actual.len() {
+                        assert_eq!(actual.get_value(row).expect("valid row"), ValueOrRef::Null);
+                    }
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(
+                        diagnostics[0].get_diagnostic_level(),
+                        ColumnarEngineDiagnosticLevel::Warn
+                    );
+                    assert_eq!(diagnostics[0].get_message(), message);
+                },
+            );
         }
     }
 
@@ -780,7 +771,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index),
+            &ScalarExpression::Source(select_sub_index),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
@@ -812,7 +803,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index_negative),
+            &ScalarExpression::Source(select_sub_index_negative),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
@@ -844,7 +835,7 @@ mod tests {
                 "values".into(),
                 values_dictionary.clone(),
             )])),
-            ScalarExpression::Source(select_sub_index_invalid),
+            &ScalarExpression::Source(select_sub_index_invalid),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(Dictionary::new_null(DictionaryKeyType::UInt16, 4), actual);
@@ -948,7 +939,7 @@ mod tests {
                 ("values".into(), values_dictionary.clone()),
                 ("keys".into(), keys_dictionary.clone()),
             ])),
-            ScalarExpression::Source(select_sub_key),
+            &ScalarExpression::Source(select_sub_key),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
@@ -999,7 +990,7 @@ mod tests {
                 ("values".into(), values_dictionary.clone()),
                 ("indicies".into(), indicies_dictionary.clone()),
             ])),
-            ScalarExpression::Source(select_sub_element),
+            &ScalarExpression::Source(select_sub_element),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(

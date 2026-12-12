@@ -954,6 +954,9 @@ fn cargo_targets(workspace: &Path) -> Result<Vec<Target>> {
                     .as_str()
                     .ok_or_else(|| anyhow!("target omitted src_path"))?,
             );
+            let source = source
+                .canonicalize()
+                .with_context(|| format!("failed to canonicalize {}", source.display()))?;
             if source.starts_with(&workspace_root) {
                 targets.push(Target {
                     package: package_name.to_owned(),
@@ -3603,6 +3606,28 @@ mod tests {
 
     fn registry_fixture() -> Registry {
         Registry::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../semconv")).unwrap()
+    }
+
+    /// Scenario: Cargo reports workspace source paths without Windows canonical path prefixes.
+    /// Guarantees: Source inventory retains workspace targets when comparing them with a canonical root.
+    #[test]
+    fn cargo_targets_include_workspace_sources() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = manifest_dir.parent().unwrap();
+        let expected = manifest_dir
+            .join("src")
+            .join("main.rs")
+            .canonicalize()
+            .unwrap();
+        let targets = cargo_targets(workspace).unwrap();
+
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.package == "xtask" && target.source == expected),
+            "workspace source {} was not discovered",
+            expected.display()
+        );
     }
 
     /// Scenario: Both the controller and an extension report failures about extensions.

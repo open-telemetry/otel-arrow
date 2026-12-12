@@ -276,6 +276,10 @@ name = "filelog_framer_allocations"
 harness = false
 
 [[test]]
+name = "filelog_reconcile_memory"
+harness = false
+
+[[test]]
 name = "filelog_shadow_allocations"
 harness = false
 required-features = ["bench"]

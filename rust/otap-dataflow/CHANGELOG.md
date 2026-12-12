@@ -12,6 +12,68 @@ changes. See [`RELEASING.md`](../../RELEASING.md) for the versioning policy.
 
 <!-- next version -->
 
+## v0.69.0
+
+### :stop_sign: Breaking changes :stop_sign:
+
+- `pipeline`: Host metrics receiver replaces legacy scrape counters and timing with shared receiver.pulled.attempts and receiver.processing.duration. ([#3530](https://github.com/open-telemetry/otel-arrow/issues/3530))
+  Migration: Replace scrapes queries with receiver.pulled.attempts by outcome, and scrape.duration.ns with receiver.processing.duration (includes preparation/cancellation). Startup and skipped ticks are not attempts. Error classification and other operational metrics remain.
+
+- `pipeline`: Remove the deprecated OTAP receiver `compression_method` setting. ([#4390](https://github.com/open-telemetry/otel-arrow/issues/4390))
+  Migration: Replace `compression_method: <value>` with both
+  `request_compression: <value>` and `response_compression: <value>`.
+
+### :rocket: New components :rocket:
+
+- `pipeline`: Add an opt-in Linux Filelog receiver for a single stable file and a direct destination that acknowledges delivery. ([#2844](https://github.com/open-telemetry/otel-arrow/issues/2844))
+  Literal includes support parent aliases. Exclusions are rechecked on admission and reopen. Drain syncs acknowledged records. Use framing.force_flush_period of 0s. Collection continues across WAL rollover. CLI validation requires balanced-only direct topics with automatic Ack propagation.
+- `pipeline`: Add a Syslog CEF exporter that encodes and forwards syslog and CEF log payloads over TCP or UDP. ([#4643](https://github.com/open-telemetry/otel-arrow/issues/4643))
+  Supports native OTAP logs and syslog-batch logs with TCP (newline or octet counting) and UDP transport. TLS is not yet supported.
+
+### :bulb: Enhancements :bulb:
+
+- `dependencies`: Upgrade various Rust dependencies. ([#4968](https://github.com/open-telemetry/otel-arrow/issues/4968), [#5019](https://github.com/open-telemetry/otel-arrow/issues/5019), [#5020](https://github.com/open-telemetry/otel-arrow/issues/5020), [#5021](https://github.com/open-telemetry/otel-arrow/issues/5021), [#5022](https://github.com/open-telemetry/otel-arrow/issues/5022))
+- `engine`: Allow disabling the HTTP admin server with engine.http_admin.enabled. ([#4981](https://github.com/open-telemetry/otel-arrow/issues/4981))
+  The server remains enabled by default. Set enabled to false to avoid opening an admin listener. The --http-admin-bind flag changes only the address and does not re-enable a disabled server.
+- `observability`: Document engine metrics, events, and their entities in a Weaver v2 registry and validate internal events against it in CI. ([#1613](https://github.com/open-telemetry/otel-arrow/issues/1613))
+- `observability`: Open the interactive entity map from the Self-observability guide to explore events, metric sets, and attributes, or download the SVG for offline use. ([#1613](https://github.com/open-telemetry/otel-arrow/issues/1613))
+  Search all entities or just the selected entity by signal name, metric set, or signal attribute key. Find keyboard shortcuts on the map and switch between Day and Night in the title band. To regenerate the diagram, install Weaver v0.28.0 on PATH and run cargo xtask semconv-graph.
+- `pipeline`: Add Unix domain datagram socket (unix_datagram) transport support to the Syslog CEF exporter. ([#4972](https://github.com/open-telemetry/otel-arrow/issues/4972))
+  Forwards encoded syslog messages one per datagram to a configurable Unix socket path such as /dev/log on Unix targets.
+- `pipeline`: Allow the Geneva exporter to add identity components, such as Region, to each upload's identity so Geneva can scope by them. ([#5036](https://github.com/open-telemetry/otel-arrow/issues/5036))
+  Set the ordered `extra_identity_components` list of name/value pairs. Components are appended after Tenant, Role, and RoleInstance in the source identity and blob metadata, not added to rows. Requires geneva-uploader 0.10.0.
+- `pipeline`: Oracle, PostgreSQL, and SQL Server receivers can use a separate event-time column regardless of watermark mode. ([#3918](https://github.com/open-telemetry/otel-arrow/issues/3918))
+  Set query.event_time_column to a timestamp result column or alias without changing the cursor or checkpoint.
+- `pipeline`: Decode syslog and CEF messages selected from JSON objects or arrays with Kafka logs encoding: syslog_in_json. ([#4635](https://github.com/open-telemetry/otel-arrow/issues/4635))
+  Bind syslog-in-json to otel.syslog_cef_json and configure records_path and message_path for nested or root arrays; single message objects work by default. Selected logs preserve Kafka delivery ownership and the original receipt timestamp and local year.
+
+- `pipeline`: SQL receivers accept explicit login/schema context to reject incompatible saved progress while identifying configured database sources independently of checkpoint paths. ([#4001](https://github.com/open-telemetry/otel-arrow/issues/4001))
+  Existing checkpoints remain compatible without source_context. Adding or changing context requires an explicit replay plan. Storage leases still do not coordinate equivalent sources on different paths or collectors.
+- `query-engine`: Add is_transport_header_string() and transport_header_string_value() metadata functions for transform queries ([#3310](https://github.com/open-telemetry/otel-arrow/issues/3310))
+  is_transport_header_string(name) returns true when the named header is a scalar string.
+  transport_header_string_value(name) returns the string value or null if absent/binary/duplicate.
+
+- `query-engine`: OTTL now supports field path expressions rooted at the record name, such as set(log.severity_text, "ERROR") ([#2736](https://github.com/open-telemetry/otel-arrow/issues/2736))
+  Record-prefixed paths resolve to the same record fields as bare column names, including nested paths like log.attributes["k"]. Field names that begin with true, false, or nil, such as false_positive, now parse as identifiers.
+
+### :toolbox: Bug fixes :toolbox:
+
+- `otap`: When the OTAP receiver cannot form a batch's context, it returns an INTERNAL status with that batch's ID before closing the stream. ([#4815](https://github.com/open-telemetry/otel-arrow/issues/4815))
+- `pdata`: RFC 5424 syslog decoding and encoding now keep the message separate from structured data when an element ID or parameter name contains `[`. ([#4773](https://github.com/open-telemetry/otel-arrow/issues/4773), [#4994](https://github.com/open-telemetry/otel-arrow/issues/4994), [#4995](https://github.com/open-telemetry/otel-arrow/issues/4995))
+  Only adjacent elements belong to structured data. After a separating space, bracket-prefixed text is the message, and a trailing separator preserves an empty message. The encoder no longer adds a BOM to nonempty bracket-prefixed ASCII messages.
+- `pipeline`: Bound SQL checkpoint cleanup work per write and retry stale-file removal failures without blocking committed progress. ([#4110](https://github.com/open-telemetry/otel-arrow/issues/4110))
+  Cleanup errors are reported. Old revisions and abandoned temporary files may remain until later successful writes finish bounded directory sweeps. Restarting with a reused process ID does not let abandoned temporary files block the first new checkpoint.
+- `pipeline`: SQL receiver checkpoints reject symlinks and non-regular files without blocking on Unix FIFOs or falling back to older progress. ([#4110](https://github.com/open-telemetry/otel-arrow/issues/4110))
+- `pipeline`: Oracle query.timeout now bounds a complete query operation instead of each native call. ([#4162](https://github.com/open-telemetry/otel-arrow/issues/4162), [#4163](https://github.com/open-telemetry/otel-arrow/issues/4163))
+  Oracle's 1s-5m range is unchanged. Expiry allows 5s total for confirmed cancellation and session discard before retry. Snapshot limit and local contract errors remain non-retryable after confirmed cleanup, even across expiry. Unconfirmed cleanup fails closed. Tune long-running queries.
+
+- `pipeline`: The batch processor no longer fails when input arrives during a shutdown drain; such input stays buffered until Shutdown. ([#4915](https://github.com/open-telemetry/otel-arrow/issues/4915))
+  Previously an undersized input, or a size flush that kept a remainder, failed the node with "could not set wakeup" after shutdown began, dropping that data.
+- `pipeline`: SQL receivers reject incomplete empty results and partial snapshots before emitting records or advancing checkpoints. ([#4291](https://github.com/open-telemetry/otel-arrow/issues/4291))
+  Oracle, PostgreSQL, and SQL Server confirm result exhaustion, including empty snapshots. Incremental pages can still defer rows within configured bounds.
+
+<!-- previous-version -->
+
 ## v0.68.0
 
 ### :stop_sign: Breaking changes :stop_sign:
