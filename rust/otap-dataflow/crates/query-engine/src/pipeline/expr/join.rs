@@ -24,6 +24,7 @@
 //! produce a result preserving the input order of the right side input, to avoid losing any rows
 //! and to also avoid having ambiguity about the result.
 //!
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -53,7 +54,7 @@ use crate::pipeline::planner::AttributesIdentifier;
 
 /// Input to the join module, representing an evaluated expression result with its scope
 /// and ID columns needed for joining.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct JoinInput {
     /// The computed values.
     pub values: ColumnarValue,
@@ -134,10 +135,20 @@ pub fn join<'a>(
 ) -> Result<(RecordBatch, Rc<DataScope>)> {
     // determine the join strategy from the source of the data
     match (left.data_scope.as_ref(), right.data_scope.as_ref()) {
-        // If either side is a scalar,  handle first by simply broadcasting the scalar to the
+        // If either side is a scalar, handle first by simply broadcasting the scalar to the
         // length of the other side (this also effectively produces a unit length record batch
-        // if both sides are scalar)
+        // if both sides are scalar). We broadcast when the scope is StaticScalar, and also when
+        // the value is scalar at runtime under another scope, such as the now() UDF returns. The
+        // StaticScalar scope is handled separately from the runtime-value check because a
+        // StaticScalar value may still be a length-1 array rather than a Scalar.
         (_, DataScope::StaticScalar) => {
+            let join_exec = ScalarJoin {
+                left_is_scalar: false,
+            };
+            let join_result = join_exec.join(left, right, otap_batch)?;
+            Ok((join_result, left.data_scope.clone()))
+        }
+        (_, _) if matches!(right.values, ColumnarValue::Scalar(_)) => {
             let join_exec = ScalarJoin {
                 left_is_scalar: false,
             };
@@ -151,7 +162,13 @@ pub fn join<'a>(
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, right.data_scope.clone()))
         }
-
+        (_, _) if matches!(left.values, ColumnarValue::Scalar(_)) => {
+            let join_exec = ScalarJoin {
+                left_is_scalar: true,
+            };
+            let join_result = join_exec.join(left, right, otap_batch)?;
+            Ok((join_result, right.data_scope.clone()))
+        }
         // handle special case where both sides have same source/row order
         (left_scope, right_scope) if left_scope == right_scope => {
             let join_result = EqualScopeJoin::default().join(left, right, otap_batch)?;
@@ -949,16 +966,37 @@ impl JoinExec for ScalarJoin {
             (&right.values, &left.values)
         };
 
+        let mut left = Cow::Borrowed(left);
+        let mut right = Cow::Borrowed(right);
+
+        // When both sides are scalar there are no rows to align, so drop the ID columns and
+        // produce a unit-length batch.
+        if let ColumnarValue::Scalar(_) = array_col {
+            let id_strip_side = if self.left_is_scalar {
+                &mut right
+            } else {
+                &mut left
+            };
+            *id_strip_side = Cow::Owned(JoinInput {
+                values: id_strip_side.values.clone(),
+                data_scope: id_strip_side.data_scope.clone(),
+                ids: None,
+                scope_ids: None,
+                resource_ids: None,
+                parent_ids: None,
+            })
+        }
+
         let rows = match array_col {
             ColumnarValue::Array(a) => a.len(),
             ColumnarValue::Scalar(_) => 1,
         };
 
         if self.left_is_scalar {
-            let rb = to_join_result(right, scalar_col.to_array(rows)?)?;
+            let rb = to_join_result(right.as_ref(), scalar_col.to_array(rows)?)?;
             Ok(flip_left_right(rb))
         } else {
-            to_join_result(left, scalar_col.to_array(rows)?)
+            to_join_result(left.as_ref(), scalar_col.to_array(rows)?)
         }
     }
 }
@@ -2041,6 +2079,7 @@ pub mod bench_support {
 mod test {
     use super::*;
     use arrow::array::Int64Array;
+    use datafusion::scalar::ScalarValue;
     use otel_arrow_dfe_pdata::otap::Logs;
 
     fn empty_otap_batch() -> OtapArrowRecords {
@@ -2057,6 +2096,37 @@ mod test {
             scope_ids: None,
             resource_ids: None,
         }
+    }
+
+    /// Scenario: join two scalar values where the record-scoped side still carries a multi-row ID
+    /// column, as happens when a UDF such as now() returns a Scalar after being evaluated against
+    /// the root batch. Both sides are scalar at runtime.
+    /// Guarantees: the scalar join drops the ID columns and produces a unit-length batch instead of
+    /// failing because the IDs are longer than the broadcast scalar values.
+    #[test]
+    fn test_join_two_scalars_drops_multi_row_ids() {
+        let otap_batch = empty_otap_batch();
+
+        let left = JoinInput {
+            values: ColumnarValue::Scalar(ScalarValue::Int64(Some(1))),
+            data_scope: Rc::new(DataScope::Record(RecordScope::Signal)),
+            ids: Some(Arc::new(UInt16Array::from(vec![0, 1, 2]))),
+            parent_ids: None,
+            scope_ids: None,
+            resource_ids: None,
+        };
+        let right = JoinInput {
+            values: ColumnarValue::Scalar(ScalarValue::Int64(Some(2))),
+            data_scope: Rc::new(DataScope::StaticScalar),
+            ids: None,
+            parent_ids: None,
+            scope_ids: None,
+            resource_ids: None,
+        };
+
+        let (rb, _scope) = join(&left, &right, &otap_batch).unwrap();
+
+        assert_eq!(rb.num_rows(), 1);
     }
 
     #[test]
