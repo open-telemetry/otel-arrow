@@ -345,50 +345,18 @@ use crate::cbor::{
     CborReadError, CborSimple,
 };
 
-/// The `ValueType` of the CBOR item that starts at `buf[0]`. Kept consistent with
-/// `cbor_to_any_value` so values it cannot represent are reported as `Empty`.
+/// The `ValueType` of a composite CBOR value stored in `OtapAnyValueView::Serialized`.
+///
+/// Only arrays and maps are classified, matching `OtapAnyValueView`'s `as_array`/`as_kvlist`
+/// accessors so `value_type()` never contradicts `as_*()`.
 fn cbor_value_type(buf: &[u8]) -> ValueType {
     let mut cursor = CborCursor::new(buf);
     let Ok((major, ai)) = cursor.read_head() else {
         return ValueType::Empty;
     };
     match major {
-        // Only advertise Int64 when the value fits an i64, matching cbor_to_any_value.
-        CBOR_MAJOR_UINT => match cursor.read_uint_i64(ai) {
-            Ok(Some(_)) => ValueType::Int64,
-            _ => ValueType::Empty,
-        },
-        CBOR_MAJOR_NINT => match cursor.read_nint_i64(ai) {
-            Ok(Some(_)) => ValueType::Int64,
-            _ => ValueType::Empty,
-        },
-        CBOR_MAJOR_BYTES => match cursor.read_borrowed_bytes(ai) {
-            Ok(Some(_)) => ValueType::Bytes,
-            _ => ValueType::Empty,
-        },
-        CBOR_MAJOR_TEXT => match cursor.read_borrowed_text(ai) {
-            Ok(Some(_)) => ValueType::String,
-            _ => ValueType::Empty,
-        },
-        CBOR_MAJOR_ARRAY => {
-            if cursor.read_arg(ai).is_ok() {
-                ValueType::Array
-            } else {
-                ValueType::Empty
-            }
-        }
-        CBOR_MAJOR_MAP => {
-            if cursor.read_arg(ai).is_ok() {
-                ValueType::KeyValueList
-            } else {
-                ValueType::Empty
-            }
-        }
-        CBOR_MAJOR_SIMPLE => match cursor.read_simple_or_float(ai) {
-            Ok(CborSimple::False | CborSimple::True) => ValueType::Bool,
-            Ok(CborSimple::Float(_)) => ValueType::Double,
-            _ => ValueType::Empty,
-        },
+        CBOR_MAJOR_ARRAY if cursor.read_arg(ai).is_ok() => ValueType::Array,
+        CBOR_MAJOR_MAP if cursor.read_arg(ai).is_ok() => ValueType::KeyValueList,
         _ => ValueType::Empty,
     }
 }
@@ -437,8 +405,11 @@ fn decode_validated_cbor_item(buf: &[u8]) -> OtapAnyValueView<'_> {
 
 #[cfg(test)]
 fn cbor_to_any_value(buf: &[u8]) -> OtapAnyValueView<'_> {
-    crate::cbor::item_len(buf)
-        .and_then(|len| buf.get(..len))
+    let mut cursor = CborCursor::new(buf);
+    if cursor.skip_item().is_err() {
+        return OtapAnyValueView::Empty;
+    }
+    buf.get(..cursor.position())
         .map_or(OtapAnyValueView::Empty, decode_validated_cbor_item)
 }
 
@@ -482,7 +453,7 @@ impl<'a> Iterator for CborArrayIter<'a> {
         }
         let start = self.cursor.position();
         let item = self.cursor.remaining();
-        if self.cursor.skip_item().is_err() {
+        if self.cursor.skip_item_at(1).is_err() {
             self.remaining = Some(0);
             return None;
         }
@@ -558,7 +529,7 @@ impl<'a> Iterator for CborMapIter<'a> {
 
         let start = self.cursor.position();
         let value_rem = self.cursor.remaining();
-        if self.cursor.skip_item().is_err() {
+        if self.cursor.skip_item_at(1).is_err() {
             self.remaining = Some(0);
             return None;
         }
@@ -959,30 +930,63 @@ mod tests {
         assert_eq!(cbor_to_any_value(&under).value_type(), ValueType::Empty);
     }
 
-    /// Scenario: values that cbor_to_any_value cannot represent are queried for their type.
-    /// Guarantees: cbor_value_type reports Empty so it agrees with the decoded value.
+    /// Scenario: CBOR scalars, truncated items, out-of-range integers, and indefinite strings are wrapped in `OtapAnyValueView::Serialized` or decoded as elements of a CBOR array.
+    /// Guarantees: `OtapAnyValueView::Serialized` reports `ValueType::Empty` for non-composite CBOR items so `value_type()` never contradicts `as_*()`, while decoded array elements satisfy `value_type()` <-> `as_*()` parity (including binary16 floats).
     #[test]
     fn test_cbor_value_type_matches_decoding() {
-        // Unsigned i64::MAX + 1 cannot be an i64.
+        // Non-composite CBOR values wrapped directly in Serialized report Empty so callers
+        // matching on value_type() never observe a scalar type whose as_*() returns None.
+        let in_range_int = [0x0a];
         let over = [0x1b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(cbor_value_type(&over), ValueType::Empty);
-        assert_eq!(cbor_to_any_value(&over).value_type(), ValueType::Empty);
-
-        // An in-range integer is still Int64.
-        assert_eq!(cbor_value_type(&[0x0a]), ValueType::Int64);
-
-        // Half precision (binary16) floats decode to Double.
         let half = [0xf9, 0x3c, 0x00];
-        assert_eq!(cbor_value_type(&half), ValueType::Double);
-        assert_eq!(cbor_to_any_value(&half).as_double(), Some(1.0));
-
-        // Truncated half precision float reports Empty to match decoding.
         let truncated_half = [0xf9, 0x3c];
-        assert_eq!(cbor_value_type(&truncated_half), ValueType::Empty);
-        assert_eq!(
-            cbor_to_any_value(&truncated_half).value_type(),
-            ValueType::Empty
-        );
+        let double = [0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let indef_bytes = [0x5f, 0x41, 0x01, 0xff];
+        let indef_text = [0x7f, 0x61, b'a', 0xff];
+        for scalar in [
+            in_range_int.as_slice(),
+            over.as_slice(),
+            half.as_slice(),
+            truncated_half.as_slice(),
+            double.as_slice(),
+            indef_bytes.as_slice(),
+            indef_text.as_slice(),
+        ] {
+            let view = OtapAnyValueView::Serialized(scalar);
+            assert_eq!(view.value_type(), ValueType::Empty);
+            assert!(view.as_int64().is_none());
+            assert!(view.as_double().is_none());
+            assert!(view.as_string().is_none());
+            assert!(view.as_bytes().is_none());
+            assert!(view.as_bool().is_none());
+            assert!(view.as_array().is_none());
+            assert!(view.as_kvlist().is_none());
+        }
+
+        // Decoded scalar items preserve value_type() <-> as_*() parity.
+        let decoded_over = cbor_to_any_value(&over);
+        assert_eq!(decoded_over.value_type(), ValueType::Empty);
+        assert!(decoded_over.as_int64().is_none());
+
+        let decoded_half = cbor_to_any_value(&half);
+        assert_eq!(decoded_half.value_type(), ValueType::Double);
+        assert_eq!(decoded_half.as_double(), Some(1.0));
+
+        let decoded_truncated_half = cbor_to_any_value(&truncated_half);
+        assert_eq!(decoded_truncated_half.value_type(), ValueType::Empty);
+        assert!(decoded_truncated_half.as_double().is_none());
+
+        let decoded_double = cbor_to_any_value(&double);
+        assert_eq!(decoded_double.value_type(), ValueType::Double);
+        assert_eq!(decoded_double.as_double(), Some(1.0));
+
+        // Indefinite byte and text strings cannot be borrowed contiguously, so both decode as Empty.
+        for indef in [indef_bytes.as_slice(), indef_text.as_slice()] {
+            let decoded = cbor_to_any_value(indef);
+            assert_eq!(decoded.value_type(), ValueType::Empty);
+            assert!(decoded.as_bytes().is_none());
+            assert!(decoded.as_string().is_none());
+        }
 
         // CBOR array containing 1.5 encoded as a 16-bit float decodes to Double(1.5).
         let half_array = [0x81, 0xf9, 0x3e, 0x00];
@@ -991,21 +995,8 @@ mod tests {
             .expect("array")
             .collect();
         assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value_type(), ValueType::Double);
         assert_eq!(items[0].as_double(), Some(1.5));
-
-        // Indefinite byte and text strings cannot be borrowed contiguously, so both report Empty.
-        for indef in [
-            [0x5f, 0x41, 0x01, 0xff].as_slice(),
-            [0x7f, 0x61, b'a', 0xff].as_slice(),
-        ] {
-            assert_eq!(cbor_value_type(indef), ValueType::Empty);
-            assert_eq!(cbor_to_any_value(indef).value_type(), ValueType::Empty);
-        }
-
-        // A 64-bit float is still Double.
-        let double = [0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(cbor_value_type(&double), ValueType::Double);
-        assert_eq!(cbor_to_any_value(&double).as_double(), Some(1.0));
     }
 
     /// Scenario: a serialized CBOR map uses a non-text (integer) key.
@@ -1021,6 +1012,8 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
+    /// Scenario: Iterate an indefinite CBOR array containing an invalid UTF-8 string followed by a valid integer.
+    /// Guarantees: `CborArrayIter` yields valid items before the malformed element and stays fused at `None` once the malformed element is encountered.
     #[test]
     fn test_cbor_array_iter_stays_fused_after_malformed_item() {
         let malformed = [0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff];
@@ -1032,16 +1025,56 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    /// Scenario: a valid but pathologically deep CBOR value is scanned.
-    /// Guarantees: boundary scanning stops at the depth cap and fails closed rather than
-    /// recursing until the worker stack overflows.
+    /// Scenario: Nested CBOR arrays and maps at `DEFAULT_MAX_DEPTH` vs `DEFAULT_MAX_DEPTH + 1` (and deeper) are iterated via `as_array()` / `as_kvlist()`.
+    /// Guarantees: Items at `DEFAULT_MAX_DEPTH` yield normally, while items at `DEFAULT_MAX_DEPTH + 1` or deeper fail closed to `None` without exceeding the depth cap.
     #[test]
     fn test_cbor_deep_nesting_fails_closed() {
-        // More nested single-element arrays than DEFAULT_MAX_DEPTH, wrapping a final integer.
-        let mut deep = vec![0x81u8; crate::cbor::DEFAULT_MAX_DEPTH + 50];
-        deep.push(0x00);
-        let value = OtapAnyValueView::Serialized(&deep);
-        assert_eq!(value.value_type(), ValueType::Array);
-        assert!(value.as_array().expect("array").next().is_none());
+        // Exact boundary for arrays: DEFAULT_MAX_DEPTH - 1 array wrappers + scalar = DEFAULT_MAX_DEPTH.
+        let mut array_at_limit = vec![0x81u8; crate::cbor::DEFAULT_MAX_DEPTH - 1];
+        array_at_limit.push(0x00);
+        let at_limit_view = OtapAnyValueView::Serialized(&array_at_limit);
+        assert_eq!(at_limit_view.value_type(), ValueType::Array);
+        assert!(at_limit_view.as_array().expect("array").next().is_some());
+
+        // One past the limit: DEFAULT_MAX_DEPTH array wrappers + scalar = DEFAULT_MAX_DEPTH + 1.
+        let mut array_over_limit = vec![0x81u8; crate::cbor::DEFAULT_MAX_DEPTH];
+        array_over_limit.push(0x00);
+        let over_limit_view = OtapAnyValueView::Serialized(&array_over_limit);
+        assert_eq!(over_limit_view.value_type(), ValueType::Array);
+        assert!(over_limit_view.as_array().expect("array").next().is_none());
+
+        // Exact boundary for maps: outer map (1) + (DEFAULT_MAX_DEPTH - 2) arrays + scalar = DEFAULT_MAX_DEPTH.
+        let mut map_at_limit = vec![0xa1u8, 0x61, b'k'];
+        map_at_limit.extend(std::iter::repeat_n(
+            0x81u8,
+            crate::cbor::DEFAULT_MAX_DEPTH - 2,
+        ));
+        map_at_limit.push(0x00);
+        let map_at_limit_view = OtapAnyValueView::Serialized(&map_at_limit);
+        assert_eq!(map_at_limit_view.value_type(), ValueType::KeyValueList);
+        assert!(
+            map_at_limit_view
+                .as_kvlist()
+                .expect("kvlist")
+                .next()
+                .is_some()
+        );
+
+        // One past the limit for maps: outer map (1) + (DEFAULT_MAX_DEPTH - 1) arrays + scalar = DEFAULT_MAX_DEPTH + 1.
+        let mut map_over_limit = vec![0xa1u8, 0x61, b'k'];
+        map_over_limit.extend(std::iter::repeat_n(
+            0x81u8,
+            crate::cbor::DEFAULT_MAX_DEPTH - 1,
+        ));
+        map_over_limit.push(0x00);
+        let map_over_limit_view = OtapAnyValueView::Serialized(&map_over_limit);
+        assert_eq!(map_over_limit_view.value_type(), ValueType::KeyValueList);
+        assert!(
+            map_over_limit_view
+                .as_kvlist()
+                .expect("kvlist")
+                .next()
+                .is_none()
+        );
     }
 }

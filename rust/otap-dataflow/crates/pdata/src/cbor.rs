@@ -72,7 +72,7 @@ pub enum CborSimple {
 }
 
 /// Zero-copy streaming cursor over an RFC 8949 CBOR byte slice.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CborCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -590,15 +590,6 @@ pub fn decode_f16(bits: u16) -> f64 {
     }
 }
 
-/// Returns the byte length of the single well-formed CBOR item starting at `bytes[0]`
-/// (within [`DEFAULT_MAX_DEPTH`]), allowing trailing bytes after that item.
-#[must_use]
-pub fn item_len(bytes: &[u8]) -> Option<usize> {
-    let mut cursor = CborCursor::new(bytes);
-    cursor.skip_item().ok()?;
-    Some(cursor.position())
-}
-
 /// Measures the nesting depth (`1..=max_depth`) of a single well-formed CBOR item with no
 /// trailing bytes (`1` for scalars and empty containers; `1 + max_child_depth` for non-empty
 /// containers and tags).
@@ -613,6 +604,8 @@ pub fn item_depth(bytes: &[u8], max_depth: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// Scenario: Decode IEEE 754 binary16 bit patterns covering zeros, normal numbers, subnormals, infinities, and NaN.
+    /// Guarantees: `decode_f16` preserves signed zero, exact subnormal scaling, and IEEE 754 special values when widening to `f64`.
     #[test]
     fn test_decode_f16_values() {
         assert_eq!(decode_f16(0x0000).to_bits(), 0.0f64.to_bits());
@@ -627,6 +620,8 @@ mod tests {
         assert!(decode_f16(0x7e00).is_nan());
     }
 
+    /// Scenario: Read unsigned and negative CBOR integers at `i64` limits and validate major type 7 simple values and half-precision floats.
+    /// Guarantees: `i64::MAX`/`i64::MIN` decode exactly, out-of-range integers return `Ok(None)`, ill-formed 1-byte simple values (`< 32`) and truncated floats fail closed, and valid simple values (`>= 32`) are accepted.
     #[test]
     fn test_integer_bounds_and_simple_values() {
         let mut c = CborCursor::new(&[0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
@@ -654,6 +649,8 @@ mod tests {
         assert_eq!(item_depth(&[0xf9, 0x3e], DEFAULT_MAX_DEPTH), None);
     }
 
+    /// Scenario: Parse indefinite text/byte strings, match text keys without allocating, and validate malformed CBOR inputs and depth guards.
+    /// Guarantees: Indefinite strings concatenate or skip cleanly, invalid UTF-8, trailing bytes, forged container counts, malformed indefinite encodings, and depth overflows all fail closed.
     #[test]
     fn test_strings_match_text_key_and_validation() {
         let indef_text = [0x7f, 0x61, b'a', 0x62, b'b', b'c', 0xff];
@@ -673,15 +670,23 @@ mod tests {
         assert_eq!(c.match_text_key("ab", 0), Ok(false));
 
         // Invalid UTF-8 fails closed.
-        assert_eq!(item_len(&[0x62, 0xff, 0xfe]), None);
-        // Trailing bytes rejected by item_depth, allowed by item_len.
-        assert_eq!(item_len(&[0x01, 0x02]), Some(1));
+        assert_eq!(
+            CborCursor::new(&[0x62, 0xff, 0xfe]).skip_item(),
+            Err(CborReadError)
+        );
+        // Trailing bytes are rejected by item_depth while skip_item consumes only the first item.
+        let mut c = CborCursor::new(&[0x01, 0x02]);
+        assert_eq!(c.skip_item(), Ok(()));
+        assert_eq!(c.position(), 1);
         assert_eq!(item_depth(&[0x01, 0x02], DEFAULT_MAX_DEPTH), None);
         // Forged container count rejected upfront.
-        assert_eq!(item_len(&[0x9a, 0x00, 0x10, 0x00, 0x00, 0x01]), None);
         assert_eq!(
-            item_len(&[0xba, 0x00, 0x10, 0x00, 0x00, 0x61, b'k', 0x01]),
-            None
+            CborCursor::new(&[0x9a, 0x00, 0x10, 0x00, 0x00, 0x01]).skip_item(),
+            Err(CborReadError)
+        );
+        assert_eq!(
+            CborCursor::new(&[0xba, 0x00, 0x10, 0x00, 0x00, 0x61, b'k', 0x01]).skip_item(),
+            Err(CborReadError)
         );
         // Semantic tag counts toward nesting depth.
         assert_eq!(item_depth(&[0xc1, 0x01], 2), Some(2));
@@ -708,11 +713,15 @@ mod tests {
 
         // Malformed indefinite strings (mixed chunk type, nested indefinite, split UTF-8,
         // unterminated), odd-length indefinite map, and stray break byte all fail closed.
-        assert_eq!(item_len(&[0x5f, 0x61, b'a', 0xff]), None);
-        assert_eq!(item_len(&[0x7f, 0x7f, 0xff, 0xff]), None);
-        assert_eq!(item_len(&[0x7f, 0x61, 0xc3, 0x61, 0xa9, 0xff]), None);
-        assert_eq!(item_len(&[0x7f, 0x61, b'a']), None);
-        assert_eq!(item_len(&[0xbf, 0x61, b'a', 0xff]), None);
-        assert_eq!(item_len(&[0xff]), None);
+        for malformed in [
+            [0x5f, 0x61, b'a', 0xff].as_slice(),
+            [0x7f, 0x7f, 0xff, 0xff].as_slice(),
+            [0x7f, 0x61, 0xc3, 0x61, 0xa9, 0xff].as_slice(),
+            [0x7f, 0x61, b'a'].as_slice(),
+            [0xbf, 0x61, b'a', 0xff].as_slice(),
+            [0xff].as_slice(),
+        ] {
+            assert_eq!(CborCursor::new(malformed).skip_item(), Err(CborReadError));
+        }
     }
 }

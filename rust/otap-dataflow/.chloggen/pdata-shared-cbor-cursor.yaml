@@ -1,4 +1,4 @@
 change_type: enhancement
 component: pdata
-note: Add shared streaming RFC 8949 CBOR cursor in pdata::cbor and use it in OTAP views, enabling 16-bit float decoding.
+note: Support decoding 16-bit CBOR floats and enforce RFC 8949 UTF-8 and container validation in OTAP views.
 issues: [5047]
