@@ -959,30 +959,35 @@ impl JoinExec for ScalarJoin {
         right: &JoinInput,
         _otap_batch: &OtapArrowRecords,
     ) -> Result<RecordBatch> {
-        // The non-scalar side (if any) defines the row count. to_join_result also carries that
-        // side's ID columns through unchanged, so when both values are scalar we fall back to the
-        // length of those preserved IDs to keep all output columns the same length.
-        let (scalar_col, array_col, id_bearing) = if self.left_is_scalar {
-            (&left.values, &right.values, right)
+        let (scalar_col, array_col) = if self.left_is_scalar {
+            (&left.values, &right.values)
         } else {
-            (&right.values, &left.values, left)
+            (&right.values, &left.values)
         };
+
+        // When both sides are scalar there are no rows to align, so drop the ID columns and
+        // produce a unit-length batch.
+        if let ColumnarValue::Scalar(_) = array_col {
+            let record_side = if self.left_is_scalar { right } else { left };
+            let id_free = JoinInput {
+                values: record_side.values.clone(),
+                data_scope: record_side.data_scope.clone(),
+                ids: None,
+                parent_ids: None,
+                scope_ids: None,
+                resource_ids: None,
+            };
+            let rb = to_join_result(&id_free, scalar_col.to_array(1)?)?;
+            return Ok(if self.left_is_scalar {
+                flip_left_right(rb)
+            } else {
+                rb
+            });
+        }
 
         let rows = match array_col {
             ColumnarValue::Array(a) => a.len(),
-            // Both values are scalar. Fall back to the length of any ID column to_join_result
-            // will carry through, so every output column has the same length.
-            ColumnarValue::Scalar(_) => [
-                id_bearing.ids.as_ref(),
-                id_bearing.parent_ids.as_ref(),
-                id_bearing.resource_ids.as_ref(),
-                id_bearing.scope_ids.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .map(|ids| ids.len())
-            .max()
-            .unwrap_or(1),
+            ColumnarValue::Scalar(_) => 1,
         };
 
         if self.left_is_scalar {
@@ -2094,10 +2099,10 @@ mod test {
     /// Scenario: join two scalar values where the record-scoped side still carries a multi-row ID
     /// column, as happens when a UDF such as now() returns a Scalar after being evaluated against
     /// the root batch. Both sides are scalar at runtime.
-    /// Guarantees: the scalar join broadcasts to the record's row count so the preserved ID column
-    /// matches the value columns, instead of failing because the IDs are longer than the values.
+    /// Guarantees: the scalar join drops the ID columns and produces a unit-length batch instead of
+    /// failing because the IDs are longer than the broadcast scalar values.
     #[test]
-    fn test_join_two_scalars_preserves_multi_row_ids() {
+    fn test_join_two_scalars_drops_multi_row_ids() {
         let otap_batch = empty_otap_batch();
 
         let left = JoinInput {
@@ -2119,7 +2124,7 @@ mod test {
 
         let (rb, _scope) = join(&left, &right, &otap_batch).unwrap();
 
-        assert_eq!(rb.num_rows(), 3);
+        assert_eq!(rb.num_rows(), 1);
     }
 
     #[test]
