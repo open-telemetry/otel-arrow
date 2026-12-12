@@ -275,8 +275,13 @@ per-output idempotency key.
 
 Materialization runs at receiver boundaries. Source changes made later within
 the same pipeline do not update an existing snapshot or make an absent
-composite present. After a topic hop, the destination receiver may materialize
-an absent composite from the source state carried into that pipeline. A
+composite present, except that an edit, such as the partition processor's
+header, re-forms the composites that read a header it adds (see
+[RFC 4914](https://github.com/open-telemetry/otel-arrow/pull/4914), "Edited
+contexts"). Re-formed composites keep their random values, and composites that
+become present generate them once per input. After a topic hop, the
+destination receiver may materialize an absent composite from the source state
+carried into that pipeline. A
 destination plan retains an existing composite only when that declaration is
 identical. A same-named composite with different provenance is treated as
 absent, so the destination presence gate is evaluated before its value is

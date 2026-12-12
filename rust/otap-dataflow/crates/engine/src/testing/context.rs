@@ -461,6 +461,23 @@ impl ContextFixture {
             .unwrap_or_else(|| panic!("node `{id}` has compiled bindings"))
     }
 
+    /// Returns the pipeline context of node `id`, holding the fixture's
+    /// compiled bindings, for constructing the node from its factory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pipeline has no node `id`.
+    #[must_use]
+    pub fn node_context(&self, id: &str) -> PipelineContext {
+        let node = self.node(id);
+        self.pipeline_ctx.with_node_context(
+            id.to_owned().into(),
+            node.r#type.clone(),
+            node.kind(),
+            HashMap::new(),
+        )
+    }
+
     /// Returns the arrival receiver's binding.
     ///
     /// # Panics

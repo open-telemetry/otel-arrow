@@ -33,7 +33,7 @@ pub use bindings::{
     Arrival, ArrivalBinding, ArrivalHeaders, ClaimRef, Claims, NodeBindings, PropagatedValue,
     SinkBinding,
 };
-pub use edit::{EditBinding, EditEntry, EditValue, ProductionBinding};
+pub use edit::{EditBinding, EditEntry, EditSession, EditValue, ProductionBinding};
 pub use error::ContextError;
 pub use layout::*;
 pub use materialization::*;
@@ -261,8 +261,10 @@ pub enum ContextConsumerSelector {
 /// One step of a processor's `Edits` declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContextAction {
-    /// Appends the values the processor supplies for this transport header
-    /// when it forms each output.
+    /// Sets the values the processor supplies for this transport header when
+    /// it forms each output, replacing any input values of the same header
+    /// (compared ASCII case-insensitively) and re-forming the composites
+    /// that read it.
     Add {
         /// Produced transport-header entry.
         entry: ContextEntryName,
@@ -865,7 +867,7 @@ impl CompiledNodeState {
                     authorized_identity_capture = Some(policy.clone());
                 }
                 ContextDeclaration::Edits { actions } => {
-                    edit = Some(EditBinding::compile(actions)?);
+                    edit = Some(EditBinding::compile(actions, materialization_plan)?);
                 }
                 ContextDeclaration::Merges => {
                     merge = Some(MergeBinding);

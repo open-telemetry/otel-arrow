@@ -27,7 +27,8 @@ use otel_arrow_dfe_engine::message::Message;
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::pdata_context::{
     ConfigNodeContextDeclaration, ContextAction, ContextDeclaration, ContextDeclarationProvider,
-    EditBinding, EditEntry, EditValue, Metadata, NodeBindings, NodeContextDeclarations,
+    EditBinding, EditEntry, EditSession, EditValue, Metadata, NodeBindings,
+    NodeContextDeclarations,
 };
 use otel_arrow_dfe_engine::processor::{FlowMetricHook, ProcessorWrapper};
 use otel_arrow_dfe_engine::wiring_contract::WiringContract;
@@ -238,20 +239,21 @@ struct PartitionHeader {
 }
 
 impl PartitionHeader {
-    /// Returns the input metadata with the partition value appended as a transport header,
-    /// or the Nack reason when the edit fails.
-    fn form(&self, input: Metadata, partition_value: PartitionValue) -> Result<Metadata, String> {
+    /// Returns an output of `session`'s input with the partition value set as
+    /// a transport header, or the Nack reason when the edit fails.
+    fn form(
+        &self,
+        session: &mut EditSession<'_>,
+        partition_value: PartitionValue,
+    ) -> Result<Metadata, String> {
         let (kind, bytes) =
             serialize_partition_value(&self.serialization_strategy, partition_value);
-        self.context_edit
-            .form(
-                input,
-                [EditValue {
-                    entry: &self.entry,
-                    kind,
-                    bytes: bytes.into_boxed_slice(),
-                }],
-            )
+        session
+            .form([EditValue {
+                entry: &self.entry,
+                kind,
+                bytes: bytes.into_boxed_slice(),
+            }])
             .map_err(|error| format!("context edit failed: {error}"))
     }
 }
@@ -377,11 +379,13 @@ impl Processor<OtapPdata> for PartitionProcessor {
                 };
 
                 // Form the first output context before allocating any slots, so a failed
-                // edit here rejects the whole input with nothing emitted.
-                let first_metadata = match self
-                    .partition_header
-                    .form(delivery.context().metadata().clone(), first.value)
-                {
+                // edit here rejects the whole input with nothing emitted. One edit session
+                // forms every output of this input, so they share generated values.
+                let partition_header = &self.partition_header;
+                let mut session = partition_header
+                    .context_edit
+                    .begin(delivery.context().metadata().clone());
+                let first_metadata = match partition_header.form(&mut session, first.value) {
                     Ok(metadata) => metadata,
                     Err(reason) => {
                         effect_handler
@@ -406,12 +410,10 @@ impl Processor<OtapPdata> for PartitionProcessor {
 
                         // the remaining output contexts are formed lazily, as each partition
                         // is emitted
-                        let input_metadata = delivery.context().metadata().clone();
-                        let partition_header = &self.partition_header;
                         let outputs = std::iter::once((Ok(first_metadata), first.batch)).chain(
-                            partitions.map(|partition| {
+                            partitions.map(move |partition| {
                                 (
-                                    partition_header.form(input_metadata.clone(), partition.value),
+                                    partition_header.form(&mut session, partition.value),
                                     partition.batch,
                                 )
                             }),
@@ -628,7 +630,9 @@ mod test {
             PipelineCompletionMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
         },
         testing::{
-            context::{ContextFixture, captured_headers, headers_metadata, peer},
+            context::{
+                ContextFixture, captured_headers, headers_metadata, materialized_member, peer,
+            },
             processor::{TestContext, TestRuntime},
             single_node_test_context, test_node,
         },
@@ -655,7 +659,9 @@ mod test {
     use otel_arrow_dfe_pdata_codec::OtapPayload;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use prost::Message as _;
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
 
     fn partition_value_to_transport_header(
         name: &ContextEntryName,
@@ -2194,6 +2200,232 @@ mod test {
                 }]),
             }
         );
+    }
+
+    /// Partition node id in the propagating-partitions fixture.
+    const SHARD_PARTITION_NODE: &str = "partition";
+
+    /// Helper: Compiles the RFC "propagating partitions" pipeline. Arrival
+    /// captures `captured`; the `shard` composite reads the client's
+    /// `x-tenant` and the partition's `k8s-ns`; the partition node adds
+    /// `k8s-ns`; and an exporter propagates both `shard` members.
+    fn shard_fixture(captured: &TransportHeaders, partition: &NodeUserConfig) -> ContextFixture {
+        ContextFixture::builder()
+            .capture(captured)
+            .policy(
+                "context",
+                serde_json::json!({
+                    "entries": {
+                        "shard": [
+                            { "type": "transport_header", "name": "x-tenant", "store_as": "tenant" },
+                            { "type": "transport_header", "name": "k8s-ns", "store_as": "namespace" }
+                        ]
+                    }
+                }),
+            )
+            .node(
+                SHARD_PARTITION_NODE,
+                serde_json::to_value(partition).expect("serializable partition config"),
+            )
+            .sink(
+                "export",
+                serde_json::json!({
+                    "default": {
+                        "selector": { "type": "named", "named": ["shard:tenant", "shard:namespace"] }
+                    }
+                }),
+            )
+            .compile(&OTAP_PIPELINE_FACTORY)
+    }
+
+    /// One partition output of a `shard_fixture` pipeline.
+    struct ShardOutput {
+        /// The output's `shard:namespace` value.
+        namespace: String,
+        /// The output context.
+        context: Context,
+        /// Headers the exporter sends for this output, as `name: value`.
+        exported: Vec<String>,
+    }
+
+    /// Helper: Partitions logs by their `ns` attribute in a `shard_fixture`
+    /// pipeline whose arrival captured `client` headers, and returns the
+    /// outputs ordered by namespace.
+    fn partition_shard_logs(client: TransportHeaders) -> Vec<ShardOutput> {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let mut node_config = NodeUserConfig::new_processor_config(PARTITION_PROCESSOR_URN);
+        node_config.config = serde_json::json!({
+            "partition_by": { "opl_expression": "attributes[\"ns\"]" },
+            "partition_header_name": "k8s-ns",
+        });
+        let fixture = shard_fixture(&client, &node_config);
+        let processor = create_partition_processor(
+            fixture.node_context(SHARD_PARTITION_NODE),
+            test_node(SHARD_PARTITION_NODE),
+            Arc::new(node_config),
+            runtime.config(),
+            &Capabilities::empty(),
+        )
+        .expect("partition processor");
+        let metadata = fixture.form_captured(&client, None);
+
+        let outputs = Rc::new(RefCell::new(Vec::new()));
+        let collected = Rc::clone(&outputs);
+        runtime
+            .set_processor(processor)
+            .run_test(move |mut ctx| async move {
+                let log_records = ["ns-a", "ns-b", "ns-a"]
+                    .into_iter()
+                    .map(|ns| {
+                        LogRecord::build()
+                            .attributes(vec![KeyValue::new("ns", AnyValue::new_string(ns))])
+                            .finish()
+                    })
+                    .collect::<Vec<_>>();
+                let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData {
+                    resource_logs: vec![ResourceLogs::new(
+                        Resource::default(),
+                        vec![ScopeLogs::new(InstrumentationScope::default(), log_records)],
+                    )],
+                }));
+                let pdata = OtapPdata::new(Context::default(), OtapPayload::from(otap_batch))
+                    .with_metadata(metadata);
+                ctx.process(Message::PData(pdata))
+                    .await
+                    .expect("no process error");
+                for out in ctx.drain_pdata().await {
+                    let (context, _) = out.into_parts();
+                    let namespace = materialized_member(context.metadata(), "shard", "namespace")
+                        .expect("shard namespace member")
+                        .values[0]
+                        .as_str()
+                        .expect("text namespace")
+                        .to_owned();
+                    collected.borrow_mut().push((namespace, context));
+                }
+            })
+            .validate(|_ctx| async move {});
+        let bindings = fixture.node_bindings("export");
+        let sink = bindings.sink().expect("exporter propagates headers");
+        let mut outputs = outputs
+            .take()
+            .into_iter()
+            .map(|(namespace, context): (String, Context)| {
+                let mut exported = Vec::new();
+                sink.propagate(context.metadata(), |value| {
+                    exported.push(format!(
+                        "{}: {}",
+                        value.wire_name,
+                        String::from_utf8_lossy(value.bytes)
+                    ));
+                })
+                .expect("exporter reads the output context");
+                ShardOutput {
+                    namespace,
+                    context,
+                    exported,
+                }
+            })
+            .collect::<Vec<_>>();
+        outputs.sort_by(|left, right| left.namespace.cmp(&right.namespace));
+        outputs
+    }
+
+    /// Helper: Returns the text values of every captured header named `name`,
+    /// compared ASCII case-insensitively.
+    fn header_values(context: &Context, name: &str) -> Vec<String> {
+        captured_headers(context.metadata())
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter(|header| header.name.as_str().eq_ignore_ascii_case(name))
+                    .map(|header| String::from_utf8(header.value.bytes.to_vec()).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Helper: Returns the text values of `shard` member `member`.
+    fn shard_member(context: &Context, member: &str) -> Vec<String> {
+        materialized_member(context.metadata(), "shard", member)
+            .map(|values| {
+                values
+                    .values
+                    .iter()
+                    .map(|value| value.as_str().expect("text member").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Scenario: the RFC "propagating partitions" example. A client sends
+    /// `x-tenant: acme` and no `k8s-ns`; the `shard` composite reads both
+    /// headers and is absent at arrival; the partition node adds `k8s-ns`.
+    /// Guarantees: every partition output carries `x-tenant: acme`, exactly
+    /// its own `k8s-ns` value, and a present `shard` composite holding both
+    /// members, which the exporter sends as both headers.
+    #[test]
+    fn partition_header_makes_dependent_composite_present() {
+        let mut client = TransportHeaders::new();
+        client.push(transport_header(
+            "x-tenant",
+            ValueKind::Text,
+            b"acme".to_vec(),
+        ));
+
+        let outputs = partition_shard_logs(client);
+
+        let namespaces: Vec<&str> = outputs.iter().map(|out| out.namespace.as_str()).collect();
+        assert_eq!(namespaces, ["ns-a", "ns-b"]);
+        for out in &outputs {
+            let namespace = out.namespace.as_str();
+            assert_eq!(header_values(&out.context, "x-tenant"), ["acme"]);
+            assert_eq!(header_values(&out.context, "k8s-ns"), [namespace]);
+            assert_eq!(shard_member(&out.context, "tenant"), ["acme"]);
+            assert_eq!(shard_member(&out.context, "namespace"), [namespace]);
+            assert_eq!(
+                out.exported,
+                ["x-tenant: acme".to_owned(), format!("k8s-ns: {namespace}")]
+            );
+        }
+    }
+
+    /// Scenario: a client sends `x-tenant: acme` and its own `K8s-Ns:
+    /// client` (different case), so `shard` is present at arrival with the
+    /// client's namespace; the partition node adds `k8s-ns`.
+    /// Guarantees: the partition value replaces the client's header rather
+    /// than being appended next to it, `shard` is updated to read only the
+    /// partition value, and the exporter sends only the partition value.
+    #[test]
+    fn partition_header_replaces_client_header() {
+        let mut client = TransportHeaders::new();
+        client.push(transport_header(
+            "x-tenant",
+            ValueKind::Text,
+            b"acme".to_vec(),
+        ));
+        client.push(TransportHeader::captured(
+            context_name("k8s-ns"),
+            "K8s-Ns",
+            true,
+            ValueKind::Text,
+            b"client".to_vec(),
+        ));
+
+        let outputs = partition_shard_logs(client);
+
+        let namespaces: Vec<&str> = outputs.iter().map(|out| out.namespace.as_str()).collect();
+        assert_eq!(namespaces, ["ns-a", "ns-b"]);
+        for out in &outputs {
+            let namespace = out.namespace.as_str();
+            assert_eq!(header_values(&out.context, "k8s-ns"), [namespace]);
+            assert_eq!(shard_member(&out.context, "tenant"), ["acme"]);
+            assert_eq!(shard_member(&out.context, "namespace"), [namespace]);
+            assert_eq!(
+                out.exported,
+                ["x-tenant: acme".to_owned(), format!("k8s-ns: {namespace}")]
+            );
+        }
     }
 
     /// Scenario: the config partition expression references a field that is not valid for the
