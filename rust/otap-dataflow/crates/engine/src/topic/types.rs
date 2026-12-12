@@ -872,3 +872,32 @@ impl Default for TopicOptions {
         }
     }
 }
+
+/// Queue occupancy and capacity snapshot for one balanced consumer group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalancedGroupMetricsSnapshot {
+    /// Balanced consumer-group identifier.
+    pub group: SubscriptionGroupName,
+    /// Messages currently buffered in the group's shared queue.
+    pub queue_depth: usize,
+    /// Effective maximum number of buffered messages for the group.
+    pub capacity: usize,
+}
+
+/// Occupancy and capacity snapshot for a topic's broadcast ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BroadcastRingMetricsSnapshot {
+    /// Occupied ring slots, including already-consumed messages.
+    pub retained_messages: u64,
+    /// Actual ring size after power-of-two alignment.
+    pub capacity: usize,
+}
+
+/// Point-in-time occupancy and capacity snapshot for a topic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopicMetricsSnapshot {
+    /// Per-group queue occupancy and capacity for balanced consumer groups.
+    pub balanced_groups: Vec<BalancedGroupMetricsSnapshot>,
+    /// Broadcast ring retention and capacity, when broadcast is enabled.
+    pub broadcast: Option<BroadcastRingMetricsSnapshot>,
+}

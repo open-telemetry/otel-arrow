@@ -241,12 +241,14 @@ text { fill: var(--ink); }
 <path class="entity-edge scope-variant" data-from="otap.node" data-to="otap.node.protocol" marker-end="url(#arrow)" d="M676 539 V542 Q676 551 685 551 H1119 Q1128 551 1128 560 V576"/>
 <path class="entity-edge scope-variant" data-from="otap.node" data-to="otap.node.topic" marker-end="url(#arrow)" d="M640 539 V576"/>
 <path class="entity-edge parent-scope" data-from="otap.controller" data-to="otap.pipeline" marker-end="url(#arrow)" d="M518 333 V370"/>
-<g id="entity-otap-engine" class="entity-node core" transform="translate(524 166)" data-entity="otap.engine" role="button" tabindex="0" aria-label="otap.engine, 88 events, 13 metrics" aria-expanded="false" aria-controls="inspector">
-  <title>otap.engine: 88 events, 13 metrics</title>
+<path class="entity-edge parent-scope" data-from="otap.engine" data-to="otap.topic" marker-end="url(#arrow)" d="M604 230 V237 Q604 246 595 246 H283 Q274 246 274 255 V267"/>
+<path class="entity-edge parent-scope" data-from="otap.topic" data-to="otap.topic.balanced.group" marker-end="url(#arrow)" d="M274 333 V370"/>
+<g id="entity-otap-engine" class="entity-node core" transform="translate(524 166)" data-entity="otap.engine" role="button" tabindex="0" aria-label="otap.engine, 90 events, 13 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.engine: 90 events, 13 metrics</title>
   <rect class="card" width="232" height="64" rx="10"/>
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">engine</text>
-  <text class="counts" x="15" y="48">88 events  &#183;  13 metrics</text>
+  <text class="counts" x="15" y="48">90 events  &#183;  13 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-controller" class="entity-node core" transform="translate(402 269)" data-entity="otap.controller" role="button" tabindex="0" aria-label="otap.controller, 0 events, 0 metrics" aria-expanded="false" aria-controls="inspector">
@@ -255,6 +257,14 @@ text { fill: var(--ink); }
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">controller</text>
   <text class="counts" x="15" y="48">0 events  &#183;  0 metrics</text>
+  <path class="chevron" d="M209 41l5 5-5 5"/>
+</g>
+<g id="entity-otap-topic" class="entity-node context" transform="translate(158 269)" data-entity="otap.topic" role="button" tabindex="0" aria-label="otap.topic, 0 events, 2 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.topic: 0 events, 2 metrics</title>
+  <rect class="card" width="232" height="64" rx="10"/>
+  <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
+  <text class="entity-name" x="15" y="26">topic</text>
+  <text class="counts" x="15" y="48">0 events  &#183;  2 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-controller-monitor" class="entity-node context" transform="translate(890 269)" data-entity="otap.controller.monitor" role="button" tabindex="0" aria-label="otap.controller.monitor, 0 events, 5 metrics" aria-expanded="false" aria-controls="inspector">
@@ -271,6 +281,14 @@ text { fill: var(--ink); }
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">pipeline</text>
   <text class="counts" x="15" y="48">56 events  &#183;  64 metrics</text>
+  <path class="chevron" d="M209 41l5 5-5 5"/>
+</g>
+<g id="entity-otap-topic-balanced-group" class="entity-node context" transform="translate(158 372)" data-entity="otap.topic.balanced.group" role="button" tabindex="0" aria-label="otap.topic.balanced.group, 0 events, 2 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.topic.balanced.group: 0 events, 2 metrics</title>
+  <rect class="card" width="232" height="64" rx="10"/>
+  <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
+  <text class="entity-name" x="15" y="26">topic.balanced.group</text>
+  <text class="counts" x="15" y="48">0 events  &#183;  2 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-extension-scope" class="entity-node extension" transform="translate(36 475)" data-entity="otap.extension.scope" role="button" tabindex="0" aria-label="otap.extension.scope, 0 events, 0 metrics" aria-expanded="false" aria-controls="inspector">
@@ -313,12 +331,12 @@ text { fill: var(--ink); }
   <text class="counts" x="15" y="48">472 events  &#183;  267 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
-<g id="entity-otap-node-topic" class="entity-node node" transform="translate(524 578)" data-entity="otap.node.topic" role="button" tabindex="0" aria-label="otap.node.topic, 19 events, 15 metrics" aria-expanded="false" aria-controls="inspector">
-  <title>otap.node.topic: 19 events, 15 metrics</title>
+<g id="entity-otap-node-topic" class="entity-node node" transform="translate(524 578)" data-entity="otap.node.topic" role="button" tabindex="0" aria-label="otap.node.topic, 19 events, 16 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.node.topic: 19 events, 16 metrics</title>
   <rect class="card" width="232" height="64" rx="10"/>
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">node.topic</text>
-  <text class="counts" x="15" y="48">19 events  &#183;  15 metrics</text>
+  <text class="counts" x="15" y="48">19 events  &#183;  16 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-node-channel" class="entity-node node" transform="translate(768 578)" data-entity="otap.node.channel" role="button" tabindex="0" aria-label="otap.node.channel, 2 events, 12 metrics" aria-expanded="false" aria-controls="inspector">
@@ -345,12 +363,12 @@ text { fill: var(--ink); }
   <text class="counts" x="15" y="48">2 events  &#183;  5 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
-<g id="entity-otap-node-custom-topic" class="entity-node node" transform="translate(280 681)" data-entity="otap.node.custom.topic" role="button" tabindex="0" aria-label="otap.node.custom.topic, 19 events, 15 metrics" aria-expanded="false" aria-controls="inspector">
-  <title>otap.node.custom.topic: 19 events, 15 metrics</title>
+<g id="entity-otap-node-custom-topic" class="entity-node node" transform="translate(280 681)" data-entity="otap.node.custom.topic" role="button" tabindex="0" aria-label="otap.node.custom.topic, 19 events, 16 metrics" aria-expanded="false" aria-controls="inspector">
+  <title>otap.node.custom.topic: 19 events, 16 metrics</title>
   <rect class="card" width="232" height="64" rx="10"/>
   <rect class="accent" x="0" y="17" width="4" height="30" rx="2"/>
   <text class="entity-name" x="15" y="26">node.custom.topic</text>
-  <text class="counts" x="15" y="48">19 events  &#183;  15 metrics</text>
+  <text class="counts" x="15" y="48">19 events  &#183;  16 metrics</text>
   <path class="chevron" d="M209 41l5 5-5 5"/>
 </g>
 <g id="entity-otap-node-custom-protocol" class="entity-node node" transform="translate(524 681)" data-entity="otap.node.custom.protocol" role="button" tabindex="0" aria-label="otap.node.custom.protocol, 0 events, 3 metrics" aria-expanded="false" aria-controls="inspector">
@@ -416,7 +434,7 @@ text { fill: var(--ink); }
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
 <section class="detail-panel" id="detail-otap-engine" data-context="Engine resource scope" hidden="hidden">
-<div class="columns"><section><h2>Events <small>88</small></h2><ul class="events">
+<div class="columns"><section><h2>Events <small>90</small></h2><ul class="events">
 <li><code>admission.binding.summary</code></li>
 <li><code>admission.metrics.reporting.fail</code></li>
 <li><code>config.fetch.retry</code></li>
@@ -504,6 +522,8 @@ text { fill: var(--ink); }
 <li><code>tls.cert_pem.parse_error</code></li>
 <li><code>tls.key_file.read_error</code></li>
 <li><code>tls.key_pem.parse_error</code></li>
+<li><code>topic.metrics.final_reporting.fail</code></li>
+<li><code>topic.metrics.reporting.fail</code></li>
 <li><code>tracing.subscriber.init</code></li>
 </ul><p class="empty">No matching events.</p></section>
 <section><h2 class="sets-heading" tabindex="-1">Metric sets <small>2</small></h2><div class="sets">
@@ -2686,7 +2706,7 @@ text { fill: var(--ink); }
 <li><code>topic_receiver.lagged</code></li>
 <li><code>topic_receiver.start</code></li>
 </ul><p class="empty">No matching events.</p></section>
-<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>10</small></h2><div class="sets">
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>11</small></h2><div class="sets">
 <details><summary><code>exporter.attempted</code> <small>4</small></summary><ul>
 <li><code>exporter.attempted.duration</code></li>
 <li><code>exporter.attempted.items</code></li>
@@ -2721,6 +2741,9 @@ text { fill: var(--ink); }
 </ul></details>
 <details><summary><code>receiver.topic.lag</code> <small>1</small></summary><ul>
 <li><code>receiver.topic.lag.events</code></li>
+</ul></details>
+<details><summary><code>topic.broadcast.subscriber</code> <small>1</small></summary><ul>
+<li><code>topic.broadcast.subscriber.unread.messages</code></li>
 </ul></details>
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
@@ -2759,7 +2782,7 @@ text { fill: var(--ink); }
 <li><code>topic_receiver.lagged</code></li>
 <li><code>topic_receiver.start</code></li>
 </ul><p class="empty">No matching events.</p></section>
-<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>10</small></h2><div class="sets">
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>11</small></h2><div class="sets">
 <details><summary><code>exporter.attempted</code> <small>4</small></summary><ul>
 <li><code>exporter.attempted.duration</code></li>
 <li><code>exporter.attempted.items</code></li>
@@ -2794,6 +2817,9 @@ text { fill: var(--ink); }
 </ul></details>
 <details><summary><code>receiver.topic.lag</code> <small>1</small></summary><ul>
 <li><code>receiver.topic.lag.events</code></li>
+</ul></details>
+<details><summary><code>topic.broadcast.subscriber</code> <small>1</small></summary><ul>
+<li><code>topic.broadcast.subscriber.unread.messages</code></li>
 </ul></details>
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>
@@ -2928,6 +2954,26 @@ text { fill: var(--ink); }
 <li><code>tokio.runtime.worker.poll.count</code></li>
 <li><code>tokio.runtime.worker.steal.attempt.count</code></li>
 <li><code>tokio.runtime.worker.steal.success.count</code></li>
+</ul></details>
+</div><p class="empty">No matching metric sets.</p></section></div>
+</section>
+<section class="detail-panel" id="detail-otap-topic" data-context="Parent scope: otap.engine" hidden="hidden">
+<div class="columns"><section><h2>Events <small>0</small></h2><ul class="events">
+</ul><p class="empty">No matching events.</p></section>
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>1</small></h2><div class="sets">
+<details><summary><code>topic.broadcast</code> <small>2</small></summary><ul>
+<li><code>topic.broadcast.capacity</code></li>
+<li><code>topic.broadcast.retained.messages</code></li>
+</ul></details>
+</div><p class="empty">No matching metric sets.</p></section></div>
+</section>
+<section class="detail-panel" id="detail-otap-topic-balanced-group" data-context="Parent scope: otap.topic" hidden="hidden">
+<div class="columns"><section><h2>Events <small>0</small></h2><ul class="events">
+</ul><p class="empty">No matching events.</p></section>
+<section><h2 class="sets-heading" tabindex="-1">Metric sets <small>1</small></h2><div class="sets">
+<details><summary><code>topic.balanced</code> <small>2</small></summary><ul>
+<li><code>topic.balanced.capacity</code></li>
+<li><code>topic.balanced.queue.depth</code></li>
 </ul></details>
 </div><p class="empty">No matching metric sets.</p></section></div>
 </section>

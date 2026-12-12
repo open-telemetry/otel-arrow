@@ -1741,3 +1741,41 @@ events:
         sources:
         - crates/controller/src/extension/opamp/tls.rs
         availability: []
+- name: topic.metrics.final_reporting.fail
+  brief: The topic.metrics.final_reporting.fail internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
+- name: topic.metrics.reporting.fail
+  brief: The topic.metrics.reporting.fail internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []

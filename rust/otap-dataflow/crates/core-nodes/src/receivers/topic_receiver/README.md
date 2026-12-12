@@ -93,6 +93,14 @@ sets may also be attached by the pipeline telemetry policy.
 | `receiver.topic.downstream.backpressure.events` | `{event}` | | Number of downstream backpressure events (>= 500ms blocked). |
 | `receiver.topic.downstream.blocked.duration` | `s` | | Distribution of per-message downstream channel waits, using the configured duration tier. |
 
+#### `topic.broadcast.subscriber`
+
+Registered only when `subscription.mode` is `broadcast`.
+
+| Metric | Unit | Attributes | Description |
+| --- | --- | --- | --- |
+| `topic.broadcast.subscriber.unread.messages` | `{message}` | | Unread messages still available within the retained broadcast ring window for this subscriber. |
+
 All receiver metrics include the configured `topic` entity attribute.
 
 ### Events

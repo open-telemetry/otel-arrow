@@ -2498,6 +2498,10 @@ attributes:
   type: string
   stability: development
   brief: Topic name associated with the node metrics.
+- key: topic.group
+  type: string
+  stability: development
+  brief: Balanced consumer-group identifier.
 - key: topic.source
   type:
     members:
