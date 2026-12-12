@@ -6149,6 +6149,135 @@ mod test {
         assert!(result_ser.is_null(7));
     }
 
+    /// Scenario: Attribute hashing runs on dictionary-encoded `Str`, `Bytes`, and `Int` columns
+    /// where valid UInt16 dictionary keys point to null value entries (with nonempty backing
+    /// storage), alongside a valid dictionary-encoded `Str` row.
+    /// Guarantees: Only the valid entry is hashed and counted in `stats.hashed_entries`; the
+    /// null-value dictionary rows are left untouched with their original `ATTRIBUTE_TYPE` (not
+    /// overwritten to `Empty`) and null values.
+    #[test]
+    fn test_transform_attrs_skips_null_dictionary_values_when_hashing() {
+        use crate::arrays::{ByteArrayAccessor, Int64ArrayAccessor};
+        use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
+
+        let str_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![Some(1), Some(0), None, None]),
+            Arc::new(
+                StringArray::try_new(
+                    OffsetBuffer::from_lengths([5, 17]),
+                    Buffer::from_slice_ref(b"stalealice@example.com"),
+                    Some(NullBuffer::from(vec![false, true])),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let bytes_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, None, Some(0), None]),
+            Arc::new(
+                BinaryArray::try_new(
+                    OffsetBuffer::from_lengths([5]),
+                    Buffer::from_slice_ref(b"stale"),
+                    Some(NullBuffer::from(vec![false])),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let int_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, None, None, Some(0)]),
+            Arc::new(Int64Array::new(
+                ScalarBuffer::from(vec![42]),
+                Some(NullBuffer::from(vec![false])),
+            )),
+        )) as ArrayRef;
+
+        let keys = [
+            "valid_str",
+            "null_dict_str",
+            "null_dict_bytes",
+            "null_dict_int",
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_STR, str_dict.data_type().clone(), true),
+            Field::new(
+                consts::ATTRIBUTE_BYTES,
+                bytes_dict.data_type().clone(),
+                true,
+            ),
+            Field::new(consts::ATTRIBUTE_INT, int_dict.data_type().clone(), true),
+        ]));
+        let input = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt16Array::from_iter_values(0..keys.len() as u16)),
+                Arc::new(UInt8Array::from_iter_values([
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Bytes as u8,
+                    AttributeValueType::Int as u8,
+                ])),
+                Arc::new(StringArray::from_iter_values(keys)),
+                str_dict,
+                bytes_dict,
+                int_dict,
+            ],
+        )
+        .unwrap();
+
+        let transform = AttributesTransform::default().with_hash(HashTransform::new(
+            keys.into_iter()
+                .map(|key| (key.into(), HashSpec::sha256("pepper".into())))
+                .collect(),
+        ));
+
+        let (result, stats) = transform_attributes_with_stats(
+            &input,
+            &(Arc::new(UInt16Array::new_null(1)) as ArrayRef),
+            &transform,
+        )
+        .unwrap();
+
+        assert_eq!(stats.hashed_entries, 1);
+
+        let result_types = get_u8_array(&result, consts::ATTRIBUTE_TYPE).unwrap();
+        assert_eq!(
+            result_types,
+            &UInt8Array::from_iter_values([
+                AttributeValueType::Str as u8,
+                AttributeValueType::Str as u8,
+                AttributeValueType::Bytes as u8,
+                AttributeValueType::Int as u8,
+            ])
+        );
+
+        let result_str =
+            StringArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_STR).unwrap())
+                .unwrap();
+        assert_eq!(
+            result_str.str_at(0),
+            Some("8b8d9adc4875c0dca816e3e17b7ac87b45e40945b731fa02e3b42bf101589e21")
+        );
+        assert!(!result_str.is_valid(1));
+        assert_eq!(result_str.str_at(1), None);
+
+        let result_bytes =
+            ByteArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_BYTES).unwrap())
+                .unwrap();
+        let ByteArrayAccessor::Binary(result_bytes_inner) = &result_bytes else {
+            panic!("expected binary accessor");
+        };
+        assert!(!result_bytes_inner.is_valid(2));
+        assert_eq!(result_bytes.slice_at(2), None);
+
+        let result_int =
+            Int64ArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_INT).unwrap())
+                .unwrap();
+        assert!(!result_int.is_valid(3));
+        assert_eq!(result_int.value_at(3), None);
+    }
+
     /// Regression for the cross-type hash collision case: two rows that share the same key but
     /// have different scalar types whose hash inputs are byte-for-byte identical (e.g.
     /// `Bool(true)` encodes to `[1]` and `Bytes([1])` is also `[1]`) become identical

@@ -88,9 +88,9 @@ impl Default for ScanLimits {
     fn default() -> Self {
         Self {
             depth: 64,
-            path_bytes: 4096,
+            path_bytes: super::discovery_memory::NATIVE_PATH_BYTES,
             roots: 128,
-            batch: 64,
+            batch: super::discovery_memory::SCAN_BATCH,
             fingerprint_bytes: 1000,
             ignored_header_bytes: 0,
             work_units: 1_000_000,
@@ -99,7 +99,7 @@ impl Default for ScanLimits {
 }
 
 /// Immutable scanner inputs; roots are absolute lexical directory prefixes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanConfig {
     /// Descend into eligible subdirectories below each configured include root.
     pub recursive: bool,
