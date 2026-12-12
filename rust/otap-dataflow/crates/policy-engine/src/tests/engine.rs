@@ -2158,4 +2158,134 @@ fn test_cbor_read_error_fail_open_across_all_sites() {
         )],
         &[1, 2, 4, 5],
     );
+
+    // 9. Sparse / multi-key `evaluate_attr_row` with dictionary-encoded `attr_ser` (both `Slice`
+    //    and nested `Map`, repeating valid and corrupt dict indices across multiple rows) reuses
+    //    `AttrEvalCtx::cbor_caches` for both cached hits and cached `ERROR_DICT_SLOT` fail-open.
+    let sparse_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::ID, DataType::UInt16, false).with_plain_encoding(),
+        ])),
+        vec![Arc::new(UInt16Array::from(vec![0u16, 1, 2, 3, 4, 5]))],
+    )
+    .unwrap();
+    let sparse_ser_vals = Arc::new(BinaryArray::from(vec![
+        valid_map.as_slice(),                 // 0
+        corrupt_map_after_match.as_slice(),   // 1
+        valid_slice.as_slice(),               // 2
+        corrupt_slice_after_match.as_slice(), // 3
+    ]));
+    // Rows 0..6: two valid maps (0,1 -> dict 0), two corrupt maps (2,3 -> dict 1),
+    // two valid slices (0,1 -> dict 2), two corrupt slices (4,5 -> dict 3).
+    // Uses 2 watched keys (`m`, `s`) in a dict-encoded key column (< 64 rows) so `evaluate_attr_table`
+    // dispatches directly into `evaluate_attr_row`.
+    let sparse_key_col: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+        UInt8Array::from(vec![0u8, 0, 0, 0, 1, 1, 1, 1]),
+        Arc::new(StringArray::from(vec!["m", "s"])),
+    ));
+    let sparse_ser_col: ArrayRef = Arc::new(DictionaryArray::<UInt16Type>::new(
+        UInt16Array::from(vec![0u16, 0, 1, 1, 2, 2, 3, 3]),
+        sparse_ser_vals,
+    ));
+    let sparse_attr_rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(
+                consts::ATTRIBUTE_KEY,
+                sparse_key_col.data_type().clone(),
+                false,
+            ),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(
+                consts::ATTRIBUTE_SER,
+                sparse_ser_col.data_type().clone(),
+                true,
+            ),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16, 1, 2, 3, 0, 1, 4, 5])),
+            sparse_key_col,
+            Arc::new(UInt8Array::from(vec![
+                AttributeValueType::Map as u8,
+                AttributeValueType::Map as u8,
+                AttributeValueType::Map as u8,
+                AttributeValueType::Map as u8,
+                AttributeValueType::Slice as u8,
+                AttributeValueType::Slice as u8,
+                AttributeValueType::Slice as u8,
+                AttributeValueType::Slice as u8,
+            ])),
+            sparse_ser_col,
+        ],
+    )
+    .unwrap();
+    let mut sparse_batch = OtapArrowRecords::Logs(Logs::default());
+    sparse_batch
+        .set(ArrowPayloadType::Logs, sparse_root)
+        .unwrap();
+    sparse_batch
+        .set(ArrowPayloadType::LogAttrs, sparse_attr_rb)
+        .unwrap();
+
+    // Negated multi-key Drop rules:
+    // - `m.k != "ok"` keeps rows 0, 1 (matched, cached on row 1) and rows 2, 3 (corrupt, cached on row 3); drops 4, 5.
+    // - `s` not contains `"needle"` keeps rows 0, 1 (matched, cached on row 1) and rows 4, 5 (corrupt, cached on row 5); drops 2, 3.
+    // Together they keep ONLY rows 0, 1 (both valid) while each rule individually fails open on its corrupt dict pair.
+    let sparse_eng_map = compile_engine(&[
+        Policy::log_filter(
+            "drop_sparse_m_not_ok",
+            vec![LogMatcher {
+                field: LogFieldSelector::LogAttribute(AttributePath::nested(["m", "k"])),
+                predicate: Predicate::Equals(ScalarValue::String("ok".into())),
+                negate: true,
+            }],
+            Action::Drop,
+        ),
+        Policy::log_filter(
+            "drop_sparse_s_never",
+            vec![LogMatcher {
+                field: LogFieldSelector::LogAttribute(AttributePath::single("s")),
+                predicate: Predicate::Contains(ScalarValue::String("never_present".into())),
+                negate: false,
+            }],
+            Action::Drop,
+        ),
+    ]);
+    assert_eq!(
+        sparse_eng_map
+            .evaluate_filter(&sparse_batch, &mut EvaluationScratch::new(), None)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+
+    let sparse_eng_slice = compile_engine(&[
+        Policy::log_filter(
+            "drop_sparse_m_never",
+            vec![LogMatcher {
+                field: LogFieldSelector::LogAttribute(AttributePath::nested(["m", "k"])),
+                predicate: Predicate::Equals(ScalarValue::String("never_present".into())),
+                negate: false,
+            }],
+            Action::Drop,
+        ),
+        Policy::log_filter(
+            "drop_sparse_s_not_needle",
+            vec![LogMatcher {
+                field: LogFieldSelector::LogAttribute(AttributePath::single("s")),
+                predicate: Predicate::Contains(ScalarValue::String("needle".into())),
+                negate: true,
+            }],
+            Action::Drop,
+        ),
+    ]);
+    assert_eq!(
+        sparse_eng_slice
+            .evaluate_filter(&sparse_batch, &mut EvaluationScratch::new(), None)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 4, 5]
+    );
 }

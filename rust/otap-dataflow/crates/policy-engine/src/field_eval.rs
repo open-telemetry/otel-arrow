@@ -375,7 +375,7 @@ impl<'a> AnyValColumns<'a> {
     }
 
     #[inline]
-    fn cbor_row_kind(&self, row: usize) -> Option<(AttributeValueType, Option<&'a [u8]>)> {
+    fn cbor_row_type(&self, row: usize) -> Option<AttributeValueType> {
         if let Some(nulls) = self.struct_validity
             && !nulls.is_valid(row)
         {
@@ -384,12 +384,10 @@ impl<'a> AnyValColumns<'a> {
         if !self.arrays.attr_type.is_valid(row) {
             return None;
         }
-        let vtype = match AttributeValueType::try_from(self.arrays.attr_type.value(row)) {
-            Ok(vt @ (AttributeValueType::Map | AttributeValueType::Slice)) => vt,
-            _ => return None,
-        };
-        let raw = self.arrays.attr_ser.as_ref().and_then(|c| c.slice_at(row));
-        Some((vtype, raw))
+        match AttributeValueType::try_from(self.arrays.attr_type.value(row)) {
+            Ok(vt @ (AttributeValueType::Map | AttributeValueType::Slice)) => Some(vt),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -1319,6 +1317,7 @@ struct AttrEvalCtx<'a, 'b, R> {
     parent_ids: ParentIdColumn<'a>,
     cols: AnyValColumns<'a>,
     str_caches: Vec<Option<DictStrEvalCache>>,
+    cbor_caches: Vec<Option<DictCborEvalCache>>,
     staged_cbor_hits: Vec<usize>,
     num_attr_rows: usize,
     min_words: usize,
@@ -1349,6 +1348,154 @@ where
     fn map_and_recycle_attr_mask(&mut self, matched_attr_rows: DenseBitset, pid: usize) {
         self.map_attr_mask_to_target(&matched_attr_rows, pid);
         self.bitset_pool.recycle(matched_attr_rows);
+    }
+
+    /// Evaluates top-level CBOR `Slice` `Contains` predicates for `ev_idx` at `attr_row`,
+    /// memoizing matches and `CborReadError` outcomes by dictionary index when `attr_ser` is
+    /// dictionary-encoded.
+    fn eval_attr_slice_row(
+        &mut self,
+        ev_idx: usize,
+        attr_row: usize,
+        target_id: u32,
+        candidate_rows: usize,
+    ) {
+        let ev = &self.plan.field_evaluators[ev_idx];
+        let Some(ser) = self.cols.arrays.attr_ser.as_ref() else {
+            return;
+        };
+        if let Some(dict_len) = ser.dict_len() {
+            let Some((dict_idx, raw)) = ser.valid_dict_entry(attr_row) else {
+                return;
+            };
+            if self.cbor_caches.is_empty() {
+                self.cbor_caches
+                    .resize_with(self.plan.field_evaluators.len(), || None);
+            }
+            let cache = self.cbor_caches[ev_idx]
+                .get_or_insert_with(|| DictCborEvalCache::new(dict_len, candidate_rows));
+            match cache.eval_or_get(dict_idx, |out| {
+                eval_cbor_slice_contains(ev, raw, &mut self.staged_cbor_hits, |pid| out.push(pid))
+            }) {
+                Ok(matched) => {
+                    for &pid in matched {
+                        self.pred_bitmaps[pid].insert_with_pool(
+                            target_id,
+                            self.min_words,
+                            self.bitset_pool,
+                        );
+                    }
+                }
+                Err(CborReadError) => {
+                    record_contains_errors(
+                        &ev.contains_preds,
+                        target_id,
+                        self.min_words,
+                        self.bitset_pool,
+                        self.pred_errors,
+                    );
+                }
+            }
+        } else if let Some(raw) = ser.slice_at(attr_row)
+            && eval_cbor_slice_contains(ev, raw, &mut self.staged_cbor_hits, |pid| {
+                self.pred_bitmaps[pid].insert_with_pool(
+                    target_id,
+                    self.min_words,
+                    self.bitset_pool,
+                );
+            })
+            .is_err()
+        {
+            record_contains_errors(
+                &ev.contains_preds,
+                target_id,
+                self.min_words,
+                self.bitset_pool,
+                self.pred_errors,
+            );
+        }
+    }
+
+    /// Evaluates nested CBOR `Map` path predicates for `ev_idx` at `attr_row`, memoizing matches
+    /// and `CborReadError` outcomes by dictionary index when `attr_ser` is dictionary-encoded.
+    fn eval_attr_map_row(
+        &mut self,
+        ev_idx: usize,
+        nested_segments: &[String],
+        attr_row: usize,
+        target_id: u32,
+        candidate_rows: usize,
+    ) {
+        let ev = &self.plan.field_evaluators[ev_idx];
+        let Some(ser) = self.cols.arrays.attr_ser.as_ref() else {
+            return;
+        };
+        let scratch = &mut self.string_scratches[ev_idx];
+        ev.string_index.prepare_scratch(scratch);
+        if let Some(dict_len) = ser.dict_len() {
+            let Some((dict_idx, raw)) = ser.valid_dict_entry(attr_row) else {
+                return;
+            };
+            if self.cbor_caches.is_empty() {
+                self.cbor_caches
+                    .resize_with(self.plan.field_evaluators.len(), || None);
+            }
+            let cache = self.cbor_caches[ev_idx]
+                .get_or_insert_with(|| DictCborEvalCache::new(dict_len, candidate_rows));
+            match cache.eval_or_get(dict_idx, |out| {
+                eval_cbor_path_preds(
+                    ev,
+                    raw,
+                    nested_segments,
+                    scratch,
+                    &mut self.staged_cbor_hits,
+                    |pid| out.push(pid),
+                )
+            }) {
+                Ok(matched) => {
+                    for &pid in matched {
+                        self.pred_bitmaps[pid].insert_with_pool(
+                            target_id,
+                            self.min_words,
+                            self.bitset_pool,
+                        );
+                    }
+                }
+                Err(CborReadError) => {
+                    record_pred_errors(
+                        &ev.all_pred_ids,
+                        target_id,
+                        self.min_words,
+                        self.bitset_pool,
+                        self.pred_errors,
+                    );
+                }
+            }
+        } else if let Some(raw) = ser.slice_at(attr_row)
+            && eval_cbor_path_preds(
+                ev,
+                raw,
+                nested_segments,
+                scratch,
+                &mut self.staged_cbor_hits,
+                |pid| {
+                    self.pred_bitmaps[pid].insert_with_pool(
+                        target_id,
+                        self.min_words,
+                        self.bitset_pool,
+                    );
+                },
+            )
+            .is_err()
+        {
+            record_pred_errors(
+                &ev.all_pred_ids,
+                target_id,
+                self.min_words,
+                self.bitset_pool,
+                self.pred_errors,
+            );
+        }
     }
 
     fn evaluate_attr_row(
@@ -1427,7 +1574,7 @@ where
             return;
         }
 
-        if let Some((vtype, raw_opt)) = self.cols.cbor_row_kind(attr_row) {
+        if let Some(vtype) = self.cols.cbor_row_type(attr_row) {
             for &ev_idx in ev_indices {
                 let ev = &self.plan.field_evaluators[ev_idx];
                 let Some(path_segments) = attr_path_segments(&ev.field) else {
@@ -1443,55 +1590,17 @@ where
                             self.bitset_pool,
                         );
                     }
-                    if vtype == AttributeValueType::Slice
-                        && !ev.contains_preds.is_empty()
-                        && let Some(raw) = raw_opt
-                        && eval_cbor_slice_contains(ev, raw, &mut self.staged_cbor_hits, |pid| {
-                            self.pred_bitmaps[pid].insert_with_pool(
-                                target_id,
-                                self.min_words,
-                                self.bitset_pool,
-                            );
-                        })
-                        .is_err()
-                    {
-                        record_contains_errors(
-                            &ev.contains_preds,
-                            target_id,
-                            self.min_words,
-                            self.bitset_pool,
-                            self.pred_errors,
-                        );
+                    if vtype == AttributeValueType::Slice && !ev.contains_preds.is_empty() {
+                        self.eval_attr_slice_row(ev_idx, attr_row, target_id, self.num_attr_rows);
                     }
-                } else if vtype == AttributeValueType::Map
-                    && let Some(raw) = raw_opt
-                {
-                    let scratch = &mut self.string_scratches[ev_idx];
-                    ev.string_index.prepare_scratch(scratch);
-                    if eval_cbor_path_preds(
-                        ev,
-                        raw,
+                } else if vtype == AttributeValueType::Map {
+                    self.eval_attr_map_row(
+                        ev_idx,
                         &path_segments[1..],
-                        scratch,
-                        &mut self.staged_cbor_hits,
-                        |pid| {
-                            self.pred_bitmaps[pid].insert_with_pool(
-                                target_id,
-                                self.min_words,
-                                self.bitset_pool,
-                            );
-                        },
-                    )
-                    .is_err()
-                    {
-                        record_pred_errors(
-                            &ev.all_pred_ids,
-                            target_id,
-                            self.min_words,
-                            self.bitset_pool,
-                            self.pred_errors,
-                        );
-                    }
+                        attr_row,
+                        target_id,
+                        self.num_attr_rows,
+                    );
                 }
             }
             return;
@@ -1840,9 +1949,7 @@ where
                 self.bitset_pool.recycle(is_str);
             }
 
-            if !ev.contains_preds.is_empty()
-                && let Some(ser) = &self.cols.arrays.attr_ser
-            {
+            if !ev.contains_preds.is_empty() && self.cols.arrays.attr_ser.is_some() {
                 let is_slice = eval_anyval_type_mask(
                     self.cols.arrays.attr_type,
                     AttributeValueType::Slice,
@@ -1850,90 +1957,23 @@ where
                     self.bitset_pool,
                 );
                 if !is_slice.is_empty() {
-                    if let Some(dict_len) = ser.dict_len() {
-                        let mut cbor_cache =
-                            DictCborEvalCache::new(dict_len, is_slice.len() as usize);
-                        for r_u32 in is_slice.iter() {
-                            let r = r_u32 as usize;
-                            let Some(parent_id) = self.parent_ids.value_at(r) else {
-                                continue;
-                            };
-                            let Some(target_id) = (self.resolve_target)(parent_id) else {
-                                continue;
-                            };
-                            let Some((dict_idx, raw)) = ser.valid_dict_entry(r) else {
-                                continue;
-                            };
-                            match cbor_cache.eval_or_get(dict_idx, |out| {
-                                eval_cbor_slice_contains(
-                                    ev,
-                                    raw,
-                                    &mut self.staged_cbor_hits,
-                                    |pid| out.push(pid),
-                                )
-                            }) {
-                                Ok(matched) => {
-                                    for &pid in matched {
-                                        self.pred_bitmaps[pid].insert_with_pool(
-                                            target_id,
-                                            self.min_words,
-                                            self.bitset_pool,
-                                        );
-                                    }
-                                }
-                                Err(CborReadError) => {
-                                    record_contains_errors(
-                                        &ev.contains_preds,
-                                        target_id,
-                                        self.min_words,
-                                        self.bitset_pool,
-                                        self.pred_errors,
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        for r_u32 in is_slice.iter() {
-                            let r = r_u32 as usize;
-                            let Some(parent_id) = self.parent_ids.value_at(r) else {
-                                continue;
-                            };
-                            let Some(target_id) = (self.resolve_target)(parent_id) else {
-                                continue;
-                            };
-                            let Some(raw) = ser.slice_at(r) else {
-                                continue;
-                            };
-                            if eval_cbor_slice_contains(
-                                ev,
-                                raw,
-                                &mut self.staged_cbor_hits,
-                                |pid| {
-                                    self.pred_bitmaps[pid].insert_with_pool(
-                                        target_id,
-                                        self.min_words,
-                                        self.bitset_pool,
-                                    );
-                                },
-                            )
-                            .is_err()
-                            {
-                                record_contains_errors(
-                                    &ev.contains_preds,
-                                    target_id,
-                                    self.min_words,
-                                    self.bitset_pool,
-                                    self.pred_errors,
-                                );
-                            }
-                        }
+                    let is_slice_len = is_slice.len() as usize;
+                    for r_u32 in is_slice.iter() {
+                        let r = r_u32 as usize;
+                        let Some(parent_id) = self.parent_ids.value_at(r) else {
+                            continue;
+                        };
+                        let Some(target_id) = (self.resolve_target)(parent_id) else {
+                            continue;
+                        };
+                        self.eval_attr_slice_row(ev_idx, r, target_id, is_slice_len);
                     }
                 }
                 self.bitset_pool.recycle(is_slice);
             }
         }
 
-        if has_nested && let Some(ser) = &self.cols.arrays.attr_ser {
+        if has_nested && self.cols.arrays.attr_ser.is_some() {
             // SIMD pre-filter `key == path[0] && type == Map` before CBOR path decoding.
             let is_map = eval_anyval_type_mask(
                 self.cols.arrays.attr_type,
@@ -1942,112 +1982,30 @@ where
                 self.bitset_pool,
             );
             if !is_map.is_empty() {
-                if let Some(dict_len) = ser.dict_len() {
-                    let is_map_len = is_map.len() as usize;
-                    let mut cbor_caches: Vec<Option<DictCborEvalCache>> =
-                        (0..ev_indices.len()).map(|_| None).collect();
-                    for r_u32 in is_map.iter() {
-                        let r = r_u32 as usize;
-                        let Some(parent_id) = self.parent_ids.value_at(r) else {
+                let is_map_len = is_map.len() as usize;
+                for r_u32 in is_map.iter() {
+                    let r = r_u32 as usize;
+                    let Some(parent_id) = self.parent_ids.value_at(r) else {
+                        continue;
+                    };
+                    let Some(target_id) = (self.resolve_target)(parent_id) else {
+                        continue;
+                    };
+                    for &ev_idx in ev_indices {
+                        let ev = &self.plan.field_evaluators[ev_idx];
+                        let Some(path_segments) = attr_path_segments(&ev.field) else {
                             continue;
                         };
-                        let Some(target_id) = (self.resolve_target)(parent_id) else {
+                        if path_segments.len() <= 1 {
                             continue;
-                        };
-                        let Some((dict_idx, raw)) = ser.valid_dict_entry(r) else {
-                            continue;
-                        };
-                        for (pos, &ev_idx) in ev_indices.iter().enumerate() {
-                            let ev = &self.plan.field_evaluators[ev_idx];
-                            let Some(path_segments) = attr_path_segments(&ev.field) else {
-                                continue;
-                            };
-                            if path_segments.len() <= 1 {
-                                continue;
-                            }
-                            let scratch = &mut self.string_scratches[ev_idx];
-                            ev.string_index.prepare_scratch(scratch);
-                            let cache = cbor_caches[pos].get_or_insert_with(|| {
-                                DictCborEvalCache::new(dict_len, is_map_len)
-                            });
-                            match cache.eval_or_get(dict_idx, |out| {
-                                eval_cbor_path_preds(
-                                    ev,
-                                    raw,
-                                    &path_segments[1..],
-                                    scratch,
-                                    &mut self.staged_cbor_hits,
-                                    |pid| out.push(pid),
-                                )
-                            }) {
-                                Ok(matched) => {
-                                    for &pid in matched {
-                                        self.pred_bitmaps[pid].insert_with_pool(
-                                            target_id,
-                                            self.min_words,
-                                            self.bitset_pool,
-                                        );
-                                    }
-                                }
-                                Err(CborReadError) => {
-                                    record_pred_errors(
-                                        &ev.all_pred_ids,
-                                        target_id,
-                                        self.min_words,
-                                        self.bitset_pool,
-                                        self.pred_errors,
-                                    );
-                                }
-                            }
                         }
-                    }
-                } else {
-                    for r_u32 in is_map.iter() {
-                        let r = r_u32 as usize;
-                        let Some(parent_id) = self.parent_ids.value_at(r) else {
-                            continue;
-                        };
-                        let Some(target_id) = (self.resolve_target)(parent_id) else {
-                            continue;
-                        };
-                        let Some(raw) = ser.slice_at(r) else {
-                            continue;
-                        };
-                        for &ev_idx in ev_indices {
-                            let ev = &self.plan.field_evaluators[ev_idx];
-                            let Some(path_segments) = attr_path_segments(&ev.field) else {
-                                continue;
-                            };
-                            if path_segments.len() <= 1 {
-                                continue;
-                            }
-                            let scratch = &mut self.string_scratches[ev_idx];
-                            ev.string_index.prepare_scratch(scratch);
-                            if eval_cbor_path_preds(
-                                ev,
-                                raw,
-                                &path_segments[1..],
-                                scratch,
-                                &mut self.staged_cbor_hits,
-                                |pid| {
-                                    self.pred_bitmaps[pid].insert_with_pool(
-                                        target_id,
-                                        self.min_words,
-                                        self.bitset_pool,
-                                    );
-                                },
-                            )
-                            .is_err()
-                            {
-                                record_pred_errors(
-                                    &ev.all_pred_ids,
-                                    target_id,
-                                    self.min_words,
-                                    self.bitset_pool,
-                                    self.pred_errors,
-                                );
-                            }
-                        }
+                        self.eval_attr_map_row(
+                            ev_idx,
+                            &path_segments[1..],
+                            r,
+                            target_id,
+                            is_map_len,
+                        );
                     }
                 }
             }
@@ -2093,6 +2051,7 @@ pub(crate) fn evaluate_attr_table<R>(
         parent_ids,
         cols,
         str_caches: Vec::new(),
+        cbor_caches: Vec::new(),
         staged_cbor_hits: Vec::new(),
         num_attr_rows,
         min_words,
