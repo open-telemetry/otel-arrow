@@ -134,31 +134,23 @@ pub fn join<'a>(
 ) -> Result<(RecordBatch, Rc<DataScope>)> {
     // determine the join strategy from the source of the data
     match (left.data_scope.as_ref(), right.data_scope.as_ref()) {
-        // If either side is a scalar,  handle first by simply broadcasting the scalar to the
+        // If either side is a scalar, handle first by simply broadcasting the scalar to the
         // length of the other side (this also effectively produces a unit length record batch
-        // if both sides are scalar)
-        (_, DataScope::StaticScalar) => {
+        // if both sides are scalar). A scalar arises from a StaticScalar scope or from a value
+        // that is scalar at runtime under another scope, such as the now() UDF. The result keeps
+        // the other side's scope.
+        (_, DataScope::StaticScalar) | (_, _)
+            if matches!(right.values, ColumnarValue::Scalar(_)) =>
+        {
             let join_exec = ScalarJoin {
                 left_is_scalar: false,
             };
             let join_result = join_exec.join(left, right, otap_batch)?;
             Ok((join_result, left.data_scope.clone()))
         }
-        (_, _) if matches!(right.values, ColumnarValue::Scalar(_)) => {
-            let join_exec = ScalarJoin {
-                left_is_scalar: false,
-            };
-            let join_result = join_exec.join(left, right, otap_batch)?;
-            Ok((join_result, left.data_scope.clone()))
-        }
-        (DataScope::StaticScalar, _) => {
-            let join_exec = ScalarJoin {
-                left_is_scalar: true,
-            };
-            let join_result = join_exec.join(left, right, otap_batch)?;
-            Ok((join_result, right.data_scope.clone()))
-        }
-        (_, _) if matches!(left.values, ColumnarValue::Scalar(_)) => {
+        (DataScope::StaticScalar, _) | (_, _)
+            if matches!(left.values, ColumnarValue::Scalar(_)) =>
+        {
             let join_exec = ScalarJoin {
                 left_is_scalar: true,
             };
