@@ -43,10 +43,26 @@ attributes:
   type: int
   stability: development
   brief: The active_tasks value recorded by OTAP Dataflow internal telemetry.
+- key: actual
+  type: int
+  stability: development
+  brief: Observed nesting depth or traversal work when an ADX transformation limit is exceeded.
+- key: actual_bytes
+  type: int
+  stability: development
+  brief: Serialized ADX request size in bytes.
 - key: actual_len
   type: int
   stability: development
   brief: The actual_len value recorded by OTAP Dataflow internal telemetry.
+- key: actual_row_bytes
+  type: int
+  stability: development
+  brief: Serialized ADX row size in bytes.
+- key: actual_rows
+  type: int
+  stability: development
+  brief: Number of ADX rows produced by a source message.
 - key: added
   type: int
   stability: development
@@ -316,6 +332,10 @@ attributes:
   type: double
   stability: development
   brief: The client_success_latency_min_ms value recorded by OTAP Dataflow internal telemetry.
+- key: cluster_uri
+  type: string
+  stability: development
+  brief: Configured ADX cluster URI.
 - key: code
   type: string
   stability: development
@@ -442,6 +462,10 @@ attributes:
   type: string
   stability: development
   brief: The database value recorded by OTAP Dataflow internal telemetry.
+- key: db_name
+  type: string
+  stability: development
+  brief: Configured ADX database name.
 - key: db_system
   type: string
   stability: development
@@ -1270,6 +1294,14 @@ attributes:
   type: string
   stability: development
   brief: The lifecycle value recorded by OTAP Dataflow internal telemetry.
+- key: limit
+  type: int
+  stability: development
+  brief: Maximum allowed ADX decode resource, nesting depth, or traversal work.
+- key: limit_kind
+  type: string
+  stability: development
+  brief: Kind of ADX transformation limit exceeded, either depth or work.
 - key: listed_count
   type: int
   stability: development
@@ -1290,6 +1322,10 @@ attributes:
   type: string
   stability: development
   brief: The logs_endpoint value recorded by OTAP Dataflow internal telemetry.
+- key: logs_table
+  type: string
+  stability: development
+  brief: Configured ADX destination table for logs.
 - key: mapping
   type:
     members:
@@ -1312,6 +1348,10 @@ attributes:
   type: int
   stability: development
   brief: The max_age_secs value recorded by OTAP Dataflow internal telemetry.
+- key: max_bytes
+  type: int
+  stability: development
+  brief: Maximum allowed uncompressed ADX request size in bytes.
 - key: max_concurrent
   type: int
   stability: development
@@ -1340,6 +1380,14 @@ attributes:
   type: int
   stability: development
   brief: The max_rotated_files value recorded by OTAP Dataflow internal telemetry.
+- key: max_row_bytes
+  type: int
+  stability: development
+  brief: Maximum allowed serialized ADX row size in bytes.
+- key: max_rows
+  type: int
+  stability: development
+  brief: Maximum allowed ADX rows per request.
 - key: max_segment_open_duration
   type: string
   stability: development
@@ -1356,6 +1404,10 @@ attributes:
   type: int
   stability: development
   brief: The message_id value recorded by OTAP Dataflow internal telemetry.
+- key: messages
+  type: int
+  stability: development
+  brief: Number of source messages in a retained ADX batch.
 - key: metric
   type: string
   stability: development
@@ -1364,6 +1416,10 @@ attributes:
   type: string
   stability: development
   brief: The metrics_endpoint value recorded by OTAP Dataflow internal telemetry.
+- key: metrics_table
+  type: string
+  stability: development
+  brief: Configured ADX destination table for metrics.
 - key: min_budget
   type: int
   stability: development
@@ -1650,6 +1706,10 @@ attributes:
   type: int
   stability: development
   brief: The pending_deletes_cleared value recorded by OTAP Dataflow internal telemetry.
+- key: pending_messages
+  type: int
+  stability: development
+  brief: Number of unresolved ADX source messages when the shutdown deadline expires.
 - key: pending_tracked
   type: int
   stability: development
@@ -2061,6 +2121,10 @@ attributes:
   type: string
   stability: development
   brief: The resolved_numa_nodes value recorded by OTAP Dataflow internal telemetry.
+- key: resource
+  type: string
+  stability: development
+  brief: Decode resource whose admission limit was exceeded.
 - key: response
   type:
     members:
@@ -2110,6 +2174,10 @@ attributes:
   type: boolean
   stability: development
   brief: The response_body_logging_enabled value recorded by OTAP Dataflow internal telemetry.
+- key: response_body_skipped
+  type: boolean
+  stability: development
+  brief: Whether reading the ADX error response body was skipped for an unauthorized response.
 - key: response_bytes
   type: int
   stability: development
@@ -2167,6 +2235,10 @@ attributes:
       stability: development
   stability: development
   brief: Result of the bridge control.
+- key: retry
+  type: int
+  stability: development
+  brief: Authentication retry count for a retained ADX batch.
 - key: retry_count
   type: int
   stability: development
@@ -2551,6 +2623,10 @@ attributes:
   type: string
   stability: development
   brief: The traces_endpoint value recorded by OTAP Dataflow internal telemetry.
+- key: traces_table
+  type: string
+  stability: development
+  brief: Configured ADX destination table for traces.
 - key: tracked
   type: boolean
   stability: development

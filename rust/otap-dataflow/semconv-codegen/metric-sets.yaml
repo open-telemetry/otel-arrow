@@ -93,7 +93,13 @@ params:
   - id: exporter.azure_data_explorer
     rust:
       package: otel-arrow-dfe-contrib-nodes
-      type: AzureDataExplorerExporterBatchMetrics
+      types:
+      - type: AzureDataExplorerExporterBatchMetrics
+        metrics:
+        - exporter.azure_data_explorer.batches
+      - type: AzureDataExplorerExporterInputMetrics
+        metrics:
+        - exporter.azure_data_explorer.row_too_large
   - id: exporter.azure_data_explorer.http
     rust:
       package: otel-arrow-dfe-contrib-nodes

@@ -1,5 +1,71 @@
 file_format: definition/2
 events:
+- name: azure_data_explorer_exporter.auth.invalid_bearer_token
+  brief: An authentication provider token could not be converted to an HTTP authorization header.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.auth.token_stream_closed
+  brief: The authentication provider closed its token stream.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.batch.timer_flush
+  brief: A partial coalesced ADX request reached its flush deadline.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
 - name: azure_data_explorer_exporter.client.backoff
   brief: Emitted by OTAP Dataflow as `azure_data_explorer_exporter.client.backoff`.
   stability: development
@@ -66,6 +132,8 @@ events:
   - ref: json_mapping
     requirement_level: required
   - ref: response_body_logging_enabled
+    requirement_level: required
+  - ref: response_body_skipped
     requirement_level: required
   - ref: response_bytes
     requirement_level: required
@@ -200,6 +268,468 @@ events:
         - warn
         sources:
         - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/client.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.compression_failed
+  brief: Gzip compression failed for an ADX batch.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - error
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.export.failed
+  brief: An ADX batch failed and its source messages are negatively acknowledged without logging payload content.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  - ref: table
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.export.failed_payload
+  brief: A failed outbound ADX payload is logged only when sensitive payload debugging is explicitly enabled.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.export.retained_after_unauthorized
+  brief: A coalesced ADX request is retained for retry after token replacement.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: messages
+    requirement_level: required
+  - ref: retry
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.export.sample_row
+  brief: A bounded outbound ADX sample row is logged only when sensitive payload debugging is explicitly enabled.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.extraction_failed
+  brief: An ADX input failed native signal-view construction.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.invalid_metric_data
+  brief: Invalid numeric or histogram metric data was permanently refused before ADX export.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.message.no_records
+  brief: An ADX input produced no signal records.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.payload_refused
+  brief: An ADX input was refused during protobuf decoding without logging payload content.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: limit
+    requirement_level: recommended
+  - ref: resource
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.request_too_large
+  brief: An ADX source exceeded its request row or uncompressed byte budget.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: actual_bytes
+    requirement_level: recommended
+  - ref: actual_rows
+    requirement_level: recommended
+  - ref: max_bytes
+    requirement_level: recommended
+  - ref: max_rows
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.row_too_large
+  brief: A serialized ADX row exceeded its configured byte limit.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: actual_row_bytes
+    requirement_level: required
+  - ref: max_row_bytes
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.shutdown
+  brief: The ADX exporter completed shutdown.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.shutdown.deadline_elapsed
+  brief: The ADX shutdown deadline expired with unresolved source messages.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pending_messages
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.shutdown.draining
+  brief: Forced ADX input past the admission gate signaled shutdown draining.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.start
+  brief: The ADX exporter started with configured cluster, database, and destination tables.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: cluster_uri
+    requirement_level: required
+  - ref: db_name
+    requirement_level: required
+  - ref: logs_table
+    requirement_level: required
+  - ref: metrics_table
+    requirement_level: required
+  - ref: traces_table
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.telemetry.cancel_deadline
+  brief: The shutdown deadline prevented ADX telemetry timer cancellation.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.telemetry.cancel_failed
+  brief: The ADX telemetry timer could not be canceled during shutdown.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.telemetry.failed
+  brief: Periodic ADX metric reporting failed.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/exporter.rs
+        availability:
+        - feature = "azure-data-explorer"
+- name: azure_data_explorer_exporter.transformation_limit_exceeded
+  brief: ADX input nesting depth or traversal work exceeded a transformation limit.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: actual
+    requirement_level: required
+  - ref: limit
+    requirement_level: required
+  - ref: limit_kind
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.azure_data_explorer
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/azure_data_explorer_exporter/metrics.rs
         availability:
         - feature = "azure-data-explorer"
 - name: azure_monitor_exporter.auth.invalid
