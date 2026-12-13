@@ -899,3 +899,123 @@ async fn test_nested_attrs_batch_predicate_without_attributes() {
     assert_eq!(records.len(), 1);
     assert!(records[0].attributes.is_empty());
 }
+
+/// Scenario: a string comparison has no input column, but a sibling key matches.
+/// Guarantees: both groupings keep exactly the matching key on a log batch.
+#[tokio::test]
+async fn test_nested_attrs_or_grouping() {
+    let n = KeyValue::new("n", AnyValue::new_int(5));
+    let attrs = vec![n.clone(), KeyValue::new("m", AnyValue::new_int(2))];
+    for predicate in [
+        r#"value == "1" or (key == "n" or is Span)"#,
+        r#"(value == "1" or key == "n") or is Span"#,
+    ] {
+        let query = format!("signals | apply attributes {{ where {predicate} }}");
+        let result = execute_on_given_log_attrs(&query, attrs.clone(), false).await;
+        assert_eq!(result, vec![n.clone()], "{query}");
+    }
+}
+
+/// Scenario: a batch expression replaces both strings with a Boolean before a filter.
+/// Guarantees: the filter cannot match an obsolete string and the parent record survives.
+#[tokio::test]
+async fn test_nested_attrs_filter_after_type_change() {
+    let query = r#"signals | apply attributes {
+        set value = has_transport_header("foo")
+        | where value == "1"
+    }"#;
+    let result = execute_on_log_attrs(query, true).await;
+    assert!(result.is_empty());
+}
+
+/// Scenario: a conditional replaces one of two strings with a Boolean and a later
+/// filter compares both the old and new types.
+/// Guarantees: only the updated key matches the Boolean and only the other key retains its string.
+#[tokio::test]
+async fn test_nested_attrs_conditional_type_change() {
+    for (predicate, expected) in [
+        (r#"value == "1""#, vec![]),
+        (
+            r#"value == "2""#,
+            vec![KeyValue::new("b", AnyValue::new_string("2"))],
+        ),
+        (
+            "value == true",
+            vec![KeyValue::new("a", AnyValue::new_bool(true))],
+        ),
+    ] {
+        let query = format!(
+            r#"signals | apply attributes {{
+            if (key == "a") {{ set value = has_transport_header("foo") }}
+            | where {predicate}
+        }}"#
+        );
+        assert_eq!(
+            execute_on_log_attrs(&query, true).await,
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// Scenario: a negated comparison reads an absent string column on a log batch.
+/// Guarantees: adding a false signal check preserves the assigned String value and type.
+#[tokio::test]
+async fn test_nested_attrs_cast_absent() {
+    for predicate in [r#"not(value == "1" or is Span)"#, r#"not(value == "1")"#] {
+        let query = format!("signals | apply attributes {{ set value = ({predicate}) as String }}");
+        let attrs = vec![KeyValue::new("n", AnyValue::new_int(5))];
+        let result = execute_on_given_log_attrs(&query, attrs, false).await;
+        assert_eq!(
+            result,
+            vec![KeyValue::new("n", AnyValue::new_string("true"))],
+            "{query}"
+        );
+    }
+}
+
+/// Scenario: a negated string comparison reads a null slot in a mixed batch.
+/// Guarantees: adding a false signal check preserves both String results.
+#[tokio::test]
+async fn test_nested_attrs_cast_nullable() {
+    for predicate in [r#"not(value == "1" or is Span)"#, r#"not(value == "1")"#] {
+        let query = format!("signals | apply attributes {{ set value = ({predicate}) as String }}");
+        let attrs = vec![
+            KeyValue::new("n", AnyValue::new_int(5)),
+            KeyValue::new("s", AnyValue::new_string("1")),
+        ];
+        let result = execute_on_given_log_attrs(&query, attrs, false).await;
+        assert_eq!(
+            result,
+            vec![
+                KeyValue::new("n", AnyValue::new_string("true")),
+                KeyValue::new("s", AnyValue::new_string("false")),
+            ],
+            "{query}"
+        );
+    }
+}
+
+/// Scenario: AND and OR combine two row predicates, one of which has a null slot.
+/// Guarantees: the cast sees the completed Boolean result on both rows.
+#[tokio::test]
+async fn test_nested_attrs_row_predicates() {
+    for (predicate, expected) in [
+        (r#"value == "1" and key == "s""#, "false"),
+        (r#"value == "1" or key == "n""#, "true"),
+    ] {
+        let query = format!("signals | apply attributes {{ set value = ({predicate}) as String }}");
+        let attrs = vec![
+            KeyValue::new("n", AnyValue::new_int(5)),
+            KeyValue::new("s", AnyValue::new_string("1")),
+        ];
+        assert_eq!(
+            execute_on_given_log_attrs(&query, attrs, false).await,
+            vec![
+                KeyValue::new("n", AnyValue::new_string(expected)),
+                KeyValue::new("s", AnyValue::new_string("true")),
+            ],
+            "{query}"
+        );
+    }
+}

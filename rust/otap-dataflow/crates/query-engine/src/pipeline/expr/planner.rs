@@ -393,6 +393,10 @@ impl<'a> ExprPlanner<'a> {
             LogicalExpression::And(and_expr) => {
                 let left = self.plan_logical(and_expr.get_left(), functions)?;
                 let right = self.plan_logical(and_expr.get_right(), functions)?;
+                // Keep each operand's null policy, especially for negated comparisons.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapAnd(Box::new(left), Box::new(right)));
+                }
                 let left_planned = PlannedOp {
                     expr: left,
                     expr_type: ExprLogicalType::Boolean,
@@ -471,6 +475,11 @@ impl<'a> ExprPlanner<'a> {
             LogicalExpression::Or(or_expr) => {
                 let left = self.plan_logical(or_expr.get_left(), functions)?;
                 let right = self.plan_logical(or_expr.get_right(), functions)?;
+                // Each attribute predicate must resolve its own missing columns before
+                // combining rows. A fused projection can lose the other operand.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapOr(Box::new(left), Box::new(right)));
+                }
                 let left_planned = PlannedOp {
                     expr: left,
                     expr_type: ExprLogicalType::Boolean,
@@ -571,6 +580,11 @@ impl<'a> ExprPlanner<'a> {
                 }
 
                 let inner = self.plan_logical(inner_expr, functions)?;
+                // Invert the completed predicate before a surrounding cast or function
+                // can consume a nullable or absent comparison as a value.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapNot(Box::new(inner)));
+                }
                 let is_attrs_all_scope = matches!(
                     inner.effective_value_scope(&self.record_type)?.as_ref(),
                     DataScope::AttributesAll(_)

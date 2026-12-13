@@ -173,11 +173,8 @@ impl ScopedExpr {
     /// `is Log` or `has_transport_header("foo")`, which produce a scalar applying to every
     /// attribute.
     ///
-    /// Supports `Eval`, `JoinAndEval` and `BitmapNot` nodes. In attributes mode, every node
-    /// evaluates on the rows of the same attributes batch, so the results of the children of a
-    /// `JoinAndEval` are already aligned and are combined without a join. `BitmapAnd` and
-    /// `BitmapOr` are only planned for predicates on the attributes of a record, which are
-    /// not available in attributes mode, so they are not supported.
+    /// All children are aligned to the same attribute rows. Bitmap operations combine
+    /// row predicates directly, without resolving parent IDs or broadcasting scalars.
     pub(crate) fn evaluate_on_attrs_batch(
         &mut self,
         attrs_record_batch: &RecordBatch,
@@ -195,13 +192,27 @@ impl ScopedExpr {
                 children,
                 eval,
                 default_null_children,
-                short_circuit,
                 ..
             } => join_and_eval_on_attrs_batch(
                 children,
                 eval,
                 *default_null_children,
-                short_circuit.as_ref(),
+                attrs_record_batch,
+                parent_batch,
+                eval_ctx,
+            ),
+            Self::BitmapAnd(left, right) => combine_attrs_predicates(
+                left,
+                right,
+                ShortCircuitStrategy::And,
+                attrs_record_batch,
+                parent_batch,
+                eval_ctx,
+            ),
+            Self::BitmapOr(left, right) => combine_attrs_predicates(
+                left,
+                right,
+                ShortCircuitStrategy::Or,
                 attrs_record_batch,
                 parent_batch,
                 eval_ctx,
@@ -232,10 +243,63 @@ impl ScopedExpr {
                     None => Ok(attrs_missing_data_value(*missing_data_passes)),
                 }
             }
-            Self::BitmapAnd(_, _) | Self::BitmapOr(_, _) => Err(Error::InvalidPipelineError {
-                cause: "BitmapAnd and BitmapOr cannot be evaluated on a provided batch".into(),
-                query_location: None,
+        }
+    }
+}
+
+/// A missing comparison is a non-match at a logical operator, but must stay null
+/// when passed to a value expression such as coalesce.
+fn combine_attrs_predicates(
+    left: &mut ScopedExpr,
+    right: &mut ScopedExpr,
+    strategy: ShortCircuitStrategy,
+    attrs: &RecordBatch,
+    parent: &OtapArrowRecords,
+    ctx: &EvalContext<'_>,
+) -> Result<ColumnarValue> {
+    let evaluate = |child: &mut ScopedExpr| -> Result<ColumnarValue> {
+        let values = child.evaluate_on_attrs_batch(attrs, parent, ctx)?;
+        match values {
+            ColumnarValue::Scalar(ScalarValue::Null) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))))
+            }
+            _ if values.data_type() == DataType::Boolean => {
+                Ok(coerce_nulls_for_predicate(values, false))
+            }
+            _ => Err(Error::ExecutionError {
+                cause: format!(
+                    "expected boolean attribute predicate, got {:?}",
+                    values.data_type()
+                ),
             }),
+        }
+    };
+
+    let left = evaluate(left)?;
+    let scope = DataScope::Record(RecordScope::Signal);
+    if strategy.should_short_circuit(&scope, &left) {
+        return Ok(strategy.value().values);
+    }
+    let right = evaluate(right)?;
+
+    // An undecided scalar is the identity (true AND x or false OR x). Avoid
+    // counting bits in the last array when there is no more work to skip.
+    match (left, right) {
+        (ColumnarValue::Scalar(_), right) => Ok(right),
+        (left, right @ ColumnarValue::Scalar(_)) => {
+            if strategy.should_short_circuit(&scope, &right) {
+                Ok(right)
+            } else {
+                Ok(left)
+            }
+        }
+        (ColumnarValue::Array(left), ColumnarValue::Array(right)) => {
+            let result = if strategy == ShortCircuitStrategy::And {
+                arrow::compute::and(left.as_boolean(), right.as_boolean())?
+            } else {
+                arrow::compute::or(left.as_boolean(), right.as_boolean())?
+            };
+            Ok(ColumnarValue::Array(Arc::new(result)))
         }
     }
 }
@@ -243,14 +307,12 @@ impl ScopedExpr {
 /// Evaluate a `JoinAndEval` node on an attributes batch (see
 /// [`ScopedExpr::evaluate_on_attrs_batch`]).
 ///
-/// Each child is evaluated on the same attributes batch, so the results are aligned with its
-/// rows. Scalar results (such as the result of a `BatchEval`) are broadcast to every row, then
-/// the children's results are combined into the input batch of the DataFusion expression.
+/// Only broadcast scalar arguments when another argument varies by row. An expression
+/// with all scalar inputs is evaluated on one row and stays scalar for its parent.
 fn join_and_eval_on_attrs_batch(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
     default_null_children: bool,
-    short_circuit: Option<&ShortCircuitStrategy>,
     attrs_record_batch: &RecordBatch,
     parent_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -270,51 +332,31 @@ fn join_and_eval_on_attrs_batch(
         });
     };
 
-    let num_rows = attrs_record_batch.num_rows();
-    let mut fields = Vec::with_capacity(children.len());
-    let mut columns = Vec::with_capacity(children.len());
-    for (i, child) in children.iter_mut().enumerate() {
-        let mut values =
-            child.evaluate_on_attrs_batch(attrs_record_batch, parent_batch, eval_ctx)?;
-
-        if let Some(strategy) = short_circuit {
-            // AND and OR consume predicates. An absent column or a null Boolean is a
-            // non-match, including when a cast later consumes the combined result.
-            values = match values {
-                ColumnarValue::Scalar(ScalarValue::Null) => {
-                    ColumnarValue::Scalar(ScalarValue::Boolean(Some(false)))
-                }
-                values => coerce_nulls_for_predicate(values, false),
-            };
-            if strategy.should_short_circuit(&DataScope::Record(RecordScope::Signal), &values) {
-                return Ok(strategy.value().values);
-            }
-        } else if !default_null_children
-            && matches!(values, ColumnarValue::Scalar(ScalarValue::Null))
-        {
+    let mut args = Vec::with_capacity(children.len());
+    for child in children {
+        let values = child.evaluate_on_attrs_batch(attrs_record_batch, parent_batch, eval_ctx)?;
+        if !default_null_children && matches!(values, ColumnarValue::Scalar(ScalarValue::Null)) {
             return Ok(attrs_missing_data_value(*missing_data_passes));
         }
-
-        let column = values.to_array(num_rows)?;
-        fields.push(Field::new(
-            arg_column_name(i),
-            column.data_type().clone(),
-            true,
-        ));
-        columns.push(column);
+        args.push(values);
     }
 
-    let joined_rb = RecordBatch::try_new_with_options(
-        Arc::new(Schema::new(fields)),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    let all_scalar = args
+        .iter()
+        .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+    let columns = ColumnarValue::values_to_arrays(&args)?;
+    let joined_rb = RecordBatch::try_from_iter_with_nullable(
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(i, column)| (arg_column_name(i), column, true)),
     )?;
 
     let Some(projected_rb) = projection.project_with_options(&joined_rb, projection_opts)? else {
         return Ok(attrs_missing_data_value(*missing_data_passes));
     };
 
-    let result_vals = evaluate_projected_expr(
+    let mut result_vals = evaluate_projected_expr(
         logical_expr,
         physical_expr,
         projection_opts,
@@ -323,11 +365,13 @@ fn join_and_eval_on_attrs_batch(
         &projected_rb,
     )?;
 
+    if all_scalar && let ColumnarValue::Array(arr) = &result_vals {
+        result_vals = ColumnarValue::Scalar(ScalarValue::try_from_array(arr, 0)?);
+    }
     Ok(attrs_expr_value(result_vals, *missing_data_passes))
 }
 
-/// Preserve nullable scalar arguments, including Boolean values. A predicate whose
-/// plan explicitly matches missing data (e.g. a pushed-down NOT) has its own null policy.
+/// Preserve nulls in value arguments unless the predicate explicitly matches missing data.
 fn attrs_expr_value(values: ColumnarValue, missing_data_passes: bool) -> ColumnarValue {
     if missing_data_passes {
         coerce_nulls_for_predicate(values, true)
