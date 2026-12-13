@@ -1,6 +1,9 @@
 {{ define "main" }}
 <h1>{{ .Title }}</h1>
 {{ .Content }}
+{{ with site.Home.OutputFormats.Get "rss" }}
+<p><a href="{{ .RelPermalink }}">Subscribe via RSS</a></p>
+{{ end }}
 <h2>Latest posts</h2>
 {{ range site.RegularPages.ByDate.Reverse }}
 <article>

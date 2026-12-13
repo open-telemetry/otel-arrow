@@ -888,13 +888,9 @@ cleanup, native cancellation errors followed by successful or failed discard,
 and non-retryable worker/state failures or unconfirmed cleanup. Test-only hooks
 inject numeric native errors on the cancellation worker and gate discard
 completion; they do not simulate OCI interruption or destruction.
-Live qualification requires
-a disposable database and supported Instant Client/OS combinations: a slow SELECT
-or fetch sequence exceeding the total budget while individual calls complete,
-cancellation during execute/fetch/connect, session destruction after cancellation,
-and shared reconnect/revalidation from unchanged committed progress. Also test
-stop racing with expiry and a non-responsive server/cancellation path. Passing
-unit tests or the opt-in row smoke test does not establish these OCI guarantees.
+The opt-in native tests below supplement, rather than replace, these controlled
+unit tests. Passing unit tests or the row-ingestion smoke test alone does not
+establish OCI interruption or cleanup guarantees.
 
 The factory tests cover existing shared checkpoints, exact lease ownership and
 case-distinct sources. The generator regression test keeps its `NUMBER(18)`
@@ -908,6 +904,102 @@ set `OTAP_ORACLE_RECEIVER_E2E=1`, `ORACLE_CONNECT_STRING`,
 ```sh
 cargo test -p otel-arrow-dfe-contrib-nodes --features oracle emits_oracle_rows_when_live_test_is_enabled -- --nocapture
 ```
+
+#### Native qualification
+
+The existing [`ci/integration-test.json`](ci/integration-test.json) entry invokes
+[`ci/run.sh`](ci/run.sh) on Ubuntu 24.04, remains non-required, and retains its
+45-minute job budget. It uses the digest-pinned Oracle Free image and
+checksum-pinned Linux x64 Instant Client Basic Lite 23.26. The script allocates
+an owned bridge-network container and randomly named disposable schema. The
+Linux runner connects directly to the container address without publishing a
+host port. [`ci/cleanup.sh`](ci/cleanup.sh) removes only the recorded container and
+password file. The creating shell claims an exclusive fixture directory before
+registering an EXIT cleanup trap. Only that shell passes its ownership pointer
+to cleanup; the integration runner's separate cleanup invocation is harmless
+without it. A refused second invocation cannot remove the first one's state.
+The trap also cleans up when tests fail.
+
+Run the database-free invocation-ownership regressions with:
+
+```sh
+python3 crates/contrib-nodes/src/receivers/oracle_receiver/ci/test-fixtures.py
+```
+
+The pinned database image ships with `DISABLE_OOB=ON` and
+`BREAK_POLL_SKIP=1000`. The qualification fixture explicitly changes only the
+owned container's `DISABLE_OOB` to `OFF`, retaining the poll setting, before
+opening receiver connections. This enables Oracle Net out-of-band interruption;
+it changes neither production receiver settings nor an external database.
+Client and transport must support this profile. Docker's published-port proxy
+can reject an OOB-enabled handshake with ORA-12637, including on hosted Linux
+runners, so the fixture bypasses it. Docker Desktop does not expose its Linux
+bridge directly to the host; local qualification there needs a client in the
+owned database's network namespace rather than this hosted-runner entrypoint.
+
+Native investigation with Oracle Free 23.26.2 and Instant Client 23.26 showed
+that the default image profile completed the sleep function's normal marker
+despite `break_execution()` returning successfully. A standalone native
+reproduction bypassing the adapter and cancellation token behaved identically,
+including on direct container loopback. Changing only the owned server's OOB
+setting allowed the same workload to be interrupted without the completion
+marker. Client-only `DISABLE_OOB=ON` did not fix the default profile and restored
+deferred interruption even against the OOB-enabled server. These observations
+do not establish cancellation guarantees for every server or network profile.
+The unchanged five-second cleanup/quarantine rules remain necessary for
+uninterruptible work.
+
+The script seeds the existing load generator's ten rows with collision groups
+of two, then selects the smoke test and all native qualification tests:
+
+```sh
+OTAP_ORACLE_RECEIVER_E2E=1 cargo test --locked \
+  -p otel-arrow-dfe-contrib-nodes --features oracle --lib \
+  when_live_test_is_enabled -- --nocapture --test-threads=1
+```
+
+Live cases retain the entrypoint's serial execution to avoid competing database
+load during deadline qualification. Native workers and the observer still run
+concurrently within each cancellation test.
+
+In addition to the smoke test, the selected tests exercise:
+
+- Several real OCI calls inside one overall deadline. Completed-call counts
+  distinguish this from a single slow call. After expiry, the cached session
+  must be empty and its weak connection reference expired before reconnect.
+  Revalidation and the next page use a temporary durable checkpoint and must
+  return exactly the next two seeded IDs, without changing committed progress.
+  This is adapter/checkpoint qualification, not an end-to-end downstream ACK test.
+- Cancellation during OCI execute and the production SELECT/fetch path.
+  An own-schema autonomous function commits a readiness marker before a bounded
+  database sleep. An independent native connection observes that marker before
+  requesting break. The completion marker must remain absent after the call
+  joins, proving interruption rather than rejection after normal completion.
+  Session discard and both native-worker shutdown acknowledgements are awaited.
+- Connect cancellation before a session exists, against an owned loopback
+  listener that accepts TCP but never speaks Oracle Net. The accepted socket
+  stays open until the native connect timeout returns, so this is not an EOF
+  test. No late connection may be cached; shutdown must join cleanup.
+
+`CREATE PROCEDURE` is granted only to the generated disposable test user to
+create the readiness function. Existing fixture table/index privileges and
+public `DBMS_SESSION` access are also needed. These are **not production receiver
+privileges**. Function/table names are unique per test and dropped on success;
+the owned database container is removed on failure. No catalog grants are added.
+Do not run these tests in a user or production schema.
+
+The five-second production cleanup bound, fail-closed behavior, quarantine,
+and error redaction are unchanged. The loopback connect case relies on native
+connect bounds, not on OCI break being able to interrupt connection establishment.
+Stop racing with expiry, a hung OCI cancellation worker, database process death,
+server-observed session disappearance, and controller-level ACK/retry integration
+remain separate qualification gaps. Windows, other OCI versions, and other
+database/OS combinations are not covered by this Linux CI entry. A test skipped
+because the opt-in variable is absent is not native qualification.
+
+Native test output is written to `oracle-receiver-test.log` in the integration
+artifact directory and the job log. Existing CI uploads artifacts on failure;
+successful output remains in the job log.
 
 ## Telemetry
 

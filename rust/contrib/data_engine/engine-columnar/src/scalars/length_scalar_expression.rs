@@ -82,14 +82,8 @@ mod tests {
     use super::*;
 
     fn assert_length_warning(diagnostics: &[ColumnarEngineDiagnostic<'_>], expected_message: &str) {
-        let mut warnings = diagnostics
-            .iter()
-            .filter(|d| d.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn);
-        let warning = warnings.next().expect("expected length warning");
-        assert!(
-            warnings.next().is_none(),
-            "unexpected additional warning or error"
-        );
+        assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
+        let warning = &diagnostics[0];
         assert_eq!(
             ColumnarEngineDiagnosticLevel::Warn,
             warning.get_diagnostic_level(),
@@ -122,18 +116,19 @@ mod tests {
                         .expect("valid JSON fixture"),
                 ),
             ));
-            run_scalar_expression_test(TestRecords::new(), expression, |result, diagnostics| {
-                let ResolvedScalarValue::Single(actual) = result else {
-                    panic!("expected scalar length for {input}, got {result:?}");
-                };
-                assert_eq!(Value::Integer(&expected), actual.to_value(), "{input}");
-                assert!(
-                    diagnostics.iter().all(|d| {
-                        d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn
-                    }),
-                    "{input}: {diagnostics:?}",
-                );
-            });
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(TestRecords::new())
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Single(actual) = result else {
+                        panic!("expected scalar length for {input}, got {result:?}");
+                    };
+                    assert_eq!(Value::Integer(&expected), actual.to_value(), "{input}");
+                    assert!(diagnostics.is_empty(), "{input}: {diagnostics:?}");
+                },
+            );
         }
     }
 
@@ -207,7 +202,7 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new().with_values(HashMap::from([("values".into(), values_dictionary)])),
-            ScalarExpression::Length(length),
+            &ScalarExpression::Length(length),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(
@@ -270,24 +265,25 @@ mod tests {
                 )),
             ));
 
-            run_scalar_expression_test(records, expression, |result, diagnostics| {
-                let ResolvedScalarValue::Dictionary(actual) = result else {
-                    panic!("expected dictionary, got {result:?}");
-                };
-                assert_eq!(actual.len(), row_count);
-                for row in 0..row_count {
-                    assert_eq!(
-                        actual.get_value(row).expect("valid row"),
-                        ValueOrRef::Integer(2)
-                    );
-                }
-                assert!(
-                    diagnostics
-                        .iter()
-                        .all(|d| d.get_diagnostic_level() < ColumnarEngineDiagnosticLevel::Warn),
-                    "{diagnostics:?}",
-                );
-            });
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(records)
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &expression,
+                |result, diagnostics| {
+                    let ResolvedScalarValue::Dictionary(actual) = result else {
+                        panic!("expected dictionary, got {result:?}");
+                    };
+                    assert_eq!(actual.len(), row_count);
+                    for row in 0..row_count {
+                        assert_eq!(
+                            actual.get_value(row).expect("valid row"),
+                            ValueOrRef::Integer(2)
+                        );
+                    }
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                },
+            );
         }
     }
 
@@ -307,9 +303,11 @@ mod tests {
                         .expect("valid JSON fixture"),
                 ),
             );
-            run_scalar_expression_test(
-                TestRecords::new(),
-                ScalarExpression::Length(expression),
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(TestRecords::new())
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &ScalarExpression::Length(expression),
                 |result, diagnostics| {
                     assert!(
                         matches!(result, ResolvedScalarValue::Single(ValueOrRef::Null)),
@@ -358,9 +356,13 @@ mod tests {
                     )]),
                 )),
             );
-            run_scalar_expression_test(
-                TestRecords::new().with_values(HashMap::from([("values".into(), values)])),
-                ScalarExpression::Length(expression),
+            run_scalar_expression_test_with_state(
+                ExecutionContextState::new()
+                    .with_records(
+                        TestRecords::new().with_values(HashMap::from([("values".into(), values)])),
+                    )
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &ScalarExpression::Length(expression),
                 |result, diagnostics| {
                     let ResolvedScalarValue::Dictionary(actual) = result else {
                         panic!("expected dictionary, got {result:?}");
@@ -392,9 +394,11 @@ mod tests {
         );
         let values = build_dictionary(vec![Some(0), Some(0)], vec![ValueOrRef::Integer(42)]);
         let records = TestRecords::new().with_values(HashMap::from([("values".into(), values)]));
-        run_scalar_expression_test(
-            records,
-            ScalarExpression::Length(expression),
+        run_scalar_expression_test_with_state(
+            ExecutionContextState::new()
+                .with_records(records)
+                .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+            &ScalarExpression::Length(expression),
             |result, diagnostics| {
                 assert!(matches!(
                     result,
