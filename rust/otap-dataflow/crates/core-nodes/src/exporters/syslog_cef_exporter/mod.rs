@@ -2384,11 +2384,70 @@ mod tests {
             });
     }
 
+    #[cfg(unix)]
+    fn accept_unix_within(
+        listener: &std::os::unix::net::UnixListener,
+        stop: &std::sync::atomic::AtomicBool,
+        wait: Duration,
+    ) -> std::os::unix::net::UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = StdInstant::now() + wait;
+        loop {
+            assert!(
+                !stop.load(std::sync::atomic::Ordering::Acquire),
+                "receiver stopped before accepting connection"
+            );
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(wait)).unwrap();
+                    return stream;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        StdInstant::now() < deadline,
+                        "timed out waiting for Unix stream connection"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("Unix stream accept failed: {err}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct ReceiverGuard<T> {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<T>>,
+    }
+
+    #[cfg(unix)]
+    impl<T> ReceiverGuard<T> {
+        fn join(mut self) -> T {
+            self.handle
+                .take()
+                .expect("receiver handle present")
+                .join()
+                .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl<T> Drop for ReceiverGuard<T> {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     /// Scenario: Local syslog daemon restarts, closes the accepted stream, and replaces the socket file.
     /// Guarantees: Failed write resets the cached Unix stream so the next batch reconnects cleanly and succeeds.
     #[cfg(unix)]
     #[test]
     fn unix_stream_reconnects_after_socket_replacement() {
+        const WAIT: Duration = Duration::from_secs(5);
         let dir = tempfile::TempDir::new().unwrap();
         let socket_path = dir.path().join("syslog.sock");
         let listener1 = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
@@ -2401,36 +2460,35 @@ mod tests {
 
         let (replaced_tx, replaced_rx) = tokio::sync::oneshot::channel();
         let (received_after_tx, received_after_rx) = tokio::sync::oneshot::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let receiver_path = socket_path.clone();
-        let receiver = std::thread::spawn(move || {
-            use io::BufRead;
-            let (conn1, _) = listener1.accept().unwrap();
-            conn1
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader1 = io::BufReader::new(conn1);
-            let mut first = String::new();
-            let _ = reader1.read_line(&mut first).unwrap();
+        let receiver = ReceiverGuard {
+            stop,
+            handle: Some(std::thread::spawn(move || {
+                use io::BufRead;
+                let conn1 = accept_unix_within(&listener1, &thread_stop, WAIT);
+                let mut reader1 = io::BufReader::new(conn1);
+                let mut first = String::new();
+                let _ = reader1.read_line(&mut first).unwrap();
 
-            // Simulate daemon restart: close active connection and replace the socket file.
-            let conn1 = reader1.into_inner();
-            let _ = conn1.shutdown(std::net::Shutdown::Both);
-            drop(conn1);
-            drop(listener1);
-            std::fs::remove_file(&receiver_path).unwrap();
-            let listener2 = std::os::unix::net::UnixListener::bind(&receiver_path).unwrap();
-            let _ = replaced_tx.send(());
+                // Simulate daemon restart: close active connection and replace the socket file.
+                let conn1 = reader1.into_inner();
+                let _ = conn1.shutdown(std::net::Shutdown::Both);
+                drop(conn1);
+                drop(listener1);
+                std::fs::remove_file(&receiver_path).unwrap();
+                let listener2 = std::os::unix::net::UnixListener::bind(&receiver_path).unwrap();
+                let _ = replaced_tx.send(());
 
-            let (conn2, _) = listener2.accept().unwrap();
-            conn2
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader2 = io::BufReader::new(conn2);
-            let mut second = String::new();
-            let _ = reader2.read_line(&mut second).unwrap();
-            let _ = received_after_tx.send(());
-            (first.into_bytes(), second.into_bytes())
-        });
+                let conn2 = accept_unix_within(&listener2, &thread_stop, WAIT);
+                let mut reader2 = io::BufReader::new(conn2);
+                let mut second = String::new();
+                let _ = reader2.read_line(&mut second).unwrap();
+                let _ = received_after_tx.send(());
+                (first.into_bytes(), second.into_bytes())
+            })),
+        };
 
         TestRuntime::new()
             .set_exporter(exporter)
@@ -2441,7 +2499,10 @@ mod tests {
                     1,
                 );
                 ctx.send_pdata(batch1).await.unwrap();
-                replaced_rx.await.unwrap();
+                timeout(WAIT, replaced_rx)
+                    .await
+                    .expect("timed out waiting for socket replacement")
+                    .unwrap();
 
                 // Second batch fails writing to the closed stream (NACKed and resets cached stream).
                 let batch2 = syslog_pdata(&[b"<13>during_restart"]).test_subscribe_to(
@@ -2458,36 +2519,30 @@ mod tests {
                     1,
                 );
                 ctx.send_pdata(batch3).await.unwrap();
-                received_after_rx.await.unwrap();
-                ctx.send_shutdown(StdInstant::now() + Duration::from_secs(5), "test complete")
+                timeout(WAIT, received_after_rx)
+                    .await
+                    .expect("timed out waiting for reconnected delivery")
+                    .unwrap();
+                ctx.send_shutdown(StdInstant::now() + WAIT, "test complete")
                     .await
                     .unwrap();
             })
             .run_validation(move |mut ctx, result| async move {
                 result.unwrap();
                 let mut rx = ctx.take_pipeline_completion_receiver().unwrap();
-                let c1 = timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let c1 = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
                 assert!(matches!(c1, PipelineCompletionMsg::DeliverAck { .. }));
 
-                let c2 = timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let c2 = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
                 assert!(matches!(
                     c2,
                     PipelineCompletionMsg::DeliverNack { nack } if !nack.permanent
                 ));
 
-                let c3 = timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let c3 = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
                 assert!(matches!(c3, PipelineCompletionMsg::DeliverAck { .. }));
 
-                let (first, second) = receiver.join().unwrap();
+                let (first, second) = receiver.join();
                 assert_eq!(first, b"<13>before_restart\n");
                 assert_eq!(second, b"<13>after_restart\n");
             });
