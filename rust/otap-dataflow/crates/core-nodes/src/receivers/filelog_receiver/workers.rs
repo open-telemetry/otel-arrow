@@ -256,6 +256,13 @@ pub(crate) struct ReadCheckpoint<O, B, C> {
 }
 
 impl<O, B, C> ReadCheckpoint<O, B, C> {
+    /// Take one queued discovery handoff between source turns. A continuously
+    /// ready source deadline must not starve discovery.
+    #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+    pub(super) fn try_observation(&mut self) -> Option<O> {
+        self.observations.try_recv().ok()
+    }
+
     /// Waits without polling, waking on input, channel closure, or cancellation.
     pub(crate) fn next(&mut self) -> Result<Input<O, C>, ChannelError> {
         self.next_until(true, None)

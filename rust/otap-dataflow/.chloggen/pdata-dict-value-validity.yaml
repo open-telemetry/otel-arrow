@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: pdata
+note: Check dictionary value validity in borrowed byte, string, and validity accessors so null dictionary entries are treated as null.
+issues: [5046]

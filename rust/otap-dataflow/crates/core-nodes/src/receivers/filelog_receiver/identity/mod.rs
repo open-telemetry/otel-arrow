@@ -380,6 +380,11 @@ impl IdentityOwner {
         Ok(self.store.state()?)
     }
 
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(crate) fn inject_write_failure_after(&mut self, bytes: usize) {
+        self.store.inject_write_failure_after(bytes);
+    }
+
     /// Reusable evidence-buffer capacity, excluding the authoritative store and leases.
     #[must_use]
     pub fn scratch_bytes(&self) -> usize {
