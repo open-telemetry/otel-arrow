@@ -145,30 +145,28 @@ impl Partial {
                     error: Some(FramingFailure::Line(e.error)),
                 },
             },
-            Framing::Multiline(f) => match f.next(
-                f.next_expected_input_offset(),
-                input,
-                matcher.as_mut().expect("multiline matcher"),
-            ) {
-                Ok(s) => Step {
-                    consumed: s.consumed,
-                    advanced: s.advanced,
-                    frame: s.frame.map(Frame::Multiline),
-                    error: None,
-                },
-                Err(e) => Step {
-                    consumed: e.consumed,
-                    advanced: false,
-                    frame: None,
-                    error: Some(FramingFailure::Multiline(e.error)),
-                },
-            },
+            Framing::Multiline(f) => {
+                match f.scheduler_step(input, matcher.as_mut().expect("multiline matcher")) {
+                    Ok(s) => Step {
+                        consumed: s.consumed,
+                        advanced: s.advanced,
+                        frame: s.frame.map(Frame::Multiline),
+                        error: None,
+                    },
+                    Err(e) => Step {
+                        consumed: e.consumed,
+                        advanced: false,
+                        frame: None,
+                        error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
         }
         if step.consumed != 0 {
-            // A complete ASCII line may exceed the entire history window.
+            // A bulk UTF-8 prefix may exceed the entire history window.
             if self.history.capacity() < self.history_limit {
                 self.history
                     .reserve_exact(self.history_limit - self.history.len());

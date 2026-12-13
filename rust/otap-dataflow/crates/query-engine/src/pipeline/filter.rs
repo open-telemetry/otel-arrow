@@ -5388,6 +5388,157 @@ mod test {
         );
     }
 
+    /// Scenario: the expressions on either side of the case insensitive equals operator in a
+    /// binary expression are not literals
+    /// Guarantees: this is evaluated correctly without returning an error
+    #[tokio::test]
+    async fn test_filter_two_non_literal_fields_case_insensitive_equals() {
+        let log_records = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("world"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("woRlD"))
+                .event_name("WOrld")
+                .finish(),
+        ];
+
+        let query = "logs | where body =~ event_name";
+        let result = exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records)).await;
+
+        let expected = vec![
+            LogRecord::build()
+                .body(AnyValue::new_string("hello"))
+                .event_name("HELLO")
+                .finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("woRlD"))
+                .event_name("WOrld")
+                .finish(),
+        ];
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &expected
+        );
+    }
+
+    /// Scenario: a case-insensitive equals (`=~`) compares two string attributes whose values
+    /// differ in case outside ASCII (`\u{00C9}v\u{00E9}nement` vs `\u{00E9}v\u{00E9}nement`).
+    /// Guarantees: Unicode case folding matches the records with equal case-insensitive values and
+    /// drops the one whose non-ASCII letters differ.
+    #[tokio::test]
+    async fn test_filter_two_attributes_case_insensitive_equals_unicode() {
+        let log_records = vec![
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("\u{00C9}v\u{00E9}nement")),
+                    KeyValue::new("b", AnyValue::new_string("\u{00E9}v\u{00E9}nement")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("CAF\u{00C9}")),
+                    KeyValue::new("b", AnyValue::new_string("caf\u{00E9}")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_string("\u{00D1}")),
+                    KeyValue::new("b", AnyValue::new_string("\u{00F3}")),
+                ])
+                .finish(),
+        ];
+
+        let query = "logs | where attributes[\"a\"] =~ attributes[\"b\"]";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[0].clone(), log_records[1].clone()]
+        );
+    }
+
+    /// Scenario: a case-insensitive equals (`=~`) compares two binary-valued attributes, a type
+    /// the `eq_ignore_ascii_case` kernel does not support.
+    /// Guarantees: the comparison falls back to a plain equality check instead of failing the
+    /// batch, so equal byte values match and unequal ones do not.
+    #[tokio::test]
+    async fn test_filter_two_binary_attributes_case_insensitive_equals() {
+        let log_records = vec![
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_bytes(b"val")),
+                    KeyValue::new("b", AnyValue::new_bytes(b"val")),
+                ])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![
+                    KeyValue::new("a", AnyValue::new_bytes(b"val")),
+                    KeyValue::new("b", AnyValue::new_bytes(b"other")),
+                ])
+                .finish(),
+        ];
+
+        let query = "logs | where attributes[\"a\"] =~ attributes[\"b\"]";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[0].clone()]
+        );
+    }
+
+    /// Scenario: a case-insensitive equals (`=~`) applies a string function to a field that is
+    /// absent from the batch, so the function's argument column cannot be resolved.
+    /// Guarantees: the comparison evaluates to no match instead of failing the whole batch with
+    /// "Unsupported data type Null for function substring".
+    #[tokio::test]
+    #[ignore = "pre-existing bug: see #5029 (also affects ==)"]
+    async fn test_filter_case_insensitive_equals_function_over_absent_field() {
+        let log_records = vec![
+            LogRecord::build().severity_text("a").finish(),
+            LogRecord::build().severity_text("z").finish(),
+        ];
+
+        let query = "logs | where substring(event_name, 0, 1) =~ severity_text";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert!(result.resource_logs.is_empty());
+    }
+
+    /// Scenario: a case-insensitive equals (`=~`) compares `body` against another field when some
+    /// records hold a non-string `body`, so the value's type tag must distinguish them.
+    /// Guarantees: a record whose integer `body` is not equal to the other field is filtered out
+    /// rather than matching because `body` was collapsed to a null string sub-field.
+    #[tokio::test]
+    #[ignore = "pre-existing bug: see #5030 (also affects ==)"]
+    async fn test_filter_case_insensitive_equals_body_preserves_type_tag() {
+        let log_records = vec![
+            LogRecord::build().body(AnyValue::new_int(42)).finish(),
+            LogRecord::build()
+                .body(AnyValue::new_string("x"))
+                .event_name("x")
+                .finish(),
+        ];
+
+        let query = "logs | where body =~ event_name";
+        let result =
+            exec_logs_pipeline::<OplParser>(query, to_logs_data(log_records.clone())).await;
+
+        assert_eq!(
+            &result.resource_logs[0].scope_logs[0].log_records,
+            &[log_records[1].clone()]
+        );
+    }
+
     #[tokio::test]
     async fn test_filter_by_attributes_case_insensitive_equals_opl_parser() {
         test_filter_by_attributes_case_insensitive_equals::<OplParser>().await

@@ -42,6 +42,105 @@ fn checkpoint_config() -> CheckpointConfig {
     }
 }
 
+/// Scenario: A generic caller deliberately omits event-time mapping for timestamp-keyed queries.
+/// Guarantees: Generic compilation preserves None rather than imposing a receiver-specific default.
+#[test]
+fn generic_compilation_preserves_unmapped_event_time() {
+    for watermark in [
+        watermark(),
+        WatermarkConfig::Scalar {
+            column: "KEY".into(),
+            bind: "last_key".into(),
+            initial: ScalarValue::Timestamp("2026-01-01T00:00:00Z".into()),
+        },
+    ] {
+        let query = CompiledQuery::compile(
+            "SELECT KEY, BODY FROM EVENTS".into(),
+            polling(),
+            &watermark,
+            &checkpoint_config(),
+            OutputConfig::default(),
+        )
+        .expect("generic query");
+        assert!(query.output().timestamp_column.is_none());
+    }
+}
+
+/// Scenario: Query compilation receives implicit or explicit event time in every watermark mode.
+/// Guarantees: Timestamp defaults and aliases are preserved, while invalid cursor aliases share configuration errors.
+#[test]
+fn compilation_resolves_event_time_columns() {
+    let mut modes = vec![(WatermarkConfig::Snapshot {}, None)];
+    for initial in [
+        ScalarValue::Int64(0),
+        ScalarValue::UInt64(0),
+        ScalarValue::String("start".into()),
+        ScalarValue::Timestamp("2026-01-01T00:00:00Z".into()),
+    ] {
+        let implicit = matches!(initial, ScalarValue::Timestamp(_)).then_some("KEY");
+        modes.push((
+            WatermarkConfig::Scalar {
+                column: "KEY".into(),
+                bind: "last_key".into(),
+                initial,
+            },
+            implicit,
+        ));
+    }
+    modes.push((watermark(), Some("EVENT_TS")));
+    for (watermark, implicit) in modes {
+        for explicit in [
+            None,
+            Some("eVeNt_AlIaS"),
+            Some(""),
+            Some(" "),
+            Some("key"),
+            Some("event_id"),
+        ] {
+            let expected = watermark
+                .event_time_column(explicit)
+                .map(|column| column.map(str::to_owned));
+            let query = CompiledQuery::compile_receiver(
+                "SELECT * FROM EVENTS".into(),
+                polling(),
+                &watermark,
+                &checkpoint_config(),
+                OutputConfig {
+                    timestamp_column: explicit.map(str::to_owned),
+                    validation_columns: vec!["REQUIRED".into()],
+                },
+            );
+            match expected {
+                Ok(expected) => {
+                    let query = query.expect("valid mapping");
+                    assert_eq!(query.output().timestamp_column, expected);
+                    assert_eq!(query.output().validation_columns, ["REQUIRED"]);
+                    if explicit.is_none() {
+                        assert_eq!(query.output().timestamp_column.as_deref(), implicit);
+                    }
+                    assert_eq!(
+                        query.watermark().initial(),
+                        match &watermark {
+                            WatermarkConfig::Snapshot {} => Cursor::Snapshot,
+                            WatermarkConfig::Scalar { initial, .. } => initial.clone().into(),
+                            WatermarkConfig::Composite {
+                                timestamp,
+                                tie_breaker,
+                            } =>
+                                CompositeCursor::new(timestamp.initial.clone(), tie_breaker.initial)
+                                    .into(),
+                        }
+                    );
+                }
+                Err(expected) => assert_eq!(
+                    query.expect_err("invalid mapping"),
+                    QueryError::Config(expected),
+                ),
+            }
+        }
+    }
+}
+
 /// Scenario: Permanent-rejection policy is omitted or explicitly selects pause or retry.
 /// Guarantees: Existing configurations default to source-local pause and compilation preserves explicit retry.
 #[test]

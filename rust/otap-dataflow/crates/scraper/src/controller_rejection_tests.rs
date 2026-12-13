@@ -11,7 +11,7 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
     let now = Instant::now();
     let previous = checkpoint(1, 41);
     let mut paused = ReceiverState::new(previous.clone(), now, CatchUpConfig::default());
-    paused.record_sent(checkpoint(0, 42).cursor);
+    paused.send_test_page(checkpoint(0, 42).cursor);
     assert_eq!(paused.reject(OnPermanentNack::Pause, now), None);
     assert!(paused.rejection_paused());
     assert!(!paused.can_poll());
@@ -21,8 +21,8 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
 
     let mut retrying = ReceiverState::new(previous.clone(), now, CatchUpConfig::default());
     for seconds in [1, 2, 4, 8, 16, 30, 30] {
-        retrying.record_sent(checkpoint(0, 42).cursor);
-        let rejected_id = retrying.pending.as_ref().expect("pending").id;
+        retrying.send_test_page(checkpoint(0, 42).cursor);
+        let rejected_id = retrying.pending_id().expect("pending");
         let delay = Duration::from_secs(seconds);
         assert_eq!(retrying.reject(OnPermanentNack::Retry, now), Some(delay));
         assert_eq!(retrying.next_poll, now + delay);
@@ -30,14 +30,14 @@ fn rejection_state_preserves_progress_and_bounds_retry() {
         assert!(retrying.can_poll());
         assert_eq!(retrying.committed, previous.cursor);
     }
-    retrying.record_sent(checkpoint(0, 42).cursor);
+    retrying.send_test_page(checkpoint(0, 42).cursor);
     assert!(
         retrying.rejection.is_some(),
         "a successful query/send does not reset rejection"
     );
     retrying.commit(checkpoint(2, 42));
     assert!(retrying.rejection.is_none());
-    retrying.record_sent(checkpoint(0, 43).cursor);
+    retrying.send_test_page(checkpoint(0, 43).cursor);
     assert_eq!(
         retrying.reject(OnPermanentNack::Retry, now),
         Some(RETRY_INITIAL)

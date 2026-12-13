@@ -164,7 +164,7 @@ metrics:
       metric_set: processor.wasm_processor.pdata
       availability: feature = "wasm"
 - name: processor.wasm_processor.pdata.pdata.dropped
-  brief: Number of pdata messages intentionally dropped by guest `process` returning `none`.
+  brief: Number of inputs intentionally dropped by guest `process` returning an empty list.
   instrument: counter
   unit: '{item}'
   stability: development

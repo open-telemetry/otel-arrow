@@ -23,7 +23,7 @@ fn snapshot_commit_always_ends_the_cycle() {
     let mut state = snapshot_state(now);
     state.begin_poll(now);
     assert!(!state.can_continue_cycle(now));
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(!state.can_poll());
     state.commit(CheckpointState {
         revision: 1,
@@ -41,16 +41,20 @@ fn snapshot_commit_always_ends_the_cycle() {
 fn snapshot_feedback_preserves_uncommitted_state() {
     let now = Instant::now();
     let mut state = snapshot_state(now);
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(state.ack_candidate(2).is_none());
-    assert!(!state.nack(2, now));
+    assert!(state.nack(2, now, Duration::from_secs(1)).is_none());
     assert_eq!(state.revision, 0);
     let retry_at = now + Duration::from_secs(1);
-    assert!(state.nack(1, retry_at));
+    state.retained.as_mut().unwrap().backoff.next = Duration::from_secs(1);
+    assert_eq!(
+        state.nack(1, now, Duration::from_secs(1)),
+        Some(Duration::from_secs(1))
+    );
     assert_eq!(state.next_poll, retry_at);
-    state.record_sent(Cursor::Snapshot);
+    state.send_test_page(Cursor::Snapshot);
     assert!(state.ack_candidate(1).is_none());
-    assert_eq!(state.ack_candidate(2), Some(Cursor::Snapshot));
+    assert_eq!(state.pending_id(), Some(2));
     assert_eq!(state.revision, 0);
     assert_eq!(state.reject(OnPermanentNack::Pause, now), None);
     assert!(!state.can_poll());
@@ -66,7 +70,7 @@ fn snapshot_source_pause_preserves_committed_state() {
     state.begin_poll(now);
     state.pause_source();
     assert!(!state.can_poll());
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
     assert!(state.cycle.is_none());
     assert_eq!(state.revision, 0);
     assert_eq!(state.committed, Cursor::Snapshot);
@@ -529,8 +533,10 @@ fn snapshot_session(store: &CheckpointStore, nack_first: bool, ack_count: usize)
         .set_receiver(wrapper)
         .run_test(|_| async {})
         .run_validation_concurrent(move |mut ctx| async move {
+            let mut original = None;
             if nack_first {
                 let pdata = ctx.recv().await.expect("initial snapshot");
+                original = pdata.payload_ref().encoded_bytes().cloned();
                 assert_eq!(
                     feedback_store
                         .read()
@@ -544,8 +550,15 @@ fn snapshot_session(store: &CheckpointStore, nack_first: bool, ack_count: usize)
                     .await
                     .expect("NACK");
             }
-            for _ in 0..ack_count {
+            for page in 0..ack_count {
                 let pdata = ctx.recv().await.expect("full snapshot");
+                if page == 0
+                    && let Some(original) = original.as_ref()
+                {
+                    let bytes = pdata.payload_ref().encoded_bytes().expect("OTLP replay");
+                    assert_eq!(bytes.as_ref(), original.as_ref());
+                    assert_eq!(bytes.as_ptr(), original.as_ptr(), "reuse snapshot encoding");
+                }
                 let (_, ack) = next_ack(AckMsg::new(pdata)).expect("ACK route");
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
                     .await
@@ -565,7 +578,7 @@ fn snapshot_session(store: &CheckpointStore, nack_first: bool, ack_count: usize)
 }
 
 /// Scenario: Full snapshots are NACKed, retried, acknowledged twice, and polled again after restart.
-/// Guarantees: Durable revisions count successful snapshots while every execution remains unfiltered by a column cursor.
+/// Guarantees: NACK replay reuses the full encoded observation without querying again, and durable revisions count accepted snapshots.
 #[test]
 fn snapshot_runtime_retries_and_restarts_without_column_tracking() {
     let directory = tempfile::tempdir_in(".").expect("state directory");
@@ -577,7 +590,7 @@ fn snapshot_runtime_retries_and_restarts_without_column_tracking() {
         "source",
         "snapshot-config".into(),
     );
-    assert_eq!(snapshot_session(&store, true, 2), 3);
+    assert_eq!(snapshot_session(&store, true, 2), 2);
     let saved = store.read().expect("read").expect("committed snapshot");
     assert_eq!(saved.revision, 2);
     assert_eq!(saved.cursor, Cursor::Snapshot);

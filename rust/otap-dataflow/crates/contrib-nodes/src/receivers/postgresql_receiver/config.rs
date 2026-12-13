@@ -322,11 +322,7 @@ impl PostgreSqlReceiverConfig {
         };
         // Shared compilation validates the configured page/fetch/byte bounds
         // and catch-up settings, using the same contract as the Oracle receiver.
-        let timestamp_column = watermark
-            .event_time_column(query.event_time_column.as_deref())
-            .map_err(|_| Error::EventTimeColumn)?
-            .map(str::to_owned);
-        let common = CompiledQuery::compile(
+        let common = CompiledQuery::compile_receiver(
             query.statement.clone(),
             PollingConfig {
                 interval: query.interval,
@@ -339,7 +335,7 @@ impl PostgreSqlReceiverConfig {
             &watermark,
             &checkpoint,
             OutputConfig {
-                timestamp_column,
+                timestamp_column: query.event_time_column.clone(),
                 validation_columns: vec![],
             },
         )?;

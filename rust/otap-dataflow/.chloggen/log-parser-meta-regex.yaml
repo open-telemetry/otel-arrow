@@ -1,0 +1,5 @@
+change_type: enhancement
+component: pipeline
+note: "Switch log_parser_processor from raw PikeVM to bounded regex_automata::meta::Regex for faster regex log parsing."
+issues: [5054]
+subtext: "Uses one-pass DFA and dense/lazy DFA accelerators within max_compiled_regex_bytes and max_scratch_bytes limits, falling back to PikeVM when needed."
