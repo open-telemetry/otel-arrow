@@ -227,6 +227,25 @@ pub struct NodeWithCustomTopicAttributeSet {
     pub topic: Cow<'static, str>,
 }
 
+/// Topic-level entity attributes for broadcast ring metrics.
+#[attribute_set(scope, name = "topic.attrs")]
+#[derive(Debug, Clone, Default, Hash)]
+pub struct TopicAttributeSet {
+    /// Resolved topic name.
+    pub topic: Cow<'static, str>,
+}
+
+/// Balanced consumer-group entity attributes for topic queue metrics.
+#[attribute_set(scope, name = "topic.balanced.group.attrs")]
+#[derive(Debug, Clone, Default, Hash)]
+pub struct TopicBalancedGroupAttributeSet {
+    /// Resolved topic name.
+    pub topic: Cow<'static, str>,
+    /// Balanced consumer-group identifier.
+    #[attribute_key = "topic.group"]
+    pub group: Cow<'static, str>,
+}
+
 /// A custom attribute set that holds arbitrary key-value pairs as a single
 /// "custom" attribute with a `Map` value. This allows extending telemetry
 /// with user-defined attributes without requiring static descriptors.
@@ -364,6 +383,38 @@ mod tests {
         assert_eq!(
             attr_map.get("channel.impl").map(String::as_str),
             Some("flume")
+        );
+    }
+
+    #[test]
+    fn topic_attribute_sets_serialize_expected_scope_keys() {
+        let topic_attrs = TopicAttributeSet {
+            topic: "global::raw".into(),
+        };
+        let topic_map: BTreeMap<&'static str, String> = topic_attrs
+            .iter_attributes()
+            .map(|(k, v)| (k, v.to_string_value()))
+            .collect();
+        assert_eq!(
+            topic_map.get("topic").map(String::as_str),
+            Some("global::raw")
+        );
+
+        let group_attrs = TopicBalancedGroupAttributeSet {
+            topic: "global::raw".into(),
+            group: "workers".into(),
+        };
+        let group_map: BTreeMap<&'static str, String> = group_attrs
+            .iter_attributes()
+            .map(|(k, v)| (k, v.to_string_value()))
+            .collect();
+        assert_eq!(
+            group_map.get("topic").map(String::as_str),
+            Some("global::raw")
+        );
+        assert_eq!(
+            group_map.get("topic.group").map(String::as_str),
+            Some("workers")
         );
     }
 }
