@@ -77,6 +77,8 @@ pub(crate) struct Query {
     pub event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     pub interval: Duration,
+    #[serde(default = "default_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
     #[serde(default = "default_fetch_size_rows")]
     pub fetch_size_rows: usize,
     pub max_rows_per_poll: usize,
@@ -144,7 +146,9 @@ const fn default_interval() -> Duration {
 const fn default_fetch_size_rows() -> usize {
     300
 }
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const fn default_timeout() -> Duration {
+    Duration::from_secs(30)
+}
 
 fn deserialize_byte_size<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
@@ -189,6 +193,8 @@ pub(crate) enum ValidationError {
     Query(#[from] QueryError),
     #[error("postgresql: query.interval must be whole seconds between 60s and 86400s")]
     Interval,
+    #[error("postgresql: query.timeout must be whole seconds between 1s and 300s")]
+    Timeout,
 }
 
 pub(crate) type ValidationResult<T> = std::result::Result<T, ValidationError>;
@@ -262,6 +268,9 @@ impl PostgreSqlReceiverConfig {
         if !(60..=86400).contains(&query.interval.as_secs()) || query.interval.subsec_nanos() != 0 {
             return Err(ValidationError::Interval);
         }
+        if !(1..=300).contains(&query.timeout.as_secs()) || query.timeout.subsec_nanos() != 0 {
+            return Err(ValidationError::Timeout);
+        }
         let watermark = match &mut self.watermark {
             Watermark::Snapshot {} => WatermarkConfig::Snapshot {},
             Watermark::Scalar {
@@ -326,7 +335,7 @@ impl PostgreSqlReceiverConfig {
             query.statement.clone(),
             PollingConfig {
                 interval: query.interval,
-                timeout: OPERATION_TIMEOUT,
+                timeout: query.timeout,
                 max_rows_per_poll: query.max_rows_per_poll,
                 fetch_size_rows: query.fetch_size_rows,
                 max_batch_bytes: query.max_batch_bytes,
