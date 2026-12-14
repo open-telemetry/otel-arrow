@@ -151,6 +151,20 @@ impl DecodeEvent {
             Self::Unit { source, .. } | Self::StrippedBom { source, .. } => source,
         }
     }
+
+    /// Constructs a validated single-byte ASCII LF unit for fast-path framing.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) const fn ascii_lf(start: u64, end: u64) -> Self {
+        Self::Unit {
+            range: SourceRange { start, end },
+            source: SourceBytes {
+                bytes: [b'\n', 0, 0, 0],
+                len: 1,
+            },
+            value: DecodedValue::Scalar('\n'),
+            malformed: false,
+        }
+    }
 }
 
 /// Progress and at most one event produced by a decoder call.
@@ -350,9 +364,9 @@ impl StreamDecoder {
         }
     }
 
-    /// Accepts an already validated ASCII line only at a clean UTF-8 boundary.
+    /// Accepts an already validated UTF-8 prefix only at a clean decoder boundary.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn advance_ascii_line(&mut self, start: u64, len: usize) -> Option<u64> {
+    pub(super) fn advance_utf8(&mut self, start: u64, len: usize) -> Option<u64> {
         if self.bom_probe.is_some()
             || self.replay.pos != self.replay.len
             || self.terminal_error.is_some()

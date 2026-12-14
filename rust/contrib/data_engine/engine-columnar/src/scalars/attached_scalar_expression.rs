@@ -75,26 +75,22 @@ mod tests {
             );
 
             run_scalar_expression_test_with_state(
-                state,
-                ScalarExpression::Attached(expression),
+                state.with_diagnostic_level(ColumnarEngineDiagnosticLevel::Warn),
+                &ScalarExpression::Attached(expression),
                 |result, diagnostics| {
                     assert!(matches!(
                         result,
                         ResolvedScalarValue::Single(ValueOrRef::Null)
                     ));
-                    let warnings: Vec<_> = diagnostics
-                        .iter()
-                        .filter(|d| d.get_diagnostic_level() >= ColumnarEngineDiagnosticLevel::Warn)
-                        .collect();
-                    assert_eq!(1, warnings.len());
+                    assert_eq!(1, diagnostics.len());
                     assert_eq!(
                         ColumnarEngineDiagnosticLevel::Warn,
-                        warnings[0].get_diagnostic_level(),
+                        diagnostics[0].get_diagnostic_level(),
                     );
-                    assert_eq!(expected_message, warnings[0].get_message());
+                    assert_eq!(expected_message, diagnostics[0].get_message());
                     assert_eq!(
                         "AttachedScalarExpression",
-                        warnings[0].get_expression().get_name()
+                        diagnostics[0].get_expression().get_name()
                     );
                 },
             );
@@ -131,7 +127,7 @@ mod tests {
                     values_dictionary.clone(),
                 )])),
             )])),
-            ScalarExpression::Attached(select_valid_attached_data),
+            &ScalarExpression::Attached(select_valid_attached_data),
             |r, _| match r {
                 ResolvedScalarValue::Dictionary(actual) => {
                     assert_eq!(values_dictionary, actual)
@@ -153,7 +149,7 @@ mod tests {
 
         run_scalar_expression_test(
             TestRecords::new(),
-            ScalarExpression::Attached(select_invalid_attached_data),
+            &ScalarExpression::Attached(select_invalid_attached_data),
             |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Single(ValueOrRef::Null)));
             },
@@ -168,7 +164,7 @@ mod tests {
         run_scalar_expression_test(
             TestRecords::new()
                 .with_attached_records(HashMap::from([("data".into(), TestRecords::new())])),
-            ScalarExpression::Attached(select_root),
+            &ScalarExpression::Attached(select_root),
             |r, _| {
                 assert!(matches!(r, ResolvedScalarValue::Table(_)));
             },

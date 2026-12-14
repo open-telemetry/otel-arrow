@@ -263,6 +263,17 @@ jobs:
         # Preserve third-party versions when bumping workspace crates.
         run: cargo update --workspace --manifest-path rust/otap-dataflow/Cargo.toml
 
+      - name: Update WASM guest lockfiles
+        if: steps.plan.outputs.rust_release == 'true'
+        # The standalone guests are excluded from the workspace, so the version
+        # bump above does not reach their lockfiles, and CI builds them with
+        # --locked. Only the SDK's own version entry changes; third-party
+        # versions are preserved.
+        run: |
+          for manifest in rust/otap-dataflow/crates/wasm-host/plugins/*/Cargo.toml; do
+            cargo update --workspace --manifest-path "$manifest"
+          done
+
       - name: Validate Rust crates.io publish plan
         if: steps.plan.outputs.rust_release == 'true'
         run: cargo xtask crates-publish check

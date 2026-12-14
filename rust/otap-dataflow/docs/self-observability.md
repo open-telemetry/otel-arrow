@@ -14,6 +14,20 @@ in-memory telemetry registry and exposes them through two paths:
   OTAP records to exporters such as `exporter:otlp_grpc`, `exporter:otlp_http`,
   or `exporter:console`.
 
+## Entity map and signal catalog
+
+[Open the interactive entity map][entity-map] to see which events and metrics
+the engine can emit. Select an entity to inspect its attributes and metric sets,
+or search across all entities for a signal. The map describes the registry on
+`main`, not a running pipeline; no engine instance is needed.
+
+[![Dataflow Engine entity types and their relationships](../semconv/entity-signal-graph.svg)][entity-map]
+
+For offline use, download [the SVG from this revision](../semconv/entity-signal-graph.svg)
+and open it directly in a browser.
+
+[entity-map]: https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg
+
 ## Embedded debugging UI
 
 When `engine.http_admin` is set, the admin server serves the browser UI at

@@ -40,7 +40,7 @@ and transmit telemetry using Apache Arrow:
 Here is a diagram showing how the protocol transforms OTLP Log Records into
 column-oriented data, which also makes the data more compressible.
 
-![OpenTelemetry Protocol with Apache Arrow](https://github.com/open-telemetry/oteps/blob/main/text/img/0156_logs_schema.png?raw=true)
+![OpenTelemetry Protocol with Apache Arrow](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/img/0156_logs_schema.png?raw=true)
 
 ## Phase 1 Deliverables
 

@@ -699,13 +699,7 @@ where
         unsafe { key_writer.set_null_unchecked(key_index) };
     }
 
-    if key_overflows > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-            format!(
-                "Encountered {key_overflows} value(s) which could not be stored due to key overflow"
-            )
-        });
-    }
+    report_key_overflows(diagnostic_receiver, key_overflows);
 
     if transformed_values.is_empty() {
         return Dictionary::new_null(key_data_type, key_length);
@@ -849,13 +843,7 @@ where
         unsafe { key_writer.set_null_unchecked(key_index) };
     }
 
-    if key_overflows > 0 {
-        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-            format!(
-                "Encountered {key_overflows} value(s) which could not be stored due to key overflow"
-            )
-        });
-    }
+    report_key_overflows(diagnostic_receiver, key_overflows);
 
     if transformed_values.is_empty() {
         return Dictionary::new_null(key_data_type, key_length);

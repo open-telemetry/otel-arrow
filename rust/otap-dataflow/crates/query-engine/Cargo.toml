@@ -15,6 +15,7 @@ rust-version.workspace = true
 [dependencies]
 arrow = { workspace = true, features = ["prettyprint"] }
 async-trait = { workspace = true }
+caseless = { workspace = true }
 datafusion = { workspace = true, features = [
     "crypto_expressions",
     "datetime_expressions",

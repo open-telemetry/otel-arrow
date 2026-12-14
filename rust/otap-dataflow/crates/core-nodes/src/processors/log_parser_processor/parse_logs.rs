@@ -4,10 +4,7 @@
 //! Record-local extraction and normalization for already-framed logs.
 
 use chrono::{DateTime, Timelike};
-use regex_automata::{
-    nfa::thompson::pikevm::{Cache, PikeVM},
-    util::captures::Captures,
-};
+use regex_automata::{Anchored, Input, PatternID, meta, nfa::thompson, util::captures::Captures};
 use serde::Deserialize;
 use std::{cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
 
@@ -34,10 +31,19 @@ pub(super) struct Candidate {
     pub fallback: bool,
 }
 
+/// Lazy DFA cache capacity for non-onepass regex patterns.
+const HYBRID_CACHE_CAPACITY: usize = 128 * 1024;
+/// Upper bound on dense DFA compilation size for small non-onepass patterns.
+const MAX_FULL_DFA_BYTES: usize = 40 * 1024;
+/// Matches regex-automata's default heuristic NFA state cap for dense DFAs so we
+/// skip building an unused reverse NFA when hybrid fallback is disabled.
+const MAX_FULL_DFA_STATES: usize = 30;
+
 pub(super) struct Parser {
     config: ParseConfig,
-    regex: Option<PikeVM>,
-    regex_workspace: RefCell<Option<(Cache, Captures)>>,
+    regex: Option<meta::Regex>,
+    regex_scratch_bound: usize,
+    regex_workspace: RefCell<Option<(meta::Cache, Captures)>>,
     csv_workspace: RefCell<Option<Box<CsvWorkspace>>>,
     sources: Vec<Vec<String>>,
     #[cfg(test)]
@@ -53,25 +59,22 @@ struct CsvWorkspace {
 impl Parser {
     pub(super) fn new(config: ParseConfig) -> Result<Self, String> {
         config.validate()?;
-        let regex = if let Some(pattern) = &config.pattern {
-            Some(
-                PikeVM::builder()
-                    .thompson(
-                        regex_automata::nfa::thompson::Config::new()
-                            .nfa_size_limit(Some(config.limits.max_compiled_regex_bytes.get())),
-                    )
-                    .build(&format!("\\A(?:{pattern})\\z"))
-                    .map_err(|_| "invalid or oversized regex")?,
-            )
+        let (regex, regex_scratch_bound) = if let Some(pattern) = &config.pattern {
+            let (regex, bound) = compile_regex(
+                pattern,
+                config.limits.max_compiled_regex_bytes.get(),
+                config.limits.max_scratch_bytes.get(),
+                config.limits.max_input_bytes.get(),
+            )?;
+            (Some(regex), bound)
         } else {
-            None
+            (None, 0)
         };
         if let Some(regex) = &regex {
             for source in config.sources() {
                 if regex
-                    .get_nfa()
                     .group_info()
-                    .to_index(regex_automata::PatternID::ZERO, source)
+                    .to_index(PatternID::ZERO, source)
                     .is_none()
                 {
                     return Err("unknown regex capture".into());
@@ -95,6 +98,7 @@ impl Parser {
         Ok(Self {
             config,
             regex,
+            regex_scratch_bound,
             regex_workspace: RefCell::new(None),
             csv_workspace: RefCell::new(None),
             sources,
@@ -138,17 +142,7 @@ impl Parser {
                     )
                     .and_then(|amount| amount.checked_add(size_of::<CsvWorkspace>()))
             }
-            Format::Regex => self.regex.as_ref().and_then(|regex| {
-                let states = regex.get_nfa().states().len();
-                let slots = regex.get_nfa().group_info().slot_len();
-                states
-                    .checked_add(1)?
-                    .checked_mul(slots)?
-                    .checked_mul(2 * size_of::<usize>())?
-                    .checked_add(states.checked_mul(128)?)?
-                    .checked_add(slots.checked_mul(size_of::<usize>())?)?
-                    .checked_add(512)
-            }),
+            Format::Regex => self.regex.as_ref().map(|_| self.regex_scratch_bound),
         }
         .and_then(|amount| amount.checked_add(extra))
         .ok_or(DataError::Limit)?;
@@ -194,7 +188,11 @@ impl Parser {
                 let mut workspace = self.regex_workspace.borrow_mut();
                 let (cache, captures) = workspace
                     .get_or_insert_with(|| (regex.create_cache(), regex.create_captures()));
-                regex.captures(cache, input, captures);
+                regex.search_captures_with(
+                    cache,
+                    &Input::new(input).anchored(Anchored::Yes),
+                    captures,
+                );
                 if !captures.is_match() {
                     return Err(DataError::Extraction);
                 }
@@ -320,6 +318,170 @@ impl Parser {
         }
         Ok(result)
     }
+}
+
+fn compile_regex(
+    pattern: &str,
+    max_compiled: usize,
+    max_scratch: usize,
+    max_input: usize,
+) -> Result<(meta::Regex, usize), String> {
+    let anchored = format!("\\A(?:{pattern})\\z");
+    let hir = regex_syntax::Parser::new()
+        .parse(&anchored)
+        .map_err(|_| "invalid or oversized regex")?;
+    // Compile the forward NFA once to enforce max_compiled_regex_bytes early and
+    // extract state/slot counts needed for conservative scratch accounting.
+    let nfa = thompson::NFA::compiler()
+        .configure(thompson::Config::new().nfa_size_limit(Some(max_compiled)))
+        .build_from_hir(&hir)
+        .map_err(|_| "invalid or oversized regex")?;
+    let nfa_bytes = nfa.memory_usage();
+    if nfa_bytes > max_compiled {
+        return Err("invalid or oversized regex".into());
+    }
+    let states = nfa.states().len();
+    let slots = nfa.group_info().slot_len();
+    let has_explicit_captures = nfa.group_info().explicit_slot_len() > 0;
+    let pike_bound = pikevm_scratch_bound(states, slots).ok_or("invalid or oversized regex")?;
+    drop(nfa);
+
+    // Disable the internal CachePool because Parser reuses a single RefCell workspace.
+    // Disable bounded backtracking because meta::Config cannot cap its visited capacity
+    // and its heap frame stack grows without a fixed bound while retaining capacity across records.
+    let base = meta::Config::new()
+        .nfa_size_limit(Some(max_compiled))
+        .pool_capacity(0)
+        .backtrack(false);
+
+    // Prefer a one-pass DFA when explicit captures exist: anchored capture searches
+    // stay inside the one-pass engine without compiling a reverse NFA or allocating
+    // lazy-DFA or PikeVM caches.
+    if has_explicit_captures {
+        let onepass_budget = max_compiled.saturating_sub(nfa_bytes);
+        if let Ok(regex) = meta::Regex::builder()
+            .configure(
+                base.clone()
+                    .onepass(true)
+                    .onepass_size_limit(Some(onepass_budget))
+                    .dfa(false)
+                    .hybrid(false),
+            )
+            .build_from_hir(&hir)
+            && regex.memory_usage() <= max_compiled
+        {
+            // With hybrid/dfa/backtrack/pikevm caches all lazy or disabled, a
+            // nonzero initial cache proves OnePass actually built.
+            let cache_bytes = regex.create_cache().memory_usage();
+            if cache_bytes > 0 {
+                let bound = fixed_regex_scratch_bound(cache_bytes, slots)
+                    .ok_or("invalid or oversized regex")?;
+                return Ok((regex, bound));
+            }
+        }
+    }
+
+    // Fall back to dense/lazy DFA acceleration for fast match/non-match detection,
+    // paired with PikeVM for capture resolution, only when the accelerator fits both
+    // max_compiled_regex_bytes and max_scratch_bytes.
+    let dfa_budget = max_compiled
+        .saturating_sub(nfa_bytes.saturating_mul(2))
+        .min(MAX_FULL_DFA_BYTES);
+    let allow_dfa = dfa_budget > 0 && states <= MAX_FULL_DFA_STATES;
+    let min_hybrid_bound = HYBRID_CACHE_CAPACITY.saturating_mul(4);
+    let allow_hybrid = hybrid_fits_scratch(pike_bound, min_hybrid_bound, max_scratch, max_input);
+
+    let mut accelerated = None;
+    let mut hybrid_bound = 0;
+    if (allow_dfa || allow_hybrid)
+        && let Ok(candidate) = meta::Regex::builder()
+            .configure(
+                base.clone()
+                    .onepass(false)
+                    .dfa(allow_dfa)
+                    .dfa_size_limit(Some(dfa_budget))
+                    .dfa_state_limit(Some(MAX_FULL_DFA_STATES))
+                    .hybrid(allow_hybrid)
+                    .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+            )
+            .build_from_hir(&hir)
+        && candidate.memory_usage() <= max_compiled
+    {
+        let initial_cache = candidate.create_cache().memory_usage();
+        // Anchored searches skip the reverse lazy DFA, so only the forward cache grows.
+        // A 4x multiplier conservatively covers vector reallocation overlap and map load.
+        let candidate_hybrid_bound = if initial_cache > 0 {
+            initial_cache
+                .checked_add(HYBRID_CACHE_CAPACITY)
+                .and_then(|bytes| bytes.checked_mul(4))
+        } else {
+            Some(0)
+        };
+        if let Some(bound) = candidate_hybrid_bound
+            && (bound == 0 || hybrid_fits_scratch(pike_bound, bound, max_scratch, max_input))
+        {
+            accelerated = Some(candidate);
+            hybrid_bound = bound;
+        }
+    }
+
+    let regex = match accelerated {
+        Some(regex) => regex,
+        None => {
+            // The forward NFA fit within max_compiled, so fall back to PikeVM-only when
+            // DFA/hybrid accelerators exceed compiled memory or max_scratch_bytes.
+            let regex = meta::Regex::builder()
+                .configure(base.onepass(false).dfa(false).hybrid(false))
+                .build_from_hir(&hir)
+                .map_err(|_| "invalid or oversized regex")?;
+            if regex.memory_usage() > max_compiled {
+                return Err("invalid or oversized regex".into());
+            }
+            regex
+        }
+    };
+    let scratch_bound = pike_bound
+        .checked_add(hybrid_bound)
+        .ok_or("invalid or oversized regex")?;
+    Ok((regex, scratch_bound))
+}
+
+fn hybrid_fits_scratch(
+    pike_bound: usize,
+    hybrid_bound: usize,
+    max_scratch: usize,
+    max_input: usize,
+) -> bool {
+    // Enable lazy-DFA scratch only when it fits alongside PikeVM and the full
+    // max_input_bytes headroom; otherwise disabling it avoids shrinking the
+    // maximum record size that PikeVM alone can parse under max_scratch_bytes.
+    max_input
+        .checked_mul(2)
+        .and_then(|headroom| pike_bound.checked_add(hybrid_bound)?.checked_add(headroom))
+        .is_some_and(|needed| needed <= max_scratch)
+}
+
+fn fixed_regex_scratch_bound(cache_bytes: usize, slots: usize) -> Option<usize> {
+    // Account for the one-pass cache plus both Captures buffers (meta::Cache::capmatches
+    // and the workspace Captures) and fixed wrapper overhead.
+    let captures_bytes = slots.checked_mul(2 * size_of::<usize>())?;
+    cache_bytes
+        .checked_add(captures_bytes)?
+        .checked_add(size_of::<meta::Cache>())?
+        .checked_add(size_of::<Captures>())?
+        .checked_add(512)
+}
+
+fn pikevm_scratch_bound(states: usize, slots: usize) -> Option<usize> {
+    states
+        .checked_add(1)?
+        .checked_mul(slots)?
+        .checked_mul(2 * size_of::<usize>())?
+        .checked_add(states.checked_mul(128)?)?
+        .checked_add(slots.checked_mul(2 * size_of::<usize>())?)?
+        .checked_add(size_of::<meta::Cache>())?
+        .checked_add(size_of::<Captures>())?
+        .checked_add(512)
 }
 
 fn validate_csv(input: &str, delimiter: u8) -> Result<usize, DataError> {
@@ -968,6 +1130,189 @@ mod tests {
             Some(2_123_456_789)
         );
         assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(0));
+    }
+
+    /// Scenario: One-pass, non-onepass (CRI-style), and tightly-budgeted regexes compile and match.
+    /// Guarantees: Compiled memory never exceeds `max_compiled_regex_bytes`, one-pass avoids lazy-DFA
+    /// scratch reservations, and tight compiled limits gracefully fall back to NFA-only execution.
+    #[test]
+    fn meta_regex_tiers_and_compiled_limits() {
+        // Tier 1: one-pass pattern (ASCII glog-style) uses only fixed one-pass scratch.
+        let mut glog = config("regex");
+        glog["pattern"] = r"(?s)(?P<sev>[IWEF])(?P<date>[0-9]{4}) (?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6})[ \t]+(?P<pid>[0-9]+) (?P<file>[^:]+):(?P<line>[0-9]+)\] (?P<message>.*)".into();
+        glog["body"] = serde_json::json!({"source": "message"});
+        glog["severity"] =
+            serde_json::json!({"source": "sev", "mapping": {"I": 9, "W": 13, "E": 17, "F": 21}});
+        let glog_parser = Parser::new(serde_json::from_value(glog.clone()).unwrap()).unwrap();
+        let glog_regex = glog_parser.regex.as_ref().unwrap();
+        assert!(glog_regex.memory_usage() <= 1_048_576);
+        assert!(glog_parser.scratch_bound("").unwrap() < HYBRID_CACHE_CAPACITY);
+        let parsed = glog_parser
+            .parse(
+                "E0412 10:15:30.123456    42 worker.cc:99] failed\n  detail",
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("failed\n  detail"));
+        assert_eq!(parsed.severity, Some(("E".into(), 17)));
+        assert_eq!(
+            glog_parser.parse("2026-04-12T10:15:30Z stdout F not glog", 0, 0),
+            Err(DataError::Extraction)
+        );
+
+        // Tier 2: non-onepass pattern (CRI with optional space before greedy body).
+        let mut cri = config("regex");
+        cri["pattern"] =
+            r"(?s)(?P<ts>[^ ]+) (?P<stream>stdout|stderr) (?P<tag>[^ ]*) ?(?P<log>.*)".into();
+        cri["body"] = serde_json::json!({"source": "log"});
+        cri["timestamp"] =
+            serde_json::json!({"source": "ts", "format": "rfc3339", "on_missing": "preserve"});
+        let cri_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
+        let cri_regex = cri_parser.regex.as_ref().unwrap();
+        assert!(cri_regex.memory_usage() <= 1_048_576);
+        assert!(!cri_regex.get_config().get_backtrack());
+        let parsed = cri_parser
+            .parse("1970-01-01T00:00:02Z stdout F hello world", 0, 0)
+            .unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("hello world"));
+        assert_eq!(parsed.timestamp, Some(2_000_000_000));
+        let long_payload = "x".repeat(32 * 1024);
+        let long_cri = format!("1970-01-01T00:00:02Z stdout F {long_payload}");
+        let parsed_long = cri_parser.parse(&long_cri, 0, 0).unwrap();
+        assert_eq!(parsed_long.body.as_deref(), Some(long_payload.as_str()));
+        let empty_log = cri_parser
+            .parse("1970-01-01T00:00:02Z stderr P", 0, 0)
+            .unwrap();
+        assert_eq!(empty_log.body.as_deref(), Some(""));
+        assert_eq!(
+            cri_parser.parse("E0412 10:15:30.123456 42 worker.cc:99] not cri", 0, 0),
+            Err(DataError::Extraction)
+        );
+        assert!(
+            cri_parser
+                .regex_workspace
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .memory_usage()
+                < cri_parser.scratch_bound("").unwrap()
+        );
+
+        // Tier 3: tight compiled limit below both one-pass and hybrid sizes falls back to
+        // NFA-only while still enforcing max_compiled_regex_bytes strictly.
+        let onepass_bytes = glog_regex.memory_usage();
+        let glog_anchored = format!("\\A(?:{})\\z", glog["pattern"].as_str().unwrap());
+        let hybrid_bytes = meta::Regex::builder()
+            .configure(
+                meta::Config::new()
+                    .pool_capacity(0)
+                    .backtrack(false)
+                    .onepass(false)
+                    .dfa(false)
+                    .hybrid(true)
+                    .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+            )
+            .build(&glog_anchored)
+            .unwrap()
+            .memory_usage();
+        let tight_limit = onepass_bytes.min(hybrid_bytes) - 1;
+        let mut tight = glog.clone();
+        tight["limits"]["max_compiled_regex_bytes"] = tight_limit.into();
+        let tight_parser = Parser::new(serde_json::from_value(tight).unwrap()).unwrap();
+        let tight_regex = tight_parser.regex.as_ref().unwrap();
+        assert!(tight_regex.memory_usage() <= tight_limit);
+        assert!(!tight_regex.get_config().get_onepass());
+        assert!(!tight_regex.get_config().get_dfa());
+        assert!(!tight_regex.get_config().get_hybrid());
+        assert_eq!(tight_regex.create_cache().memory_usage(), 0);
+        let parsed = tight_parser
+            .parse("I0412 10:15:30.123456 7 main.cc:1] ok", 0, 0)
+            .unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("ok"));
+        assert_eq!(parsed.severity, Some(("I".into(), 9)));
+        // Strictly reject limits too small for even the forward NFA.
+        let mut tiny = glog;
+        tiny["limits"]["max_compiled_regex_bytes"] = 64.into();
+        assert!(Parser::new(serde_json::from_value(tiny).unwrap()).is_err());
+    }
+
+    /// Scenario: A non-one-pass regex is configured with tight scratch limits, including
+    /// budgets that fit `max_input_bytes` only under PikeVM or cap records below `max_input_bytes`.
+    /// Guarantees: Compilation falls back to PikeVM instead of reserving lazy-DFA scratch,
+    /// preserving the full input headroom that PikeVM alone supports.
+    #[test]
+    fn tight_scratch_limit_falls_back_to_pikevm() {
+        let mut cri = config("regex");
+        cri["pattern"] =
+            r"(?s)(?P<ts>[^ ]+) (?P<stream>stdout|stderr) (?P<tag>[^ ]*) ?(?P<log>.*)".into();
+        cri["body"] = serde_json::json!({"source": "log"});
+        cri["timestamp"] =
+            serde_json::json!({"source": "ts", "format": "rfc3339", "on_missing": "preserve"});
+        cri["limits"]["max_scratch_bytes"] = (256 * 1024).into();
+
+        let parser = Parser::new(serde_json::from_value(cri.clone()).unwrap()).unwrap();
+        let regex = parser.regex.as_ref().unwrap();
+        assert!(!regex.get_config().get_hybrid());
+        assert_eq!(regex.create_cache().memory_usage(), 0);
+
+        let record = "1970-01-01T00:00:02Z stdout F hello world";
+        assert!(parser.scratch_bound(record).unwrap() <= 256 * 1024);
+        let parsed = parser.parse(record, 0, 0).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("hello world"));
+        assert_eq!(parsed.timestamp, Some(2_000_000_000));
+        assert_eq!(parser.parse("not cri", 0, 0), Err(DataError::Extraction));
+
+        // Preserve full max_input_bytes headroom when PikeVM fits it under max_scratch_bytes
+        // but lazy-DFA scratch would crowd out large records.
+        cri["limits"]["max_input_bytes"] = (64 * 1024).into();
+        cri["limits"]["max_scratch_bytes"] = (560 * 1024).into();
+        let headroom_parser = Parser::new(serde_json::from_value(cri.clone()).unwrap()).unwrap();
+        assert!(
+            !headroom_parser
+                .regex
+                .as_ref()
+                .unwrap()
+                .get_config()
+                .get_hybrid()
+        );
+        let prefix = "1970-01-01T00:00:02Z stdout F ";
+        let max_record = format!("{prefix}{}", "a".repeat(64 * 1024 - prefix.len()));
+        assert_eq!(
+            headroom_parser
+                .parse(&max_record, 0, 0)
+                .unwrap()
+                .body
+                .as_deref()
+                .map(str::len),
+            Some(64 * 1024 - prefix.len())
+        );
+
+        // When max_scratch_bytes already caps record sizes below max_input_bytes,
+        // keep hybrid disabled so records near the PikeVM headroom limit still parse.
+        cri["limits"]["max_input_bytes"] = (1024 * 1024).into();
+        cri["limits"]["max_scratch_bytes"] = (1536 * 1024).into();
+        let capped_parser = Parser::new(serde_json::from_value(cri).unwrap()).unwrap();
+        assert!(
+            !capped_parser
+                .regex
+                .as_ref()
+                .unwrap()
+                .get_config()
+                .get_hybrid()
+        );
+        let pike_only_max_len = (1536 * 1024 - capped_parser.scratch_bound("").unwrap()) / 2;
+        let near_cap_record = format!("{prefix}{}", "b".repeat(pike_only_max_len - prefix.len()));
+        assert_eq!(
+            capped_parser
+                .parse(&near_cap_record, 0, 0)
+                .unwrap()
+                .body
+                .as_deref()
+                .map(str::len),
+            Some(pike_only_max_len - prefix.len())
+        );
     }
 
     #[test]

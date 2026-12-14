@@ -4,6 +4,7 @@
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Default timeout for individual transport I/O operations (5 seconds).
@@ -50,6 +51,14 @@ pub struct UdpConfig {
     pub endpoint: String,
 }
 
+/// Unix domain datagram socket transport configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnixDatagramConfig {
+    /// Filesystem path of the target Unix domain datagram socket (e.g., `/dev/log`).
+    pub path: PathBuf,
+}
+
 /// Selected transport protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,13 +67,15 @@ pub enum Protocol {
     Tcp(TcpConfig),
     /// UDP transport.
     Udp(UdpConfig),
+    /// Unix domain datagram socket transport (Unix only).
+    UnixDatagram(UnixDatagramConfig),
 }
 
 /// Configuration for the syslog/CEF exporter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyslogCefExporterConfig {
-    /// Transport protocol configuration (TCP or UDP).
+    /// Transport protocol configuration (TCP, UDP, or Unix datagram).
     pub protocol: Protocol,
     /// Timeout for individual socket I/O operations (connect, send, write).
     #[serde(default = "default_io_timeout", with = "humantime_serde")]
@@ -96,6 +107,14 @@ impl SyslogCefExporterConfig {
         match &mut self.protocol {
             Protocol::Tcp(tcp) => sanitize_and_validate_endpoint(&mut tcp.endpoint)?,
             Protocol::Udp(udp) => sanitize_and_validate_endpoint(&mut udp.endpoint)?,
+            #[cfg(unix)]
+            Protocol::UnixDatagram(unix) => sanitize_and_validate_unix_path(&mut unix.path)?,
+            #[cfg(not(unix))]
+            Protocol::UnixDatagram(_) => {
+                return Err(ConfigError::InvalidUserConfig {
+                    error: "unix_datagram transport is only supported on Unix platforms".into(),
+                });
+            }
         }
         if self.io_timeout.is_zero() {
             return Err(ConfigError::InvalidUserConfig {
@@ -109,6 +128,27 @@ impl SyslogCefExporterConfig {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn sanitize_and_validate_unix_path(path: &mut PathBuf) -> Result<(), ConfigError> {
+    if let Some(raw) = path.to_str() {
+        let trimmed = raw.trim();
+        if trimmed.len() != raw.len() {
+            *path = PathBuf::from(trimmed);
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "unix_datagram path cannot be empty".into(),
+        });
+    }
+    _ = std::os::unix::net::SocketAddr::from_pathname(path.as_path()).map_err(|error| {
+        ConfigError::InvalidUserConfig {
+            error: format!("invalid unix_datagram path '{}': {error}", path.display()),
+        }
+    })?;
+    Ok(())
 }
 
 fn sanitize_and_validate_endpoint(endpoint: &mut String) -> Result<(), ConfigError> {
