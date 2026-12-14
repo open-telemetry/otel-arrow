@@ -3,7 +3,10 @@
 The Markdown under `blog/` is the source. Add an article as
 `blog/<slug>/index.md` with `title`, `date`, and `description`
 in its YAML front matter. Keep figures next to the article and use relative
-links. The standalone index lists articles by date.
+links. Hugo lists published articles by date on the blog index and includes
+them in the [RSS feed][rss].
+
+[rss]: https://open-telemetry.github.io/otel-arrow/blog/index.xml
 
 From the repository root, preview with Hugo 0.171.1:
 
