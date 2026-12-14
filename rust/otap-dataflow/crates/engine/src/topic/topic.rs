@@ -4,7 +4,7 @@
 //! Topic internals, nothing here is directly exposed to users.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -17,8 +17,9 @@ use crate::error::Error::{
 use crate::topic::backend::{PublishFuture, PublishTrackedFuture, SubscriptionBackend, TopicState};
 use crate::topic::subscription::{Delivery, RecvDelivery};
 use crate::topic::types::{
-    AckFromResult, BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome,
-    SubscriberOptions, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
+    AckFromResult, BalancedGroupMetricsSnapshot, BroadcastRingMetricsSnapshot,
+    BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome, SubscriberOptions,
+    TopicMetricsSnapshot, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
     TrackedPublishReceipt, TrackedPublishTracker, TrackedTryPublishOutcome,
 };
 use futures_core::Stream;
@@ -138,6 +139,9 @@ pub(crate) struct FastBroadcastRing<T: Send + Sync + 'static> {
     capacity: usize,
     mask: usize,
     write_seq: AtomicU64,
+    committed_seq: AtomicU64,
+    completed_commits: AtomicU64,
+    retained_slots: AtomicUsize,
     waker_set: WakerSet,
     closed: AtomicBool,
 }
@@ -157,6 +161,9 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
             capacity: cap,
             mask,
             write_seq: AtomicU64::new(0),
+            committed_seq: AtomicU64::new(0),
+            completed_commits: AtomicU64::new(0),
+            retained_slots: AtomicUsize::new(0),
             waker_set: WakerSet::new(),
             closed: AtomicBool::new(false),
         }
@@ -202,14 +209,22 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
     pub(crate) fn commit_slot(&self, seq: u64, envelope: Envelope<T>) -> bool {
         let idx = ((seq - 1) as usize) & self.mask;
         let mut slot = self.slots[idx].lock();
+        let was_empty = slot.is_none();
         let can_commit = match &*slot {
             Some((slot_seq, _)) => *slot_seq < seq,
             None => true,
         };
         if can_commit {
             *slot = Some((seq, envelope));
+            if was_empty {
+                _ = self.retained_slots.fetch_add(1, Ordering::Release);
+            }
+            _ = self.committed_seq.fetch_max(seq, Ordering::AcqRel);
         }
         drop(slot);
+        // Increment completion count after `committed_seq` so `unread_messages_from`
+        // can detect any active reserve/commit gap.
+        _ = self.completed_commits.fetch_add(1, Ordering::Release);
         self.waker_set.wake_all();
         can_commit
     }
@@ -257,6 +272,34 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
 
     pub(crate) fn current_seq(&self) -> u64 {
         self.write_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64) -> u64 {
+        let completed = self.completed_commits.load(Ordering::Acquire);
+        let committed_seq = self.committed_seq.load(Ordering::Acquire);
+        if committed_seq == 0 || next_unread_seq > committed_seq {
+            return 0;
+        }
+        let cap = self.capacity as u64;
+        let oldest_retained = committed_seq.saturating_sub(cap) + 1;
+        let effective_read = next_unread_seq.max(oldest_retained);
+        if completed == committed_seq {
+            return committed_seq - effective_read + 1;
+        }
+        (effective_read..=committed_seq)
+            .filter(|&seq| {
+                let idx = ((seq - 1) as usize) & self.mask;
+                let slot = self.slots[idx].lock();
+                matches!(&*slot, Some((slot_seq, _)) if *slot_seq >= seq)
+            })
+            .count() as u64
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> BroadcastRingMetricsSnapshot {
+        BroadcastRingMetricsSnapshot {
+            retained_messages: self.retained_slots.load(Ordering::Acquire) as u64,
+            capacity: self.capacity,
+        }
     }
 
     pub(crate) fn register_waker(&self, waker: &Waker) {
@@ -426,6 +469,33 @@ impl<T: Send + Sync + 'static> TopicState<T> for TopicInner<T> {
             TopicInner::BroadcastOnly(topic) => topic.close(),
             TopicInner::Mixed(topic) => topic.close(),
         }
+    }
+
+    fn metrics_snapshot(&self) -> Option<TopicMetricsSnapshot> {
+        Some(match self {
+            TopicInner::BalancedOnly(topic) => TopicMetricsSnapshot {
+                balanced_groups: topic
+                    .group
+                    .get()
+                    .map(|group| {
+                        vec![BalancedGroupMetricsSnapshot {
+                            group: group.group_name.clone(),
+                            queue_depth: group.rx.len(),
+                            capacity: topic.balanced_capacity,
+                        }]
+                    })
+                    .unwrap_or_default(),
+                broadcast: None,
+            },
+            TopicInner::BroadcastOnly(topic) => TopicMetricsSnapshot {
+                balanced_groups: Vec::new(),
+                broadcast: Some(topic.broadcast_ring.metrics_snapshot()),
+            },
+            TopicInner::Mixed(topic) => TopicMetricsSnapshot {
+                balanced_groups: topic.balanced_metrics_snapshots(),
+                broadcast: Some(topic.broadcast_ring.metrics_snapshot()),
+            },
+        })
     }
 
     #[cfg(test)]
@@ -880,6 +950,18 @@ impl<T: Send + Sync + 'static> MixedTopic<T> {
             .collect()
     }
 
+    pub(crate) fn balanced_metrics_snapshots(&self) -> Vec<BalancedGroupMetricsSnapshot> {
+        self.groups
+            .read()
+            .iter()
+            .map(|(name, group)| BalancedGroupMetricsSnapshot {
+                group: name.clone(),
+                queue_depth: group.rx.len(),
+                capacity: self.balanced_capacity,
+            })
+            .collect()
+    }
+
     async fn publish(&self, msg: Arc<T>) -> Result<u64, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TopicClosed);
@@ -1206,6 +1288,28 @@ impl<T: Send + Sync + 'static> SubscriptionBackend<T> for BroadcastSub<T> {
 
     fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error> {
         self.ack_state.send_nack(id, reason)
+    }
+
+    fn broadcast_unread_messages(&self) -> Option<u64> {
+        Some(self.unread_messages())
+    }
+}
+
+impl<T: Send + Sync + 'static> BroadcastSub<T> {
+    fn unread_messages(&self) -> u64 {
+        let (read_seq, permitted_seq, disconnected) = {
+            let cursor = self.cursor.lock();
+            (
+                cursor.read_seq,
+                cursor.permitted_seq,
+                cursor.disconnected_on_lag,
+            )
+        };
+        if disconnected {
+            return 0;
+        }
+        let next_unread_seq = permitted_seq.map_or(read_seq, |seq| seq + 1);
+        self.ring.unread_messages_from(next_unread_seq)
     }
 }
 
