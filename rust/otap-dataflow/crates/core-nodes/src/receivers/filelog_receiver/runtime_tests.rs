@@ -2159,11 +2159,7 @@ fn assert_buffered_pair(
 fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     let mut fixture = buffered_drain_fixture(1);
     let clock = fixture.clock();
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let short = pipeline.next("b");
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
     pipeline.shutdown();
     pipeline.expect_drain_event(DrainEvent::IntakeStopped);
     fixture.append(&utf16_bytes("after-drain\n"));
@@ -2171,6 +2167,99 @@ fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     short.reply.send(true).unwrap();
     let rows = collect_drained_rows(pipeline, short.rows);
     assert_buffered_pair(&fixture, &peer, rows, None);
+}
+
+fn held_short_batch(
+    fixture: &Fixture,
+    clock: &tokio::sync::watch::Sender<Instant>,
+) -> (Pipeline, std::path::PathBuf, Received) {
+    let (pipeline, peer) = start_empty_drain_pair(fixture, None);
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let short = pipeline.next("b");
+    (pipeline, peer, short)
+}
+
+fn locator(path: &std::path::Path) -> otel_arrow_dfe_filelog_checkpoint::Locator {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).expect("fixture source metadata");
+    otel_arrow_dfe_filelog_checkpoint::Locator::PosixDevIno {
+        dev: m.dev(),
+        ino: m.ino(),
+    }
+}
+
+/// Scenario: the short reader evicts a peer with a complete UTF-16 line buffered; its pathname is replaced before drain.
+/// Guarantees: the old bytes are delivered and Acked for the original file without reopening or reading its replacement.
+#[test]
+fn drain_evicted_reader_after_path_replacement() {
+    let mut fixture = buffered_drain_fixture(1);
+    fixture.config["limits"]["max_open_files"] = 1.into();
+    let clock = fixture.clock();
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
+    let original = locator(&fixture.path);
+    let replacement = fixture.temp.path().join("replacement");
+    std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+    std::fs::rename(replacement, &fixture.path).unwrap();
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    short.reply.send(true).unwrap();
+    let rows = collect_drained_rows(pipeline, short.rows);
+    assert_buffered_pair(&fixture, &peer, rows, None);
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(
+        state.get_by_locator(&original).unwrap().committed_offset,
+        8194
+    );
+    assert!(state.get_by_locator(&locator(&fixture.path)).is_none());
+}
+
+/// Scenario: normal acquisition reopens the evicted reader and positively detects shrink, changed bytes, or a replacement.
+/// Guarantees: each transition stops the worker before a buffered frame can be sent or committed for the old epoch.
+#[test]
+fn confirmed_reopen_transition_stops_before_buffered_delivery() {
+    for transition in ["Shrunk", "Changed", "Replaced"] {
+        let mut fixture = buffered_drain_fixture(1);
+        fixture.config["limits"]["max_open_files"] = 1.into();
+        let clock = fixture.clock();
+        let (pipeline, _, short) = held_short_batch(&fixture, &clock);
+        let original = locator(&fixture.path);
+        match transition {
+            "Shrunk" => std::fs::write(&fixture.path, []).unwrap(),
+            "Changed" => std::fs::write(
+                &fixture.path,
+                utf16_bytes(&format!("{}\n", "z".repeat(4096))),
+            )
+            .unwrap(),
+            _ => {
+                let replacement = fixture.temp.path().join("replacement");
+                std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+                std::fs::rename(replacement, &fixture.path).unwrap();
+            }
+        }
+        let received = pipeline.received.clone();
+        short.reply.send(true).unwrap();
+        let error = pipeline
+            .join_result()
+            .expect_err("confirmed transition must stop collection");
+        assert!(
+            error.contains(&format!("Transition({transition})")),
+            "{error}"
+        );
+        assert!(received.is_empty(), "old buffered frame was published");
+        let store = fixture.open_store();
+        assert_eq!(
+            store
+                .state()
+                .unwrap()
+                .get_by_locator(&original)
+                .unwrap()
+                .committed_offset,
+            0
+        );
+    }
 }
 
 /// Scenario: publication is gated with a Ready admission while two admitted readers already own source bytes.

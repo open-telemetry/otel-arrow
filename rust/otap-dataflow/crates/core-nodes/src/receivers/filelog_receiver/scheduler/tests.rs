@@ -452,6 +452,43 @@ fn reopen_validates_locator_size_and_provisional_guard() {
     }
 }
 
+/// Scenario: an evicted reader still owns a complete record when its next reopen fails temporarily.
+/// Guarantees: drain visits the reader during backoff, emits only its retained bytes, and never retries the open.
+#[test]
+fn drain_evicted_reader_during_reopen_backoff() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"one\ntwo\npart"],
+        64,
+        16,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    sink.blocked = false;
+    s.resume_sink();
+    s.io.open_error = Some(libc::EACCES);
+    let turn = tick(&mut s, &mut sink, now);
+    assert!(matches!(turn.reason, Reason::Retry(e) if e.raw_os_error() == Some(libc::EACCES)));
+    s.io.open_error = Some(libc::EACCES);
+    let calls = (s.io.reads, s.io.metadata_calls);
+    s.io.files[0].bytes.clear();
+    s.stop_source_reads();
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    let done = tick(&mut s, &mut sink, now);
+    assert!(done.key.is_none() && matches!(done.reason, Reason::Idle));
+    assert_eq!(s.io.open_error, Some(libc::EACCES));
+    assert_eq!((s.io.reads, s.io.metadata_calls), calls);
+}
+
 /// Scenario: Open descriptors are unavailable at the OS level.
 /// Guarantees: EMFILE backs off new opens globally, retains slots and never quarantines identities.
 #[test]
@@ -2806,4 +2843,83 @@ fn bulk_utf8_partial_respects_cancel_and_batch_deadline() {
     let batch = sink.builder.retained().unwrap();
     assert_eq!(batch.record_count, 1);
     assert_eq!(batch.progress[0].new_committed_offset, 6);
+}
+
+/// Scenario: Scanning slots spends the last step on the only buffered reader.
+/// Guarantees: Drain resumes the same reader with its full input on the next turn.
+#[test]
+fn drain_step_budget_resumes_at_last_buffered_slot() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"", b"", b"", b"one\ntwo\n"],
+        128,
+        32,
+        4,
+        4,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 4;
+    s.stop_source_reads();
+    let first = tick(&mut s, &mut sink, now);
+    assert_eq!(first.steps, 4);
+    assert_eq!(first.key, Some(ReaderKey(3, 0)));
+    assert!(matches!(first.reason, Reason::Progress));
+    assert_eq!(s.drain_cursor, Some(3));
+    assert_eq!(sink.frames.len(), 1);
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    assert_eq!(s.io.reads, reads);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+}
+
+/// Scenario: A buffered line is larger than several complete drain step budgets.
+/// Guarantees: Bounded turns deliver the entire line once without reading the trailing partial.
+#[test]
+fn drain_step_budget_delivers_large_buffered_line_across_turns() {
+    let now = Instant::now();
+    let long = "x".repeat(8193);
+    let input = format!("one\n{long}\npartial");
+    let mut cfg = line();
+    cfg.max_line_bytes = 16384;
+    cfg.max_record_bytes = 16384;
+    let mut s = scheduler(
+        &[input.as_bytes()],
+        16384,
+        32,
+        1,
+        1,
+        FramingConfig::Line(cfg),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 2;
+    s.stop_source_reads();
+    let mut turns = 0;
+    loop {
+        let t = tick(&mut s, &mut sink, now);
+        assert_eq!(t.bytes, 0);
+        turns += 1;
+        assert!(turns < 100);
+        if matches!(t.reason, Reason::Idle) && t.key.is_none() {
+            break;
+        }
+    }
+    assert!(turns > 16);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), long.as_bytes());
+    assert_eq!(s.io.reads, reads);
 }
