@@ -129,23 +129,31 @@ entity. For example the containment chain for a node is
 
 An entity's name is only unique within its containing entity.
 
-#### Lifetime
+#### Signal identity
 
-Every entity type has a lifetime of `stable` or `ephemeral`, which describes its
-lifetime relative to its containing entity:
+The scope attributes of an entity's signals must identify it among the entities
+that are live at the same time. Names alone do this, because a name is unique
+within its containing entity.
 
-- `stable` - The entity cannot be recreated under the same name while its
-  containing entity exists, so its name is unambiguous within the containing
-  entity.
-- `ephemeral` - The entity can be deleted and recreated under the same name
-  while its containing entity exists, or it has no name. Its `uid` is placed on
-  the scope next to its scope attributes.
+Names cannot tell an entity apart from an earlier one that had the same name in
+the same place. Where consumers must not merge the signals of the two, the
+entity type declares `scope_uid`, and its `uid` is placed on the scope next to
+its scope attributes. Every entity it contains inherits the `uid` through the
+containment chain, so the contained entities do not need their own.
 
-For example, if a pipeline is deleted and recreated under the same name in the
-same pipeline group, these are different entities and need to be distinguished
-from each other (but note that it is a common and valid spatial re-aggregation
-to treat them as the same!). `pipeline` is therefore `ephemeral`, while a
-`node`, which lives exactly as long as its pipeline instance, is `stable`.
+- `pipeline` declares `scope_uid`. A pipeline that is deleted and recreated
+  under the same name can have a different configuration, so its signals are a
+  different series (but note that it is a common and valid spatial
+  re-aggregation to treat them as the same!).
+- `pipeline_group` does not. A group can be deleted and recreated, but it has
+  no signals of its own, and every signal beneath it carries `pipeline.uid`.
+- `pipeline_instance` does not. Among the live instances of a pipeline, its
+  `deployment_generation` and its core identify it. A resize or a restart after
+  a failure re-creates an instance in the same generation on the same core, and
+  its signals continue the previous instance's series, which consumers see as a
+  counter reset.
+- `node`, `port`, `channel`, and the extensions do not. They live exactly as
+  long as their container.
 
 #### Relationships
 
@@ -182,19 +190,19 @@ sets that measure a connection add the peer themselves (see
 
 This section contains a sample of engine entity types.
 
-| Type                   | Lifetime    | `part_of`           | Other relationships                                    | Description                                                                                    |
-| ---------------------- | ----------- | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `engine`               | `ephemeral` | Ambient entities    |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
-| `controller_extension` | `stable`    | `engine`            |                                                        | An extension run by the engine's controller.                                                   |
-| `pipeline_group`       | `ephemeral` | `engine`            |                                                        | A named group of pipelines.                                                                    |
-| `pipeline`             | `ephemeral` | `pipeline_group`    |                                                        | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.  |
-| `pipeline_instance`    | `ephemeral` | `pipeline`          | `runs_on` `core`                                       | A runtime instance of a logical pipeline. Replaced on every rollout that changes the pipeline. |
-| `pipeline_extension`   | `stable`    | `pipeline_instance` |                                                        | An extension running inside a pipeline instance.                                               |
-| `node`                 | `stable`    | `pipeline_instance` |                                                        | A receiver, processor, or exporter running inside a pipeline instance.                         |
-| `port`                 | `stable`    | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
-| `channel`              | `stable`    | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
-| `numa_node` (ambient)  | `stable`    | `host`              |                                                        | A NUMA node of the host.                                                                       |
-| `core` (ambient)       | `stable`    | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
+| Type                   | Uid on scope | `part_of`           | Other relationships                                    | Description                                                                                    |
+| ---------------------- | ------------ | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `engine`               | resource     | Ambient entities    |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
+| `controller_extension` | no           | `engine`            |                                                        | An extension run by the engine's controller.                                                   |
+| `pipeline_group`       | no           | `engine`            |                                                        | A named group of pipelines.                                                                    |
+| `pipeline`             | yes          | `pipeline_group`    |                                                        | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.  |
+| `pipeline_instance`    | no           | `pipeline`          | `runs_on` `core`                                       | A runtime instance of a logical pipeline. Replaced on every rollout that changes the pipeline. |
+| `pipeline_extension`   | no           | `pipeline_instance` |                                                        | An extension running inside a pipeline instance.                                               |
+| `node`                 | no           | `pipeline_instance` |                                                        | A receiver, processor, or exporter running inside a pipeline instance.                         |
+| `port`                 | no           | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
+| `channel`              | no           | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
+| `numa_node` (ambient)  | no           | `host`              |                                                        | A NUMA node of the host.                                                                       |
+| `core` (ambient)       | no           | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
 
 ### Signal modeling
 
@@ -243,7 +251,7 @@ sets registered to an entity are merged under one scope when reported.
 The scope attributes are built by walking the containment chain from below the
 resource down to the entity. Each entity in the chain contributes:
 
-1. its `uid`, if it is `ephemeral`,
+1. its `uid`, if its type declares `scope_uid`,
 2. its scope attributes, and
 3. the scope attributes of its `runs_on` and `member_of` targets, as described
    in [Relationships](#relationships).
@@ -254,20 +262,19 @@ For example, a metric from any of a node's metric sets carries:
 InstrumentationScope:
   name: node
   attributes:
-    # pipeline_group (ephemeral)
-    pipeline_group.uid: 0193a1c2-...
+    # pipeline_group
     pipeline_group.id: ingest
 
-    # pipeline (ephemeral)
+    # pipeline (scope_uid)
     pipeline.uid: 0193a1c3-...
     pipeline.id: otlp_to_kafka
 
-    # pipeline_instance (ephemeral, no name)
-    pipeline_instance.uid: 0193a1d7-...
+    # pipeline_instance (no name)
+    pipeline_instance.deployment_generation: 2
     numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
     core.id: 3            # pipeline_instance runs_on core
 
-    # node (stable)
+    # node
     node.id: batch
 ```
 
@@ -292,7 +299,7 @@ InstrumentationScope:
   name: channel
   attributes:
     ...
-    pipeline_instance.uid: 0193a1d7-...
+    pipeline_instance.deployment_generation: 2
     numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
     core.id: 3            # pipeline_instance runs_on core
     channel.id: c1
@@ -353,7 +360,7 @@ LogRecord:
     entity.id:
       pipeline_instance.uid: 0193a1d7-...
     entity.description:
-      deployment_generation: 2       # metadata
+      deployment_generation: 2
       phase: Running                 # status
       conditions: [...]              # status
     entity.relationships:
@@ -571,18 +578,21 @@ attributes or relationships, marked with their relationship type and holding the
 target's `Uid`. Attributes are tagged `#[scope]` or `#[metadata]`; the tags only
 determine how an attribute maps onto OTel signals and are not part of the
 entity itself. The `uid` itself is not declared; it is assigned by the registry.
+The `scope_uid` flag places the `uid` on scopes (see
+[Signal identity](#signal-identity)), and the `resource` flag places an entity on
+the signal resource instead of scopes.
 
 ```rust
-#[entity(type = "engine", lifetime = "ephemeral")]
+#[entity(type = "engine", resource)]
 struct Engine {}
 
-#[entity(type = "numa_node", lifetime = "stable")]
+#[entity(type = "numa_node")]
 struct NumaNode {
     #[scope]
     id: u32,
 }
 
-#[entity(type = "core", lifetime = "stable")]
+#[entity(type = "core")]
 struct Core {
     #[scope]
     id: u32,
@@ -590,7 +600,7 @@ struct Core {
     numa_node: Uid,
 }
 
-#[entity(type = "pipeline_group", lifetime = "ephemeral")]
+#[entity(type = "pipeline_group")]
 struct PipelineGroup {
     #[scope]
     id: String,
@@ -598,7 +608,7 @@ struct PipelineGroup {
     engine: Uid,
 }
 
-#[entity(type = "pipeline", lifetime = "ephemeral")]
+#[entity(type = "pipeline", scope_uid)]
 struct Pipeline {
     #[scope]
     id: String,
@@ -606,9 +616,9 @@ struct Pipeline {
     pipeline_group: Uid,
 }
 
-#[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+#[entity(type = "pipeline_instance")]
 struct PipelineInstance {
-    #[metadata]
+    #[scope]
     deployment_generation: u64,
     #[part_of(Pipeline)]
     pipeline: Uid,
@@ -616,7 +626,7 @@ struct PipelineInstance {
     core: Uid,
 }
 
-#[entity(type = "node", lifetime = "stable")]
+#[entity(type = "node")]
 struct Node {
     #[scope]
     id: String,
@@ -626,7 +636,7 @@ struct Node {
     pipeline_instance: Uid,
 }
 
-#[entity(type = "port", lifetime = "stable")]
+#[entity(type = "port")]
 struct Port {
     #[scope]
     id: String,
@@ -637,7 +647,7 @@ struct Port {
     channel: Option<Uid>,
 }
 
-#[entity(type = "channel", lifetime = "stable")]
+#[entity(type = "channel")]
 struct Channel {
     #[scope]
     id: String,
@@ -763,6 +773,10 @@ could later be reported as relationships if topics become entities.
   (e.g. descriptive attributes such as `node.urn`) or onto data points (e.g. the
   `node.id` and `port.id` of a channel endpoint). This is a breaking change for
   existing dashboards and alerts on internal metrics.
+- A pipeline instance that is re-created in the same generation on the same
+  core (a resize or a restart after a failure) continues the series of the
+  previous instance, which consumers see as a counter reset. Telling the two
+  instances apart requires entity events or `/api/v1/entities`.
 - With `report_interval: 0`, where we don't report events, there's not a good
   interval for the consumer to use to expire an entity. So if the delete event
   is lost it's not clear how the consumer will expire it.
@@ -773,12 +787,12 @@ could later be reported as relationships if topics become entities.
 - How does an entity's `uid` and attributes map onto the OpenTelemetry
   `entity.id` and `entity.description` of entity events? Whatever the mapping,
   an entity event must be joinable from the scope attributes of the entity's
-  signals, which for `stable` entities do not include their `uid`.
+  signals, which include a `uid` only for entities that declare `scope_uid`.
 - Where should an entity's name (`<type>.id`) appear in entity events and
   `/api/v1/entities` output?
 - Where should descriptive attributes that do not identify a timeseries, such as
-  a pipeline instance's `deployment_generation`, be placed on signals? They are
-  tracked on the DFE entity either way. Possibilities:
+  a node's `urn`, be placed on signals? They are tracked on the DFE entity
+  either way. Possibilities:
   - Scope attributes - Determined by the entity's identity, so they do not
     change stream cardinality, but they are not identifying.
   - `Metric.metadata` - Intended for non-identifying metadata, but repeated on
