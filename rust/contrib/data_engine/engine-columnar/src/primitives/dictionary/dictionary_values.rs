@@ -35,7 +35,7 @@ pub(crate) type ValueEvaluationOutcome<'a, TError> =
 
 // Infallible transforms only need category totals.
 #[derive(Default)]
-struct ConversionFailures {
+pub(crate) struct ConversionFailures {
     integer: usize,
     datetime: usize,
     other: Vec<DictionaryValueError>,
@@ -123,6 +123,25 @@ impl<'a> DictionaryValueArray<'a> {
                 1 => ValueOrRef::Boolean(true),
                 _ => ValueOrRef::Null,
             }),
+        }
+    }
+
+    /// Deduplicates non-null values, retaining source-indexed conversion failures for the caller.
+    pub(crate) fn into_set(self) -> ValueEvaluationOutcome<'a, ExpressionError> {
+        let output = match self {
+            DictionaryValueArray::Vec(a) => match Rc::try_unwrap(a) {
+                Ok(a) => iter_into_set(a.into_iter()),
+                Err(a) => iter_into_set(a.iter().cloned()),
+            },
+            DictionaryValueArray::Set(a) if !a.contains(&ValueOrRef::Null) => {
+                (Rc::unwrap_or_clone(a), None)
+            }
+            values => return values.evaluate_into_set(Clone::clone),
+        };
+
+        TransformOutcome {
+            output,
+            failures: Vec::new(),
         }
     }
 
@@ -1075,7 +1094,7 @@ fn record_evaluation_result<TResult>(
 
 impl ConversionFailures {
     #[cold]
-    fn record(&mut self, error: DictionaryValueError) {
+    pub(crate) fn record(&mut self, error: DictionaryValueError) {
         match error {
             DictionaryValueError::IntegerConversionFailure { .. } => self.integer += 1,
             DictionaryValueError::TimestampConversionFailure { .. } => self.datetime += 1,
@@ -1083,7 +1102,7 @@ impl ConversionFailures {
         }
     }
 
-    fn report<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    pub(crate) fn report<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     ) {
@@ -1969,6 +1988,59 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// Scenario: Arrow conversions fail among duplicates and nulls while owned and shared sets contain null entries.
+    /// Guarantees: Identity collection preserves source-indexed failures and complete remaps without retaining null in the set.
+    #[test]
+    fn into_set_tracks_conversion_failures_and_removes_set_nulls() {
+        let outcome = DictionaryValueArray::from(UInt64Array::from(vec![
+            Some(7),
+            Some(u64::MAX),
+            Some(7),
+            None,
+            Some(9),
+        ]))
+        .into_set();
+        assert_eq!(
+            outcome.output.0.into_iter().collect::<Vec<_>>(),
+            vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)],
+        );
+        assert_eq!(
+            outcome.output.1,
+            Some(vec![Some(0), None, Some(0), None, Some(1)]),
+        );
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].source_index, 1);
+        assert!(matches!(
+            outcome.failures[0].error,
+            DictionaryComparisonFailure::Conversion(
+                DictionaryValueError::IntegerConversionFailure { .. }
+            )
+        ));
+
+        let set = ValueOrRefSet::from_iter([
+            ValueOrRef::Integer(7),
+            ValueOrRef::Null,
+            ValueOrRef::Integer(9),
+        ]);
+        let shared = DictionaryValueArray::from(set.clone());
+        for values in [DictionaryValueArray::from(set), shared.clone(), shared] {
+            let outcome = values.into_set();
+            assert_eq!(
+                outcome.output.0.into_iter().collect::<Vec<_>>(),
+                vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)],
+            );
+            assert_eq!(outcome.output.1, Some(vec![Some(0), None, Some(1)]));
+            assert!(outcome.failures.is_empty());
+        }
+        let outcome = DictionaryValueArray::Boolean.into_set();
+        assert_eq!(
+            outcome.output.0.into_iter().collect::<Vec<_>>(),
+            vec![ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)],
+        );
+        assert!(outcome.output.1.is_none());
+        assert!(outcome.failures.is_empty());
     }
 
     /// Scenario: Arrow and owned values are empty, unique, or introduce duplicates and nulls at different source positions.

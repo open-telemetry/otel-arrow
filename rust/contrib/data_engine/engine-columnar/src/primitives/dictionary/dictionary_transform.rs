@@ -3,7 +3,7 @@
 
 #![allow(unused)]
 
-use std::fmt::Display;
+use std::{cell::OnceCell, fmt::Display, hash::Hash};
 
 use ahash::AHashMap;
 use arrow::{array::*, buffer::*, datatypes::*};
@@ -378,6 +378,75 @@ impl<'a> Dictionary<'a> {
             }
         }
     }
+
+    /// Produces one primitive element per row, reusing matching Arrow storage for implicit keys.
+    /// Reused arrays are limited to the referenced prefix; failed conversions use the cached null callback.
+    /// Conversion warnings count distinct referenced entries, with no failure tracking when warnings are disabled.
+    pub fn transform_into_primitive_array<
+        T: ArrowPrimitiveType,
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FTransform,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        transform: FTransform,
+    ) -> PrimitiveArray<T>
+    where
+        FTransform: Fn(ValueOrRef) -> Option<T::Native>,
+    {
+        let (keys, values) = self.into_parts();
+        let key_length = keys.len();
+
+        if matches!(keys, DictionaryKeyArray::UniqueValues(_))
+            && let DictionaryValueArray::Array(array) = &values
+            && let Some(array) = array.as_array().as_primitive_opt()
+        {
+            return array.slice(0, key_length);
+        }
+
+        let null_value = OnceCell::new();
+
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(key_length);
+
+        let track_failures =
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+        let mut failures: AHashMap<usize, DictionaryComparisonFailure> = AHashMap::new();
+
+        for key_index in 0..key_length {
+            if let Some(value_index) = keys.get_value_index_for_key_index(key_index) {
+                let value = recover_value_conversion(values.get_value_at(value_index), |error| {
+                    if track_failures {
+                        failures
+                            .entry(value_index)
+                            .or_insert(DictionaryComparisonFailure::Conversion(error));
+                    }
+                });
+                if !matches!(value, ValueOrRef::Null) {
+                    if let Some(transformed_value) = (transform)(value) {
+                        builder.append_value(transformed_value);
+                    } else {
+                        builder.append_null();
+                    }
+                    continue;
+                }
+            }
+
+            let (has_null, value) = null_value.get_or_init(|| match transform(ValueOrRef::Null) {
+                Some(v) => (true, v),
+                None => (false, T::default_value()),
+            });
+
+            if *has_null {
+                builder.append_value(*value);
+            } else {
+                builder.append_null();
+            }
+        }
+
+        report_comparison_failures(diagnostic_receiver, failures.into_values());
+
+        builder.finish()
+    }
 }
 
 fn compare_primitive_keys<
@@ -469,7 +538,7 @@ fn record_comparison_result<TResult: Default>(
     })
 }
 
-fn report_referenced_comparison_failures<
+pub(crate) fn report_referenced_comparison_failures<
     'a,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     TError: Display,
@@ -1257,6 +1326,197 @@ mod tests {
             BooleanArrayOrValue::Array(values) => {
                 assert_eq!(values.iter().collect::<Vec<_>>(), expected);
             }
+        }
+    }
+
+    /// Scenario: Implicit keys address empty, partial, or full prefixes of a sliced matching Arrow primitive array.
+    /// Guarantees: The fast path preserves row count, values, and nulls while reusing storage without invoking the callback.
+    #[test]
+    fn primitive_output_fast_path_respects_implicit_prefixes() {
+        let values = Int64Array::from(vec![Some(99), Some(7), None, Some(9), Some(10)]).slice(1, 4);
+        for length in [0, 1, 2, 4] {
+            run_bound_diagnostic_test(
+                |receiver| {
+                    let dictionary = Dictionary::new(
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                        values.clone().into(),
+                    )
+                    .expect("valid implicit prefix");
+                    let output = dictionary
+                        .transform_into_primitive_array::<Int64Type, _, _>(receiver, |_| {
+                            panic!("matching Arrow storage must bypass the callback")
+                        });
+                    assert_eq!(
+                        output.iter().collect::<Vec<_>>(),
+                        [Some(7), None, Some(9), Some(10)][..length],
+                    );
+                    assert_eq!(output.values().as_ptr(), values.values().as_ptr());
+                },
+                |diagnostics| assert!(diagnostics.is_empty()),
+            );
+        }
+    }
+
+    /// Scenario: Primitive, scalar, null, and implicit keys reference repeated UInt64 or timestamp conversion failures with unused suffixes.
+    /// Guarantees: Warnings count distinct referenced entries, empty and unused entries stay silent, and disabled warnings preserve output.
+    #[test]
+    fn primitive_output_reports_distinct_referenced_conversion_failures() {
+        for (values, message_suffix) in [
+            (
+                DictionaryValueArray::from(UInt64Array::from(vec![
+                    u64::MAX,
+                    7,
+                    u64::MAX,
+                    u64::MAX,
+                ])),
+                "UInt64 value(s) which could not be converted into 'Integer'",
+            ),
+            (
+                DictionaryValueArray::from(TimestampSecondArray::from(vec![
+                    i64::MAX,
+                    7,
+                    i64::MAX,
+                    i64::MAX,
+                ])),
+                "Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+        ] {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                for (keys, expected, failure_count) in [
+                    (
+                        DictionaryKeyArray::from(Int8Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(1),
+                            None,
+                            Some(2),
+                        ])),
+                        vec![None, None, Some(7), None, None],
+                        2,
+                    ),
+                    (
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: 3,
+                            value_index: Some(0),
+                        },
+                        vec![None; 3],
+                        1,
+                    ),
+                    (
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: 3,
+                            value_index: None,
+                        },
+                        vec![None; 3],
+                        0,
+                    ),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 0),
+                        vec![],
+                        0,
+                    ),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 3),
+                        vec![None, Some(7), None],
+                        2,
+                    ),
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let output = Dictionary::new(keys, values.clone())
+                                .expect("valid keys")
+                                .transform_into_primitive_array::<Int64Type, _, _>(
+                                    receiver,
+                                    |value| match value {
+                                        ValueOrRef::Integer(value) => Some(value),
+                                        ValueOrRef::DateTime(value) => Some(value.timestamp()),
+                                        ValueOrRef::Null => None,
+                                        value => panic!("unexpected source value: {value:?}"),
+                                    },
+                                );
+                            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                        },
+                        |diagnostics| {
+                            if failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
+                                assert_warning(
+                                    diagnostics,
+                                    &format!("Encountered {failure_count} {message_suffix}"),
+                                );
+                            } else {
+                                assert!(diagnostics.is_empty());
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Failed conversions, stored nulls, and null keys share a callback that optionally replaces nulls and rejects a valid value.
+    /// Guarantees: The null fallback runs once, non-null callbacks retain per-row behavior, and callback-produced nulls are not transformed again.
+    #[test]
+    fn primitive_output_preserves_cached_null_fallbacks() {
+        for null_replacement in [None, Some(-1)] {
+            let null_calls = std::cell::Cell::new(0);
+            let nonnull_calls = std::cell::Cell::new(0);
+            run_bound_diagnostic_test(
+                |receiver| {
+                    let dictionary = Dictionary::new(
+                        Int8Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            None,
+                            Some(1),
+                            Some(2),
+                            Some(2),
+                            Some(3),
+                        ])
+                        .into(),
+                        UInt64Array::from(vec![Some(u64::MAX), None, Some(7), Some(8)]).into(),
+                    )
+                    .expect("valid keys");
+                    let output = dictionary.transform_into_primitive_array::<Int64Type, _, _>(
+                        receiver,
+                        |value| match value {
+                            ValueOrRef::Null => {
+                                null_calls.set(null_calls.get() + 1);
+                                null_replacement
+                            }
+                            ValueOrRef::Integer(value) => {
+                                nonnull_calls.set(nonnull_calls.get() + 1);
+                                (value == 7).then_some(value * 2)
+                            }
+                            value => panic!("unexpected source value: {value:?}"),
+                        },
+                    );
+                    assert_eq!(
+                        output.iter().collect::<Vec<_>>(),
+                        [
+                            null_replacement,
+                            null_replacement,
+                            null_replacement,
+                            null_replacement,
+                            Some(14),
+                            Some(14),
+                            None,
+                        ],
+                    );
+                    assert_eq!(null_calls.get(), 1);
+                    assert_eq!(nonnull_calls.get(), 3);
+                },
+                |diagnostics| {
+                    assert_warning(
+                        diagnostics,
+                        "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                    );
+                },
+            );
         }
     }
 

@@ -1,7 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use ahash::RandomState;
+use std::collections::hash_map::Entry;
+
+use ahash::{AHashMap, RandomState};
 use arrow::{array::PrimitiveArray, datatypes::*};
 use indexmap::IndexSet;
 use otel_arrow_contrib_data_engine_expressions::*;
@@ -186,6 +188,57 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     }
 
     current
+}
+
+pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
+    execution_context: &ExecutionContext<'_, 'pipeline, TRecords>,
+    selectors: &'pipeline [ScalarExpression],
+) -> Result<Vec<ColumnarEngineSelectionPath<'pipeline>>, ()> {
+    let mut path = match selectors.iter().size_hint() {
+        (_, Some(len)) => Vec::with_capacity(len),
+        _ => Vec::new(),
+    };
+
+    for selector in selectors {
+        let ret = execute_scalar_expression(execution_context, selector).map_into_with_state(
+            &mut path,
+            |path, single| match single {
+                ValueOrRef::String(key) => {
+                    path.push(ColumnarEngineSelectionPath::Key{ expression: selector, value: key });
+                    Ok(())
+                }
+                ValueOrRef::Integer(index) => {
+                    path.push(ColumnarEngineSelectionPath::Index{ expression: selector, value: index });
+                    Ok(())
+                }
+                v => {
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        selector,
+                        || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", v.get_value_type()),
+                    );
+                    Err(())
+                }
+            },
+            |path, dictionary| {
+                path.push(ColumnarEngineSelectionPath::Dictionary{ expression: selector, value: dictionary });
+                Ok(())
+            },
+            |_, _| {
+                execution_context.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    selector,
+                    || "Unexpected scalar expression with Map value type encountered in accessor expression".into(),
+                );
+                Err(())
+            });
+
+        if ret.is_err() {
+            return Err(());
+        }
+    }
+
+    Ok(path)
 }
 
 fn select_using_dictionary<
@@ -467,6 +520,203 @@ mod tests {
             if let Ok(max_value_index) = usize::try_from(max_value_index) {
                 assert_eq!(expected, widen_result_key_type(key_type, max_value_index));
             }
+        }
+    }
+}
+
+pub(crate) fn update_map_value_for_path<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    diagnostic_receiver: &TDiagnostics,
+    key_index: Option<usize>,
+    map: &mut AHashMap<Box<str>, ValueOrRef<'a>>,
+    current_key: &str,
+    remaining_path: &[ColumnarEngineSelectionPath<'a>],
+    value: ValueOrRef<'a>,
+) {
+    if let Some(current_path) = remaining_path.first() {
+        let (expression, path_value) = match current_path {
+            ColumnarEngineSelectionPath::Key { expression, value } => {
+                (expression, ValueOrRef::String(value.clone()))
+            }
+            ColumnarEngineSelectionPath::Index { expression, value } => {
+                (expression, ValueOrRef::Integer(*value))
+            }
+            ColumnarEngineSelectionPath::Dictionary { expression, value } => {
+                match key_index {
+                    None => {
+                        // todo: Is this reachable? Could call value.into_dictionary()
+                        // and then jump into dictionary.with_values_and_path if so.
+                        todo!("single value cannot currently be indexed by dictionary");
+                    }
+                    Some(key_index) => match value.get_value(key_index) {
+                        Ok(v) => (expression, v),
+                        Err(e) => {
+                            diagnostic_receiver.add_diagnostic_if_enabled(
+                                ColumnarEngineDiagnosticLevel::Warn,
+                                *expression,
+                                || e.to_string(),
+                            );
+                            return;
+                        }
+                    },
+                }
+            }
+        };
+
+        if let Entry::Occupied(mut o) = map.entry(current_key.into()) {
+            let value_for_key = o.insert(ValueOrRef::Null);
+
+            o.insert(update_any_value_for_path(
+                diagnostic_receiver,
+                *expression,
+                key_index,
+                value_for_key,
+                path_value,
+                remaining_path,
+                value,
+            ));
+        }
+    } else {
+        match value {
+            ValueOrRef::Null => {
+                map.remove(current_key);
+            }
+            v => {
+                map.insert(current_key.into(), v);
+            }
+        }
+    }
+}
+
+pub(crate) fn update_array_value_for_path<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &TDiagnostics,
+    expression: &'a dyn Expression,
+    key_index: Option<usize>,
+    array: &mut [ValueOrRef<'a>],
+    mut current_index: i64,
+    remaining_path: &[ColumnarEngineSelectionPath<'a>],
+    value: ValueOrRef<'a>,
+) {
+    let len = array.len();
+
+    if current_index < 0 {
+        current_index += len as i64;
+    }
+    if current_index < 0 || current_index >= len as i64 {
+        diagnostic_receiver.add_diagnostic_if_enabled(
+            ColumnarEngineDiagnosticLevel::Warn,
+            expression,
+            || format!("Array index '{current_index}' specified in accessor expression is invalid"),
+        );
+        return;
+    }
+
+    if let Some(current_path) = remaining_path.first() {
+        let (expression, path_value) = match current_path {
+            ColumnarEngineSelectionPath::Key { expression, value } => {
+                (expression, ValueOrRef::String(value.clone()))
+            }
+            ColumnarEngineSelectionPath::Index { expression, value } => {
+                (expression, ValueOrRef::Integer(*value))
+            }
+            ColumnarEngineSelectionPath::Dictionary { expression, value } => {
+                match key_index {
+                    None => {
+                        // todo: Is this reachable? Could call value.into_dictionary()
+                        // and then jump into dictionary.with_values_and_path if so.
+                        todo!("single value cannot currently be indexed by dictionary");
+                    }
+                    Some(key_index) => match value.get_value(key_index) {
+                        Ok(v) => (expression, v),
+                        Err(e) => {
+                            diagnostic_receiver.add_diagnostic_if_enabled(
+                                ColumnarEngineDiagnosticLevel::Warn,
+                                *expression,
+                                || e.to_string(),
+                            );
+                            return;
+                        }
+                    },
+                }
+            }
+        };
+
+        let value_for_index =
+            std::mem::replace(&mut array[current_index as usize], ValueOrRef::Null);
+
+        array[current_index as usize] = update_any_value_for_path(
+            diagnostic_receiver,
+            *expression,
+            key_index,
+            value_for_index,
+            path_value,
+            remaining_path,
+            value,
+        );
+    } else {
+        array[current_index as usize] = value
+    }
+}
+
+pub(crate) fn update_any_value_for_path<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    diagnostic_receiver: &TDiagnostics,
+    expression: &'a dyn Expression,
+    key_index: Option<usize>,
+    any_value: ValueOrRef<'a>,
+    current_path: ValueOrRef<'a>,
+    remaining_path: &[ColumnarEngineSelectionPath<'a>],
+    value: ValueOrRef<'a>,
+) -> ValueOrRef<'a> {
+    match current_path {
+        ValueOrRef::String(path_key) => {
+            if let ValueOrRef::Map(m) = any_value {
+                let mut inner_map: OwnedMapValue = m.into();
+                update_map_value_for_path(
+                    diagnostic_receiver,
+                    key_index,
+                    inner_map.get_values_mut(),
+                    path_key.get_value(),
+                    &remaining_path[1..],
+                    value,
+                );
+                ValueOrRef::Map(MapValueOrRef::Owned(inner_map.into()))
+            } else {
+                diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    expression,
+                    || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", path_key.get_value(), any_value.get_value_type()));
+                any_value
+            }
+        }
+        ValueOrRef::Integer(index) => {
+            if let ValueOrRef::Array(a) = any_value {
+                let mut inner_array: OwnedArrayValue = a.into();
+                update_array_value_for_path(
+                    diagnostic_receiver,
+                    expression,
+                    key_index,
+                    inner_array.get_values_mut(),
+                    index,
+                    &remaining_path[1..],
+                    value,
+                );
+                ValueOrRef::Array(ArrayValueOrRef::Owned(inner_array.into()))
+            } else {
+                diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    expression,
+                    || format!("Could not search for array index '{index}' specified in accessor expression because current node is a '{}' value", any_value.get_value_type()));
+                any_value
+            }
+        }
+        v => {
+            diagnostic_receiver.add_diagnostic_if_enabled(
+                ColumnarEngineDiagnosticLevel::Warn,
+                expression,
+                || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", v.get_value_type()),);
+            any_value
         }
     }
 }

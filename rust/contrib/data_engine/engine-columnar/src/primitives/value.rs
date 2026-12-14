@@ -8,6 +8,7 @@ use chrono::{DateTime, FixedOffset, TimeDelta};
 use otel_arrow_contrib_data_engine_expressions::*;
 use regex::Regex;
 
+use crate::selection::*;
 use crate::*;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,89 @@ impl<'a> ValueOrRef<'a> {
             ValueOrRef::Null => Dictionary::new_null(key_data_type, key_count),
             v => Dictionary::new_scalar(key_data_type, key_count, v),
         }
+    }
+
+    pub fn with_value_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+        &mut self,
+        diagnostic_receiver: &TDiagnostics,
+        path: &[ColumnarEngineSelectionPath<'a>],
+        value: ValueOrRef<'a>,
+    ) {
+        assert!(!path.is_empty());
+
+        let current_path = unsafe { path.get_unchecked(0) };
+
+        let (expression, path_value) = match current_path {
+            ColumnarEngineSelectionPath::Key { expression, value } => {
+                (expression, ValueOrRef::String(value.clone()))
+            }
+            ColumnarEngineSelectionPath::Index { expression, value } => {
+                (expression, ValueOrRef::Integer(*value))
+            }
+            ColumnarEngineSelectionPath::Dictionary {
+                expression: _,
+                value: _,
+            } => {
+                // todo: Is this reachable? Could call value.into_dictionary()
+                // and then jump into dictionary.with_values_and_path if so.
+                todo!("single value cannot currently be indexed by dictionary");
+            }
+        };
+
+        let source = std::mem::replace(self, ValueOrRef::Null);
+
+        match path_value {
+            ValueOrRef::String(key) => {
+                if let ValueOrRef::Map(m) = source {
+                    let mut map: OwnedMapValue = m.into();
+                    update_map_value_for_path(
+                        diagnostic_receiver,
+                        None,
+                        map.get_values_mut(),
+                        key.get_value(),
+                        &path[1..],
+                        value,
+                    );
+                    *self = ValueOrRef::Map(MapValueOrRef::Owned(map.into()));
+                    return;
+                } else {
+                    diagnostic_receiver.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        *expression,
+                        || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), value.get_value_type()));
+                }
+            }
+            ValueOrRef::Integer(index) => {
+                if let ValueOrRef::Array(a) = source {
+                    let mut array: OwnedArrayValue = a.into();
+                    update_array_value_for_path(
+                        diagnostic_receiver,
+                        *expression,
+                        None,
+                        array.get_values_mut(),
+                        index,
+                        &path[1..],
+                        value,
+                    );
+                    *self = ValueOrRef::Array(ArrayValueOrRef::Owned(array.into()));
+                    return;
+                } else {
+                    diagnostic_receiver.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        *expression,
+                        || format!("Could not search for array index '{index}' specified in accessor expression because current node is a '{}' value", value.get_value_type()));
+                }
+            }
+            v => {
+                diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    *expression,
+                    || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", v.get_value_type()),);
+            }
+        }
+
+        // Note: If nothing was done we set back self to source value
+        *self = source;
     }
 }
 
