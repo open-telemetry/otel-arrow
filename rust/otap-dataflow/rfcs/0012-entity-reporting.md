@@ -154,21 +154,28 @@ change, a new entity is created instead (e.g. a pipeline instance is replaced).
 Each relationship type has a fixed cardinality and a fixed projection onto
 signals:
 
-| Relationship   | Targets     | Projected onto        | Meaning                                      |
-| -------------- | ----------- | --------------------- | -------------------------------------------- |
-| `part_of`      | Exactly one | Scope attributes      | The source is contained by the target.       |
-| `runs_on`      | Exactly one | Data point attributes | The source is placed on the target resource. |
-| `member_of`    | Exactly one | Data point attributes | The source is a member of the target group.  |
-| `connected_to` | Any number  | Not projected         | Data flows from the source to the target.    |
+| Relationship   | Targets     | Projected onto   | Meaning                                      |
+| -------------- | ----------- | ---------------- | -------------------------------------------- |
+| `part_of`      | Exactly one | Scope attributes | The source is contained by the target.       |
+| `runs_on`      | Exactly one | Scope attributes | The source is placed on the target resource. |
+| `member_of`    | Exactly one | Scope attributes | The source is a member of the target group.  |
+| `connected_to` | Any number  | Not projected    | Data flows from the source to the target.    |
 
 Projections are inherited through `part_of`: whatever an entity's relationships
 project onto signals also applies to the signals of every entity it contains.
-For example, a node's metrics carry `core.id` because its pipeline instance
+For example, a node's scope carries `core.id` because its pipeline instance
 `runs_on` that core.
 
+A `runs_on` or `member_of` relationship projects the scope attributes the
+target would have on its own signals, which include its containment chain
+below the resource. Since a core is `part_of` a NUMA node, a pipeline instance that
+`runs_on` a core carries both `numa_node.id` and `core.id`.
+
 A relationship type is only projected onto signals if every signal of the entity
-could reasonably be grouped by it. `connected_to` fails this test and is never
-projected. Metric sets that measure a connection add the peer themselves (see
+could reasonably be grouped by it. A relationship that passes this test has a
+single target that is common to every metric set of the entity, so it belongs
+on the scope. `connected_to` fails this test and is never projected. Metric
+sets that measure a connection add the peer themselves (see
 [Data point attributes](#data-point-attributes)).
 
 #### Entity types
@@ -234,8 +241,12 @@ The scope name is the type of the entity the signal belongs to, and all metric
 sets registered to an entity are merged under one scope when reported.
 
 The scope attributes are built by walking the containment chain from below the
-resource down to the entity. Each entity in the chain contributes its `uid` if
-it is `ephemeral`, and its scope attributes.
+resource down to the entity. Each entity in the chain contributes:
+
+1. its `uid`, if it is `ephemeral`,
+2. its scope attributes, and
+3. the scope attributes of its `runs_on` and `member_of` targets, as described
+   in [Relationships](#relationships).
 
 For example, a metric from any of a node's metric sets carries:
 
@@ -253,6 +264,8 @@ InstrumentationScope:
 
     # pipeline_instance (ephemeral, no name)
     pipeline_instance.uid: 0193a1d7-...
+    numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
+    core.id: 3            # pipeline_instance runs_on core
 
     # node (stable)
     node.id: batch
@@ -260,11 +273,8 @@ InstrumentationScope:
 
 #### Data point attributes
 
-Data point attributes come from three sources:
+Data point attributes come from two sources:
 
-- Entity relationships - The scope attributes of each `runs_on` or `member_of`
-  target of the entity or of any entity in its containment chain. Example:
-  `core.id`.
 - Registration attributes - Fixed when a metric set is registered. These are
   used when a metric measures one end of a connection, to identify the peer.
 - Measurement attributes - Chosen per recording, e.g. `signal` or `outcome`.
@@ -283,10 +293,11 @@ InstrumentationScope:
   attributes:
     ...
     pipeline_instance.uid: 0193a1d7-...
+    numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
+    core.id: 3            # pipeline_instance runs_on core
     channel.id: c1
 Metric: channel.sender.messages
   DataPoint attributes:
-    core.id: 3            # pipeline_instance runs_on core
     node.id: batch        # registration attribute
     port.id: default      # registration attribute
     signal: logs          # measurement attribute
@@ -567,7 +578,7 @@ struct Engine {}
 
 #[entity(type = "numa_node", lifetime = "stable")]
 struct NumaNode {
-    #[metadata]
+    #[scope]
     id: u32,
 }
 
@@ -660,8 +671,9 @@ impl EntityRegistry {
   them. A registered entity holds a reference on its `part_of` parent so the
   parent cannot be unregistered first.
 - Since relationships never change, the scope attributes (from the containment
-  chain) and the projected data point attributes (from `runs_on` and
-  `member_of`) are computed once at registration and cached.
+  chain and the `runs_on` and `member_of` targets along it, including the
+  targets' own containment chains) are computed once at registration and
+  cached.
 - `extra_scope` carries additional scope attributes, such as user-configured
   node attributes, which are kept in their existing form.
 
@@ -670,7 +682,8 @@ impl EntityRegistry {
 Metric sets are registered against an entity handle. Registration attributes are
 declared with the existing `#[attribute_set(item, registration)]` mechanism.
 Registration rejects any registration or measurement attribute key that collides
-with a scope attribute or a projected data point attribute of the entity.
+with a scope attribute of the entity, including those projected from `runs_on`
+and `member_of`.
 
 Channel metrics register once per channel for queue state, and once per port for
 send and receive metrics:
@@ -746,9 +759,10 @@ could later be reported as relationships if topics become entities.
 - Scopes do not distinguish identifying attributes from additional scope
   attributes. Consumers must consult entity events or `/api/v1/entities`.
 - Using scope name as the entity is our own invention and undocumented
-- Scope names change to entity types, and some attributes move between the scope
-  and data points (e.g. `core.id`). This is a breaking change for existing
-  dashboards and alerts on every internal metric.
+- Scope names change to entity types, and some attributes move off the scope
+  (e.g. descriptive attributes such as `node.urn`) or onto data points (e.g. the
+  `node.id` and `port.id` of a channel endpoint). This is a breaking change for
+  existing dashboards and alerts on internal metrics.
 - With `report_interval: 0`, where we don't report events, there's not a good
   interval for the consumer to use to expire an entity. So if the delete event
   is lost it's not clear how the consumer will expire it.
