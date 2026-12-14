@@ -41,87 +41,20 @@ impl<'a> ValueOrRef<'a> {
         }
     }
 
+    /// Updates a non-empty scalar path, preserving the source when an accessor is invalid.
+    /// Dictionary accessors require row context and warn instead of updating single values.
     pub fn with_value_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         &mut self,
         diagnostic_receiver: &TDiagnostics,
         path: &[ColumnarEngineSelectionPath<'a>],
         value: ValueOrRef<'a>,
     ) {
-        assert!(!path.is_empty());
-
-        let current_path = unsafe { path.get_unchecked(0) };
-
-        let (expression, path_value) = match current_path {
-            ColumnarEngineSelectionPath::Key { expression, value } => {
-                (expression, ValueOrRef::String(value.clone()))
-            }
-            ColumnarEngineSelectionPath::Index { expression, value } => {
-                (expression, ValueOrRef::Integer(*value))
-            }
-            ColumnarEngineSelectionPath::Dictionary {
-                expression: _,
-                value: _,
-            } => {
-                // todo: Is this reachable? Could call value.into_dictionary()
-                // and then jump into dictionary.with_values_and_path if so.
-                todo!("single value cannot currently be indexed by dictionary");
-            }
-        };
-
-        let source = std::mem::replace(self, ValueOrRef::Null);
-
-        match path_value {
-            ValueOrRef::String(key) => {
-                if let ValueOrRef::Map(m) = source {
-                    let mut map: OwnedMapValue = m.into();
-                    update_map_value_for_path(
-                        diagnostic_receiver,
-                        None,
-                        map.get_values_mut(),
-                        key.get_value(),
-                        &path[1..],
-                        value,
-                    );
-                    *self = ValueOrRef::Map(MapValueOrRef::Owned(map.into()));
-                    return;
-                } else {
-                    diagnostic_receiver.add_diagnostic_if_enabled(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        *expression,
-                        || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", key.get_value(), value.get_value_type()));
-                }
-            }
-            ValueOrRef::Integer(index) => {
-                if let ValueOrRef::Array(a) = source {
-                    let mut array: OwnedArrayValue = a.into();
-                    update_array_value_for_path(
-                        diagnostic_receiver,
-                        *expression,
-                        None,
-                        array.get_values_mut(),
-                        index,
-                        &path[1..],
-                        value,
-                    );
-                    *self = ValueOrRef::Array(ArrayValueOrRef::Owned(array.into()));
-                    return;
-                } else {
-                    diagnostic_receiver.add_diagnostic_if_enabled(
-                        ColumnarEngineDiagnosticLevel::Warn,
-                        *expression,
-                        || format!("Could not search for array index '{index}' specified in accessor expression because current node is a '{}' value", value.get_value_type()));
-                }
-            }
-            v => {
-                diagnostic_receiver.add_diagnostic_if_enabled(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    *expression,
-                    || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", v.get_value_type()),);
-            }
+        let mut updater = ValuePathUpdater::new(diagnostic_receiver, path);
+        if let Some(path_value) = updater.resolve(0, None) {
+            let source = std::mem::replace(self, ValueOrRef::Null);
+            *self = updater.update_resolved(None, 0, source, path_value, value);
         }
-
-        // Note: If nothing was done we set back self to source value
-        *self = source;
+        updater.report_failures();
     }
 }
 
@@ -337,7 +270,220 @@ impl<'a> From<Value<'a>> for ValueOrRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    /// Scenario: Scalar updates use map and array accessors on values of the wrong type.
+    /// Guarantees: The source remains unchanged and warnings describe the source type, not the replacement type.
+    #[test]
+    fn scalar_path_updates_report_source_types() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        for (path, message) in [
+            (
+                ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("x"),
+                },
+                "Could not search for map key 'x' specified in accessor expression because current node is a 'Boolean' value",
+            ),
+            (
+                ColumnarEngineSelectionPath::Index {
+                    expression: &expression,
+                    value: 0,
+                },
+                "Could not search for array index '0' specified in accessor expression because current node is a 'Boolean' value",
+            ),
+        ] {
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let mut source = ValueOrRef::Boolean(true);
+            source.with_value_and_path(&receiver, &[path], ValueOrRef::Integer(7));
+            assert_eq!(source, ValueOrRef::Boolean(true));
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].get_message(), message);
+            assert!(std::ptr::addr_eq(
+                diagnostics[0].get_expression(),
+                &expression as &dyn Expression,
+            ));
+        }
+    }
+
+    /// Scenario: A dictionary accessor targets a single value at the root or inside a map or array.
+    /// Guarantees: Unsupported row-dependent writes warn without panicking or changing any source value.
+    #[test]
+    fn scalar_path_updates_reject_dictionary_accessors() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        for source in [
+            ValueOrRef::Integer(0),
+            ValueOrRef::Map([("x".into(), ValueOrRef::Integer(0))].into()),
+            ValueOrRef::Array([ValueOrRef::Integer(0)].into()),
+        ] {
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let mut path = match &source {
+                ValueOrRef::Map(_) => vec![ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("x"),
+                }],
+                ValueOrRef::Array(_) => vec![ColumnarEngineSelectionPath::Index {
+                    expression: &expression,
+                    value: 0,
+                }],
+                _ => vec![],
+            };
+            path.push(ColumnarEngineSelectionPath::Dictionary {
+                expression: &expression,
+                value: Dictionary::new_scalar(DictionaryKeyType::Int8, 2, ValueOrRef::Integer(0)),
+            });
+            let mut output = source.clone();
+            output.with_value_and_path(&receiver, &path, ValueOrRef::Integer(7));
+            assert_eq!(output, source);
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(
+                diagnostics[0].get_message(),
+                "Cannot update a single value using a dictionary accessor",
+            );
+        }
+    }
+
+    /// Scenario: Scalar writes traverse maps and arrays, including null replacements and negative or invalid indexes.
+    /// Guarantees: Nested writes preserve neighboring values, map nulls remove keys, and invalid paths leave the source unchanged.
+    #[test]
+    fn scalar_path_updates_preserve_nested_write_semantics() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let original = ValueOrRef::Map(
+            [(
+                "x".into(),
+                ValueOrRef::Array([ValueOrRef::Integer(1), ValueOrRef::Integer(2)].into()),
+            )]
+            .into(),
+        );
+        let mut output = original.clone();
+        let key = ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref("x"),
+        };
+        let index = ColumnarEngineSelectionPath::Index {
+            expression: &expression,
+            value: -1,
+        };
+        output.with_value_and_path(&receiver, &[key, index], ValueOrRef::Null);
+        assert_eq!(
+            output,
+            ValueOrRef::Map(
+                [(
+                    "x".into(),
+                    ValueOrRef::Array([ValueOrRef::Integer(1), ValueOrRef::Null].into()),
+                )]
+                .into(),
+            ),
+        );
+        output.with_value_and_path(
+            &receiver,
+            &[ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("x"),
+            }],
+            ValueOrRef::Null,
+        );
+        assert_eq!(output, ValueOrRef::Map([].into()));
+        for index in [i64::MIN, 2] {
+            let mut output = ValueOrRef::Array([original.clone()].into());
+            let unchanged = output.clone();
+            output.with_value_and_path(
+                &receiver,
+                &[ColumnarEngineSelectionPath::Index {
+                    expression: &expression,
+                    value: index,
+                }],
+                ValueOrRef::Integer(7),
+            );
+            assert_eq!(output, unchanged);
+        }
+        assert_eq!(diagnostics.borrow().len(), 2);
+    }
+
+    /// Scenario: Writes target an absent leaf inside an existing map or a leaf below a missing parent.
+    /// Guarantees: Leaf insertion and deletion preserve siblings, while absent intermediate maps are never implicitly created.
+    #[test]
+    fn scalar_path_updates_distinguish_missing_map_selectors() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let original = ValueOrRef::Map(
+            [
+                (
+                    "parent".into(),
+                    ValueOrRef::Map([("kept".into(), ValueOrRef::Integer(1))].into()),
+                ),
+                ("sibling".into(), ValueOrRef::Integer(2)),
+            ]
+            .into(),
+        );
+        let path = [
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("parent"),
+            },
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("leaf"),
+            },
+        ];
+        let mut output = original.clone();
+        output.with_value_and_path(&receiver, &path, ValueOrRef::Integer(7));
+        assert_eq!(
+            output,
+            ValueOrRef::Map(
+                [
+                    (
+                        "parent".into(),
+                        ValueOrRef::Map(
+                            [
+                                ("kept".into(), ValueOrRef::Integer(1)),
+                                ("leaf".into(), ValueOrRef::Integer(7)),
+                            ]
+                            .into(),
+                        ),
+                    ),
+                    ("sibling".into(), ValueOrRef::Integer(2)),
+                ]
+                .into(),
+            ),
+        );
+        output.with_value_and_path(&receiver, &path, ValueOrRef::Null);
+        assert_eq!(output, original);
+        let missing_parent_path = [
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("missing"),
+            },
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("leaf"),
+            },
+        ];
+        output.with_value_and_path(&receiver, &missing_parent_path, ValueOrRef::Integer(7));
+        assert_eq!(output, original);
+        assert!(diagnostics.borrow().is_empty());
+    }
 
     /// Scenario: Integer conversion is requested from native integers, convertible strings, invalid strings, and Null.
     /// Guarantees: Successful conversions respect the destination range and failed conversions return None.

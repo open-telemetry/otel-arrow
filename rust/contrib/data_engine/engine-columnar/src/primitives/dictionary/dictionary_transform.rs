@@ -431,16 +431,7 @@ impl<'a> Dictionary<'a> {
                 }
             }
 
-            let (has_null, value) = null_value.get_or_init(|| match transform(ValueOrRef::Null) {
-                Some(v) => (true, v),
-                None => (false, T::default_value()),
-            });
-
-            if *has_null {
-                builder.append_value(*value);
-            } else {
-                builder.append_null();
-            }
+            builder.append_option(*null_value.get_or_init(|| transform(ValueOrRef::Null)));
         }
 
         report_comparison_failures(diagnostic_receiver, failures.into_values());

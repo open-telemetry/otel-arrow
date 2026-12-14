@@ -560,12 +560,8 @@ where
         return Dictionary::new_null(source_keys.data_type(), 0);
     }
 
-    let current_path = &path[0];
-    let expression = match current_path {
-        ColumnarEngineSelectionPath::Key { expression, .. }
-        | ColumnarEngineSelectionPath::Index { expression, .. }
-        | ColumnarEngineSelectionPath::Dictionary { expression, .. } => *expression,
-    };
+    let mut path_updater = ValuePathUpdater::new(diagnostic_receiver, path);
+    let expression = path_updater.expression(0);
     let bound_receiver = diagnostic_receiver.bind(expression);
 
     let (mut source_values, source_value_lookup) =
@@ -577,7 +573,6 @@ where
         .any(|path| matches!(path, ColumnarEngineSelectionPath::Dictionary { .. }));
     let track_failures =
         bound_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
-    let mut path_failures = AHashMap::new();
     let mut replacement_failures = AHashMap::new();
     let mut key_overflows = 0;
 
@@ -597,25 +592,7 @@ where
                 u32::try_from(key_index).is_ok_and(|index| filter.contains(index))
             });
             if selected {
-                let path_value = match current_path {
-                    ColumnarEngineSelectionPath::Key { value, .. } => {
-                        Some(ValueOrRef::String(value.clone()))
-                    }
-                    ColumnarEngineSelectionPath::Index { value, .. } => {
-                        Some(ValueOrRef::Integer(*value))
-                    }
-                    ColumnarEngineSelectionPath::Dictionary { value, .. } => {
-                        read_update_value(value, key_index, track_failures, &mut path_failures)
-                    }
-                };
-                if let Some(path_value) = path_value {
-                    let replacement = read_update_value(
-                        value,
-                        key_index,
-                        track_failures,
-                        &mut replacement_failures,
-                    )
-                    .unwrap_or(ValueOrRef::Null);
+                if let Some(path_value) = path_updater.resolve(0, Some(key_index)) {
                     let cache_key = cache_updates.then(|| {
                         (
                             value_index,
@@ -629,13 +606,18 @@ where
                     {
                         Some(index) => index,
                         None => {
-                            let updated = update_any_value_for_path(
-                                diagnostic_receiver,
-                                expression,
+                            let replacement = read_update_value(
+                                value,
+                                key_index,
+                                track_failures,
+                                &mut replacement_failures,
+                            )
+                            .unwrap_or(ValueOrRef::Null);
+                            let updated = path_updater.update_resolved(
                                 Some(key_index),
+                                0,
                                 source_values[value_index].clone(),
                                 path_value,
-                                path,
                                 replacement,
                             );
                             let (index, _) = source_values.insert_full(updated);
@@ -661,7 +643,7 @@ where
         unsafe { key_writer.set_null_unchecked(key_index) }
     }
 
-    report_comparison_failures(&bound_receiver, path_failures.into_values());
+    path_updater.report_failures();
     report_comparison_failures(&bound_receiver, replacement_failures.into_values());
     report_key_overflows(&bound_receiver, key_overflows);
 
@@ -1133,6 +1115,189 @@ mod tests {
         assert!(diagnostics.borrow().is_empty());
     }
 
+    /// Scenario: Identical source rows and replacements use alternating dictionary-selected map keys or array indexes.
+    /// Guarantees: Cached writes distinguish target selectors and leave the shared source dictionary unchanged.
+    #[test]
+    fn path_updates_cache_dynamic_selectors_independently() {
+        for (original, selectors, expected) in [
+            (
+                ValueOrRef::Map(
+                    [
+                        ("left".into(), ValueOrRef::Integer(0)),
+                        ("right".into(), ValueOrRef::Integer(0)),
+                    ]
+                    .into(),
+                ),
+                vec![
+                    ValueOrRef::String(StringValueOrRef::new_ref("left")),
+                    ValueOrRef::String(StringValueOrRef::new_ref("right")),
+                ],
+                vec![
+                    ValueOrRef::Map(
+                        [
+                            ("left".into(), ValueOrRef::Integer(7)),
+                            ("right".into(), ValueOrRef::Integer(0)),
+                        ]
+                        .into(),
+                    ),
+                    ValueOrRef::Map(
+                        [
+                            ("left".into(), ValueOrRef::Integer(0)),
+                            ("right".into(), ValueOrRef::Integer(7)),
+                        ]
+                        .into(),
+                    ),
+                ],
+            ),
+            (
+                array_value(vec![ValueOrRef::Integer(0); 2]),
+                vec![ValueOrRef::Integer(0), ValueOrRef::Integer(-1)],
+                vec![
+                    array_value(vec![ValueOrRef::Integer(7), ValueOrRef::Integer(0)]),
+                    array_value(vec![ValueOrRef::Integer(0), ValueOrRef::Integer(7)]),
+                ],
+            ),
+        ] {
+            let expression = NullScalarExpression::new(QueryLocation::new_fake());
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let source = Dictionary::new_scalar(DictionaryKeyType::Int8, 4, original.clone());
+            let output = source.clone().with_values_and_path(
+                &receiver,
+                None,
+                &[ColumnarEngineSelectionPath::Dictionary {
+                    expression: &expression,
+                    value: Dictionary::new(
+                        Int8Array::from(vec![0, 1, 0, 1]).into(),
+                        selectors.into(),
+                    )
+                    .unwrap(),
+                }],
+                &Dictionary::new_scalar(DictionaryKeyType::Int8, 4, ValueOrRef::Integer(7)),
+            );
+            assert_eq!(output.len(), 4);
+            for row in 0..4 {
+                assert_eq!(output.get_value(row), Ok(expected[row % 2].clone()));
+                assert_eq!(source.get_value(row), Ok(original.clone()));
+            }
+            assert!(diagnostics.borrow().is_empty());
+        }
+    }
+
+    /// Scenario: A missing intermediate map key precedes a dictionary selector containing repeated conversion failures.
+    /// Guarantees: Unreachable selectors are not evaluated, so all source rows survive without conversion warnings.
+    #[test]
+    fn path_updates_skip_unreachable_selectors() {
+        let outer_expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let nested_expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let original = map_value(ValueOrRef::Integer(1));
+        let path = [
+            ColumnarEngineSelectionPath::Key {
+                expression: &outer_expression,
+                value: StringValueOrRef::new_ref("missing"),
+            },
+            ColumnarEngineSelectionPath::Dictionary {
+                expression: &nested_expression,
+                value: Dictionary::new(
+                    Int8Array::from(vec![0, 0, 1]).into(),
+                    UInt64Array::from(vec![u64::MAX; 2]).into(),
+                )
+                .unwrap(),
+            },
+        ];
+        let output = Dictionary::new_scalar(DictionaryKeyType::Int8, 3, original.clone())
+            .with_values_and_path(
+                &receiver,
+                None,
+                &path,
+                &Dictionary::new_scalar(DictionaryKeyType::Int8, 3, ValueOrRef::Integer(7)),
+            );
+        assert_eq!(output.len(), 3);
+        for row in 0..3 {
+            assert_eq!(output.get_value(row), Ok(original.clone()));
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Different rows fail at two dictionary-selector depths, with repeated entries and an unreachable failed entry.
+    /// Guarantees: Each depth counts only its distinct visited failures, attributes its own warning, and preserves output when warnings are disabled.
+    #[test]
+    fn path_updates_attribute_failures_to_selectors_at_each_depth() {
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            let outer_expression = NullScalarExpression::new(QueryLocation::new_fake());
+            let nested_expression = NullScalarExpression::new(QueryLocation::new_fake());
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            let original = array_value(vec![array_value(vec![ValueOrRef::Integer(0)])]);
+            let path = [
+                ColumnarEngineSelectionPath::Dictionary {
+                    expression: &outer_expression,
+                    value: Dictionary::new(
+                        Int8Array::from(vec![0, 0, 1, 1, 1, 1]).into(),
+                        UInt64Array::from(vec![u64::MAX, 0]).into(),
+                    )
+                    .unwrap(),
+                },
+                ColumnarEngineSelectionPath::Dictionary {
+                    expression: &nested_expression,
+                    value: Dictionary::new(
+                        Int8Array::from(vec![3, 3, 0, 0, 1, 2]).into(),
+                        UInt64Array::from(vec![u64::MAX, u64::MAX, 0, u64::MAX]).into(),
+                    )
+                    .unwrap(),
+                },
+            ];
+            let output = Dictionary::new_scalar(DictionaryKeyType::Int8, 6, original.clone())
+                .with_values_and_path(
+                    &receiver,
+                    None,
+                    &path,
+                    &Dictionary::new_scalar(DictionaryKeyType::Int8, 6, ValueOrRef::Integer(7)),
+                );
+            assert_eq!(output.len(), 6);
+            for row in 0..5 {
+                assert_eq!(output.get_value(row), Ok(original.clone()));
+            }
+            assert_eq!(
+                output.get_value(5),
+                Ok(array_value(vec![array_value(vec![ValueOrRef::Integer(7)])])),
+            );
+            let diagnostics = diagnostics.borrow();
+            if level == ColumnarEngineDiagnosticLevel::Error {
+                assert!(diagnostics.is_empty());
+                continue;
+            }
+            assert_eq!(diagnostics.len(), 2);
+            for (expression, message) in [
+                (
+                    &outer_expression as &dyn Expression,
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                ),
+                (
+                    &nested_expression as &dyn Expression,
+                    "Encountered 2 UInt64 value(s) which could not be converted into 'Integer'",
+                ),
+            ] {
+                let diagnostic = diagnostics
+                    .iter()
+                    .find(|diagnostic| std::ptr::addr_eq(diagnostic.get_expression(), expression))
+                    .expect("warning identifies its selector expression");
+                assert_eq!(diagnostic.get_message(), message);
+            }
+        }
+    }
+
     /// Scenario: Shared maps contain arrays addressed by a different nested dictionary index in each row.
     /// Guarantees: Cached outer paths never hide row-dependent suffixes, and negative array indexes retain their meaning.
     #[test]
@@ -1173,6 +1338,73 @@ mod tests {
             assert_eq!(output.get_value(row), Ok(map_value(array_value(expected))));
         }
         assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Nested dictionary selectors repeatedly reference failed conversions alongside filtered and unused failures.
+    /// Guarantees: Failed selectors preserve maps and arrays, warnings count distinct visited entries and identify the nested expression.
+    #[test]
+    fn path_updates_aggregate_nested_selector_conversion_failures() {
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for original in [
+                map_value(map_value(ValueOrRef::Integer(0))),
+                array_value(vec![map_value(ValueOrRef::Integer(0))]),
+            ] {
+                let outer_expression = NullScalarExpression::new(QueryLocation::new_fake());
+                let nested_expression = NullScalarExpression::new(QueryLocation::new_fake());
+                let diagnostics = RefCell::new(vec![]);
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let outer = match &original {
+                    ValueOrRef::Map(_) => ColumnarEngineSelectionPath::Key {
+                        expression: &outer_expression,
+                        value: StringValueOrRef::new_ref("x"),
+                    },
+                    ValueOrRef::Array(_) => ColumnarEngineSelectionPath::Index {
+                        expression: &outer_expression,
+                        value: 0,
+                    },
+                    _ => unreachable!(),
+                };
+                let path = [
+                    outer,
+                    ColumnarEngineSelectionPath::Dictionary {
+                        expression: &nested_expression,
+                        value: Dictionary::new(
+                            Int8Array::from(vec![0, 0, 1, 2]).into(),
+                            UInt64Array::from(vec![u64::MAX; 4]).into(),
+                        )
+                        .unwrap(),
+                    },
+                ];
+                let output = Dictionary::new_scalar(DictionaryKeyType::Int8, 4, original.clone())
+                    .with_values_and_path(
+                        &receiver,
+                        Some(&RoaringBitmap::from_iter([0, 1, 2])),
+                        &path,
+                        &Dictionary::new_scalar(DictionaryKeyType::Int8, 4, ValueOrRef::Integer(7)),
+                    );
+                for row in 0..4 {
+                    assert_eq!(output.get_value(row), Ok(original.clone()));
+                }
+                let diagnostics = diagnostics.borrow();
+                assert_eq!(
+                    diagnostics.len(),
+                    usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                );
+                if level == ColumnarEngineDiagnosticLevel::Warn {
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Encountered 2 UInt64 value(s) which could not be converted into 'Integer'",
+                    );
+                    assert!(std::ptr::addr_eq(
+                        diagnostics[0].get_expression(),
+                        &nested_expression as &dyn Expression,
+                    ));
+                }
+            }
+        }
     }
 
     /// Scenario: Int8 and UInt8 path updates append indexes at and beyond their limits, including repeated cached results.

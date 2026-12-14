@@ -1,8 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::hash_map::Entry;
-
 use ahash::{AHashMap, RandomState};
 use arrow::{array::PrimitiveArray, datatypes::*};
 use indexmap::IndexSet;
@@ -190,17 +188,21 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     current
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Reserved for columnar mutation expression execution"
+    )
+)]
 pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     execution_context: &ExecutionContext<'_, 'pipeline, TRecords>,
     selectors: &'pipeline [ScalarExpression],
 ) -> Result<Vec<ColumnarEngineSelectionPath<'pipeline>>, ()> {
-    let mut path = match selectors.iter().size_hint() {
-        (_, Some(len)) => Vec::with_capacity(len),
-        _ => Vec::new(),
-    };
+    let mut path = Vec::with_capacity(selectors.len());
 
     for selector in selectors {
-        let ret = execute_scalar_expression(execution_context, selector).map_into_with_state(
+        execute_scalar_expression(execution_context, selector).map_into_with_state(
             &mut path,
             |path, single| match single {
                 ValueOrRef::String(key) => {
@@ -231,11 +233,7 @@ pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                     || "Unexpected scalar expression with Map value type encountered in accessor expression".into(),
                 );
                 Err(())
-            });
-
-        if ret.is_err() {
-            return Err(());
-        }
+            })?;
     }
 
     Ok(path)
@@ -436,9 +434,330 @@ where
     }
 }
 
+pub(crate) struct ValuePathUpdater<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>> {
+    diagnostic_receiver: &'b TDiagnostics,
+    path: &'b [ColumnarEngineSelectionPath<'a>],
+    track_failures: bool,
+    failures: AHashMap<usize, AHashMap<usize, DictionaryComparisonFailure>>,
+}
+
+impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
+    ValuePathUpdater<'a, 'b, TDiagnostics>
+{
+    pub(crate) fn new(
+        diagnostic_receiver: &'b TDiagnostics,
+        path: &'b [ColumnarEngineSelectionPath<'a>],
+    ) -> Self {
+        assert!(!path.is_empty());
+        Self {
+            diagnostic_receiver,
+            path,
+            track_failures: diagnostic_receiver
+                .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+            failures: AHashMap::new(),
+        }
+    }
+
+    pub(crate) fn expression(&self, depth: usize) -> &'a dyn Expression {
+        match &self.path[depth] {
+            ColumnarEngineSelectionPath::Key { expression, .. }
+            | ColumnarEngineSelectionPath::Index { expression, .. }
+            | ColumnarEngineSelectionPath::Dictionary { expression, .. } => *expression,
+        }
+    }
+
+    pub(crate) fn resolve(
+        &mut self,
+        depth: usize,
+        key_index: Option<usize>,
+    ) -> Option<ValueOrRef<'a>> {
+        match &self.path[depth] {
+            ColumnarEngineSelectionPath::Key { value, .. } => {
+                Some(ValueOrRef::String(value.clone()))
+            }
+            ColumnarEngineSelectionPath::Index { value, .. } => Some(ValueOrRef::Integer(*value)),
+            ColumnarEngineSelectionPath::Dictionary { expression, value } => {
+                let Some(key_index) = key_index else {
+                    self.diagnostic_receiver.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        *expression,
+                        || "Cannot update a single value using a dictionary accessor".into(),
+                    );
+                    return None;
+                };
+                match value.get_value(key_index) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        if self.track_failures {
+                            let source_index = value
+                                .get_value_index(key_index)
+                                .expect("conversion failures refer to stored values");
+                            self.failures
+                                .entry(depth)
+                                .or_default()
+                                .entry(source_index)
+                                .or_insert(DictionaryComparisonFailure::Conversion(error));
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_resolved(
+        &mut self,
+        key_index: Option<usize>,
+        depth: usize,
+        source: ValueOrRef<'a>,
+        current_path: ValueOrRef<'a>,
+        value: ValueOrRef<'a>,
+    ) -> ValueOrRef<'a> {
+        let expression = self.expression(depth);
+        match current_path {
+            ValueOrRef::String(key) => {
+                if let ValueOrRef::Map(map) = source {
+                    let mut map: OwnedMapValue = map.into();
+                    let values = map.get_values_mut();
+                    if depth + 1 == self.path.len() {
+                        match value {
+                            ValueOrRef::Null => {
+                                values.remove(key.get_value());
+                            }
+                            value => {
+                                values.insert(key.get_value().into(), value);
+                            }
+                        }
+                    } else if let Some(current) = values.get_mut(key.get_value()) {
+                        let source = std::mem::replace(current, ValueOrRef::Null);
+                        *current = self.update_next(key_index, depth, source, value);
+                    }
+                    ValueOrRef::Map(MapValueOrRef::Owned(map.into()))
+                } else {
+                    self.diagnostic_receiver.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        expression,
+                        || {
+                            SelectionError::NotMap {
+                                key: key.get_value(),
+                                value_type: source.get_value_type(),
+                            }
+                            .to_string()
+                        },
+                    );
+                    source
+                }
+            }
+            ValueOrRef::Integer(mut index) => {
+                if let ValueOrRef::Array(array) = source {
+                    let len = array.len() as i64;
+                    if index < 0 {
+                        index += len;
+                    }
+                    if index < 0 || index >= len {
+                        self.diagnostic_receiver.add_diagnostic_if_enabled(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            expression,
+                            || SelectionError::InvalidIndex(index).to_string(),
+                        );
+                        return ValueOrRef::Array(array);
+                    }
+                    let mut array: OwnedArrayValue = array.into();
+                    let current = &mut array.get_values_mut()[index as usize];
+                    let source = std::mem::replace(current, ValueOrRef::Null);
+                    *current = self.update_next(key_index, depth, source, value);
+                    ValueOrRef::Array(ArrayValueOrRef::Owned(array.into()))
+                } else {
+                    self.diagnostic_receiver.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        expression,
+                        || {
+                            SelectionError::NotArray {
+                                index,
+                                value_type: source.get_value_type(),
+                            }
+                            .to_string()
+                        },
+                    );
+                    source
+                }
+            }
+            path => {
+                self.diagnostic_receiver.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    expression,
+                    || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", path.get_value_type()),
+                );
+                source
+            }
+        }
+    }
+
+    fn update_next(
+        &mut self,
+        key_index: Option<usize>,
+        depth: usize,
+        source: ValueOrRef<'a>,
+        value: ValueOrRef<'a>,
+    ) -> ValueOrRef<'a> {
+        let depth = depth + 1;
+        if depth == self.path.len() {
+            return value;
+        }
+        match self.resolve(depth, key_index) {
+            Some(path) => self.update_resolved(key_index, depth, source, path, value),
+            None => source,
+        }
+    }
+
+    pub(crate) fn report_failures(mut self) {
+        for depth in 0..self.path.len() {
+            if let Some(failures) = self.failures.remove(&depth) {
+                report_comparison_failures(
+                    &self.diagnostic_receiver.bind(self.expression(depth)),
+                    failures.into_values(),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use crate::test_helpers::{TestRecords, build_dictionary};
+
     use super::*;
+
+    /// Scenario: An accessor mixes a literal key, a negative index, and a nullable row-dependent selector.
+    /// Guarantees: Capture preserves selector order, dictionary rows, and the exact expression responsible for each step.
+    #[test]
+    fn capture_selector_values_preserves_mixed_paths() {
+        let dictionary = build_dictionary(
+            vec![Some(1), None, Some(0), Some(1)],
+            vec![
+                ValueOrRef::String(StringValueOrRef::new_ref("left")),
+                ValueOrRef::String(StringValueOrRef::new_ref("right")),
+            ],
+        );
+        let selectors = [
+            ScalarExpression::Static(StaticScalarExpression::String(StringScalarExpression::new(
+                QueryLocation::new_fake(),
+                "items",
+            ))),
+            ScalarExpression::Static(StaticScalarExpression::Integer(
+                IntegerScalarExpression::new(QueryLocation::new_fake(), -1),
+            )),
+            ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                    StaticScalarExpression::String(StringScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        "selector",
+                    )),
+                )]),
+            )),
+        ];
+        let pipeline = PipelineExpression::default();
+        let globals = RefCell::new(AHashMap::new());
+        let diagnostics = RefCell::new(vec![]);
+        let context = ExecutionContext::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+            &pipeline,
+            &globals,
+            Some(
+                TestRecords::new()
+                    .with_values(HashMap::from([("selector".into(), dictionary.clone())])),
+            ),
+        );
+
+        let path = capture_selector_values(&context, &selectors).expect("valid selectors");
+        let [
+            ColumnarEngineSelectionPath::Key {
+                expression: key_expression,
+                value: key,
+            },
+            ColumnarEngineSelectionPath::Index {
+                expression: index_expression,
+                value: index,
+            },
+            ColumnarEngineSelectionPath::Dictionary {
+                expression: dictionary_expression,
+                value: captured_dictionary,
+            },
+        ] = path.as_slice()
+        else {
+            panic!("unexpected captured path: {path:?}");
+        };
+        assert_eq!(key.get_value(), "items");
+        assert_eq!(*index, -1);
+        assert_eq!(captured_dictionary, &dictionary);
+        for (actual, expected) in [*key_expression, *index_expression, *dictionary_expression]
+            .into_iter()
+            .zip(&selectors)
+        {
+            assert!(std::ptr::addr_eq(actual, expected as &dyn Expression));
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: A valid prefix is followed by a Boolean, null, or table selector and another invalid selector.
+    /// Guarantees: Capture returns an error at the first invalid step and emits only that step's correctly attributed warning.
+    #[test]
+    fn capture_selector_values_rejects_invalid_values_and_stops() {
+        for (invalid, message) in [
+            (
+                ScalarExpression::Static(StaticScalarExpression::Boolean(
+                    BooleanScalarExpression::new(QueryLocation::new_fake(), true),
+                )),
+                "Unexpected scalar expression with 'Boolean' value type encountered in accessor expression",
+            ),
+            (
+                ScalarExpression::Static(StaticScalarExpression::Null(NullScalarExpression::new(
+                    QueryLocation::new_fake(),
+                ))),
+                "Unexpected scalar expression with 'Null' value type encountered in accessor expression",
+            ),
+            (
+                ScalarExpression::Source(SourceScalarExpression::new(
+                    QueryLocation::new_fake(),
+                    ValueAccessor::new(),
+                )),
+                "Unexpected scalar expression with Map value type encountered in accessor expression",
+            ),
+        ] {
+            let selectors = [
+                ScalarExpression::Static(StaticScalarExpression::String(
+                    StringScalarExpression::new(QueryLocation::new_fake(), "prefix"),
+                )),
+                invalid,
+                ScalarExpression::Static(StaticScalarExpression::Boolean(
+                    BooleanScalarExpression::new(QueryLocation::new_fake(), false),
+                )),
+            ];
+            let pipeline = PipelineExpression::default();
+            let globals = RefCell::new(AHashMap::new());
+            let diagnostics = RefCell::new(vec![]);
+            let context = ExecutionContext::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                &globals,
+                Some(TestRecords::new()),
+            );
+
+            assert!(capture_selector_values(&context, &selectors).is_err());
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].get_message(), message);
+            assert!(std::ptr::addr_eq(
+                diagnostics[0].get_expression(),
+                &selectors[1] as &dyn Expression,
+            ));
+        }
+    }
 
     /// Scenario: Result indexes require preserving or widening signed and unsigned dictionary keys.
     /// Guarantees: Sufficient types never narrow, and widening covers large indexes without truncation.
@@ -520,203 +839,6 @@ mod tests {
             if let Ok(max_value_index) = usize::try_from(max_value_index) {
                 assert_eq!(expected, widen_result_key_type(key_type, max_value_index));
             }
-        }
-    }
-}
-
-pub(crate) fn update_map_value_for_path<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
-    diagnostic_receiver: &TDiagnostics,
-    key_index: Option<usize>,
-    map: &mut AHashMap<Box<str>, ValueOrRef<'a>>,
-    current_key: &str,
-    remaining_path: &[ColumnarEngineSelectionPath<'a>],
-    value: ValueOrRef<'a>,
-) {
-    if let Some(current_path) = remaining_path.first() {
-        let (expression, path_value) = match current_path {
-            ColumnarEngineSelectionPath::Key { expression, value } => {
-                (expression, ValueOrRef::String(value.clone()))
-            }
-            ColumnarEngineSelectionPath::Index { expression, value } => {
-                (expression, ValueOrRef::Integer(*value))
-            }
-            ColumnarEngineSelectionPath::Dictionary { expression, value } => {
-                match key_index {
-                    None => {
-                        // todo: Is this reachable? Could call value.into_dictionary()
-                        // and then jump into dictionary.with_values_and_path if so.
-                        todo!("single value cannot currently be indexed by dictionary");
-                    }
-                    Some(key_index) => match value.get_value(key_index) {
-                        Ok(v) => (expression, v),
-                        Err(e) => {
-                            diagnostic_receiver.add_diagnostic_if_enabled(
-                                ColumnarEngineDiagnosticLevel::Warn,
-                                *expression,
-                                || e.to_string(),
-                            );
-                            return;
-                        }
-                    },
-                }
-            }
-        };
-
-        if let Entry::Occupied(mut o) = map.entry(current_key.into()) {
-            let value_for_key = o.insert(ValueOrRef::Null);
-
-            o.insert(update_any_value_for_path(
-                diagnostic_receiver,
-                *expression,
-                key_index,
-                value_for_key,
-                path_value,
-                remaining_path,
-                value,
-            ));
-        }
-    } else {
-        match value {
-            ValueOrRef::Null => {
-                map.remove(current_key);
-            }
-            v => {
-                map.insert(current_key.into(), v);
-            }
-        }
-    }
-}
-
-pub(crate) fn update_array_value_for_path<
-    'a,
-    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
->(
-    diagnostic_receiver: &TDiagnostics,
-    expression: &'a dyn Expression,
-    key_index: Option<usize>,
-    array: &mut [ValueOrRef<'a>],
-    mut current_index: i64,
-    remaining_path: &[ColumnarEngineSelectionPath<'a>],
-    value: ValueOrRef<'a>,
-) {
-    let len = array.len();
-
-    if current_index < 0 {
-        current_index += len as i64;
-    }
-    if current_index < 0 || current_index >= len as i64 {
-        diagnostic_receiver.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Warn,
-            expression,
-            || format!("Array index '{current_index}' specified in accessor expression is invalid"),
-        );
-        return;
-    }
-
-    if let Some(current_path) = remaining_path.first() {
-        let (expression, path_value) = match current_path {
-            ColumnarEngineSelectionPath::Key { expression, value } => {
-                (expression, ValueOrRef::String(value.clone()))
-            }
-            ColumnarEngineSelectionPath::Index { expression, value } => {
-                (expression, ValueOrRef::Integer(*value))
-            }
-            ColumnarEngineSelectionPath::Dictionary { expression, value } => {
-                match key_index {
-                    None => {
-                        // todo: Is this reachable? Could call value.into_dictionary()
-                        // and then jump into dictionary.with_values_and_path if so.
-                        todo!("single value cannot currently be indexed by dictionary");
-                    }
-                    Some(key_index) => match value.get_value(key_index) {
-                        Ok(v) => (expression, v),
-                        Err(e) => {
-                            diagnostic_receiver.add_diagnostic_if_enabled(
-                                ColumnarEngineDiagnosticLevel::Warn,
-                                *expression,
-                                || e.to_string(),
-                            );
-                            return;
-                        }
-                    },
-                }
-            }
-        };
-
-        let value_for_index =
-            std::mem::replace(&mut array[current_index as usize], ValueOrRef::Null);
-
-        array[current_index as usize] = update_any_value_for_path(
-            diagnostic_receiver,
-            *expression,
-            key_index,
-            value_for_index,
-            path_value,
-            remaining_path,
-            value,
-        );
-    } else {
-        array[current_index as usize] = value
-    }
-}
-
-pub(crate) fn update_any_value_for_path<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
-    diagnostic_receiver: &TDiagnostics,
-    expression: &'a dyn Expression,
-    key_index: Option<usize>,
-    any_value: ValueOrRef<'a>,
-    current_path: ValueOrRef<'a>,
-    remaining_path: &[ColumnarEngineSelectionPath<'a>],
-    value: ValueOrRef<'a>,
-) -> ValueOrRef<'a> {
-    match current_path {
-        ValueOrRef::String(path_key) => {
-            if let ValueOrRef::Map(m) = any_value {
-                let mut inner_map: OwnedMapValue = m.into();
-                update_map_value_for_path(
-                    diagnostic_receiver,
-                    key_index,
-                    inner_map.get_values_mut(),
-                    path_key.get_value(),
-                    &remaining_path[1..],
-                    value,
-                );
-                ValueOrRef::Map(MapValueOrRef::Owned(inner_map.into()))
-            } else {
-                diagnostic_receiver.add_diagnostic_if_enabled(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    expression,
-                    || format!("Could not search for map key '{}' specified in accessor expression because current node is a '{}' value", path_key.get_value(), any_value.get_value_type()));
-                any_value
-            }
-        }
-        ValueOrRef::Integer(index) => {
-            if let ValueOrRef::Array(a) = any_value {
-                let mut inner_array: OwnedArrayValue = a.into();
-                update_array_value_for_path(
-                    diagnostic_receiver,
-                    expression,
-                    key_index,
-                    inner_array.get_values_mut(),
-                    index,
-                    &remaining_path[1..],
-                    value,
-                );
-                ValueOrRef::Array(ArrayValueOrRef::Owned(inner_array.into()))
-            } else {
-                diagnostic_receiver.add_diagnostic_if_enabled(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    expression,
-                    || format!("Could not search for array index '{index}' specified in accessor expression because current node is a '{}' value", any_value.get_value_type()));
-                any_value
-            }
-        }
-        v => {
-            diagnostic_receiver.add_diagnostic_if_enabled(
-                ColumnarEngineDiagnosticLevel::Warn,
-                expression,
-                || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", v.get_value_type()),);
-            any_value
         }
     }
 }
