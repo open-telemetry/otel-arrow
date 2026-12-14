@@ -3,10 +3,11 @@ name: df-engine-internal-observability
 # Validates that df_engine's internal observability surface matches the
 # semantic-convention v2 registry under `rust/otap-dataflow/semconv/`.
 #
-# Weaver first checks the static registry, then live-checks telemetry emitted
-# by an exercised df_engine scenario. The scenario manifest defines the events
-# that run must cover; other emitted telemetry is still included in Weaver's
-# report and can be tightened as the registry and scenarios mature.
+# Weaver first checks the static registry and its Rust source inventory, then
+# live-checks telemetry emitted by an exercised df_engine scenario. The scenario
+# manifest defines the events that run must cover; other emitted telemetry is
+# still included in Weaver's report and can be tightened as the registry and
+# scenarios mature.
 #
 # Long-term intent: this is the authoritative gate ensuring df_engine's
 # self-reported telemetry stays conformant with its declared contract.
@@ -59,6 +60,15 @@ jobs:
           version: ${{ env.WEAVER_VERSION }}
       - name: Validate semantic-convention v2 registry
         run: weaver registry check --v2 --registry rust/otap-dataflow/semconv
+      - name: Check semantic conventions against production Rust telemetry
+        run: cargo xtask semconv-check
+        working-directory: ./rust/otap-dataflow
+      - name: Verify Weaver entity map
+        working-directory: ./rust/otap-dataflow
+        run: |
+          python3 semconv-codegen/tests/test_entity_map.py
+          cargo xtask semconv-graph "$RUNNER_TEMP/entity-signal-graph.svg"
+          cmp semconv/entity-signal-graph.svg "$RUNNER_TEMP/entity-signal-graph.svg"
       - name: Generate self-signed TLS cert
         run: |
           set -euo pipefail

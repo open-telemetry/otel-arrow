@@ -1289,3 +1289,222 @@ fn recovered_oversized_line_reason() {
     assert_eq!(recovered, original[1..]);
     assert_eq!(recovered[0].ending, RecordEnding::OversizeLine);
 }
+
+fn feed_scheduler(
+    framer: &mut MultilineFramer,
+    matcher: &mut BoundaryMatcher,
+    input: &[u8],
+    output: &mut Vec<RecordFrame>,
+) -> Result<(), MultilineFailure> {
+    let mut pos = 0;
+    for _ in 0..100_000 {
+        let step = framer.scheduler_step(&input[pos..], matcher)?;
+        pos += step.consumed;
+        if let Some(frame) = step.frame {
+            if framer.next_expected_input_offset() > frame.frame_range.end {
+                assert_eq!(framer.pending_source_start(), Some(frame.frame_range.end));
+            }
+            output.push(frame);
+        }
+        if !step.advanced {
+            assert_eq!(pos, input.len());
+            return Ok(());
+        }
+    }
+    panic!("scheduler step loop did not stop");
+}
+
+/// Scenario: UTF-8 multiline input mixes BOM, empty, CRLF, NUL, stack traces, non-ASCII, malformed,
+/// over-512-byte, oversized, and unterminated lines across chunk sizes, modes, policies, and limits.
+/// Guarantees: `scheduler_step` produces frames, offsets, and pending state byte-for-byte identical to `next`.
+#[test]
+fn short_ascii_scheduler_step_matches_scalar_frames() {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"\xef\xbb\xbfnoise before start\n");
+    data.extend_from_slice(b"START first line\n  at stack_a\r\n  at stack_b\n");
+    data.extend_from_slice(b"START single\r\n");
+    data.extend_from_slice(b"START \0nul\n\nEND\n");
+    data.extend_from_slice(b"START utf8-\xc3\xa9\n  ascii-cont\n");
+    data.extend_from_slice(b"START bad-\xff\n  after-bad\n");
+    data.extend_from_slice(b"START clean-after-bad\n");
+    data.extend_from_slice(b"START ok\n  bad-cont-\xff\n");
+    for len in [32, 33, 34, 64, 65, 511, 512, 513] {
+        data.extend_from_slice(b"START ");
+        data.extend(std::iter::repeat_n(b'x', len - 7));
+        data.push(b'\n');
+    }
+    data.extend_from_slice(b"START last\n  END\npartial tail");
+
+    for mode in [GroupingMode::Start, GroupingMode::End] {
+        let pattern = if mode == GroupingMode::Start {
+            "^START"
+        } else {
+            "END$"
+        };
+        for policy in [OnDecodeError::PreserveRaw, OnDecodeError::Replace] {
+            for oversize in [OversizeBehavior::Split, OversizeBehavior::Truncate] {
+                for (max_line_bytes, max_record_bytes, max_lines) in [
+                    (64, 128, 10),
+                    (64, 32, 10),
+                    (1024, 1024, 1),
+                    (1024, 2048, 3),
+                ] {
+                    let cfg = MultilineConfig {
+                        line: LineConfig {
+                            encoding: Encoding::Utf8,
+                            on_decode_error: policy,
+                            max_line_bytes,
+                            max_record_bytes,
+                            oversize,
+                        },
+                        max_lines,
+                        mode,
+                    };
+                    let (mut scalar, mut scalar_m) = make(cfg, pattern, RecordStart::NewStream);
+                    let mut expected = vec![];
+                    feed(&mut scalar, &mut scalar_m, &data, &mut expected).unwrap();
+                    complete(
+                        &mut scalar,
+                        &mut scalar_m,
+                        PartialCompletion::PermanentEof,
+                        &mut expected,
+                    )
+                    .unwrap();
+
+                    for chunk in [1, 7, 127, 512, data.len()] {
+                        let (mut fast, mut fast_m) = make(cfg, pattern, RecordStart::NewStream);
+                        let mut actual = vec![];
+                        for slice in data.chunks(chunk) {
+                            feed_scheduler(&mut fast, &mut fast_m, slice, &mut actual).unwrap();
+                        }
+                        complete(
+                            &mut fast,
+                            &mut fast_m,
+                            PartialCompletion::PermanentEof,
+                            &mut actual,
+                        )
+                        .unwrap();
+                        assert_eq!(actual, expected, "{cfg:?}, chunk {chunk}");
+                        assert_eq!(fast.next_expected_input_offset(), data.len() as u64);
+                        assert_eq!(fast.pending_source_start(), None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scenario: Complete ASCII lines hit the 512-byte lookahead and `max_line_bytes` boundaries in Start and End modes.
+/// Guarantees: Eligible lines consume the whole line in one step; exceeding either bound or non-ASCII uses scalar steps.
+#[test]
+fn short_ascii_step_bounds_and_single_step_progress() {
+    for (len, max_line_bytes, eligible) in [
+        (511, 1024, true),
+        (512, 1024, true),
+        (513, 1024, false),
+        (33, 32, true),
+        (34, 32, false),
+    ] {
+        for mode in [GroupingMode::Start, GroupingMode::End] {
+            let mut cfg = config(mode);
+            cfg.line.max_line_bytes = max_line_bytes;
+            cfg.line.max_record_bytes = 2048;
+            let pattern = if mode == GroupingMode::Start {
+                "^S"
+            } else {
+                "E$"
+            };
+            let (mut f, mut m) = make(cfg, pattern, RecordStart::ResumeAt(17));
+            let mut data = vec![b'S'];
+            data.extend(std::iter::repeat_n(b'x', len - 3));
+            data.extend_from_slice(b"E\nSnextE\n");
+            let step = f.scheduler_step(&data, &mut m).unwrap();
+            assert_eq!(
+                step.consumed,
+                if eligible { len } else { 1 },
+                "{mode:?} len={len} limit={max_line_bytes}"
+            );
+            assert_eq!(step.frame.is_some(), eligible && mode == GroupingMode::End);
+        }
+    }
+
+    // Start mode emits the previous record and stages the next short header in a single step.
+    let mut cfg = config(GroupingMode::Start);
+    cfg.line.max_line_bytes = 512;
+    cfg.line.max_record_bytes = 1024;
+    let (mut f, mut m) = make(cfg, "^START", RecordStart::ResumeAt(0));
+    let input = b"START one\nSTART two\n  cont\nSTART three\n";
+    let s1 = f.scheduler_step(input, &mut m).unwrap();
+    assert_eq!(s1.consumed, 10);
+    assert!(s1.frame.is_none());
+    let s2 = f.scheduler_step(&input[10..], &mut m).unwrap();
+    assert_eq!(s2.consumed, 10);
+    assert_eq!(bytes(&s2.frame.unwrap()), b"START one");
+    let s3 = f.scheduler_step(&input[20..], &mut m).unwrap();
+    assert_eq!(s3.consumed, 7);
+    assert!(s3.frame.is_none());
+    let s4 = f.scheduler_step(&input[27..], &mut m).unwrap();
+    assert_eq!(s4.consumed, 12);
+    assert_eq!(bytes(&s4.frame.unwrap()), b"START two\n  cont");
+    assert_eq!(f.pending_source_start(), Some(27));
+}
+
+/// Scenario: Eligible ASCII lines precede malformed UTF-8 under `Fail`, wrong matcher, or non-UTF8 encoding.
+/// Guarantees: Fast path preserves scalar failure semantics, nonterminal contract errors, and non-UTF8 fallback.
+#[test]
+fn short_ascii_errors_and_non_utf8_fallback() {
+    let mut cfg = config(GroupingMode::End);
+    cfg.line.on_decode_error = OnDecodeError::Fail;
+    let (mut fast, mut fast_m) = make(cfg, "END$", RecordStart::ResumeAt(10));
+    let (mut scalar, mut scalar_m) = make(cfg, "END$", RecordStart::ResumeAt(10));
+    let input = b"ok END\n\xffbad\n";
+
+    let first = fast.scheduler_step(input, &mut fast_m).unwrap();
+    assert_eq!(first.consumed, 7);
+    let mut expected = vec![];
+    feed(&mut scalar, &mut scalar_m, &input[..7], &mut expected).unwrap();
+    assert_eq!(expected, [first.frame.unwrap()]);
+
+    // Wrong matcher must not consume input or latch a terminal error.
+    let other_pattern = BoundaryPattern::compile("^OTHER", PatternMode::Text).unwrap();
+    let mut wrong_m = other_pattern.matcher();
+    let wrong = fast
+        .scheduler_step(b"next END\n", &mut wrong_m)
+        .unwrap_err();
+    assert_eq!(wrong.consumed, 0);
+    assert!(matches!(wrong.error, MultilineError::WrongMatcher));
+    assert!(fast.terminal_error().is_none());
+
+    // Malformed byte under Fail matches scalar failure and latches.
+    let remaining = &input[7..];
+    let scalar_err = scalar
+        .next(
+            scalar.next_expected_input_offset(),
+            remaining,
+            &mut scalar_m,
+        )
+        .unwrap_err();
+    let fast_err = fast.scheduler_step(remaining, &mut fast_m).unwrap_err();
+    assert_eq!(fast_err.consumed, scalar_err.consumed);
+    assert!(matches!(
+        fast_err.error,
+        MultilineError::Decode(DecodeError::FatalMalformed {
+            range: SourceRange { start: 17, end: 18 },
+            ..
+        })
+    ));
+    let repeated = fast
+        .scheduler_step(&remaining[fast_err.consumed..], &mut fast_m)
+        .unwrap_err();
+    assert_eq!(repeated.consumed, 0);
+
+    // Non-UTF8 encoding falls back to scalar stepping (1 byte per call for ASCII/Raw).
+    for encoding in [Encoding::Ascii, Encoding::Raw] {
+        let mut c = config(GroupingMode::End);
+        c.line.encoding = encoding;
+        let (mut f, mut m) = make(c, "END$", RecordStart::ResumeAt(0));
+        let step = f.scheduler_step(b"hello END\n", &mut m).unwrap();
+        assert_eq!(step.consumed, 1);
+        assert!(step.frame.is_none());
+    }
+}

@@ -64,10 +64,22 @@ pub fn core_allocation_override(
     }
 }
 
-/// Converts an optional bind-address string into [`HttpAdminSettings`].
+/// Applies an optional bind-address override to existing [`HttpAdminSettings`].
+///
+/// Only `bind_address` changes, so an explicit `enabled: false` is preserved.
+/// Missing settings start from [`HttpAdminSettings::default`].
 #[must_use]
-pub fn http_admin_bind_override(http_admin_bind: Option<String>) -> Option<HttpAdminSettings> {
-    http_admin_bind.map(|bind_address| HttpAdminSettings { bind_address })
+pub fn http_admin_bind_override(
+    http_admin: Option<HttpAdminSettings>,
+    http_admin_bind: Option<String>,
+) -> Option<HttpAdminSettings> {
+    match http_admin_bind {
+        Some(bind_address) => Some(HttpAdminSettings {
+            bind_address,
+            ..http_admin.unwrap_or_default()
+        }),
+        None => http_admin,
+    }
 }
 
 /// Applies core-allocation and HTTP-admin bind overrides to an
@@ -90,9 +102,8 @@ pub fn apply_cli_overrides(
         resources.core_allocation = Some(core_allocation);
         engine_cfg.policies.set_resources(resources);
     }
-    if let Some(http_admin) = http_admin_bind_override(http_admin_bind) {
-        engine_cfg.engine.http_admin = Some(http_admin);
-    }
+    engine_cfg.engine.http_admin =
+        http_admin_bind_override(engine_cfg.engine.http_admin.take(), http_admin_bind);
 }
 
 /// Validates that every node and extension in a single pipeline references a
@@ -707,18 +718,60 @@ groups:
         assert_eq!(core_allocation_override(None, None), None);
     }
 
+    /// Scenario: a bind address is applied to omitted, enabled, or explicitly disabled admin settings.
+    /// Guarantees: the address is replaced while `enabled` keeps its configured value (default true).
     #[test]
     fn http_admin_bind_override_sets_custom_bind() {
-        let settings = http_admin_bind_override(Some("127.0.0.1:18080".to_string()));
+        for enabled in [None, Some(true), Some(false)] {
+            let existing = enabled.map(|enabled| HttpAdminSettings {
+                enabled,
+                bind_address: "127.0.0.1:8080".to_string(),
+            });
+            let settings = http_admin_bind_override(existing, Some("127.0.0.1:18080".to_string()))
+                .expect("bind override creates settings");
+            assert_eq!(settings.bind_address, "127.0.0.1:18080");
+            assert_eq!(settings.enabled, enabled.unwrap_or(true));
+        }
+    }
+
+    /// Scenario: no bind address is given for omitted or explicitly disabled admin settings.
+    /// Guarantees: the configured settings, including an explicit opt-out, are returned unchanged.
+    #[test]
+    fn http_admin_bind_override_none_keeps_config_value() {
+        assert!(http_admin_bind_override(None, None).is_none());
+        let disabled = HttpAdminSettings {
+            enabled: false,
+            bind_address: "127.0.0.1:18080".to_string(),
+        };
         assert_eq!(
-            settings.map(|s| s.bind_address),
-            Some("127.0.0.1:18080".to_string())
+            http_admin_bind_override(Some(disabled.clone()), None),
+            Some(disabled)
         );
     }
 
+    /// Scenario: CLI bind overrides are present or absent with omitted, enabled, or disabled admin settings.
+    /// Guarantees: only the bind address changes; an explicit opt-out is never overridden.
     #[test]
-    fn http_admin_bind_override_none_keeps_config_value() {
-        assert!(http_admin_bind_override(None).is_none());
+    fn apply_cli_overrides_preserves_http_admin_enabled() {
+        for enabled in [None, Some(true), Some(false)] {
+            for bind_override in [None, Some("127.0.0.1:28080")] {
+                let mut cfg = OtelDataflowSpec::from_yaml(minimal_engine_yaml())
+                    .expect("base config should parse");
+                cfg.engine.http_admin = enabled.map(|enabled| HttpAdminSettings {
+                    enabled,
+                    bind_address: "127.0.0.1:18080".to_string(),
+                });
+                let original = cfg.engine.http_admin.clone();
+                apply_cli_overrides(&mut cfg, None, None, bind_override.map(str::to_string));
+                if let Some(bind_address) = bind_override {
+                    let settings = cfg.engine.http_admin.expect("override creates settings");
+                    assert_eq!(settings.bind_address, bind_address);
+                    assert_eq!(settings.enabled, enabled.unwrap_or(true));
+                } else {
+                    assert_eq!(cfg.engine.http_admin, original);
+                }
+            }
+        }
     }
 
     #[test]

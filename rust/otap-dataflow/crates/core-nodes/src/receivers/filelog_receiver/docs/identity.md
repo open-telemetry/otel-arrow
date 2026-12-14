@@ -203,8 +203,8 @@ returned readers after that stop.
 
 | Outcome | Required handling |
 | --- | --- |
-| `AppendRejected` | Nothing was written. Encoding/replay errors leave the owner usable. Required-write compaction, snapshot-capacity and authority failures stop it. |
-| `PendingWrite` | The write may have reached disk. Keep its original result and leases; back off on the worker, then call `resolve_pending`. |
+| `AppendRejected` | Nothing was written. Encoding/replay errors leave the owner usable. Required snapshot-capacity and authority failures stop it. |
+| `PendingWrite` | An append or its required compaction is unresolved. Keep the original operations and leases; back off on the worker, then call `resolve_pending`. |
 | Failed sync, corruption, authority loss or exhausted failure budget | Stop the owner. |
 
 `SnapshotLimit { size, max }` rejects required admission/progress before writing
@@ -439,43 +439,18 @@ capacity, cancellation, source substitution, stale plans and lease contention.
 They supply replacement context directly; they do not prove that discovery
 recognizes it or that the worker is correctly integrated.
 
-## Demo stopping limit before compaction
+## WAL rollover
 
-Measure checkpoint appends per second, not source lines per second. Without
-compaction, remaining time is approximately the smaller of:
+The default WAL limits are 10,000 transactions and 64 MiB per generation.
+Registrations and progress updates both count. When a required transaction would
+exceed either limit, the identity owner compacts the current state under its
+namespace lock and retries that transaction in the new generation. An
+acknowledged batch stays retained until its checkpoint is applied. Compaction
+does not publish another copy downstream or evict tracked files.
 
-```text
-(max_wal_transactions - applied_sequence) / appends_per_second
-(max_wal_bytes - wal_bytes) / WAL_bytes_per_second
-```
-
-Restarting does not clear either WAL cap. Without compaction or a supported
-change to the limits, the next required append will encounter the same limit.
-
-Defaults are 10,000 transactions and 64 MiB. Registration, resets, metadata updates
-and quarantine consume this budget too. The store uses these append caps
-directly; WAL recovery memory limits do not enlarge them. Optional fingerprint
-growth can bring `CompactionRequired` forward, leaving less room for progress.
-
-For example, assume 10 Acks/second and one append per Ack, excluding startup and
-other transactions:
-
-| Clean progress updates per Ack | Encoded transaction bytes | First cap | Approximate time |
-| --- | --- | --- | --- |
-| 1 | 129 | 10,000 transactions | 1,000 seconds (16m 40s) |
-| 512 | 45,608 | 1,471 transactions fit in 64 MiB | 147.1 seconds (2m 27s) |
-
-One initial registration leaves 9,999 transaction slots. The one-file example
-then has 999.9 seconds of progress capacity at that rate; the next append is
-rejected. Startup WAL bytes also reduce the byte-limited example. Continuation
-records have larger encodings. A unit test derives these sizes from the real
-codec.
-
-These are examples, not measured Ack rates or promised receiver run times.
-Integration must measure its rates and remaining capacity before quoting a demo
-limit. Task 13 compaction is still needed; raising limits does not remove the
-limitation. Each Ack can already include multiple authorized file deltas in one
-`append_checkpoint` call without an unbounded accumulation queue.
+A recoverable compaction I/O error uses the checkpoint backoff and consecutive
+failure limit. The owner resolves which generation is authoritative before
+retrying. A failed synchronization barrier remains terminal.
 
 [spec]: ../../../../../../docs/filelog-receiver-phase1-spec.md
 [conformance]: ../../../../../../docs/filelog-receiver-phase1-conformance.md

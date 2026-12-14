@@ -384,17 +384,27 @@ pub fn create_test_pipeline_context() -> PipelineContext {
     controller_ctx.pipeline_context_with("test_grp".into(), "test_pipeline".into(), 0, 1, 0)
 }
 
-/// Installs a propagation policy on an exporter wrapper, as the compiler does
-/// for a sink binding.
+/// Installs compiled bindings on a hand-built exporter wrapper, as the
+/// pipeline build does.
 #[cfg(any(test, feature = "test-utils"))]
 #[must_use]
-pub fn with_propagation_policy<PData>(
+pub fn with_node_bindings<PData>(
     exporter: ExporterWrapper<PData>,
-    policy: Option<crate::pdata_context::CompiledHeaderPropagationPolicy>,
+    bindings: Arc<crate::pdata_context::NodeBindings>,
 ) -> ExporterWrapper<PData> {
-    let mut bindings = crate::pdata_context::NodeBindings::default();
-    bindings.set_header_propagation_policy(policy);
-    exporter.with_node_bindings(Some(Arc::new(bindings)))
+    exporter.with_node_bindings(Some(bindings))
+}
+
+/// Installs compiled bindings on a hand-built local exporter effect handler,
+/// as the pipeline build does.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn with_local_handler_bindings<PData>(
+    mut handler: crate::local::exporter::EffectHandler<PData>,
+    bindings: Arc<crate::pdata_context::NodeBindings>,
+) -> crate::local::exporter::EffectHandler<PData> {
+    handler.set_node_bindings(bindings);
+    handler
 }
 
 /// Creates an exporter using its factory function with minimal test setup

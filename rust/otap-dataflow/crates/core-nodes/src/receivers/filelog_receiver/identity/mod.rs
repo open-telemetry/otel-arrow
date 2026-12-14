@@ -271,7 +271,14 @@ struct FingerprintGrowth {
     new_fingerprint: Vec<u8>,
 }
 
+/// Operations rejected before append remain owned here until lossless compaction succeeds.
+struct CompactionWrite {
+    operations: Vec<cp::Operation>,
+    durability: Durability,
+}
+
 struct PendingWrite {
+    compaction: Option<CompactionWrite>,
     next_revision: u64,
     admissions: Vec<Completion>,
     purpose: WritePurpose,
@@ -371,6 +378,11 @@ impl IdentityOwner {
     pub fn state(&self) -> Result<&cp::ReplayState, IdentityError> {
         self.running()?;
         Ok(self.store.state()?)
+    }
+
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(crate) fn inject_write_failure_after(&mut self, bytes: usize) {
+        self.store.inject_write_failure_after(bytes);
     }
 
     /// Reusable evidence-buffer capacity, excluding the authoritative store and leases.
@@ -477,6 +489,12 @@ impl IdentityOwner {
             Ok(source) => source,
             Err(FileAccessError::LocatorChanged { .. }) => return Ok(Admission::Deferred),
             Err(FileAccessError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Admission::Deferred);
+            }
+            // A write lease can temporarily deny a nonblocking read-open on the pinned file.
+            Err(FileAccessError::PinnedReopen(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 return Ok(Admission::Deferred);
             }
             Err(error) => return Err(error.into()),

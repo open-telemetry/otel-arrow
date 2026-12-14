@@ -247,6 +247,15 @@ pub struct AppendReceipt {
     pub synced: bool,
 }
 
+/// Result of a preflighted append. A full WAL returns the untouched logical work.
+#[derive(Debug)]
+pub enum AppendOutcome {
+    /// The transaction was applied successfully.
+    Applied(AppendReceipt),
+    /// No bytes of this transaction were written. The owner can compact and retry it.
+    NeedsCompaction(Vec<Operation>),
+}
+
 /// Startup recovery facts for caller-owned health reporting.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -596,26 +605,39 @@ impl CheckpointStore {
         operations: Vec<Operation>,
         durability: Durability,
     ) -> Result<AppendReceipt, StoreError> {
+        match self.try_append(operations, durability)? {
+            AppendOutcome::Applied(receipt) => Ok(receipt),
+            AppendOutcome::NeedsCompaction(_) => Err(StoreError::CompactionRequired),
+        }
+    }
+
+    /// Like [`Self::append`], but return the original operations on WAL capacity
+    /// rejection so the checkpoint owner can retry without cloning each hot-path append.
+    pub fn try_append(
+        &mut self,
+        operations: Vec<Operation>,
+        durability: Durability,
+    ) -> Result<AppendOutcome, StoreError> {
         self.ready()?;
-        let sequence = self
-            .recovered
-            .state
-            .last_sequence()
-            .checked_add(1)
-            .ok_or(StoreError::CompactionRequired)?;
+        let Some(sequence) = self.recovered.state.last_sequence().checked_add(1) else {
+            return Ok(AppendOutcome::NeedsCompaction(operations));
+        };
         let must_sync = durability == Durability::Sync
             || operations.iter().any(|op| !op.is_ordinary_progress());
-        let frame = encode_transaction(&Transaction {
+        let transaction = Transaction {
             sequence,
             operations,
-        })?;
-        let bytes = self
-            .wal_bytes()
-            .checked_add(frame.len() as u64)
-            .ok_or(StoreError::CompactionRequired)?;
-        if bytes > self.config.max_wal_bytes || sequence > self.config.max_wal_transactions {
-            return Err(StoreError::CompactionRequired);
+        };
+        let frame = encode_transaction(&transaction)?;
+        if sequence > self.config.max_wal_transactions
+            || self
+                .wal_bytes()
+                .checked_add(frame.len() as u64)
+                .is_none_or(|size| size > self.config.max_wal_bytes)
+        {
+            return Ok(AppendOutcome::NeedsCompaction(transaction.operations));
         }
+        drop(transaction);
         let Some(TransactionScan::Complete { transaction, .. }) =
             scan_next_transaction(&frame, sequence)?
         else {
@@ -652,10 +674,10 @@ impl CheckpointStore {
             self.synced_sequence = sequence;
         }
         self.pending = None;
-        Ok(AppendReceipt {
+        Ok(AppendOutcome::Applied(AppendReceipt {
             sequence,
             synced: must_sync,
-        })
+        }))
     }
 
     /// Syncs all applied progress, including while sources are idle and on drain.

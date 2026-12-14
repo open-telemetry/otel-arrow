@@ -37,7 +37,6 @@ use crate::effect_handler::{EffectHandlerCore, TelemetryTimerCancelHandle, Timer
 use crate::error::Error;
 use crate::message::{Message, SharedExporterInbox};
 use crate::node::NodeId;
-use crate::pdata_context::CompiledHeaderPropagationPolicy as HeaderPropagationPolicy;
 use crate::pdata_context::{NodeBindings, SinkBinding};
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
 use crate::shared::message::SharedReceiver;
@@ -102,8 +101,7 @@ pub trait Exporter<PData> {
 pub struct EffectHandler<PData> {
     pub(crate) core: EffectHandlerCore<PData>,
     _pd: PhantomData<PData>,
-    /// Runtime bindings: compiler-owned and shared with the node's pipeline
-    /// context, or handler-local when created by the legacy policy setter.
+    /// Compiler-owned runtime bindings shared with the node's pipeline context.
     node_bindings: Option<Arc<NodeBindings>>,
 }
 
@@ -132,21 +130,6 @@ impl<PData> EffectHandler<PData> {
     #[must_use]
     pub fn node_interests(&self) -> Interests {
         self.core.node_interests()
-    }
-
-    /// Returns the propagation policy.
-    ///
-    /// `None` disables propagation.
-    #[must_use]
-    pub fn propagation_policy(&self) -> Option<&HeaderPropagationPolicy> {
-        self.sink().map(SinkBinding::policy)
-    }
-
-    /// Sets the propagation policy for transport header filtering.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_propagation_policy(&mut self, policy: Option<HeaderPropagationPolicy>) {
-        Arc::make_mut(self.node_bindings.get_or_insert_with(Default::default))
-            .set_header_propagation_policy(policy);
     }
 
     /// Returns this exporter's immutable runtime bindings.

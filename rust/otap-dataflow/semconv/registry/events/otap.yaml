@@ -89,6 +89,8 @@ events:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: batch_id
+    requirement_level: required
   - ref: error
     requirement_level: required
   entity_associations:

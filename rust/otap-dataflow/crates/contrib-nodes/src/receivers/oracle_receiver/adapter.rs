@@ -666,6 +666,7 @@ impl DriverAdapter for OracleAdapter {
             | OracleAdapterError::ResultMetadataChanged
             | OracleAdapterError::UnsupportedType
             | OracleAdapterError::UnsupportedScalarType
+            | OracleAdapterError::InvalidEventTimeColumn
             | OracleAdapterError::UnsupportedScalarCharset
             | OracleAdapterError::InvalidScalarCursor => ReceiverErrorKind::Configuration,
             OracleAdapterError::SourceQuery(_) => ReceiverErrorKind::Configuration,
@@ -790,6 +791,17 @@ fn execute_blocking(
             return Err(OracleAdapterError::ResultMetadataChanged);
         }
         let columns = prepared.columns.clone();
+        let event_time_index = query
+            .output()
+            .timestamp_column
+            .as_deref()
+            .map(|name| {
+                columns
+                    .iter()
+                    .position(|column| column.name.eq_ignore_ascii_case(name))
+                    .ok_or(OracleAdapterError::InvalidEventTimeColumn)
+            })
+            .transpose()?;
 
         let mut rows = Vec::new();
         let mut payload_bytes = 0;
@@ -809,7 +821,7 @@ fn execute_blocking(
                     limit: query.max_rows(),
                 });
             }
-            let normalized = normalize_row(&row, &prepared.types, cancellation)?;
+            let normalized = normalize_row(&row, &prepared.types, event_time_index, cancellation)?;
             cancellation.ensure_not_requested()?;
             let cursor = extract_normalized_watermark(&normalized, prepared.cursor_columns)?;
             if rows.is_empty()
@@ -1261,7 +1273,30 @@ fn validate_cursor_columns(
         .iter()
         .map(|column| (column.name().to_owned(), column.oracle_type().clone()))
         .collect::<Vec<_>>();
-    validate_described_watermark(&described, query.watermark())
+    let plan = validate_described_watermark(&described, query.watermark())?;
+    validate_event_time_metadata(&described, query.output().timestamp_column.as_deref())?;
+    Ok(plan)
+}
+
+fn validate_event_time_metadata(
+    columns: &[(String, OracleType)],
+    event_time_column: Option<&str>,
+) -> Result<(), OracleAdapterError> {
+    if let Some(name) = event_time_column
+        && !columns.iter().any(|(column, kind)| {
+            column.eq_ignore_ascii_case(name)
+                && matches!(
+                    kind,
+                    OracleType::Date
+                        | OracleType::Timestamp(_)
+                        | OracleType::TimestampTZ(_)
+                        | OracleType::TimestampLTZ(_)
+                )
+        })
+    {
+        return Err(OracleAdapterError::InvalidEventTimeColumn);
+    }
+    Ok(())
 }
 
 fn validate_described_watermark(
@@ -1347,7 +1382,11 @@ fn extract_normalized_watermark(
         (ScalarKind::String, Some(CellValue::String(value))) => ScalarValue::String(value.clone()),
         (
             ScalarKind::Timestamp,
-            Some(CellValue::Timestamp(value) | CellValue::TimestampTz(value)),
+            Some(
+                CellValue::Timestamp(value)
+                | CellValue::TimestampTz(value)
+                | CellValue::NativeTimestampBeforeEpoch(value),
+            ),
         ) => ScalarValue::Timestamp(value.clone()),
         _ => return Err(OracleAdapterError::InvalidCursorValue),
     };
@@ -1419,7 +1458,11 @@ fn extract_normalized_cursor(
     tie_breaker_index: usize,
 ) -> Result<CompositeCursor, OracleAdapterError> {
     let timestamp = match row.values.get(timestamp_index) {
-        Some(CellValue::Timestamp(value) | CellValue::TimestampTz(value)) => value.clone(),
+        Some(
+            CellValue::Timestamp(value)
+            | CellValue::TimestampTz(value)
+            | CellValue::NativeTimestampBeforeEpoch(value),
+        ) => value.clone(),
         Some(CellValue::Null) => return Err(OracleAdapterError::NullCursorValue),
         _ => return Err(OracleAdapterError::InvalidCursorValue),
     };
@@ -1686,13 +1729,16 @@ fn validate_types(types: &[OracleType]) -> Result<(), OracleAdapterError> {
 fn normalize_row(
     row: &OracleRow,
     types: &[OracleType],
+    event_time_index: Option<usize>,
     cancellation: &OracleCancellation,
 ) -> Result<Row, OracleAdapterError> {
     let values = types
         .iter()
         .enumerate()
         .map(|(index, source_type)| {
-            cancellation.native_call(|| normalize_cell(row, index, source_type))
+            cancellation.native_call(|| {
+                normalize_cell(row, index, source_type, event_time_index == Some(index))
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Row { values })
@@ -1703,6 +1749,7 @@ fn normalize_cell(
     row: &OracleRow,
     index: usize,
     source_type: &OracleType,
+    mapped_event_time: bool,
 ) -> Result<CellValue, OracleAdapterError> {
     // Driver conversion errors are propagated. Character-to-String decoding
     // can replace invalid UTF-8; this adapter does not independently reject it.
@@ -1729,13 +1776,17 @@ fn normalize_cell(
             optional!(String, CellValue::Decimal)
         }
         OracleType::Date | OracleType::Timestamp(_) => {
-            optional!(Timestamp, |value: Timestamp| CellValue::Timestamp(
-                format_oracle_timestamp(&value, false)
+            optional!(Timestamp, |value| normalize_native_timestamp(
+                value,
+                false,
+                mapped_event_time
             ))
         }
         OracleType::TimestampTZ(_) | OracleType::TimestampLTZ(_) => {
-            optional!(Timestamp, |value: Timestamp| CellValue::TimestampTz(
-                format_oracle_timestamp(&value, true)
+            optional!(Timestamp, |value| normalize_native_timestamp(
+                value,
+                true,
+                mapped_event_time
             ))
         }
         OracleType::IntervalDS(_, _) => {
@@ -1752,6 +1803,24 @@ fn normalize_cell(
         OracleType::UInt64 => optional!(u64, CellValue::UInt64),
         OracleType::Boolean => optional!(bool, CellValue::Bool),
         _ => Err(OracleAdapterError::UnsupportedType),
+    }
+}
+
+/// Marks mapped native event times before 1582 without reinterpreting their calendar or cursor text.
+fn normalize_native_timestamp(
+    value: Timestamp,
+    with_timezone: bool,
+    mapped_event_time: bool,
+) -> CellValue {
+    let text = format_oracle_timestamp(&value, with_timezone);
+    // These native values are safely before the Unix epoch; preserve their
+    // calendar fields rather than parsing them through Chrono.
+    if mapped_event_time && value.year() < 1582 {
+        CellValue::NativeTimestampBeforeEpoch(text)
+    } else if with_timezone {
+        CellValue::TimestampTz(text)
+    } else {
+        CellValue::Timestamp(text)
     }
 }
 
@@ -1870,6 +1939,9 @@ pub enum OracleAdapterError {
     /// Declared scalar type cannot be fetched without coercion from the result column.
     #[error("Oracle scalar watermark column has an incompatible type")]
     UnsupportedScalarType,
+    /// The configured output timestamp is missing or is not a native temporal column.
+    #[error("Oracle event-time result column is missing or has an incompatible type")]
+    InvalidEventTimeColumn,
     /// String ordering cannot match shared UTF-8 comparison in this database.
     #[error("Oracle string watermarks require AL32UTF8 database character set and VARCHAR2 keys")]
     UnsupportedScalarCharset,
@@ -2002,6 +2074,10 @@ oracle_module_tests!(adapter);
 #[cfg(test)]
 #[path = "deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 #[path = "scalar_adapter_tests.rs"]
