@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797275064712,
+  "lastUpdate": 1797280840131,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -110753,6 +110753,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.46,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e6013b91c135f470118af6c80dc8111243da9581",
+          "message": "fix(admin): preserve shared-scope instruments in aggregate metrics (#4670)\n\n## Changes\n\n- Merge `MetricsField` definitions across all visited\n`MetricsDescriptor` instances in\n[`AggregateGroup`](https://github.com/open-telemetry/otel-arrow/blob/a02afc8b8a79e76a8cd2131182479304ca60ba64/rust/otap-dataflow/crates/admin/src/telemetry.rs#L287-L296)\nand\n[`aggregate_metric_sets`](https://github.com/open-telemetry/otel-arrow/blob/a02afc8b8a79e76a8cd2131182479304ca60ba64/rust/otap-dataflow/crates/admin/src/telemetry.rs#L714-L740)\ninstead of keeping only the first visited descriptor per scope name.\n- Previously, when multiple `#[metric_set(name = \"...\")]` structs shared\na scope name and collapsed into one `AggregateGroup` on `GET\n/api/v1/telemetry/metrics/aggregate`,\n[`agg_prometheus_text`](https://github.com/open-telemetry/otel-arrow/blob/a02afc8b8a79e76a8cd2131182479304ca60ba64/rust/otap-dataflow/crates/admin/src/telemetry.rs#L1166-L1189)\niterated only `g.brief.metrics` from the first visited struct and\nsilently dropped every instrument belonging to the remaining structs in\nthat scope.\n\n## Shared-scope metrics unlocked on\n`/api/v1/telemetry/metrics/aggregate`\n\nThe table below lists all 17 shared-scope metric families across the\nworkspace whose instruments are now preserved together when querying\n`GET /api/v1/telemetry/metrics/aggregate`:\n\n| Scope `otel_scope_name` | Shared `#[metric_set]` structs | Instruments\npreserved (`Prometheus series`) |\n| --- | --- | --- |\n| `channel.receiver` | `ChannelReceiverMetrics`,\n`ChannelReceiverStateMetrics`, `ControlChannelReceiverMetrics` |\n`messages` (`messages_total`), `queue.depth` (`queue_depth`), `capacity`\n(`capacity`) |\n| `channel.sender` | `ChannelSenderMetrics`,\n`ChannelSenderFailureMetrics`, `ControlChannelSenderMetrics`,\n`ControlChannelSenderFailureMetrics` | `messages` (`messages_total`),\n`failures` (`failures_total`) |\n| `node.input` | `NodeInputMetrics`, `NodeInputItemMetrics`,\n`NodeInputSizeMetrics` | `messages` (`messages_total`), `items`\n(`items_total`), `size` (`size_bytes_total`) |\n| `node.output` | `NodeOutputMetrics`, `NodeOutputItemMetrics`,\n`NodeOutputSizeMetrics` | `messages` (`messages_total`), `items`\n(`items_total`), `size` (`size_bytes_total`) |\n| `flow.input` | `FlowInputMessageMetrics`, `FlowInputItemsMetrics`,\n`FlowInputSizeMetrics` | `messages` (`messages_total`), `items`\n(`items_total`), `size` (`size_bytes_total`) |\n| `flow.output` | `FlowOutputMessageMetrics`, `FlowOutputItemsMetrics`,\n`FlowOutputSizeMetrics` | `messages` (`messages_total`), `items`\n(`items_total`), `size` (`size_bytes_total`) |\n| `receiver.received` | `ReceiverReceivedMetrics`,\n`ReceiverReceivedPayloadMetrics` | `messages` (`messages_total`),\n`payload.size` (`payload_size_bytes_total`) |\n| `receiver.otlp.requests` | `OtlpRequestMetrics`,\n`OtlpRejectionMetrics` | `accepted` (`accepted_total`), `rejected`\n(`rejected_total`) |\n| `exporter.attempted` | `ExporterAttemptedMetrics`,\n`ExporterAttemptedDurationBasicMetrics`,\n`ExporterAttemptedDurationNormalMetrics`,\n`ExporterAttemptedDurationDetailedMetrics`,\n`ExporterAttemptedPayloadMetrics`, `ExporterAttemptedItemsMetrics` |\n`messages` (`messages_total`), `duration`\n(`duration_seconds_{min,max,sum,count}`), `payload.size`\n(`payload_size_bytes_total`), `items` (`items_total`) |\n| `exporter.file` | `FileSignalMetrics`, `FileFailureMetrics` | `items`\n(`items_total`), `bytes` (`bytes_total`), `tail.recoveries`\n(`tail_recoveries_total`), `tail.recovered.bytes`\n(`tail_recovered_bytes_total`), `failures` (`failures_total`) |\n| `exporter.azure_monitor` | `AzureMonitorExporterOperationalMetrics`,\n`AzureMonitorExporterBatchMetrics` | `in_flight_exports`\n(`in_flight_exports`), `in_flight_log_records`\n(`in_flight_log_records`), `log_entries_too_large`\n(`log_entries_too_large_total`), `batches` (`batches_total`),\n`batch_size` (`batch_size_bytes_{min,max,sum,count}`),\n`batch_uncompressed_size`\n(`batch_uncompressed_size_bytes_{min,max,sum,count}`) |\n| `processor.durable_buffer.loss` | `DurableBufferLossMetrics`,\n`DurableBufferLossItemMetrics` | `bundles` (`bundles_total`), `bytes`\n(`bytes_total`), `items` (`items_total`) |\n| `processor.fanout` | `FanoutOperationalMetrics`,\n`FanoutTimeoutMetrics` | `active` (`active`), `max.inflight.config`\n(`max_inflight_config`), `throttled` (`throttled`), `throttle.episodes`\n(`throttle_episodes_total`), `timed.out` (`timed_out_total`) |\n| `processor.log_parser` | `OperationMetrics`, `FailureMetrics`,\n`ParsingMetrics` | `operations` (`operations_total`), `failures`\n(`failures_total`), `records` (`records_total`) |\n| `processor.temporal_reaggregation` | `OperationMetrics`,\n`FailureMetrics`, `FlushMetrics`, `MetricPopulationMetrics` |\n`operations` (`operations_total`), `failures` (`failures_total`),\n`flushes` (`flushes_total`), `metrics` (`metrics_total`) |\n| `processor.transform` | `TransformOperationMetrics`,\n`TransformFailureMetrics` | `operations` (`operations_total`),\n`failures` (`failures_total`) |\n| `receiver.etw.session` | `EtwSessionMetrics`,\n`EtwSessionBufferLossMetrics` | `events.lost` (`events_lost_total`),\n`buffers.written` (`buffers_written_total`), `buffers.lost`\n(`buffers_lost_total`) |\n\n## Overview of current admin metrics endpoints\n\nThe admin HTTP server configured via `engine.http_admin.bind_address`\nwith default `127.0.0.1:8080` exposes three metrics endpoints:\n\n- `GET /api/v1/metrics` and `GET /api/v1/telemetry/metrics` serve\nper-entity metric snapshots. They accept\n`format=prometheus|json|json_compact|line_protocol` with default\n`prometheus`, `reset=true|false` with default `false`, and\n`keep_all_zeroes=true|false` with default `false` for JSON formats.\n- `GET /api/v1/telemetry/metrics/aggregate` aggregates counters, gauges,\nand distributions across entities sharing the same `otel_scope_name`. It\naccepts `format=prometheus|json|json_compact|line_protocol` with default\n`prometheus`, `reset=true|false` with default `false`, and\n`attrs=<key1,key2,...>|*` to group by selected entity or datapoint\nattributes.\n- In Prometheus text output, resource attributes render once as\n`target_info{...} 1`, the metric-set scope renders as\n`otel_scope_name=\"<scope>\"`, entity attributes render with the\n`otel_scope_` prefix such as `otel_scope_pipeline_id` and\n`otel_scope_node_id`, and datapoint attributes such as `signal`,\n`outcome`, and `error_type` render directly as sample labels.\n- Full operator documentation covering the embedded debugging UI at `GET\n/` and `GET /dashboard`, admin telemetry endpoints, internal\nobservability pipeline, and the complete reference catalog of all 127\nmetric scopes is in\n[open-telemetry/otel-arrow#4684](https://github.com/open-telemetry/otel-arrow/pull/4684).\n\n## Merge requirement checklist\n\n* [x]\n[CONTRIBUTING.md](https://github.com/open-telemetry/otel-arrow/blob/main/CONTRIBUTING.md)\nguidelines followed.\n* [x] Unit tests added/updated.\n* [x] Appropriate `CHANGELOG.md` files updated for non-trivial,\nuser-facing changes.\n* [x] Relevant documentation updated.\n\n## Related issues\n\nCloses #3631\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-14T19:51:26Z",
+          "tree_id": "23be0bb2dce20a277fce38b7db2aca6b1c6db83d",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/e6013b91c135f470118af6c80dc8111243da9581"
+        },
+        "date": 1797280816145,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.82,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.97,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.53,
             "unit": "MB"
           }
         ]
