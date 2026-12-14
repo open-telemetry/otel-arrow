@@ -1,18 +1,18 @@
 ---
-Proposal Name: entity-reporting
+Proposal Name: entity-modeling
 Start Date: 2026-11-12
 RFC PR: open-telemetry/otel-arrow#0000
 Tracking Issue: open-telemetry/otel-arrow#0000
 ---
 
-# RFC 0012: Entity Reporting
+# RFC 0012: Entity Modeling
 
 ## Summary
 
 The Dataflow Engine (DFE) is made of runtime components such as pipelines,
-nodes, and channels that are naturally described as entities. This RFC defines a
-DFE entity model and how the DFE communicates it through OpenTelemetry signals
-and its admin API.
+nodes, and channels that are naturally described as entities. This RFC defines
+a DFE entity model and how the DFE communicates it through OpenTelemetry
+signals and its admin APIs.
 
 For the sake of completeness, this RFC consolidates some information already
 present about entities in the following documents:
@@ -25,32 +25,54 @@ present about entities in the following documents:
 
 ## Motivation
 
-DFE entities have status information that is valuable for monitoring and
-troubleshooting. That status is available through the `/api/v1/status` admin
-endpoint, but in a bespoke format, and it is not exported through the Internal
-Telemetry System (ITS).
+### Context
 
-This entity information is also incomplete. While it does describe pipelines and
-pipeline groups in some detail, it omits information about other entities such
-as nodes, channels, and ports as well as their relationships.
+The DFE observability model centers around two key ideas - Entities and
+multivariate metric sets. All telemetry signals are associated with an entity
+which is a projection of some runtime component of the DFE, collectively
+referred to as the DFE Entity Model. Some entities have status information is
+available through the `/api/v1/status` admin endpoint. Metrics are multivariate
+and grouped into sets with common attributes. Today, these metrics sets are
+mapped to opentelemetry instrumentation scopes.
 
-We want full entity information to be available to DFE telemetry consumers like
-any other internal telemetry. This includes:
+This model works well, but the current implementation is not without some
+shortcomings:
 
-- The current state of each entity
-- Lifecycle events, including creation and deletion
-- Relationships between entities
-- Signals belonging to an entity
+- Relationships between entities are often modeled as new entities entirely,
+such as in the case of `NodeWithTopicAttributeSet` or
+`NodeWithProtocolAttributeSet`.
+- There is a missed opportunity to assign Entities rather than Metric Sets to
+scopes. When taken together with a few modeling refactors, collapsing all
+signals for a scope into each entity yields ~45% savings in overall internal
+telemetry volume without any loss in fidelity
+- The full list of DFE Entities are not explicitly communicated by existing APIs
+and can only be rebuilt from telemetry signals combined with a priori knowledge
+of the DFE's Entity Model. This also extends to identifying the entity
+associated with a Signal.
+- Entity status information is available in a bespoke format and not exported
+through the Internal Telemetry System (ITS).
+- Entity lifecycle information (creates, deletes) is unaccounted for.
+- Some entities are lacking necessary identifying information, for example a
+pipeline which is deleted and recreated under the same group and name shares
+all identifiers with the previous pipeline, even if it's completely different.
 
-The natural approach is to align with the OpenTelemetry Entity model, but that
-model and its representation in OTel Signals is still in the process of being
-defined.
+Additionally, OpenTelemetry is in the process of defining entities. The natural
+thing to do is to align the DFE model with the OTel model as much as possible.
+While the DFE model already shares some characteristics with the OTel model, 
+they are not defined in OTel entity terms.
 
-Under those conditions, this RFC:
+### Goals
 
-- Defines an internal DFE entity model
-- Defines how signals, entity events, and the admin API are derived from that
-  model, aligned with OpenTelemetry where possible
+Define an efficient, simple entity model and corresponding entity APIs for the
+DFE with the following characteristics:
+
+- Entity types and their relationships are explicitly modeled and exposed for
+consumption
+- Scope and data point attributes for signals are derived via simple rules
+on the Model in a way that minimizes telemetry volume while maintaining
+information parity
+- The Entity Model aligns with the OTel entity model as it exists (and is
+predicted to), to the extent possible 
 
 ## Guide-level explanation
 
@@ -76,119 +98,8 @@ Every other representation in this RFC (signal resources and scopes, data point
 attributes, entity events, and the `/api/v1/entities` API) is a projection of
 these fields.
 
-#### Entity fields
-
-| Field           | Description                                                                                                |
-| --------------- | ---------------------------------------------------------------------------------------------------------- |
-| `type`          | The kind of entity, e.g. `node`. Multi-word types are joined with an underscore, e.g. `pipeline_instance`. |
-| `uid`           | A [UUID v7][uuid-v7] assigned when the entity is created. The engine's only identity for the entity.       |
-| `attributes`    | Key/value pairs that never change during the lifetime of the entity.                                       |
-| `relationships` | Typed, directed edges to other entities, referenced by `uid`.                                              |
-
-Since UUID v7 embeds a millisecond timestamp, consumers can also approximately
-order entities by creation time.
-
-TODO(jakedern): Resolve the below statement
-
-How the `uid` maps onto the OpenTelemetry notion of entity identity is an
-[unresolved question](#unresolved-questions).
-
-#### Attributes
-
-Attributes are immutable properties about entities defined per entity type. For
-example, most entities have a navigational `id` attribute. How attributes are
-presented in OpenTelemetry signals is described in
-[Signal modeling](#signal-modeling).
-
-A status that changes over time, such as the lifecycle phase of a pipeline
-instance, its conditions, or its last heartbeat time, is not an entity
-attribute. It is reported through [Entity Events](#entity-events) and
-`/api/v1/status`.
-
-#### Containment
-
-Internal entities form a hierarchy of containment where each entity is
-`part_of` exactly one containing entity. This containment tree is rooted at the
-engine:
-
-```text
-engine
-  +-- controller_extension
-  +-- pipeline_group
-        +-- pipeline
-              +-- pipeline_instance
-                    +-- node
-                    |     +-- port
-                    +-- channel
-                    +-- pipeline_extension
-```
-
-The **containment chain** of an entity is the path from the engine to that
-entity. For example the containment chain for a node is
-`engine -> pipeline_group -> pipeline -> pipeline_instance -> node`.
-
-An entity's name is only unique within its containing entity.
-
-#### Signal identity
-
-The scope attributes of an entity's signals must identify it among the entities
-that are live at the same time. Names alone do this, because a name is unique
-within its containing entity.
-
-Names cannot tell an entity apart from an earlier one that had the same name in
-the same place. Where consumers must not merge the signals of the two, the
-entity type declares `scope_uid`, and its `uid` is placed on the scope next to
-its scope attributes. Every entity it contains inherits the `uid` through the
-containment chain, so the contained entities do not need their own.
-
-- `pipeline` declares `scope_uid`. A pipeline that is deleted and recreated
-  under the same name can have a different configuration, so its signals are a
-  different series (but note that it is a common and valid spatial
-  re-aggregation to treat them as the same!).
-- `pipeline_group` does not. A group can be deleted and recreated, but it has
-  no signals of its own, and every signal beneath it carries `pipeline.uid`.
-- `pipeline_instance` does not. Among the live instances of a pipeline, its
-  `deployment_generation` and its core identify it. A resize or a restart after
-  a failure re-creates an instance in the same generation on the same core, and
-  its signals continue the previous instance's series, which consumers see as a
-  counter reset.
-- `node`, `port`, `channel`, and the extensions do not. They live exactly as
-  long as their container.
-
-#### Relationships
-
-Relationships never change during the lifetime of an entity. When they would
-change, a new entity is created instead (e.g. a pipeline instance is replaced).
-Each relationship type has a fixed cardinality and a fixed projection onto
-signals:
-
-| Relationship   | Targets     | Projected onto   | Meaning                                      |
-| -------------- | ----------- | ---------------- | -------------------------------------------- |
-| `part_of`      | Exactly one | Scope attributes | The source is contained by the target.       |
-| `runs_on`      | Exactly one | Scope attributes | The source is placed on the target resource. |
-| `member_of`    | Exactly one | Scope attributes | The source is a member of the target group.  |
-| `connected_to` | Any number  | Not projected    | Data flows from the source to the target.    |
-
-Projections are inherited through `part_of`: whatever an entity's relationships
-project onto signals also applies to the signals of every entity it contains.
-For example, a node's scope carries `core.id` because its pipeline instance
-`runs_on` that core.
-
-A `runs_on` or `member_of` relationship projects the scope attributes the
-target would have on its own signals, which include its containment chain
-below the resource. Since a core is `part_of` a NUMA node, a pipeline instance that
-`runs_on` a core carries both `numa_node.id` and `core.id`.
-
-A relationship type is only projected onto signals if every signal of the entity
-could reasonably be grouped by it. A relationship that passes this test has a
-single target that is common to every metric set of the entity, so it belongs
-on the scope. `connected_to` fails this test and is never projected. Metric
-sets that measure a connection add the peer themselves (see
-[Data point attributes](#data-point-attributes)).
-
-#### Entity types
-
-This section contains a sample of engine entity types.
+Example engine entity types are below, the meaning of various properties is
+explained in future sections.
 
 | Type                   | Uid on scope | `part_of`           | Other relationships                                    | Description                                                                                    |
 | ---------------------- | ------------ | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
@@ -204,14 +115,61 @@ This section contains a sample of engine entity types.
 | `numa_node` (ambient)  | no           | `host`              |                                                        | A NUMA node of the host.                                                                       |
 | `core` (ambient)       | no           | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
 
+#### Containment chain
+
+DFE Entities form a hierarchy of containment where one entity is `part_of`
+another. This containment tree is rooted at the engine and each internal entity
+has exactly one containing entity.
+
+```text
+engine
+  +-- pipeline_group
+        +-- pipeline
+              +-- pipeline_instance
+                    +-- node
+                    |     +-- port
+                    +-- channel
+                    +-- extension
+```
+
+The **containment chain** of an entity is the path from the engine to that
+entity. For example the containment chain for a node is
+`engine -> pipeline_group -> pipeline -> pipeline_instance -> node`.
+
+#### Entity fields
+
+All DFE entities have the following fields:
+
+| Field           | Description                                                                                                |
+| --------------- | ---------------------------------------------------------------------------------------------------------- |
+| `type`          | The kind of entity, e.g. `node`. Multi-word types are joined with an underscore, e.g. `pipeline_instance`. |
+| `uid`           | A [UUID v7][uuid-v7] assigned when the entity is created. The engine's only identity for the entity.       |
+| `attributes`    | Key/value pairs that never change during the lifetime of the entity.                                       |
+| `relationships` | Typed, directed edges to other entities, referenced by `uid`.                                              |
+
+Since UUID v7 embeds a millisecond timestamp, consumers can also approximately
+order entities by creation time.
+
+#### Attributes
+
+Attributes are properties about entities defined per entity type. For example,
+most entities have a navigational `id` attribute. How attributes are presented
+in OpenTelemetry signals is described in [Signal modeling](#signal-modeling).
+
+#### Relationships
+
+Relationships describe how one entity relates to another. Example relationships:
+
+| Relationship   | Targets     | Projected onto   | Meaning                                      |
+| -------------- | ----------- | ---------------- | -------------------------------------------- |
+| `part_of`      | Exactly one | Scope attributes | The source is contained by the target.       |
+| `runs_on`      | Exactly one | Scope attributes | The source is placed on the target resource. |
+| `member_of`    | Exactly one | Scope attributes | The source is a member of the target group.  |
+| `connected_to` | Any number  | Not projected    | Data flows from the source to the target.    |
+
+Relationships also influence telemetry signal modeling, see below.
+
 ### Signal modeling
-
-Every signal belongs to exactly one entity. Its resource, scope, and data point
-attributes are derived from that entity.
-
-Entity attribute keys are prefixed with the entity type when projected onto
-signals, and an entity's `uid` is projected as `<type>.uid`. For example, the
-`id` attribute of a `port` becomes `port.id`.
 
 #### Resource
 
@@ -245,16 +203,16 @@ Resource:
 
 #### Scope
 
-The scope name is the type of the entity the signal belongs to, and all metric
-sets registered to an entity are merged under one scope when reported.
+Every signal belongs to exactly one internal entity modeled on instrumentation
+scope. The scope name is the type of the entity the signal belongs to, and all
+metric sets registered to an entity are merged under one scope when reported.
 
-The scope attributes are built by walking the containment chain from below the
-resource down to the entity. Each entity in the chain contributes:
+The scope's attributes are derived from three places:
 
-1. its `uid`, if its type declares `scope_uid`,
-2. its scope attributes, and
-3. the scope attributes of its `runs_on` and `member_of` targets, as described
-   in [Relationships](#relationships).
+1. its `attributes`
+2. its `uid`, if it's an ephemeral entity that opts-in
+3. the `attributes` of its `part_of`, `runs_on` and `member_of` targets, as
+   described in [Relationships](#relationships).
 
 For example, a metric from any of a node's metric sets carries:
 
@@ -280,7 +238,7 @@ InstrumentationScope:
 
 #### Data point attributes
 
-Data point attributes come from two sources:
+Data point attributes are derived exclusively from Metric Sets including:
 
 - Registration attributes - Fixed when a metric set is registered. These are
   used when a metric measures one end of a connection, to identify the peer.
@@ -565,11 +523,6 @@ A hierarchical view is derived by grouping entities on their `part_of`
 relationships.
 
 ## Reference-level explanation
-
-### Changes to existing entities and metric sets
-
-Proposed changes to specific entities and metric sets have been removed from
-this RFC as an orthogonal concern, each of which can be evaluated independently.
 
 ### Entity declarations
 
