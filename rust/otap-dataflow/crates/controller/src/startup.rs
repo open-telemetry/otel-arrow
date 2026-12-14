@@ -489,11 +489,11 @@ fn terminal_status<E: Display>(
         // At least one writer may still hold its stream lock.
         return (1, None);
     }
-    if !output.drained {
+    if !output.drained || output.frames_refused != 0 || output.submissions_pending != 0 {
         let status = match result {
             Ok(()) => format!(
-                "Console output was incomplete: {} frame(s) were not written",
-                output.frames_pending
+                "Console output was incomplete: {} frame(s) were not written, {} refused, {} submission(s) unfinished",
+                output.frames_pending, output.frames_refused, output.submissions_pending
             ),
             Err(error) => format!("Pipeline failed to run: {error}"),
         };
@@ -1116,12 +1116,13 @@ groups:
             writer_failed: true,
             deadline_expired: false,
             frames_pending: 3,
+            ..ShutdownOutcome::default()
         };
         assert_eq!(
             terminal_status::<&str>(&Ok(()), writer_failed),
             (
                 1,
-                Some("Console output was incomplete: 3 frame(s) were not written".to_owned())
+                Some("Console output was incomplete: 3 frame(s) were not written, 0 refused, 0 submission(s) unfinished".to_owned())
             )
         );
         assert_eq!(
@@ -1134,6 +1135,7 @@ groups:
             writer_failed: false,
             deadline_expired: true,
             frames_pending: 2,
+            ..ShutdownOutcome::default()
         };
         assert_eq!(terminal_status::<&str>(&Ok(()), timed_out), (1, None));
 
@@ -1142,6 +1144,19 @@ groups:
             ..timed_out
         };
         assert_eq!(terminal_status(&Err("engine failed"), mixed), (1, None));
+
+        for incomplete in [
+            ShutdownOutcome {
+                frames_refused: 1,
+                ..drained
+            },
+            ShutdownOutcome {
+                submissions_pending: 1,
+                ..drained
+            },
+        ] {
+            assert_eq!(terminal_status::<&str>(&Ok(()), incomplete).0, 1);
+        }
     }
 
     /// Environment variable that turns `exit_status_child_process` into the child under test.

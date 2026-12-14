@@ -42,7 +42,7 @@
 //! - TODO: Better resource control
 
 use crate::error::Error;
-use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
+use crate::thread_task::{ThreadLocalTaskHandle, ThreadTracker, spawn_thread_local_task};
 use core_affinity::CoreId;
 use otel_arrow_dfe_admin::ControlPlane;
 use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
@@ -1351,12 +1351,14 @@ impl<
 
         let run_console_baseline = OutputService::stats();
         let mut final_console_report = None;
+        let workers = ThreadTracker::default();
         let result = self.run_pipelines(
             engine_config,
             run_mode,
             options,
             run_console_baseline,
             &mut final_console_report,
+            workers.clone(),
         );
 
         // Drained on every exit path, including the early error returns above the
@@ -1376,7 +1378,19 @@ impl<
                 )
             },
         );
-        let outcome = OutputService::drain(remaining_drain);
+        // Lifecycle exit notifications precede recovery/rollout cleanup and captured
+        // value destruction. Keep writers open until those actual workers finish,
+        // including on early errors, without extending the existing drain budget.
+        let console_deadline = Instant::now() + remaining_drain;
+        let result = if workers.wait_until(console_deadline) {
+            result
+        } else {
+            Err(Error::WorkerShutdownTimeout {
+                source: result.err().map(Box::new),
+            })
+        };
+        let outcome =
+            OutputService::drain(console_deadline.saturating_duration_since(Instant::now()));
         let result = if final_console_report.is_some() {
             Self::fold_console_output_result(result, outcome)
         } else {
@@ -1492,6 +1506,7 @@ impl<
         options: ControllerRunOptions,
         console_baseline: ServiceStats,
         final_console_report: &mut Option<(ServiceStats, Duration)>,
+        workers: ThreadTracker,
     ) -> Result<(), Error> {
         engine_config.validate().map_err(|error| match error {
             otel_arrow_dfe_config::error::Error::InvalidConfiguration { errors } => {
@@ -1766,6 +1781,7 @@ impl<
             telemetry_reporting_interval,
             memory_pressure_tx.clone(),
             engine_config.clone(),
+            workers,
         ));
 
         let controller_telemetry_guard = runtime.hold_controller_telemetry();
@@ -3756,6 +3772,7 @@ groups: {}
             writer_failed: true,
             deadline_expired: false,
             frames_pending: 7,
+            ..ShutdownOutcome::default()
         };
         let writer_only = Controller::<()>::fold_console_output_result(Ok(()), writer_failed)
             .expect_err("writer failure must fail the run");
@@ -3782,6 +3799,7 @@ groups: {}
             writer_failed: false,
             deadline_expired: true,
             frames_pending: 2,
+            ..ShutdownOutcome::default()
         };
         assert!(Controller::<()>::fold_console_output_result(Ok(()), timed_out).is_ok());
         let timed_out_engine =

@@ -11,6 +11,14 @@ use otel_arrow_dfe_config::topic::TopicBackendKind;
 /// Errors that can occur in the controller crate.
 #[derive(thiserror::Error, Debug, Diagnostic)]
 pub enum Error {
+    /// A controller worker could still emit output after the console shutdown budget.
+    #[error("Controller workers did not finish within the console shutdown deadline{detail}", detail = source.as_ref().map(|e| format!("; {e}")).unwrap_or_default())]
+    WorkerShutdownTimeout {
+        /// Preserve an earlier run error when worker teardown also times out.
+        #[source]
+        source: Option<Box<Error>>,
+    },
+
     /// Startup could not establish the configured stable state root.
     #[error(transparent)]
     StateDirectory(#[from] otel_arrow_dfe_engine::state_dir::StateDirectoryError),

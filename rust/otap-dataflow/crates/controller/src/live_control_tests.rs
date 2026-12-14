@@ -794,6 +794,7 @@ fn test_runtime_with_supplied_log_filter_and_topology(
             Duration::from_secs(1),
             memory_pressure_tx,
             config.clone(),
+            ThreadTracker::default(),
         )),
         log_filter_handle,
         log_filter,

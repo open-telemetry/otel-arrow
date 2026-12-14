@@ -68,10 +68,16 @@ including one with no console exporter configured, so live control cannot
 introduce the first `record_json` exporter into such a process.
 
 At the end of an engine run, the controller waits up to five seconds for
-accepted frames to be written and flushed. The process-wide writer threads
+detached pipeline and live-control workers to finish their cleanup and for
+accepted frames to be written and flushed, sharing the same deadline. A worker
+that outlives that deadline fails the run rather than silently losing its logs.
+The process-wide writer threads
 remain available for later runs in the same process. On final process shutdown,
 the engine attempts to drain and join them. Writer failures and incomplete
-drains are reported with the number of frames still pending.
+drains are reported with the number of frames still pending. Frames refused
+when the queues close and async submissions still waiting for capacity also
+make the final process exit unsuccessful, even if all accepted frames drained.
+Tracing callbacks never fall back to blocking console writes after shutdown.
 
 Only output submitted through this service receives the frame-integrity
 guarantee. Direct file-descriptor writes, child-process output, standalone
