@@ -387,6 +387,21 @@ struct DeclaredTopics<PData: 'static + Clone + Send + Sync + std::fmt::Debug> {
     inferred_mode_reports: Vec<InferredTopicModeReport>,
 }
 
+impl<PData: 'static + Clone + Send + Sync + std::fmt::Debug> DeclaredTopics<PData> {
+    fn topic_handles(&self) -> Vec<otel_arrow_dfe_engine::topic::TopicHandle<PData>> {
+        let mut by_name = BTreeMap::new();
+        for scope_bindings in self.bindings_by_scope.values() {
+            for binding in scope_bindings.values() {
+                let handle = binding.handle();
+                let _ = by_name
+                    .entry(handle.name().as_ref().to_owned())
+                    .or_insert_with(|| handle.clone());
+            }
+        }
+        by_name.into_values().collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferredTopicMode {
     Mixed,
@@ -1838,17 +1853,23 @@ impl<
         let engine_registry = controller_ctx.telemetry_registry();
         let engine_reporter = metrics_reporter.clone();
         let engine_metrics_memory_pressure_state = memory_pressure_state.clone();
+        let topic_handles = runtime.declared_topics().topic_handles();
         #[cfg(test)]
         let fail_final_console_metrics = options.fail_final_console_metrics;
         let mut monitor =
             otel_arrow_dfe_engine::engine_metrics::EngineMetricsMonitor::with_console_baseline(
-                engine_registry,
+                engine_registry.clone(),
                 engine_entity_key,
-                engine_reporter,
+                engine_reporter.clone(),
                 engine_metrics_memory_pressure_state,
                 console_baseline,
                 process_metrics_enabled,
             );
+        let mut topic_monitor = otel_arrow_dfe_engine::topic_metrics::TopicMetricsMonitor::new(
+            engine_registry,
+            engine_reporter,
+            topic_handles,
+        );
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
             admin_tracing_setup.clone(),
@@ -1865,6 +1886,15 @@ impl<
                             if fail_final_console_metrics {
                                 return Err(otel_arrow_dfe_telemetry::error::Error::MetricsCollectorNotRunning);
                             }
+                            if let Err(err) = topic_monitor
+                                .finish_reporting_until(Instant::now() + Duration::from_secs(5))
+                                .await
+                            {
+                                otel_warn!(
+                                    "topic.metrics.final_reporting.fail",
+                                    error = err.to_string()
+                                );
+                            }
                             return Self::finish_console_metrics(
                                 &mut monitor,
                                 OutputServiceConfig::default().shutdown_drain_deadline,
@@ -1875,6 +1905,13 @@ impl<
                             if let Err(err) = monitor.report() {
                                 otel_warn!(
                                     "engine.metrics.reporting.fail",
+                                    error = err.to_string()
+                                );
+                            }
+                            topic_monitor.update();
+                            if let Err(err) = topic_monitor.report() {
+                                otel_warn!(
+                                    "topic.metrics.reporting.fail",
                                     error = err.to_string()
                                 );
                             }
@@ -6577,5 +6614,132 @@ groups:
             let signals = TerminationSignals::register();
             drop(signals);
         });
+    }
+
+    #[test]
+    fn declared_topics_collects_unique_topic_handles() {
+        let yaml = r#"
+version: otel_dataflow/v1
+topics:
+  shared: {}
+groups:
+  g1:
+    topics:
+      local_t: {}
+    pipelines:
+      p1:
+        nodes:
+          recv:
+            type: "urn:test:receiver:example"
+            config: null
+          sink:
+            type: "urn:test:exporter:example"
+            config: null
+        connections:
+          - from: recv
+            to: sink
+"#;
+        let config = OtelDataflowSpec::from_yaml(yaml).expect("test config should parse");
+        let declared = Controller::<()>::declare_topics(&config).expect("topics should declare");
+        let names: Vec<String> = declared
+            .topic_handles()
+            .into_iter()
+            .map(|h| h.name().as_ref().to_owned())
+            .collect();
+        assert_eq!(names, vec!["global::shared", "group::g1::local_t"]);
+    }
+
+    #[test]
+    fn controller_reports_topic_metrics_in_telemetry_registry() {
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::controller_reports_topic_metrics_in_telemetry_registry",
+            );
+            return;
+        }
+
+        let (options, context_rx) = admin_shutdown_test_options();
+        let config = OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+engine:
+  http_admin:
+    bind_address: "127.0.0.1:0"
+  telemetry:
+    metrics_sampling_interval: "100ms"
+    logs:
+      providers:
+        global: noop
+        engine: noop
+        admin: noop
+        internal: noop
+  controller:
+    extensions:
+      observe_shutdown:
+        type: urn:test:extension:observe_shutdown
+topics:
+  ingress:
+    impl_selection: force_mixed
+    policies:
+      broadcast:
+        queue_capacity: 3
+groups: {}
+"#,
+        )
+        .expect("topic metrics controller test config");
+
+        let controller = thread::spawn(move || {
+            Controller::new(test_pipeline_factory()).run_forever_with_options(config, options)
+        });
+        let context = context_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller extension starts");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reported = loop {
+            let mut found = None;
+            context
+                .telemetry_registry
+                .visit_current_metrics(|desc, attrs, iter| {
+                    if desc.name != "topic.broadcast" {
+                        return;
+                    }
+                    let is_ingress = attrs
+                        .iter_attributes()
+                        .any(|(k, v)| k == "topic" && v.to_string_value() == "global::ingress");
+                    if !is_ingress {
+                        return;
+                    }
+                    let mut retained = None;
+                    let mut capacity = None;
+                    for (field, value) in iter {
+                        match field.name {
+                            "retained.messages" => retained = Some(value.to_u64_lossy()),
+                            "capacity" => capacity = Some(value.to_u64_lossy()),
+                            _ => {}
+                        }
+                    }
+                    if capacity == Some(4) {
+                        found = Some((retained, capacity));
+                    }
+                });
+            if let Some(metrics) = found {
+                break Ok(metrics);
+            }
+            if Instant::now() >= deadline {
+                break Err("timed out waiting for topic.broadcast in telemetry registry");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let _ = context.control_plane.shutdown_all(5);
+        let result = controller.join().expect("controller thread finishes");
+        result.expect("controller shuts down cleanly");
+
+        let (retained, capacity) =
+            reported.expect("topic metrics should appear in telemetry registry");
+        assert_eq!(retained, Some(0));
+        assert_eq!(capacity, Some(4));
+        std::process::exit(0);
     }
 }

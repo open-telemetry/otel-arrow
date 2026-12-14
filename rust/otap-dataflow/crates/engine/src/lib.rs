@@ -109,6 +109,7 @@ pub mod state_dir;
 pub mod terminal_state;
 pub mod testing;
 pub mod topic;
+pub mod topic_metrics;
 pub mod topology;
 pub mod wiring_contract;
 pub use node_local_scheduler::{WakeupError, WakeupSetOutcome};

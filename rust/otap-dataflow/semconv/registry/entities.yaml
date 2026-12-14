@@ -372,3 +372,34 @@ entities:
         type: NodeWithProtocolAttributeSet
         source: crates/core-nodes/src/receivers/syslog_cef_receiver/mod.rs
       scope_variant_of: otap.node
+- type: otap.topic
+  brief: An OTAP Dataflow topic telemetry entity.
+  stability: development
+  requirement_level: recommended
+  identity:
+  - ref: topic
+  annotations:
+    otap_dataflow:
+      scope_descriptor: topic.attrs
+      rust:
+        package: otel-arrow-dfe-engine
+        type: TopicAttributeSet
+        source: crates/engine/src/attributes.rs
+      parent_entities:
+      - otap.engine
+- type: otap.topic.balanced.group
+  brief: An OTAP Dataflow balanced topic consumer-group telemetry entity.
+  stability: development
+  requirement_level: recommended
+  identity:
+  - ref: topic
+  - ref: topic.group
+  annotations:
+    otap_dataflow:
+      scope_descriptor: topic.balanced.group.attrs
+      rust:
+        package: otel-arrow-dfe-engine
+        type: TopicBalancedGroupAttributeSet
+        source: crates/engine/src/attributes.rs
+      parent_entities:
+      - otap.topic

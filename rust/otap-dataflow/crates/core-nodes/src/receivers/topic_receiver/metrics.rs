@@ -7,7 +7,9 @@ use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::ReceiverMetrics;
-use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, HistogramNormal, Mmsc};
+use otel_arrow_dfe_telemetry::instrument::{
+    Counter, Gauge, HistogramDetailed, HistogramNormal, Mmsc,
+};
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MetricSet, MetricSetRegistrar, MetricSetSnapshot,
 };
@@ -103,6 +105,15 @@ pub struct TopicGeneralMetrics {
     pub downstream_backpressure_events: Counter<u64>,
 }
 
+/// Occupancy metrics for one broadcast topic subscriber.
+#[metric_set(name = "topic.broadcast.subscriber")]
+#[derive(Debug, Default, Clone)]
+pub struct TopicBroadcastSubscriberMetrics {
+    /// Unread messages still available within the retained ring window.
+    #[metric(unit = "{message}")]
+    pub unread_messages: Gauge<u64>,
+}
+
 /// Basic-resolution downstream blocking duration.
 #[metric_set(name = "receiver.topic.downstream.blocked")]
 #[derive(Debug, Default, Clone)]
@@ -190,13 +201,20 @@ pub struct TopicReceiverMetrics {
     pub bridge: MeasurementMetricSet<TopicBridgeMetrics>,
     /// General un-dimensioned metrics.
     pub general: MetricSet<TopicGeneralMetrics>,
+    /// Per-subscriber unread gauge, registered only for broadcast subscriptions.
+    pub broadcast_subscriber: Option<MetricSet<TopicBroadcastSubscriberMetrics>>,
     blocked_duration: Option<TopicBlockedDurationMetricSet>,
 }
 
 impl TopicReceiverMetrics {
-    /// Registers topic receiver metric sets for a pipeline node.
+    /// Registers topic receiver metric sets for a pipeline node, including broadcast
+    /// subscriber metrics when `is_broadcast` is true.
     #[must_use]
-    pub fn register(pipeline_ctx: &PipelineContext, topic_name: String) -> Self {
+    pub fn register_for_subscription(
+        pipeline_ctx: &PipelineContext,
+        topic_name: String,
+        is_broadcast: bool,
+    ) -> Self {
         let registrar = pipeline_ctx.metric_set_registrar_with_topic(topic_name.into());
         let interests = pipeline_ctx.node_interests();
         let duration_distribution = pipeline_ctx.node_duration_distribution();
@@ -209,9 +227,19 @@ impl TopicReceiverMetrics {
             lag_events: TopicLagEventMetrics::register(&registrar),
             bridge: TopicBridgeMetrics::register(&registrar),
             general: TopicGeneralMetrics::register(&registrar),
+            broadcast_subscriber: is_broadcast
+                .then(|| TopicBroadcastSubscriberMetrics::register(&registrar)),
             blocked_duration: interests.contains(Interests::NODE_LOCAL_DURATION).then(|| {
                 TopicBlockedDurationMetricSet::register(&registrar, duration_distribution)
             }),
+        }
+    }
+
+    /// Updates the broadcast subscriber's unread message gauge when present.
+    #[inline]
+    pub fn set_broadcast_unread_messages(&mut self, unread_messages: u64) {
+        if let Some(metrics) = &mut self.broadcast_subscriber {
+            metrics.unread_messages.set(unread_messages);
         }
     }
 
@@ -221,6 +249,9 @@ impl TopicReceiverMetrics {
         snapshots.extend(self.lag_events.terminal_snapshots());
         snapshots.extend(self.bridge.terminal_snapshots());
         snapshots.extend(self.general.terminal_snapshots());
+        if let Some(broadcast_subscriber) = &mut self.broadcast_subscriber {
+            snapshots.extend(broadcast_subscriber.terminal_snapshots());
+        }
         if let Some(blocked_duration) = &mut self.blocked_duration {
             snapshots.extend(blocked_duration.terminal_snapshots());
         }
@@ -236,6 +267,9 @@ impl TopicReceiverMetrics {
         reporter.report_measurement(&mut self.lag_events)?;
         reporter.report_measurement(&mut self.bridge)?;
         reporter.report(&mut self.general)?;
+        if let Some(broadcast_subscriber) = &mut self.broadcast_subscriber {
+            reporter.report(broadcast_subscriber)?;
+        }
         if let Some(blocked_duration) = &mut self.blocked_duration {
             blocked_duration.report(reporter)?;
         }
@@ -284,7 +318,7 @@ mod tests {
         let controller = ControllerContext::new(handle);
         let pipeline_ctx =
             controller.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
-        TopicReceiverMetrics::register(&pipeline_ctx, "test-topic".into())
+        TopicReceiverMetrics::register_for_subscription(&pipeline_ctx, "test-topic".into(), false)
     }
 
     /// Scenario: A topic receiver is instantiated and produces metrics for various events.
@@ -339,7 +373,11 @@ mod tests {
     #[test]
     fn receiver_boundary_records_topic_delivery() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS);
-        let mut metrics = TopicReceiverMetrics::register(&pipeline_ctx, "test-topic".into());
+        let mut metrics = TopicReceiverMetrics::register_for_subscription(
+            &pipeline_ctx,
+            "test-topic".into(),
+            false,
+        );
         let completed = metrics
             .boundary
             .processing()
@@ -376,7 +414,11 @@ mod tests {
                 Interests::NODE_LOCAL_DURATION,
                 tier,
             );
-            let mut metrics = TopicReceiverMetrics::register(&pipeline_ctx, "test-topic".into());
+            let mut metrics = TopicReceiverMetrics::register_for_subscription(
+                &pipeline_ctx,
+                "test-topic".into(),
+                false,
+            );
 
             assert!(metrics.record_downstream_blocked(Duration::from_millis(600)));
             assert_eq!(metrics.general.downstream_backpressure_events.get(), 1);
@@ -403,7 +445,11 @@ mod tests {
     #[test]
     fn downstream_blocking_duration_is_interest_gated() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::empty());
-        let mut metrics = TopicReceiverMetrics::register(&pipeline_ctx, "test-topic".into());
+        let mut metrics = TopicReceiverMetrics::register_for_subscription(
+            &pipeline_ctx,
+            "test-topic".into(),
+            false,
+        );
 
         assert!(metrics.record_downstream_blocked(Duration::from_millis(600)));
         assert_eq!(metrics.general.downstream_backpressure_events.get(), 1);
@@ -463,5 +509,41 @@ mod tests {
                 .iter()
                 .any(|snapshot| { snapshot.descriptor().name == "receiver.topic" })
         );
+    }
+
+    /// Scenario: A broadcast topic receiver records unread messages while a balanced receiver does not.
+    /// Guarantees: `topic.broadcast.subscriber.unread.messages` is emitted only for broadcast mode.
+    #[test]
+    fn broadcast_subscriber_unread_gauge_is_registered_only_for_broadcast() {
+        let handle = TelemetryRegistryHandle::new();
+        let controller = ControllerContext::new(handle);
+        let pipeline_ctx =
+            controller.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+
+        let mut balanced =
+            TopicReceiverMetrics::register_for_subscription(&pipeline_ctx, "t".into(), false);
+        balanced.set_broadcast_unread_messages(5);
+        assert!(
+            balanced
+                .terminal_snapshots()
+                .iter()
+                .all(|s| s.descriptor().name != "topic.broadcast.subscriber")
+        );
+
+        let mut broadcast =
+            TopicReceiverMetrics::register_for_subscription(&pipeline_ctx, "t".into(), true);
+        broadcast.set_broadcast_unread_messages(7);
+        let snapshots = broadcast.terminal_snapshots();
+        let sub_snapshot = snapshots
+            .iter()
+            .find(|s| s.descriptor().name == "topic.broadcast.subscriber")
+            .expect("broadcast subscriber snapshot should be present");
+        let metric_idx = sub_snapshot
+            .descriptor()
+            .metrics
+            .iter()
+            .position(|m| m.name == "unread.messages")
+            .expect("unread.messages metric should exist");
+        assert_eq!(sub_snapshot.get_metrics()[metric_idx].to_u64_lossy(), 7);
     }
 }
