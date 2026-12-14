@@ -658,9 +658,12 @@ pub(super) fn run(
         setup.probe = probe.clone();
         setup
     };
-    scanner_tx
-        .send(setup)
-        .map_err(|_| "discovery worker stopped")?;
+    if scanner_tx.send(setup).is_err() {
+        if cancel.is_cancelled() {
+            return Ok(WorkerExit::Stopped);
+        }
+        return Err("discovery worker stopped".into());
+    }
     ready.send(()).map_err(|_| "receiver stopped")?;
     #[cfg(test)]
     {

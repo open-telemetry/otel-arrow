@@ -149,7 +149,8 @@ impl local::Receiver<OtapPdata> for Receiver {
         let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
-                if let Ok(setup) = scanner_rx.blocking_recv()
+                if let Some(setup) =
+                    futures::executor::block_on(observations.receive_setup(scanner_rx))
                     && let Err(error) =
                         runtime_worker::discover(setup, observations, discovery_intake, cancel)
                 {

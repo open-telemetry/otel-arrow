@@ -160,6 +160,15 @@ pub(crate) struct Discovery<O> {
 }
 
 impl<O> Discovery<O> {
+    /// Cancellation must wake discovery even if the namespace owner still holds the setup sender.
+    pub(super) async fn receive_setup<T>(&self, setup: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => None,
+            result = setup => result.ok(),
+        }
+    }
+
     /// Stops traversal under backpressure without retaining filesystem handles.
     pub(crate) fn observe(&self, observation: O) -> Result<(), ChannelError> {
         block_on(self.observe_async(observation))
