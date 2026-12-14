@@ -77,7 +77,7 @@ use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_query_engine::{
     parser::default_parser_options,
     pipeline::{
-        Pipeline, PipelineOptions, SignalContext, SignalKind,
+        MetricTypeContext, Pipeline, PipelineOptions, SignalContext, SignalKind,
         routing::RouterExtType,
         state::{ExecutionCounters, ExecutionState},
     },
@@ -194,6 +194,10 @@ impl TransformProcessor {
                 let statement_lists = [
                     (ottl_config.log_statements.as_ref(), SignalKind::Logs),
                     (ottl_config.trace_statements.as_ref(), SignalKind::Traces),
+                    (
+                        ottl_config.metric_statements.as_ref(),
+                        SignalKind::Metrics(MetricTypeContext::All),
+                    ),
                 ];
 
                 for (statements, signal_kind) in statement_lists {
@@ -1411,6 +1415,102 @@ mod test {
                         &[
                             ("language", "ottl"),
                             ("signal", "traces"),
+                            ("outcome", "success"),
+                        ],
+                    ),
+                    Some(1)
+                );
+            });
+    }
+
+    /// Scenario: An OTTL `metric_statements` set statement transforms one incoming metrics message.
+    /// Guarantees: The metric's targeted field is updated and the operation is reported once as a
+    /// successful OTTL operation on the `metrics` signal.
+    #[test]
+    fn test_ottl_metric_statements() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let telemetry_registry = runtime.metrics_registry();
+        let metrics_reporter = runtime.metrics_reporter();
+        let processor = try_create_with_config(
+            json!({
+                "ottl": {
+                    "metric_statements": ["set(metric.name, \"renamed\")"]
+                }
+            }),
+            &runtime,
+        )
+        .expect("created processor");
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                let metric = Metric::build()
+                    .name("original")
+                    .data_gauge(Gauge::new(vec![NumberDataPoint::build().finish()]))
+                    .finish();
+                let otap_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(MetricsData {
+                    resource_metrics: vec![ResourceMetrics::new(
+                        Resource::default(),
+                        vec![ScopeMetrics::new(
+                            InstrumentationScope::default(),
+                            vec![metric.clone()],
+                        )],
+                    )],
+                }));
+
+                let pdata = OtapPdata::new_default(otap_batch.into());
+                ctx.process(Message::PData(pdata))
+                    .await
+                    .expect("no process error");
+
+                let out = ctx
+                    .drain_pdata()
+                    .await
+                    .into_iter()
+                    .map(OtapPdata::payload)
+                    .map(OtapArrowRecords::try_from_with_default)
+                    .map(Result::unwrap);
+                let otap_batch = out.into_iter().next().unwrap();
+                let result = otap_to_otlp(&otap_batch);
+
+                match result {
+                    OtlpProtoMessage::Metrics(metrics_data) => {
+                        assert_eq!(metrics_data.resource_metrics.len(), 1);
+                        assert_eq!(metrics_data.resource_metrics[0].scope_metrics.len(), 1);
+                        assert_eq!(
+                            &metrics_data.resource_metrics[0].scope_metrics[0].metrics[0],
+                            &Metric {
+                                name: "renamed".into(),
+                                ..metric
+                            }
+                        );
+                    }
+                    invalid => {
+                        panic!(
+                            "invalid signal type from output. Expected metrics, received {invalid:?}"
+                        )
+                    }
+                }
+
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter,
+                }))
+                .await
+                .expect("collect transform metrics");
+            })
+            .validate(|_ctx| async move {
+                telemetry_registry
+                    .flush_pending_metrics()
+                    .await
+                    .expect("flush transform metrics");
+
+                let points = transform_metric_points(&telemetry_registry);
+                assert_eq!(
+                    transform_metric_value(
+                        &points,
+                        "operations",
+                        &[
+                            ("language", "ottl"),
+                            ("signal", "metrics"),
                             ("outcome", "success"),
                         ],
                     ),
