@@ -606,7 +606,7 @@ EXP_HISTOGRAM_DP_EXEMPLAR_ATTRS
 | --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------- |
 | parent_id | UInt32      | Dict(u8), Dict(u16) | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to the corresponding \*\_DP_EXEMPLARS `id` column                   |
 | key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                              |
-| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=String, 2=Bool, 3=Int, 4=Double, 5=Bytes, 6=Array, 7=Map |
+| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=Str, 2=Int, 3=Double, 4=Bool, 5=Map, 6=Slice, 7=Bytes (see section 5.5.1) |
 | str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                      |
 | int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=3)                                                     |
 | double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=4)                                                      |
@@ -622,7 +622,7 @@ Applies to: RESOURCE_ATTRS / SCOPE_ATTRS / LOG_ATTRS / METRIC_ATTRS / SPAN_ATTRS
 | --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------- |
 | parent_id | UInt16      | -                   | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to parent table's `resource.id`, `scope.id`, or `id` column         |
 | key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                              |
-| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=String, 2=Bool, 3=Int, 4=Double, 5=Bytes, 6=Array, 7=Map |
+| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=Str, 2=Int, 3=Double, 4=Bool, 5=Map, 6=Slice, 7=Bytes (see section 5.5.1) |
 | str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                      |
 | int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=3)                                                     |
 | double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=4)                                                      |
