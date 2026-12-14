@@ -8,6 +8,7 @@ package arrow
 // DataPointBuilder is used to build Sum and Gauge data points.
 
 import (
+	"cmp"
 	"errors"
 	"sort"
 
@@ -393,7 +394,7 @@ func (a *NumberDataPointsByTimestampParentIDTypeValue) Sort(dps []DP) {
 					case pmetric.NumberDataPointValueTypeInt:
 						return dpsI.Orig.IntValue() < dpsJ.Orig.IntValue()
 					case pmetric.NumberDataPointValueTypeDouble:
-						return dpsI.Orig.DoubleValue() < dpsJ.Orig.DoubleValue()
+						return cmp.Less(dpsI.Orig.DoubleValue(), dpsJ.Orig.DoubleValue())
 					default:
 						return false
 					}
@@ -456,14 +457,14 @@ func (a *NumberDataPointsByTypeValueTimestampParentID) Sort(dps []DP) {
 					return dpsI.Orig.IntValue() < dpsJ.Orig.IntValue()
 				}
 			case pmetric.NumberDataPointValueTypeDouble:
-				if dpsI.Orig.DoubleValue() == dpsJ.Orig.DoubleValue() {
+				if c := cmp.Compare(dpsI.Orig.DoubleValue(), dpsJ.Orig.DoubleValue()); c == 0 {
 					if dpsI.Orig.Timestamp() == dpsJ.Orig.Timestamp() {
 						return dpsI.ParentID < dpsJ.ParentID
 					} else {
 						return dpsI.Orig.Timestamp() < dpsJ.Orig.Timestamp()
 					}
 				} else {
-					return dpsI.Orig.DoubleValue() < dpsJ.Orig.DoubleValue()
+					return c < 0
 				}
 			default:
 				if dpsI.Orig.Timestamp() == dpsJ.Orig.Timestamp() {
@@ -549,10 +550,10 @@ func (a *NumberDataPointsByTimestampTypeValueParentID) Sort(dps []DP) {
 						return dpsI.Orig.IntValue() < dpsJ.Orig.IntValue()
 					}
 				case pmetric.NumberDataPointValueTypeDouble:
-					if dpsI.Orig.DoubleValue() == dpsJ.Orig.DoubleValue() {
+					if c := cmp.Compare(dpsI.Orig.DoubleValue(), dpsJ.Orig.DoubleValue()); c == 0 {
 						return dpsI.ParentID < dpsJ.ParentID
 					} else {
-						return dpsI.Orig.DoubleValue() < dpsJ.Orig.DoubleValue()
+						return c < 0
 					}
 				default:
 					return dpsI.ParentID < dpsJ.ParentID
