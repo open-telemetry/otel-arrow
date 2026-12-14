@@ -795,6 +795,90 @@ fn unexpected_sink_failure_preserves_output_and_accounting() {
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 0);
 }
 
+/// Scenario: The sink rejects a buffered multiline record during drain after descriptor eviction.
+/// Guarantees: Resume cannot clear the terminal fault, replace the rejected output, or advance I/O or applied progress.
+#[test]
+fn drain_sink_rejection_is_sticky() {
+    let config = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 10,
+            mode: GroupingMode::End,
+        },
+        BoundaryPattern::compile("^END$", PatternMode::Text).unwrap(),
+    );
+    let mut s = scheduler(&[b"a\nEND\nb\nEND\nc\nEND\n"], 32, 64, 1, 1, config);
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    s.io.open_error = Some(libc::EACCES);
+    let io = (s.io.reads, s.io.metadata_calls);
+    s.stop_source_reads();
+    sink.blocked = false;
+    sink.reject = true;
+    s.resume_sink();
+
+    for _ in 0..2 {
+        let t = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(matches!(t.reason, Reason::Terminal(Fault::SinkRejected)));
+        assert!(s.sink_stopped);
+        let rejected = s.rejected.as_ref().unwrap();
+        assert_eq!(body(rejected), b"b\nEND");
+        let range = rejected.frame.range();
+        assert_eq!(range.start..range.end, 6..12);
+        let reader = s.readers[0].as_ref().unwrap();
+        let partial = reader.partial.as_ref().unwrap();
+        assert_eq!(s.slots, 1);
+        assert!(partial.used() + rejected.frame.retained_capacity() <= s.slot_bytes);
+        assert_eq!(reader.evidence.applied_offset, 0);
+        assert_eq!(sink.frames.len(), 1);
+        assert_eq!((s.io.reads, s.io.metadata_calls), io);
+        assert_eq!(s.io.open_error, Some(libc::EACCES));
+        sink.reject = false;
+        s.resume_sink();
+    }
+}
+
+/// Scenario: Draining buffered input encounters malformed UTF-8 before the end of the reader's retained bytes.
+/// Guarantees: The reader halts with its unfinished slot still charged, and no later record is emitted.
+#[test]
+fn drain_framing_failure_halts_reader() {
+    let mut config = line();
+    config.on_decode_error = OnDecodeError::Fail;
+    let mut s = scheduler(
+        &[b"ok\nbad\xff\nlater\n"],
+        32,
+        64,
+        1,
+        1,
+        FramingConfig::Line(config),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    s.stop_source_reads();
+    sink.blocked = false;
+    s.resume_sink();
+    assert!(matches!(
+        tick(&mut s, &mut sink, now).reason,
+        Reason::Framing(_)
+    ));
+    let reader = s.readers[0].as_ref().unwrap();
+    assert!(reader.read_state == ReadState::Halted);
+    assert!(reader.partial.as_ref().unwrap().unfinished());
+    assert_eq!(s.slots, 1);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+    assert_eq!(sink.frames.len(), 1);
+}
+
 /// Scenario: The least-recently-served handle owns unresolved batch progress.
 /// Guarantees: Descriptor pressure parks work until composition resolves the delta and notifies the scheduler.
 #[test]

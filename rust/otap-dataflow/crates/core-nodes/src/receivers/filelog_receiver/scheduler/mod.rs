@@ -739,13 +739,23 @@ impl<I: ReaderIo> Scheduler<I> {
                     turn.key = Some(reader.key);
                     let result =
                         self.process_input(id, &mut reader, now, sink, &mut cancel, &mut turn);
-                    self.readers[id] = Some(reader);
                     turn.reason = match result {
                         Ok(_) if sink.failed() => Reason::Terminal(Fault::SinkRejected),
                         Ok(reason) => reason,
                         Err(fault) => Reason::Terminal(fault),
                     };
-                    self.sink_stopped = matches!(turn.reason, Reason::Paused);
+                    match turn.reason {
+                        Reason::Terminal(fault) => self.terminal = Some(fault),
+                        Reason::Paused => self.sink_stopped = true,
+                        Reason::Framing(_) => {
+                            reader.read_state = ReadState::Halted;
+                            if reader.partial.as_ref().is_none_or(|p| !p.unfinished()) {
+                                self.release_slot(id, &mut reader);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.readers[id] = Some(reader);
                     self.drain_cursor = Some(id + usize::from(matches!(turn.reason, Reason::Idle)));
                     return turn;
                 }
