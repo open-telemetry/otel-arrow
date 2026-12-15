@@ -737,6 +737,15 @@ impl SubtractInitialEngine {
                         stats.dropped_initial += 1;
                     }
                     Entry::Occupied(mut occupied) => {
+                        let entry = occupied.get_mut();
+                        // Out-of-order points older than the cached start time would either
+                        // produce invalid `start_time > time` or trigger a spurious reset.
+                        if time_ns < entry.start_time_ns() {
+                            if let Some(act) = active.as_mut() {
+                                act.push_passthrough::<A>(&mut table, orig_start_opt, row);
+                            }
+                            continue;
+                        }
                         let act = ActiveState::get_or_init::<A>(
                             &mut active,
                             &common,
@@ -744,7 +753,6 @@ impl SubtractInitialEngine {
                             num_rows,
                             row,
                         );
-                        let entry = occupied.get_mut();
                         entry.mark();
                         if let Some(kf) = act.keep_flags.as_mut() {
                             kf.append(true);
@@ -3609,12 +3617,12 @@ mod tests {
         ]);
         assert_step(&mut proc, t0, non_mono.clone(), (0, 0, 0), Some(non_mono));
 
-        // Seed int (negative), double, type-switch, NaN-mid, and initial-NaN series.
+        // Seed int (negative, sub-1ms timestamp), double, type-switch, NaN-mid, and initial-NaN series.
         assert_step(
             &mut proc,
             t0,
             sum_b(vec![
-                num_dp(0, 10_000_000, tag("int"), -10),
+                num_dp(0, 100_000, tag("int"), -10),
                 num_dp_f64(0, 10_000_000, tag("dbl"), 20.0),
                 num_dp(0, 10_000_000, tag("sw"), 100),
                 num_dp_f64(0, 10_000_000, tag("nan"), 100.0),
@@ -3628,7 +3636,7 @@ mod tests {
         let (out2, s2) = run_batch(
             &mut proc,
             sum_b(vec![
-                num_dp(0, 20_000_000, tag("int"), -3),
+                num_dp(0, 300_000, tag("int"), -3),
                 num_dp_f64(0, 20_000_000, tag("dbl"), 35.0),
                 num_dp_f64(0, 20_000_000, tag("sw"), 120.0),
                 num_dp_f64(0, 20_000_000, tag("nan"), f64::NAN),
@@ -3646,7 +3654,7 @@ mod tests {
             panic!("expected Sum");
         };
         for (idx, exp_st, exp_val) in [
-            (0, 10_000_000, Value::AsInt(7)),
+            (0, 100_000, Value::AsInt(7)),
             (1, 10_000_000, Value::AsDouble(15.0)),
             (2, 19_000_000, Value::AsDouble(120.0)),
             (4, 19_000_000, Value::AsDouble(42.0)),
@@ -3680,6 +3688,59 @@ mod tests {
             sum_b(vec![num_dp(0, 40_000_000, tag("int"), -12)]),
             (0, 1, 0),
             Some(sum_b(vec![num_dp(0, 40_000_000, tag("int"), -12)])),
+        );
+    }
+
+    /// Scenario: Out-of-order cumulative Sum points arrive with timestamps earlier than the cached start time, with both lower and higher values, alone and alongside an in-order point.
+    /// Guarantees: Out-of-order points older than start_time_unix_nano pass through untouched without emitting start_time > time or triggering false resets, and subsequent in-order points keep the original baseline.
+    #[test]
+    fn test_out_of_order_timestamp_before_start_time_passes_through() {
+        let mut proc = test_processor(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let tag = |v: &str| vec![kv_str("s", v)];
+        let sum_b = |pts| one_batch(vec![sum_metric("ooo_sum", CUM, pts)]);
+
+        // 1. Seed at ts = 20ms with value 100.
+        assert_step(
+            &mut proc,
+            t0,
+            sum_b(vec![
+                num_dp(0, 20_000_000, tag("a"), 100),
+                num_dp(0, 20_000_000, tag("b"), 50),
+            ]),
+            (2, 0, 0),
+            None,
+        );
+
+        // 2. Standalone late batch with ts = 10ms (< 20ms): lower value (50) and higher value (150) both pass through untouched.
+        let late = sum_b(vec![
+            num_dp(0, 10_000_000, tag("a"), 50),
+            num_dp(0, 10_000_000, tag("b"), 150),
+        ]);
+        assert_step(&mut proc, t0, late.clone(), (0, 0, 0), Some(late));
+
+        // 3. Mixed batch: in-order point for "a" adjusts normally against baseline 100, while late point for "b" passes through.
+        assert_step(
+            &mut proc,
+            t0,
+            sum_b(vec![
+                num_dp(0, 30_000_000, tag("a"), 130),
+                num_dp(0, 15_000_000, tag("b"), 20),
+            ]),
+            (0, 1, 0),
+            Some(sum_b(vec![
+                num_dp(20_000_000, 30_000_000, tag("a"), 30),
+                num_dp(0, 15_000_000, tag("b"), 20),
+            ])),
+        );
+
+        // 4. Subsequent in-order point for "b" confirms baseline 50 and start_time 20ms were never corrupted.
+        assert_step(
+            &mut proc,
+            t0,
+            sum_b(vec![num_dp(0, 30_000_000, tag("b"), 75)]),
+            (0, 1, 0),
+            Some(sum_b(vec![num_dp(20_000_000, 30_000_000, tag("b"), 25)])),
         );
     }
 
