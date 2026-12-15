@@ -179,7 +179,7 @@ impl CompiledEndpoint {
             ));
         }
         let mut budget = Budget::new(limits.work);
-        let rules = flatten(&config.rules, limits, &mut budget)?;
+        let rules = compile_field_rules(&config.rules, limits, &mut budget)?;
         validate_event_name_rules(&rules, &mut budget)?;
         validate_container_rules(&rules, &mut budget)?;
         let mut overrides = Vec::new();
@@ -189,7 +189,7 @@ impl CompiledEndpoint {
         for (pattern, entry) in entries {
             validate_pattern(pattern)?;
             budget.charge(pattern.len())?;
-            let additions = flatten(&entry.rules, limits, &mut budget)?;
+            let additions = compile_field_rules(&entry.rules, limits, &mut budget)?;
             if entry.inherit_rules && count.saturating_add(rules.len()) > limits.rules {
                 return Err(MappingError::Limit("compiled rules"));
             }
@@ -528,12 +528,17 @@ fn validate_pattern(pattern: &str) -> Result<(), MappingError> {
     Ok(())
 }
 
-fn flatten(
+/// Validate individual rule definitions and compile their nested paths in declaration order.
+///
+/// Produces absolute paths without child-rule trees and enforces compilation safeguards.
+/// Defaults, targets and transform settings are validated here; event-value transforms
+/// are not executed. Cross-rule checks and override merging belong to endpoint compilation.
+fn compile_field_rules(
     source: &[FieldRule],
     limits: Limits,
     budget: &mut Budget,
 ) -> Result<Vec<CompiledRule>, MappingError> {
-    fn append(
+    fn compile_nested_rules(
         source: &[FieldRule],
         prefix: &[String],
         result: &mut Vec<CompiledRule>,
@@ -632,13 +637,13 @@ fn flatten(
                 allocation_work: before - budget.remaining(),
             });
             if let Some(children) = &rule.children {
-                append(children, &path, result, limits, budget)?;
+                compile_nested_rules(children, &path, result, limits, budget)?;
             }
         }
         Ok(())
     }
     let mut result = Vec::new();
-    append(source, &[], &mut result, limits, budget)?;
+    compile_nested_rules(source, &[], &mut result, limits, budget)?;
     Ok(result)
 }
 

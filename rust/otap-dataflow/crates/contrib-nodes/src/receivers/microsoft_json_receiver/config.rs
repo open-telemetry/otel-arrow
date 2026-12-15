@@ -819,9 +819,14 @@ impl FieldRule {
             || self.also.iter().any(|also| !also.target.is_drop())
     }
 
+    /// An explicit drop suppresses unmapped descendants, not explicit child mappings.
+    pub fn drops_unmapped_descendants(&self) -> bool {
+        self.target.as_ref().is_some_and(MappingTarget::is_drop)
+    }
+
     /// These policies apply to descendants even when dotted keys omit the parent object.
     pub fn constrains_descendants(&self) -> bool {
-        self.allowed_keys.is_some() || self.target.as_ref().is_some_and(MappingTarget::is_drop)
+        self.allowed_keys.is_some() || self.drops_unmapped_descendants()
     }
 
     /// Coercing an unconsumed container would replace it before child-rule traversal.

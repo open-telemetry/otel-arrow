@@ -9,8 +9,8 @@
 #![allow(dead_code)] // Runtime integration is deliberately deferred.
 
 use super::config::{
-    EventAction, EventNameValidation, ExpectedType, LengthExceeded, MappingTarget, OnMissing,
-    ScopeField, ScopeSplit, UnmappedMode, Validation, ValidationFailure, ValueTransform,
+    EventAction, EventNameValidation, ExpectedType, FieldRule, LengthExceeded, MappingTarget,
+    OnMissing, ScopeField, ScopeSplit, UnmappedMode, Validation, ValidationFailure, ValueTransform,
     split_dash_semver,
 };
 use super::data_limits::{Budget, Limits, inspect_json, json_size};
@@ -130,7 +130,7 @@ impl CompiledEndpoint {
             if let Some(target @ MappingTarget::EventName { .. }) = &rule.rule.target
                 && let Some(value) = resolve(event, &rule.path, &mut budget)?
             {
-                let value = validate(value, rule.rule.validate.as_ref(), &mut budget)?;
+                let value = validate_and_coerce(value, rule.rule.validate.as_ref(), &mut budget)?;
                 if let Some(value) = value {
                     selector = Some(event_name(target, &value, event, &mut budget, self.limits)?);
                     break;
@@ -223,9 +223,9 @@ impl CompiledEndpoint {
         };
         // Environment < header mappings < event mappings. Separate namespaces
         // prevent resource attributes from overwriting log attributes.
-        state.reserve(json_size(&state.output, state.remaining)?)?;
+        state.reserve_output_bytes(json_size(&state.output, state.remaining)?)?;
         for (key, value) in &self.env_resource_attrs {
-            state.attribute(true, key, value)?;
+            state.write_attribute(true, key, value)?;
         }
         for mapping in &self.config.header_mappings {
             let header = &mapping.header;
@@ -239,14 +239,14 @@ impl CompiledEndpoint {
                 } else {
                     value
                 };
-                state.target(&mapping.target, value, std::slice::from_ref(header), None)?;
+                state.write_target(&mapping.target, value, std::slice::from_ref(header), None)?;
             }
         }
-        let (body, _) = state.walk(&logical, &mut Vec::new(), rules, false)?;
+        let (body, _) = state.map_value(&logical, &mut Vec::new(), rules, false)?;
         state.output.body = body;
         if self.config.unmapped.mode == UnmappedMode::Attribute && !state.unmapped.is_empty() {
             let paths = Value::Array(std::mem::take(&mut state.unmapped));
-            state.attribute(false, &self.config.unmapped.attribute_key, &paths)?;
+            state.write_attribute(false, &self.config.unmapped.attribute_key, &paths)?;
         }
         if let Some(name) = &state.output.event_name {
             validate_name(name, &self.config.event_name_validation)?;
@@ -288,7 +288,7 @@ struct Mapper<'a> {
 }
 
 impl Mapper<'_> {
-    fn reserve(&mut self, bytes: usize) -> Result<(), MappingError> {
+    fn reserve_output_bytes(&mut self, bytes: usize) -> Result<(), MappingError> {
         self.budget.charge(bytes)?;
         self.remaining = self
             .remaining
@@ -297,7 +297,12 @@ impl Mapper<'_> {
         Ok(())
     }
 
-    fn attribute(&mut self, resource: bool, key: &str, value: &Value) -> Result<(), MappingError> {
+    fn write_attribute(
+        &mut self,
+        resource: bool,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), MappingError> {
         let exists = if resource {
             self.output.resource.contains_key(key)
         } else {
@@ -310,7 +315,7 @@ impl Mapper<'_> {
             self.attributes += 1;
         }
         let bytes = json_size(value, self.remaining)? + json_size(&key, self.remaining)? + 2;
-        self.reserve(bytes)?;
+        self.reserve_output_bytes(bytes)?;
         let attributes = if resource {
             &mut self.output.resource
         } else {
@@ -320,21 +325,76 @@ impl Mapper<'_> {
         Ok(())
     }
 
-    fn walk(
+    /// Map one value recursively, writing explicit targets directly to the staged log.
+    ///
+    /// The returned pair contains its unmapped body contribution and the retained
+    /// original source used for filtered_item_size. These are independent of target writes.
+    /// Mapped or dropped containers suppress unmapped descendants, but explicit child
+    /// rules still run. A mapped container retains its whole original source once;
+    /// a dropped container retains only descendants admitted by their own mappings.
+    /// Defaults, coercion, truncation and remapping never change the retained source.
+    fn map_value(
         &mut self,
         original: &Value,
         path: &mut Vec<String>,
         rules: &[CompiledRule],
-        mut suppress_unmapped: bool,
+        suppress_unmapped: bool,
     ) -> Result<(Option<Value>, Option<Value>), MappingError> {
+        let suppress_unmapped = self.apply_ancestor_constraints(path, rules, suppress_unmapped)?;
+        let replacement;
+        let mut value = if let Some(remap) = self.remap.filter(|_| path.as_slice() == ["iKey"]) {
+            replacement = Value::String(remap.to_owned());
+            &replacement
+        } else {
+            original
+        };
+        let matched = self.find_matching_rule(path, rules)?;
+        let validated;
+        if let Some(compiled) = matched {
+            let rule = &compiled.rule;
+            validated = self.validate_field(value, rule)?;
+            let Some(validated) = validated.as_ref() else {
+                return Ok((None, None));
+            };
+            let consumed = rule.consumes_value();
+            self.apply_rule_targets(compiled, validated, path)?;
+            if consumed {
+                if let Value::Object(map) = value {
+                    _ = self.map_object_fields(map, path, rules, true)?;
+                }
+                let retained = self.clone_source_for_size_tracking(path)?;
+                return Ok((None, retained));
+            }
+            if rule.drops_unmapped_descendants() {
+                if let Value::Object(map) = value {
+                    return self.map_object_fields(map, path, rules, true);
+                }
+                return Ok((None, None));
+            }
+            value = validated;
+        }
+        if let Value::Object(map) = value {
+            return self.map_object_fields(map, path, rules, suppress_unmapped);
+        }
+        if suppress_unmapped {
+            Ok((None, None))
+        } else {
+            self.handle_unmapped_value(value, path)
+        }
+    }
+
+    fn apply_ancestor_constraints(
+        &mut self,
+        path: &[String],
+        rules: &[CompiledRule],
+        mut suppress_unmapped: bool,
+    ) -> Result<bool, MappingError> {
         self.budget
             .charge(1 + path.iter().map(String::len).sum::<usize>())?;
-        let mut logical = Vec::new();
-        for part in path.iter().flat_map(|p| p.split('.')) {
-            if logical.len() >= self.endpoint.limits.depth {
+        for (depth, _) in path.iter().flat_map(|key| key.split('.')).enumerate() {
+            if depth >= self.endpoint.limits.depth {
                 return Err(MappingError::Limit("field path depth"));
             }
-            logical.push(part.to_owned());
         }
         // Flattened SDK keys must not bypass constraints on virtual parents.
         self.budget.charge(self.ancestor_constraints.len())?;
@@ -360,110 +420,98 @@ impl Mapper<'_> {
                     "unlisted flattened child key".into(),
                 ));
             }
-            suppress_unmapped |= container
-                .rule
-                .target
-                .as_ref()
-                .is_some_and(MappingTarget::is_drop);
+            suppress_unmapped |= container.rule.drops_unmapped_descendants();
         }
-        let replacement;
-        let mut value = if let Some(remap) = self.remap.filter(|_| path.as_slice() == ["iKey"]) {
-            replacement = Value::String(remap.to_owned());
-            &replacement
-        } else {
-            original
-        };
-        let mut matched = None;
-        for rule in rules {
-            if rule.matches(path, &mut self.budget)? {
-                matched = Some(rule);
-                break;
-            }
-        }
-        let validated;
-        if let Some(compiled) = matched {
-            let rule = &compiled.rule;
-            if let Some(keys) = &rule.allowed_keys {
-                // Configuration validation cannot know this event's runtime type.
-                let object = value.as_object().ok_or_else(|| {
-                    MappingError::Rejected("allowed_keys requires an object".into())
-                })?;
-                for key in object.keys() {
-                    if !allowed_child(keys, key, &mut self.budget)? {
-                        return Err(MappingError::Rejected(format!("unlisted child key {key}")));
-                    }
-                }
-            }
-            // Truncation must not change an identifier, including before an
-            // additional target's transform gets to inspect the source.
-            if rule
-                .validate
-                .as_ref()
-                .and_then(|v| v.max_length)
-                .is_some_and(|max| value.as_str().is_some_and(|raw| raw.len() > max))
-            {
-                self.budget.charge(rule.also.len() + 1)?;
-                if rule
-                    .target
-                    .iter()
-                    .chain(rule.also.iter().map(|also| &also.target))
-                    .any(|target| matches!(target, MappingTarget::TraceId | MappingTarget::SpanId))
-                {
-                    return Err(MappingError::Rejected(
-                        "identifier field length limit".into(),
-                    ));
-                }
-            }
-            validated = validate(value, rule.validate.as_ref(), &mut self.budget)?;
-            let Some(validated) = validated.as_ref() else {
-                return Ok((None, None));
-            };
-            let consumed = rule.consumes_value();
-            if let Some(target) = &rule.target {
-                self.target(target, validated, path, Some(compiled))?;
-            }
-            for also in &rule.also {
-                let transformed = match &also.transform {
-                    Some(transform) => Cow::Owned(
-                        transform_value(transform, validated, self.remaining, &mut self.budget)?
-                            .ok_or_else(|| {
-                                MappingError::Rejected(format!(
-                                    "transform cannot be applied at {}",
-                                    path.join(".")
-                                ))
-                            })?,
-                    ),
-                    None => Cow::Borrowed(validated),
-                };
-                self.target(&also.target, &transformed, path, Some(compiled))?;
-            }
-            if consumed {
-                if let Value::Object(map) = value {
-                    _ = self.children(map, path, rules, true)?;
-                }
-                let retained = self.retain(path)?;
-                return Ok((None, retained));
-            }
-            if rule.target.as_ref().is_some_and(MappingTarget::is_drop) {
-                // A dropped container can still have explicitly mapped children.
-                if let Value::Object(map) = value {
-                    return self.children(map, path, rules, true);
-                }
-                return Ok((None, None));
-            }
-            value = validated;
-        }
-        if let Value::Object(map) = value {
-            return self.children(map, path, rules, suppress_unmapped);
-        }
-        if suppress_unmapped {
-            Ok((None, None))
-        } else {
-            self.unmapped(value, path)
-        }
+        Ok(suppress_unmapped)
     }
 
-    fn retain(&mut self, path: &[String]) -> Result<Option<Value>, MappingError> {
+    fn find_matching_rule<'a>(
+        &mut self,
+        path: &[String],
+        rules: &'a [CompiledRule],
+    ) -> Result<Option<&'a CompiledRule>, MappingError> {
+        for rule in rules {
+            if rule.matches(path, &mut self.budget)? {
+                return Ok(Some(rule));
+            }
+        }
+        Ok(None)
+    }
+
+    fn validate_field(
+        &mut self,
+        value: &Value,
+        rule: &FieldRule,
+    ) -> Result<Option<Value>, MappingError> {
+        if let Some(keys) = &rule.allowed_keys {
+            // Configuration validation cannot know this event's runtime type.
+            let object = value
+                .as_object()
+                .ok_or_else(|| MappingError::Rejected("allowed_keys requires an object".into()))?;
+            for key in object.keys() {
+                if !allowed_child(keys, key, &mut self.budget)? {
+                    return Err(MappingError::Rejected(format!("unlisted child key {key}")));
+                }
+            }
+        }
+        // Truncation must not change an identifier, including before an
+        // additional target's transform gets to inspect the source.
+        if rule
+            .validate
+            .as_ref()
+            .and_then(|v| v.max_length)
+            .is_some_and(|max| value.as_str().is_some_and(|raw| raw.len() > max))
+        {
+            self.budget.charge(rule.also.len() + 1)?;
+            if rule
+                .target
+                .iter()
+                .chain(rule.also.iter().map(|also| &also.target))
+                .any(|target| matches!(target, MappingTarget::TraceId | MappingTarget::SpanId))
+            {
+                return Err(MappingError::Rejected(
+                    "identifier field length limit".into(),
+                ));
+            }
+        }
+        validate_and_coerce(value, rule.validate.as_ref(), &mut self.budget)
+    }
+
+    fn apply_rule_targets(
+        &mut self,
+        compiled: &CompiledRule,
+        value: &Value,
+        path: &[String],
+    ) -> Result<(), MappingError> {
+        let rule = &compiled.rule;
+        if let Some(target) = &rule.target {
+            self.write_target(target, value, path, Some(compiled))?;
+        }
+        for also in &rule.also {
+            let transformed = match &also.transform {
+                Some(transform) => Cow::Owned(
+                    transform_value(transform, value, self.remaining, &mut self.budget)?
+                        .ok_or_else(|| {
+                            MappingError::Rejected(format!(
+                                "transform cannot be applied at {}",
+                                path.join(".")
+                            ))
+                        })?,
+                ),
+                None => Cow::Borrowed(value),
+            };
+            self.write_target(&also.target, &transformed, path, Some(compiled))?;
+        }
+        Ok(())
+    }
+
+    /// Clone the original event value before defaults, coercion, truncation or remapping.
+    /// Return None when size tracking is disabled or the source path does not exist,
+    /// as with a newly injected default.
+    fn clone_source_for_size_tracking(
+        &mut self,
+        path: &[String],
+    ) -> Result<Option<Value>, MappingError> {
         if !self.endpoint.config.filtered_item_size {
             return Ok(None);
         }
@@ -479,12 +527,12 @@ impl Mapper<'_> {
         Ok(Some(value.clone()))
     }
 
-    fn children(
+    fn map_object_fields(
         &mut self,
         map: &Map<String, Value>,
         path: &mut Vec<String>,
         rules: &[CompiledRule],
-        dropped: bool,
+        suppress_unmapped: bool,
     ) -> Result<(Option<Value>, Option<Value>), MappingError> {
         let mut body = Map::new();
         let mut retained = Map::new();
@@ -492,10 +540,11 @@ impl Mapper<'_> {
         entries.sort_by_key(|(key, _)| *key);
         for (key, value) in entries {
             path.push(key.clone());
-            let (child_body, child_retained) = self.walk(value, path, rules, dropped)?;
+            let (child_body, child_retained) =
+                self.map_value(value, path, rules, suppress_unmapped)?;
             _ = path.pop();
-            if !dropped && let Some(value) = child_body {
-                self.reserve(json_size(key, self.remaining)? + 3)?;
+            if !suppress_unmapped && let Some(value) = child_body {
+                self.reserve_output_bytes(json_size(key, self.remaining)? + 3)?;
                 _ = body.insert(key.clone(), value);
             }
             if let Some(value) = child_retained {
@@ -505,11 +554,11 @@ impl Mapper<'_> {
         if path.is_empty() && self.endpoint.config.filtered_item_size {
             let size = json_size(&retained, self.budget.remaining())?;
             self.budget.charge(size)?;
-            self.attribute(false, "filtered_item_size", &Value::from(size))?;
+            self.write_attribute(false, "filtered_item_size", &Value::from(size))?;
         }
         // Preserve empty source objects rather than treating them as absent.
-        if map.is_empty() && !path.is_empty() && !dropped {
-            return self.unmapped(&Value::Object(Map::new()), path);
+        if map.is_empty() && !path.is_empty() && !suppress_unmapped {
+            return self.handle_unmapped_value(&Value::Object(Map::new()), path);
         }
         Ok((
             (!body.is_empty()).then_some(Value::Object(body)),
@@ -517,22 +566,25 @@ impl Mapper<'_> {
         ))
     }
 
-    fn unmapped(
+    fn handle_unmapped_value(
         &mut self,
         value: &Value,
         path: &[String],
     ) -> Result<(Option<Value>, Option<Value>), MappingError> {
         match self.endpoint.config.unmapped.mode {
             UnmappedMode::Body => {
-                self.reserve(json_size(value, self.remaining)?)?;
-                Ok((Some(value.clone()), self.retain(path)?))
+                self.reserve_output_bytes(json_size(value, self.remaining)?)?;
+                Ok((
+                    Some(value.clone()),
+                    self.clone_source_for_size_tracking(path)?,
+                ))
             }
             UnmappedMode::Attribute => {
                 if self.unmapped.len() >= self.endpoint.limits.attributes {
                     return Err(MappingError::Limit("unmapped paths"));
                 }
                 let path = path.join(".");
-                self.reserve(json_size(&path, self.remaining)? + 1)?;
+                self.reserve_output_bytes(json_size(&path, self.remaining)? + 1)?;
                 self.unmapped.push(Value::String(path));
                 Ok((None, None))
             }
@@ -540,7 +592,34 @@ impl Mapper<'_> {
         }
     }
 
-    fn target(
+    fn build_attribute_key(
+        &mut self,
+        key: Option<&str>,
+        prefix: Option<&str>,
+        path: &[String],
+        rule: Option<&CompiledRule>,
+    ) -> Result<String, MappingError> {
+        let source;
+        let destination = if let Some(key) = key {
+            key
+        } else {
+            self.budget
+                .charge(path.iter().map(|key| key.len() + 1).sum())?;
+            let start = rule
+                .and_then(|rule| rule.path.iter().position(|part| part == "*"))
+                .unwrap_or(0);
+            source = path
+                .iter()
+                .flat_map(|key| key.split('.'))
+                .skip(start)
+                .collect::<Vec<_>>()
+                .join(".");
+            &source
+        };
+        Ok(format!("{}{destination}", prefix.unwrap_or("")))
+    }
+
+    fn write_target(
         &mut self,
         target: &MappingTarget,
         value: &Value,
@@ -551,24 +630,8 @@ impl Mapper<'_> {
         match target {
             MappingTarget::Drop => {}
             MappingTarget::Attribute { key, prefix } | MappingTarget::Resource { key, prefix } => {
-                let source;
-                let destination = if let Some(key) = key {
-                    key.as_str()
-                } else {
-                    self.budget
-                        .charge(path.iter().map(|key| key.len() + 1).sum())?;
-                    let start = rule
-                        .and_then(|rule| rule.path.iter().position(|part| part == "*"))
-                        .unwrap_or(0);
-                    source = path
-                        .iter()
-                        .flat_map(|key| key.split('.'))
-                        .skip(start)
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    &source
-                };
-                let key = format!("{}{}", prefix.as_deref().unwrap_or(""), destination);
+                let key =
+                    self.build_attribute_key(key.as_deref(), prefix.as_deref(), path, rule)?;
                 let encoded;
                 let value = if value.is_object() || value.is_array() {
                     let size = json_size(value, self.remaining)?;
@@ -578,7 +641,7 @@ impl Mapper<'_> {
                 } else {
                     value
                 };
-                self.attribute(
+                self.write_attribute(
                     matches!(target, MappingTarget::Resource { .. }),
                     &key,
                     value,
@@ -592,26 +655,15 @@ impl Mapper<'_> {
                     &mut self.budget,
                     self.endpoint.limits,
                 )?;
-                self.reserve(json_size(&name, self.remaining)?)?;
+                self.reserve_output_bytes(json_size(&name, self.remaining)?)?;
                 self.output.event_name = Some(name);
             }
             MappingTarget::Timestamp | MappingTarget::ObservedTimestamp => {
                 if let Some(raw) = value.as_str() {
                     self.budget.charge(raw.len())?;
                 }
-                self.reserve(20)?;
-                let time = value
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|t| {
-                        u64::try_from(t.timestamp())
-                            .ok()?
-                            .checked_mul(1_000_000_000)?
-                            .checked_add(u64::from(t.timestamp_subsec_nanos()))
-                    })
-                    .ok_or_else(|| {
-                        MappingError::Rejected("invalid or out-of-range RFC 3339 timestamp".into())
-                    })?;
+                self.reserve_output_bytes(20)?;
+                let time = parse_timestamp_nanos(value)?;
                 if matches!(target, MappingTarget::Timestamp) {
                     self.output.time_unix_nano = Some(time);
                 } else {
@@ -620,13 +672,13 @@ impl Mapper<'_> {
             }
             MappingTarget::TraceId => {
                 if let Some(id) = hex_id(value)? {
-                    self.reserve(65)?;
+                    self.reserve_output_bytes(65)?;
                     self.output.trace_id = Some(id);
                 }
             }
             MappingTarget::SpanId => {
                 if let Some(id) = hex_id(value)? {
-                    self.reserve(33)?;
+                    self.reserve_output_bytes(33)?;
                     self.output.span_id = Some(id);
                 }
             }
@@ -634,7 +686,7 @@ impl Mapper<'_> {
                 if let Some(raw) = value.as_str() {
                     self.budget.charge(raw.len())?;
                 }
-                self.reserve(10)?;
+                self.reserve_output_bytes(10)?;
                 let flags = value
                     .as_u64()
                     .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
@@ -646,12 +698,12 @@ impl Mapper<'_> {
                 if let Some(raw) = value.as_str() {
                     self.budget.charge(raw.len().saturating_mul(2))?;
                 }
-                let key = scalar(value)
+                let key = string_value(value)
                     .ok_or_else(|| MappingError::Rejected("severity requires a scalar".into()))?;
                 let (number, text) = map
                     .get(&key)
                     .map_or((0, "UNSPECIFIED"), |e| (e.number, e.text.as_str()));
-                self.reserve(json_size(&text, self.remaining)?)?;
+                self.reserve_output_bytes(json_size(&text, self.remaining)?)?;
                 self.output.severity_number = Some(number);
                 self.output.severity_text = Some(text.to_owned());
             }
@@ -659,7 +711,7 @@ impl Mapper<'_> {
                 let raw = value
                     .as_str()
                     .ok_or_else(|| MappingError::Rejected("scope requires a string".into()))?;
-                self.reserve(json_size(&raw, self.remaining)?)?;
+                self.reserve_output_bytes(json_size(&raw, self.remaining)?)?;
                 match field {
                     ScopeField::Name => self.output.scope_name = Some(raw.to_owned()),
                     ScopeField::Version => self.output.scope_version = Some(raw.to_owned()),
@@ -681,6 +733,20 @@ impl Mapper<'_> {
     }
 }
 
+/// Parse RFC 3339 into unsigned OTLP nanoseconds, rejecting negative or overflowing times.
+fn parse_timestamp_nanos(value: &Value) -> Result<u64, MappingError> {
+    value
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|t| {
+            u64::try_from(t.timestamp())
+                .ok()?
+                .checked_mul(1_000_000_000)?
+                .checked_add(u64::from(t.timestamp_subsec_nanos()))
+        })
+        .ok_or_else(|| MappingError::Rejected("invalid or out-of-range RFC 3339 timestamp".into()))
+}
+
 pub(super) fn allowed_child(
     keys: &[String],
     key: &str,
@@ -697,7 +763,10 @@ pub(super) fn allowed_child(
     Ok(false)
 }
 
-fn validate(
+/// Validate a field, applying configured coercion and UTF-8-safe truncation.
+/// Return an owned value on success, None for a skipped type failure, or an explicit
+/// rejection/limit error. Existing numeric values retain their original precision.
+fn validate_and_coerce(
     value: &Value,
     validation: Option<&Validation>,
     budget: &mut Budget,
@@ -756,7 +825,9 @@ fn validate(
     Ok(Some(converted))
 }
 
-fn scalar(value: &Value) -> Option<String> {
+/// Render strings without JSON quotes, and numbers/booleans as their scalar text.
+/// Null, arrays and objects have no supported string value here.
+fn string_value(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -774,7 +845,7 @@ fn transform_value(
     budget.charge(json_size(value, budget.remaining())?)?;
     if let ValueTransform::Format { template } = transform {
         budget.charge(template.len().saturating_mul(2))?;
-        let Some(raw) = scalar(value) else {
+        let Some(raw) = string_value(value) else {
             return Ok(None);
         };
         let count = template.matches("{value}").count();
