@@ -76,7 +76,7 @@ path free of authentication plumbing.
   [Performance Considerations](#performance-considerations)).
 - Preserve the engine's performance model: no locks on the data-path hot path,
   no blocking I/O on the per-core async runtime.
-- Emit telemetry (success/failure counts, publish count, acquisition latency)
+- Emit telemetry (acquisition counts by outcome, acquisition duration)
   for operability.
 
 ## Non-Goals

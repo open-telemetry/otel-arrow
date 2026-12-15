@@ -63,7 +63,7 @@ standard OAuth 2.0 endpoints rather than Azure identity flows.
   token endpoint.
 - Preserve the engine's performance model: no locks on the data-path hot path,
   no blocking I/O on the per-core async runtime.
-- Emit telemetry (success/failure counts, publish count, acquisition latency)
+- Emit telemetry (acquisition counts by outcome, acquisition duration)
   for operability.
 
 ## Non-Goals
