@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arrow_array::types::{UInt8Type, UInt16Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
-    Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray, UInt8Array,
-    UInt16Array,
+    Float64Array, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    StructArray, UInt8Array, UInt16Array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
@@ -2795,4 +2795,74 @@ fn test_dict_eval_cache_memory_budget_and_fallback() {
             misses: 0,
         }
     );
+}
+
+/// Scenario: Evaluate positive and negated `LogAttribute`, `ResourceAttribute`, and `ScopeAttribute` policies against a zero-column `Logs` batch with an explicit non-zero row count (`num_rows = 3`).
+/// Guarantees: Transport-optimized ID decoding succeeds without panicking, positive attribute policies keep all 3 rows with `num_rows() == 3` intact, and negated attribute policies drop all 3 rows with accurate `PolicyMatchStats`.
+#[test]
+fn test_zero_column_non_empty_logs_batch_with_attribute_policies() {
+    let options = RecordBatchOptions::new().with_row_count(Some(3));
+    let root_rb =
+        RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+    let mut batch = OtapArrowRecords::Logs(Logs::default());
+    batch.set(ArrowPayloadType::Logs, root_rb).unwrap();
+
+    for selector in [
+        LogFieldSelector::LogAttribute(AttributePath::single("env")),
+        LogFieldSelector::ResourceAttribute(AttributePath::single("service.name")),
+        LogFieldSelector::ScopeAttribute(AttributePath::single("tier")),
+    ] {
+        let pos_engine = compile_engine(&[Policy::log_filter(
+            "drop_attr_present",
+            vec![LogMatcher {
+                field: selector.clone(),
+                predicate: Predicate::Exists,
+                negate: false,
+            }],
+            Action::Drop,
+        )]);
+        let mut scratch = EvaluationScratch::new();
+        let mut pos_stats = pos_engine.new_match_stats();
+        let pos_sel = pos_engine
+            .evaluate_filter(&batch, &mut scratch, Some(&mut pos_stats))
+            .unwrap();
+        assert_eq!(pos_sel.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(pos_stats.evaluated_rows(), 3);
+        assert_eq!(pos_stats.counts(), &[PolicyMatchCount::default()]);
+
+        let pos_out = pos_engine.evaluate(&batch, &mut scratch, None).unwrap();
+        assert_eq!(pos_out.kept_rows, 3);
+        assert_eq!(pos_out.dropped_rows, 0);
+        assert_eq!(
+            pos_out
+                .records
+                .unwrap()
+                .get(ArrowPayloadType::Logs)
+                .unwrap()
+                .num_rows(),
+            3
+        );
+
+        let neg_engine = compile_engine(&[Policy::log_filter(
+            "drop_attr_absent",
+            vec![LogMatcher {
+                field: selector,
+                predicate: Predicate::Exists,
+                negate: true,
+            }],
+            Action::Drop,
+        )]);
+        let mut neg_stats = neg_engine.new_match_stats();
+        let neg_out = neg_engine
+            .evaluate(&batch, &mut scratch, Some(&mut neg_stats))
+            .unwrap();
+        assert!(neg_out.records.is_none());
+        assert_eq!(neg_out.kept_rows, 0);
+        assert_eq!(neg_out.dropped_rows, 3);
+        assert_eq!(neg_stats.evaluated_rows(), 3);
+        assert_eq!(
+            neg_stats.counts(),
+            &[PolicyMatchCount { hits: 3, misses: 0 }]
+        );
+    }
 }
