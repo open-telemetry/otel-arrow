@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797361645865,
+  "lastUpdate": 1797363941806,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -111783,6 +111783,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/1cd6b7f23040e887c06e133686be58739c50aaa7"
         },
         "date": 1797361627147,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.18,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "pritishnahar@gmail.com",
+            "name": "Pritish Nahar",
+            "username": "pritishnahar95"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c8d1eacdd1ecc15c17170dc5b0ac68b6711a4a29",
+          "message": "docs(otap-dataflow): align resource enricher design doc with main (#5142)\n\n# Change summary\n\nUpdates\n[resource-enricher-processor.md](https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/docs/resource-enricher-processor.md)\n(merged in #3256) to match current `main`, and removes repeated content.\nNo new design decisions.\n\n**Align with `main`** (first commit):\n\n- **Paths and names:** the `k8s_metadata` extension moves to\n`crates/contrib-extensions/src/k8s_metadata/`. Config examples use the\n`groups:` key, the full extension URN, and the `metadata_lookup`\ncapability binding key.\n- **Build-time binding:** processors have no `start()` hook.\nCapabilities are resolved and index specs registered while the node is\nbuilt, before extension `start()` is spawned. The lifecycle, index-spec,\nand first-lookup-miss sections now describe that order.\n- **Engine dependencies:** group- and engine-scoped extensions link to\n#5114. How a binding resolves when an inner scope reuses an outer\nextension ID is left to #5114. Public read access to the peer address is\nlisted as required engine support, linking #3926 (today\n`pdata_context::Metadata::peer_addr()` is `pub(crate)`).\n- **Semantic conventions:** label and annotation paths use the singular\n`k8s.pod.label.<key>` / `k8s.pod.annotation.<key>` from the vendored\nregistry.\n- **Telemetry:** six flat processor counters become two\n`MeasurementMetricSet` counters with bounded outcome attributes, per\n`docs/telemetry/metrics-guide.md`.\n- **Accuracy fixes:** `apply_attribute_transform` writes the same value\nto every row, so per-resource writes need a dedicated builder;\n`filelog_receiver` does not emit k8s resource attributes today; the\nworkspace `kube` crate lacks the `runtime` feature; the live-reload\nexample now names processors that actually handle\n`NodeControlMsg::Config`.\n\n**Remove duplication** (second commit, editorial only): each topic now\nhas one home and other sections link to it. For example, the control\npath lives in Lifecycle, validation rules in Config rules, and scope\nbinding rules in Binding rules. The doc goes from 1,402 to 1,220 lines.\n\n## Related issue\n\n* Part of #3094\n\n## Validation\n\n* `markdownlint-cli2` with the repo config: 0 errors.\n* In-document anchors and relative links resolve; content is ASCII-only;\n`git diff --check` is clean.\n\n## User-facing changes\n\nNone. Documentation-only change under `docs/`.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-15T18:58:47Z",
+          "tree_id": "1c4d77688e74ef22af0e35b71c86e2c7f1b6ceee",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/c8d1eacdd1ecc15c17170dc5b0ac68b6711a4a29"
+        },
+        "date": 1797363922264,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
