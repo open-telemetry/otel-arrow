@@ -279,9 +279,11 @@ record parsing, candidate staging, native OTAP updates and sanitization. Neither
 measurement includes engine scheduling, output-channel delivery or receiver work.
 
 A separate current-thread scheduling probe processes 32 and 128 records, each
-at its configured input limit (about 64 KiB). It asserts another ready task makes
+at its configured input limit (about 64 KiB), plus a high-cardinality JSON
+attribute extraction case that crosses the 16-bit dictionary limit into native
+UTF-8 storage alongside repeated large values. It asserts another ready task makes
 progress and reports the longest processing poll and total batch time for each
-format. It includes transport-ID decoding, parser updates and sanitization, but
+workload. It includes transport-ID decoding, parser updates and sanitization, but
 not receiver or output-channel work. These measurements do not establish a
 hard latency bound. Processor tests separately cover atomic output and cancellation.
 

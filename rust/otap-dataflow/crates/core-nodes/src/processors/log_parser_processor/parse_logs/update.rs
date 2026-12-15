@@ -6,8 +6,9 @@
 use super::{AttrValue, Candidate, DataError, Parser};
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int32Builder,
-        Int64Array, RecordBatch, StringArray, StringBuilder, StructArray, TimestampNanosecondArray,
+        Array, ArrayRef, BinaryBuilder, BooleanArray, BooleanBuilder, DictionaryArray,
+        Float64Array, Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder,
+        RecordBatch, StringArray, StringBuilder, StructArray, TimestampNanosecondArray,
         TimestampNanosecondBuilder, UInt8Array, UInt8Builder, UInt16Array, UInt16Builder,
     },
     compute::cast,
@@ -19,7 +20,6 @@ use otel_arrow_dfe_pdata::{
         ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
         sanitize::CooperativeBudget,
     },
-    encode::record::attributes::StrKeysAttributesRecordBatchBuilder,
     error::Result,
     otlp::attributes::AttributeValueType,
     proto::opentelemetry::arrow::v1::ArrowPayloadType,
@@ -543,38 +543,518 @@ async fn resolve_log_ids(
     Ok((updated, row_ids, Some(old_to_new)))
 }
 
-// Tracks Arrow i32 byte offsets matching StrKeysAttributesRecordBatchBuilder's u16::MAX
-// dictionary cap so repeated dictionary entries are counted once until native fallback.
-struct ByteColBudget<'a> {
-    distinct: Option<HashSet<&'a [u8]>>,
+// Plans dictionary (u8/u16) vs native representation for byte/string columns and validates
+// Arrow's signed i32 offset limit upfront so column construction never triggers synchronous
+// dictionary-to-native replay.
+struct ByteColPlan<'a> {
+    dict: Option<(HashMap<&'a [u8], u16>, Vec<&'a [u8]>)>,
     dict_bytes: usize,
     total_bytes: usize,
+    count: usize,
 }
 
-impl<'a> ByteColBudget<'a> {
+impl<'a> ByteColPlan<'a> {
     fn new() -> Self {
         Self {
-            distinct: Some(HashSet::new()),
+            dict: Some((HashMap::new(), Vec::new())),
             dict_bytes: 0,
             total_bytes: 0,
+            count: 0,
         }
     }
 
     fn record(&mut self, value: &'a [u8]) -> Result<()> {
+        self.count += 1;
         self.total_bytes = self.total_bytes.saturating_add(value.len());
-        let Some(distinct) = &mut self.distinct else {
+        let Some((indices, values)) = &mut self.dict else {
             let _ = checked_string_bytes(self.total_bytes, 0)?;
             return Ok(());
         };
-        if distinct.insert(value) {
-            if distinct.len() > usize::from(u16::MAX) {
-                self.distinct = None;
+        if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(value) {
+            if values.len() > usize::from(u16::MAX) {
+                self.dict = None;
                 let _ = checked_string_bytes(self.total_bytes, 0)?;
                 return Ok(());
             }
             self.dict_bytes = checked_string_bytes(self.dict_bytes, value.len())?;
+            let idx = values.len() as u16;
+            values.push(value);
+            let _ = slot.insert(idx);
         }
         Ok(())
+    }
+}
+
+struct IntColPlan {
+    dict: Option<(HashMap<i64, u16>, Vec<i64>)>,
+    count: usize,
+}
+
+impl IntColPlan {
+    fn new() -> Self {
+        Self {
+            dict: Some((HashMap::new(), Vec::new())),
+            count: 0,
+        }
+    }
+
+    fn record(&mut self, value: i64) {
+        self.count += 1;
+        let Some((indices, values)) = &mut self.dict else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(value) {
+            if values.len() > usize::from(u16::MAX) {
+                self.dict = None;
+                return;
+            }
+            let idx = values.len() as u16;
+            values.push(value);
+            let _ = slot.insert(idx);
+        }
+    }
+}
+
+struct ExistingLogAttrs<'a> {
+    num_rows: usize,
+    parent_ids: MaybeDictArrayAccessor<'a, UInt16Array>,
+    keys: MaybeDictArrayAccessor<'a, StringArray>,
+    types: MaybeDictArrayAccessor<'a, UInt8Array>,
+    strs: Option<MaybeDictArrayAccessor<'a, StringArray>>,
+    ints: Option<MaybeDictArrayAccessor<'a, Int64Array>>,
+    doubles: Option<MaybeDictArrayAccessor<'a, Float64Array>>,
+    bools: Option<&'a BooleanArray>,
+    bytes: Option<ByteArrayAccessor<'a>>,
+    sers: Option<ByteArrayAccessor<'a>>,
+}
+
+impl<'a> ExistingLogAttrs<'a> {
+    fn try_new(existing: &'a RecordBatch) -> Result<Self> {
+        let req_col = |name: &str| {
+            existing
+                .column_by_name(name)
+                .ok_or_else(|| compute_err(format!("LogAttrs missing {name} column")))
+        };
+        Ok(Self {
+            num_rows: existing.num_rows(),
+            parent_ids: MaybeDictArrayAccessor::<UInt16Array>::try_new(req_col(
+                consts::PARENT_ID,
+            )?)?,
+            keys: MaybeDictArrayAccessor::<StringArray>::try_new(req_col(consts::ATTRIBUTE_KEY)?)?,
+            types: MaybeDictArrayAccessor::<UInt8Array>::try_new(req_col(consts::ATTRIBUTE_TYPE)?)?,
+            strs: existing
+                .column_by_name(consts::ATTRIBUTE_STR)
+                .map(MaybeDictArrayAccessor::<StringArray>::try_new)
+                .transpose()?,
+            ints: existing
+                .column_by_name(consts::ATTRIBUTE_INT)
+                .map(MaybeDictArrayAccessor::<Int64Array>::try_new)
+                .transpose()?,
+            doubles: existing
+                .column_by_name(consts::ATTRIBUTE_DOUBLE)
+                .map(MaybeDictArrayAccessor::<Float64Array>::try_new)
+                .transpose()?,
+            bools: existing
+                .column_by_name(consts::ATTRIBUTE_BOOL)
+                .map(|col| {
+                    col.as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| compute_err("LogAttrs bool column has unexpected type"))
+                })
+                .transpose()?,
+            bytes: existing
+                .column_by_name(consts::ATTRIBUTE_BYTES)
+                .map(ByteArrayAccessor::try_new)
+                .transpose()?,
+            sers: existing
+                .column_by_name(consts::ATTRIBUTE_SER)
+                .map(ByteArrayAccessor::try_new)
+                .transpose()?,
+        })
+    }
+
+    fn row_meta(
+        &self,
+        row: usize,
+        remap: Option<&HashMap<u16, u16>>,
+    ) -> Result<Option<(u16, &'a str, AttributeValueType)>> {
+        let (Some(raw_parent_id), Some(key), Some(raw_type)) = (
+            self.parent_ids.value_at(row),
+            self.keys.str_at(row),
+            self.types.value_at(row),
+        ) else {
+            return Ok(None);
+        };
+        let parent_id = match remap {
+            Some(remap) => match remap.get(&raw_parent_id) {
+                Some(&mapped) => mapped,
+                None => return Ok(None),
+            },
+            None => raw_parent_id,
+        };
+        let value_type = AttributeValueType::try_from(raw_type)
+            .map_err(|_| compute_err(format!("unsupported LogAttrs value type {raw_type}")))?;
+        Ok(Some((parent_id, key, value_type)))
+    }
+}
+
+enum StrColBuilder<'a> {
+    Dict8 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt8Builder,
+    },
+    Dict16 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(StringBuilder),
+}
+
+impl<'a> StrColBuilder<'a> {
+    async fn from_plan(
+        plan: ByteColPlan<'a>,
+        total_rows: usize,
+        allow_u8_dict: bool,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(StringBuilder::with_capacity(total_rows, plan.total_bytes));
+        };
+        let mut val_builder = StringBuilder::with_capacity(values.len(), plan.dict_bytes);
+        for val in values {
+            budget.consume(1, val.len()).await;
+            val_builder.append_value(
+                std::str::from_utf8(val).expect("planned string column contains valid UTF-8"),
+            );
+        }
+        let values: ArrayRef = Arc::new(val_builder.finish());
+        if allow_u8_dict && values.len() <= usize::from(u8::MAX) + 1 {
+            Self::Dict8 {
+                indices,
+                values,
+                keys: UInt8Builder::with_capacity(total_rows),
+            }
+        } else {
+            Self::Dict16 {
+                indices,
+                values,
+                keys: UInt16Builder::with_capacity(total_rows),
+            }
+        }
+    }
+
+    fn append_value(&mut self, value: &str) {
+        match self {
+            Self::Dict8 { indices, keys, .. } => {
+                keys.append_value(indices[value.as_bytes()] as u8);
+            }
+            Self::Dict16 { indices, keys, .. } => {
+                keys.append_value(indices[value.as_bytes()]);
+            }
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict8 { keys, .. } => keys.append_null(),
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict8 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt8Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum BinColBuilder<'a> {
+    Dict16 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(BinaryBuilder),
+}
+
+impl<'a> BinColBuilder<'a> {
+    async fn from_plan(
+        plan: ByteColPlan<'a>,
+        total_rows: usize,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(BinaryBuilder::with_capacity(total_rows, plan.total_bytes));
+        };
+        let mut val_builder = BinaryBuilder::with_capacity(values.len(), plan.dict_bytes);
+        for val in values {
+            budget.consume(1, val.len()).await;
+            val_builder.append_value(val);
+        }
+        Self::Dict16 {
+            indices,
+            values: Arc::new(val_builder.finish()),
+            keys: UInt16Builder::with_capacity(total_rows),
+        }
+    }
+
+    fn append_value(&mut self, value: &[u8]) {
+        match self {
+            Self::Dict16 { indices, keys, .. } => keys.append_value(indices[value]),
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum IntColBuilder {
+    Dict16 {
+        indices: HashMap<i64, u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(Int64Builder),
+}
+
+impl IntColBuilder {
+    async fn from_plan(
+        plan: IntColPlan,
+        total_rows: usize,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(Int64Builder::with_capacity(total_rows));
+        };
+        let mut val_builder = Int64Builder::with_capacity(values.len());
+        for val in values {
+            budget.consume(1, size_of::<i64>()).await;
+            val_builder.append_value(val);
+        }
+        Self::Dict16 {
+            indices,
+            values: Arc::new(val_builder.finish()),
+            keys: UInt16Builder::with_capacity(total_rows),
+        }
+    }
+
+    fn append_value(&mut self, value: i64) {
+        match self {
+            Self::Dict16 { indices, keys, .. } => keys.append_value(indices[&value]),
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum LogAttrCell<'a> {
+    Empty,
+    Str(&'a str),
+    Int(i64),
+    Double(f64),
+    Bool(bool),
+    Bytes(&'a [u8]),
+    Map(&'a [u8]),
+    Slice(&'a [u8]),
+}
+
+struct CooperativeLogAttrsBuilder<'a> {
+    parent_ids: UInt16Builder,
+    keys: StrColBuilder<'a>,
+    types: UInt8Builder,
+    strs: Option<StrColBuilder<'a>>,
+    ints: Option<IntColBuilder>,
+    doubles: Option<Float64Builder>,
+    bools: Option<BooleanBuilder>,
+    bytes: Option<BinColBuilder<'a>>,
+    sers: Option<BinColBuilder<'a>>,
+}
+
+impl<'a> CooperativeLogAttrsBuilder<'a> {
+    fn append(&mut self, parent_id: u16, key: &str, cell: LogAttrCell<'_>) {
+        let value_type = match cell {
+            LogAttrCell::Empty => AttributeValueType::Empty,
+            LogAttrCell::Str(_) => AttributeValueType::Str,
+            LogAttrCell::Int(_) => AttributeValueType::Int,
+            LogAttrCell::Double(_) => AttributeValueType::Double,
+            LogAttrCell::Bool(_) => AttributeValueType::Bool,
+            LogAttrCell::Bytes(_) => AttributeValueType::Bytes,
+            LogAttrCell::Map(_) => AttributeValueType::Map,
+            LogAttrCell::Slice(_) => AttributeValueType::Slice,
+        };
+        self.parent_ids.append_value(parent_id);
+        self.keys.append_value(key);
+        self.types.append_value(value_type as u8);
+        if let Some(c) = &mut self.strs {
+            match cell {
+                LogAttrCell::Str(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.ints {
+            match cell {
+                LogAttrCell::Int(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.doubles {
+            match cell {
+                LogAttrCell::Double(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.bools {
+            match cell {
+                LogAttrCell::Bool(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.bytes {
+            match cell {
+                LogAttrCell::Bytes(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.sers {
+            match cell {
+                LogAttrCell::Map(v) | LogAttrCell::Slice(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<RecordBatch> {
+        let mut fields = Vec::with_capacity(9);
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(9);
+        let parent_id: ArrayRef = Arc::new(self.parent_ids.finish());
+        fields.push(
+            Field::new(consts::PARENT_ID, parent_id.data_type().clone(), false)
+                .with_plain_encoding(),
+        );
+        columns.push(parent_id);
+
+        let keys = self.keys.finish()?;
+        fields.push(Field::new(
+            consts::ATTRIBUTE_KEY,
+            keys.data_type().clone(),
+            false,
+        ));
+        columns.push(keys);
+
+        let types: ArrayRef = Arc::new(self.types.finish());
+        fields.push(Field::new(
+            consts::ATTRIBUTE_TYPE,
+            types.data_type().clone(),
+            false,
+        ));
+        columns.push(types);
+
+        if let Some(strs) = self.strs {
+            let arr = strs.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_STR,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(ints) = self.ints {
+            let arr = ints.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_INT,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(mut doubles) = self.doubles {
+            let arr: ArrayRef = Arc::new(doubles.finish());
+            fields.push(Field::new(
+                consts::ATTRIBUTE_DOUBLE,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(mut bools) = self.bools {
+            let arr: ArrayRef = Arc::new(bools.finish());
+            fields.push(Field::new(
+                consts::ATTRIBUTE_BOOL,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(bytes) = self.bytes {
+            let arr = bytes.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_BYTES,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(sers) = self.sers {
+            let arr = sers.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_SER,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_error)
     }
 }
 
@@ -586,27 +1066,27 @@ async fn update_log_attributes<'a>(
 ) -> Result<(RecordBatch, Option<RecordBatch>)> {
     let (updated_output, row_ids, parent_id_remap) =
         resolve_log_ids(output, candidates, budget).await?;
-    let mut builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
-    let (mut key_budget, mut str_budget, mut bytes_budget, mut ser_budget) = (
-        ByteColBudget::new(),
-        ByteColBudget::new(),
-        ByteColBudget::new(),
-        ByteColBudget::new(),
-    );
 
+    let existing = match existing_attrs {
+        Some(rb)
+            if rb.num_rows() > 0 && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty) =>
+        {
+            Some(ExistingLogAttrs::try_new(rb)?)
+        }
+        _ => None,
+    };
+
+    let mut overridden: HashSet<(u16, &'a str)> = HashSet::new();
+    let mut unpacked_keys: HashSet<(u16, &'a str)> = HashSet::new();
     let mut preserved_existing: HashSet<(u16, &'a str)> = HashSet::new();
-
-    if let Some(existing) = existing_attrs
-        && existing.num_rows() > 0
-        && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty)
-    {
+    if existing.is_some() {
         let explicit_cap: usize = candidates.iter().map(|c| c.explicit_attrs).sum();
         let unpacked_cap: usize = candidates
             .iter()
             .map(|c| c.attributes.len() - c.explicit_attrs)
             .sum();
-        let mut overridden: HashSet<(u16, &str)> = HashSet::with_capacity(explicit_cap);
-        let mut unpacked_keys: HashSet<(u16, &str)> = HashSet::with_capacity(unpacked_cap);
+        overridden.reserve(explicit_cap);
+        unpacked_keys.reserve(unpacked_cap);
         for (row, candidate) in candidates.iter().enumerate() {
             if candidate.attributes.is_empty() {
                 continue;
@@ -621,140 +1101,86 @@ async fn update_log_attributes<'a>(
                 }
             }
         }
+    }
 
-        let req_col = |name: &str| {
-            existing
-                .column_by_name(name)
-                .ok_or_else(|| compute_err(format!("LogAttrs missing {name} column")))
-        };
-        let parent_ids =
-            MaybeDictArrayAccessor::<UInt16Array>::try_new(req_col(consts::PARENT_ID)?)?;
-        let keys = MaybeDictArrayAccessor::<StringArray>::try_new(req_col(consts::ATTRIBUTE_KEY)?)?;
-        let types =
-            MaybeDictArrayAccessor::<UInt8Array>::try_new(req_col(consts::ATTRIBUTE_TYPE)?)?;
-        let strs = existing
-            .column_by_name(consts::ATTRIBUTE_STR)
-            .map(MaybeDictArrayAccessor::<StringArray>::try_new)
-            .transpose()?;
-        let ints = existing
-            .column_by_name(consts::ATTRIBUTE_INT)
-            .map(MaybeDictArrayAccessor::<Int64Array>::try_new)
-            .transpose()?;
-        let doubles = existing
-            .column_by_name(consts::ATTRIBUTE_DOUBLE)
-            .map(MaybeDictArrayAccessor::<Float64Array>::try_new)
-            .transpose()?;
-        let bools = existing
-            .column_by_name(consts::ATTRIBUTE_BOOL)
-            .map(|col| {
-                col.as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .ok_or_else(|| compute_err("LogAttrs bool column has unexpected type"))
-            })
-            .transpose()?;
-        let bytes = existing
-            .column_by_name(consts::ATTRIBUTE_BYTES)
-            .map(ByteArrayAccessor::try_new)
-            .transpose()?;
-        let sers = existing
-            .column_by_name(consts::ATTRIBUTE_SER)
-            .map(ByteArrayAccessor::try_new)
-            .transpose()?;
+    // Pass 1: cooperatively determine surviving row count, collisions, dictionary vs native
+    // layouts, and Arrow i32 byte budgets before allocating output column buffers.
+    let mut total_rows = 0usize;
+    let mut key_plan = ByteColPlan::new();
+    let mut str_plan = ByteColPlan::new();
+    let mut int_plan = IntColPlan::new();
+    let mut double_count = 0usize;
+    let mut bool_count = 0usize;
+    let mut bytes_plan = ByteColPlan::new();
+    let mut ser_plan = ByteColPlan::new();
 
-        for row in 0..existing.num_rows() {
-            budget.consume(1, 0).await;
-            let (Some(raw_parent_id), Some(key), Some(raw_type)) = (
-                parent_ids.value_at(row),
-                keys.str_at(row),
-                types.value_at(row),
-            ) else {
+    if let Some(existing) = &existing {
+        for row in 0..existing.num_rows {
+            let Some((parent_id, key, value_type)) =
+                existing.row_meta(row, parent_id_remap.as_ref())?
+            else {
+                budget.consume(1, 0).await;
                 continue;
             };
-            let parent_id = match &parent_id_remap {
-                Some(remap) => match remap.get(&raw_parent_id) {
-                    Some(&mapped) => mapped,
-                    None => continue,
-                },
-                None => raw_parent_id,
-            };
             if overridden.contains(&(parent_id, key)) {
+                budget.consume(1, 0).await;
                 continue;
             }
             if unpacked_keys.contains(&(parent_id, key)) {
                 let _ = preserved_existing.insert((parent_id, key));
             }
-            let value_type = AttributeValueType::try_from(raw_type)
-                .map_err(|_| compute_err(format!("unsupported LogAttrs value type {raw_type}")))?;
-            key_budget.record(key.as_bytes())?;
-            builder.append_parent_id(&parent_id);
-            builder.append_key(key);
-            budget.consume(0, key.len()).await;
-            // OTAP omits all-default str, int, double, and bytes columns
-            // (`default_values_optional: true`), so missing columns or null
-            // slots resolve to each type's default rather than `Empty`.
-            match value_type {
-                AttributeValueType::Empty => builder.any_values_builder.append_empty(),
+            total_rows += 1;
+            key_plan.record(key.as_bytes())?;
+            let val_bytes = match value_type {
+                AttributeValueType::Empty => 0,
                 AttributeValueType::Str => {
-                    let value = strs
+                    let value = existing
+                        .strs
                         .as_ref()
                         .and_then(|col| col.str_at(row))
                         .unwrap_or_default();
-                    str_budget.record(value.as_bytes())?;
-                    budget.consume(0, value.len()).await;
-                    builder.any_values_builder.append_str(value.as_bytes());
+                    str_plan.record(value.as_bytes())?;
+                    value.len()
                 }
-                AttributeValueType::Int => builder.any_values_builder.append_int(
-                    ints.as_ref()
-                        .and_then(|col| col.value_at(row))
-                        .unwrap_or_default(),
-                ),
-                AttributeValueType::Double => builder.any_values_builder.append_double(
-                    doubles
-                        .as_ref()
-                        .and_then(|col| col.value_at(row))
-                        .unwrap_or_default(),
-                ),
+                AttributeValueType::Int => {
+                    int_plan.record(
+                        existing
+                            .ints
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    );
+                    0
+                }
+                AttributeValueType::Double => {
+                    double_count += 1;
+                    0
+                }
                 AttributeValueType::Bool => {
-                    if let Some(value) = bools
-                        .filter(|col| col.is_valid(row))
-                        .map(|col| col.value(row))
-                    {
-                        builder.any_values_builder.append_bool(value);
-                    } else {
-                        builder.any_values_builder.append_empty();
+                    if existing.bools.is_some_and(|col| col.is_valid(row)) {
+                        bool_count += 1;
                     }
+                    0
                 }
                 AttributeValueType::Bytes => {
-                    let value = bytes
+                    let value = existing
+                        .bytes
                         .as_ref()
                         .and_then(|col| col.slice_at(row))
                         .unwrap_or_default();
-                    bytes_budget.record(value)?;
-                    budget.consume(0, value.len()).await;
-                    builder.any_values_builder.append_bytes(value);
+                    bytes_plan.record(value)?;
+                    value.len()
                 }
                 AttributeValueType::Map | AttributeValueType::Slice => {
-                    if let Some(value) = sers.as_ref().and_then(|col| col.slice_at(row)) {
-                        ser_budget.record(value)?;
-                        budget.consume(0, value.len()).await;
-                        if matches!(value_type, AttributeValueType::Map) {
-                            builder.any_values_builder.append_map(value);
-                        } else {
-                            builder.any_values_builder.append_slice(value);
-                        }
+                    if let Some(value) = existing.sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        ser_plan.record(value)?;
+                        value.len()
                     } else {
-                        builder.any_values_builder.append_empty();
+                        0
                     }
                 }
-            }
-        }
-        for entry in overridden {
-            budget.consume(1, 0).await;
-            let _ = entry;
-        }
-        for entry in unpacked_keys {
-            budget.consume(1, 0).await;
-            let _ = entry;
+            };
+            budget.consume(1, key.len() + val_bytes).await;
         }
     }
 
@@ -770,44 +1196,175 @@ async fn update_log_attributes<'a>(
                 budget.consume(1, 0).await;
                 continue;
             }
-            key_budget.record(key.as_bytes())?;
-            budget.consume(1, key.len()).await;
-            builder.append_parent_id(&parent_id);
-            builder.append_key(key.as_ref());
-            match value {
+            total_rows += 1;
+            key_plan.record(key.as_bytes())?;
+            let val_bytes = match value {
                 AttrValue::Str(s) => {
-                    str_budget.record(s.as_bytes())?;
-                    budget.consume(0, s.len()).await;
-                    builder.any_values_builder.append_str(s.as_bytes());
+                    str_plan.record(s.as_bytes())?;
+                    s.len()
                 }
-                AttrValue::Int(v) => builder.any_values_builder.append_int(*v),
-                AttrValue::Double(v) => builder.any_values_builder.append_double(*v),
-                AttrValue::Bool(v) => builder.any_values_builder.append_bool(*v),
-                AttrValue::Map(b) => {
-                    ser_budget.record(b.as_ref())?;
-                    budget.consume(0, b.len()).await;
-                    builder.any_values_builder.append_map(b.as_ref());
+                AttrValue::Int(v) => {
+                    int_plan.record(*v);
+                    0
                 }
-                AttrValue::Slice(b) => {
-                    ser_budget.record(b.as_ref())?;
-                    budget.consume(0, b.len()).await;
-                    builder.any_values_builder.append_slice(b.as_ref());
+                AttrValue::Double(_) => {
+                    double_count += 1;
+                    0
                 }
-            }
+                AttrValue::Bool(_) => {
+                    bool_count += 1;
+                    0
+                }
+                AttrValue::Map(b) | AttrValue::Slice(b) => {
+                    ser_plan.record(b.as_ref())?;
+                    b.len()
+                }
+            };
+            budget.consume(1, key.len() + val_bytes).await;
         }
     }
-    for entry in preserved_existing {
-        budget.consume(1, 0).await;
-        let _ = entry;
+
+    if total_rows == 0 {
+        return Ok((updated_output, None));
     }
 
-    let attrs_batch = builder.finish().map_err(arrow_error)?;
+    // Pass 2: build each column directly in its planned representation (dictionary or native)
+    // with preallocated capacity and cooperative yielding on every row and byte copy.
+    let mut builder = CooperativeLogAttrsBuilder {
+        parent_ids: UInt16Builder::with_capacity(total_rows),
+        keys: StrColBuilder::from_plan(key_plan, total_rows, true, budget).await,
+        types: UInt8Builder::with_capacity(total_rows),
+        strs: if str_plan.count > 0 {
+            Some(StrColBuilder::from_plan(str_plan, total_rows, false, budget).await)
+        } else {
+            None
+        },
+        ints: if int_plan.count > 0 {
+            Some(IntColBuilder::from_plan(int_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+        doubles: (double_count > 0).then(|| Float64Builder::with_capacity(total_rows)),
+        bools: (bool_count > 0).then(|| BooleanBuilder::with_capacity(total_rows)),
+        bytes: if bytes_plan.count > 0 {
+            Some(BinColBuilder::from_plan(bytes_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+        sers: if ser_plan.count > 0 {
+            Some(BinColBuilder::from_plan(ser_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+    };
+
+    if let Some(existing) = &existing {
+        for row in 0..existing.num_rows {
+            let Some((parent_id, key, value_type)) =
+                existing.row_meta(row, parent_id_remap.as_ref())?
+            else {
+                budget.consume(1, 0).await;
+                continue;
+            };
+            if overridden.contains(&(parent_id, key)) {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            // OTAP omits all-default str, int, double, and bytes columns
+            // (`default_values_optional: true`), so missing columns or null
+            // slots resolve to each type's default rather than `Empty`.
+            let (cell, val_bytes) = match value_type {
+                AttributeValueType::Empty => (LogAttrCell::Empty, 0),
+                AttributeValueType::Str => {
+                    let value = existing
+                        .strs
+                        .as_ref()
+                        .and_then(|col| col.str_at(row))
+                        .unwrap_or_default();
+                    (LogAttrCell::Str(value), value.len())
+                }
+                AttributeValueType::Int => (
+                    LogAttrCell::Int(
+                        existing
+                            .ints
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    ),
+                    0,
+                ),
+                AttributeValueType::Double => (
+                    LogAttrCell::Double(
+                        existing
+                            .doubles
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    ),
+                    0,
+                ),
+                AttributeValueType::Bool => (
+                    existing
+                        .bools
+                        .filter(|col| col.is_valid(row))
+                        .map_or(LogAttrCell::Empty, |col| LogAttrCell::Bool(col.value(row))),
+                    0,
+                ),
+                AttributeValueType::Bytes => {
+                    let value = existing
+                        .bytes
+                        .as_ref()
+                        .and_then(|col| col.slice_at(row))
+                        .unwrap_or_default();
+                    (LogAttrCell::Bytes(value), value.len())
+                }
+                AttributeValueType::Map | AttributeValueType::Slice => {
+                    if let Some(value) = existing.sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        let cell = if matches!(value_type, AttributeValueType::Map) {
+                            LogAttrCell::Map(value)
+                        } else {
+                            LogAttrCell::Slice(value)
+                        };
+                        (cell, value.len())
+                    } else {
+                        (LogAttrCell::Empty, 0)
+                    }
+                }
+            };
+            builder.append(parent_id, key, cell);
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    for (row, candidate) in candidates.iter().enumerate() {
+        if candidate.attributes.is_empty() {
+            continue;
+        }
+        let parent_id = row_ids[row].expect("assigned parent id");
+        for (idx, (key, value)) in candidate.attributes.iter().enumerate() {
+            if idx >= candidate.explicit_attrs
+                && preserved_existing.contains(&(parent_id, key.as_ref()))
+            {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            let (cell, val_bytes) = match value {
+                AttrValue::Str(s) => (LogAttrCell::Str(s.as_ref()), s.len()),
+                AttrValue::Int(v) => (LogAttrCell::Int(*v), 0),
+                AttrValue::Double(v) => (LogAttrCell::Double(*v), 0),
+                AttrValue::Bool(v) => (LogAttrCell::Bool(*v), 0),
+                AttrValue::Map(b) => (LogAttrCell::Map(b.as_ref()), b.len()),
+                AttrValue::Slice(b) => (LogAttrCell::Slice(b.as_ref()), b.len()),
+            };
+            builder.append(parent_id, key.as_ref(), cell);
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    let attrs_batch = builder.finish()?;
     // Downstream consumers (BatchSorter, OtapLogsView, transport_optimize_encode_attrs)
     // do not require LogAttrs sorted by parent_id, matching upsert_attributes.
-    Ok((
-        updated_output,
-        (attrs_batch.num_rows() > 0).then_some(attrs_batch),
-    ))
+    Ok((updated_output, Some(attrs_batch)))
 }
 
 fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error::Error {
@@ -1683,24 +2240,137 @@ mod tests {
         assert_eq!(bytes_ptrs.len(), 2);
     }
 
-    /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16::MAX distinct entries.
-    /// Guarantees: Repeated dictionary entries stay accepted until cardinality overflows into native fallback.
+    /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16 dictionary cardinality.
+    /// Guarantees: Repeated dictionary entries stay accepted through 65,536 distinct values until the 65,537th entry forces native fallback and checks expanded bytes.
     #[test]
     fn byte_col_budget_tracks_dictionary_and_native_fallback() {
         let shared = vec![b'x'; 64 * 1024];
-        let mut budget = ByteColBudget::new();
+        let mut plan = ByteColPlan::new();
         for _ in 0..32_768 {
-            budget.record(&shared).unwrap();
+            plan.record(&shared).unwrap();
         }
-        let unique: Vec<[u8; 4]> = (0..=u32::from(u16::MAX)).map(u32::to_le_bytes).collect();
-        for entry in &unique[..usize::from(u16::MAX) - 1] {
-            budget.record(entry).unwrap();
+        let unique: Vec<[u8; 4]> = (0..=u32::from(u16::MAX) + 1)
+            .map(u32::to_le_bytes)
+            .collect();
+        // 1 shared + 65,535 unique = 65,536 distinct values (exact u16 dictionary cap).
+        for entry in &unique[..usize::from(u16::MAX)] {
+            plan.record(entry).unwrap();
         }
-        assert!(budget.record(&unique[usize::from(u16::MAX)]).is_err());
+        assert!(plan.dict.is_some());
+        // The 65,537th distinct value overflows u16 into native fallback and rejects > i32::MAX.
+        assert!(plan.record(&unique[usize::from(u16::MAX)]).is_err());
 
-        let mut small_native = ByteColBudget::new();
+        let mut small_native = ByteColPlan::new();
         for entry in &unique {
             small_native.record(entry).unwrap();
         }
+        assert!(small_native.dict.is_none());
+    }
+
+    /// Scenario: Attribute values repeat a large dictionary-backed string and cross the 65,536-entry dictionary limit into native Utf8.
+    /// Guarantees: Two-pass column construction cooperates with a ready same-core task without synchronous dictionary-to-native replay and preserves all attribute values.
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_log_attributes_cooperates_across_dictionary_to_native_fallback() {
+        use std::cell::Cell;
+
+        let shared_repeats = 512usize;
+        let shared_text = "s".repeat(16 * 1024);
+        let unique_count = usize::from(u16::MAX) + 2;
+        let existing_keys: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::try_new(
+                UInt8Array::from(vec![0u8; shared_repeats]),
+                Arc::new(StringArray::from(vec!["shared"])),
+            )
+            .unwrap(),
+        );
+        let existing_vals: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0u16; shared_repeats]),
+                Arc::new(StringArray::from(vec![shared_text.as_str()])),
+            )
+            .unwrap(),
+        );
+        let existing = rb(vec![
+            (
+                consts::PARENT_ID,
+                false,
+                Arc::new(UInt16Array::from_iter_values(
+                    (0..shared_repeats).map(|i| i as u16),
+                )),
+            ),
+            (consts::ATTRIBUTE_KEY, false, existing_keys),
+            (
+                consts::ATTRIBUTE_TYPE,
+                false,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8;
+                    shared_repeats
+                ])),
+            ),
+            (consts::ATTRIBUTE_STR, true, existing_vals),
+        ]);
+        let logs = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from_iter_values(
+                (0..shared_repeats).map(|i| i as u16),
+            )),
+        )]);
+        let mut candidates: Vec<StagedCandidate> = (0..shared_repeats)
+            .map(|_| StagedCandidate::default())
+            .collect();
+        let attr_key: Rc<str> = Rc::from("uniq");
+        candidates[0].attributes = (0..unique_count)
+            .map(|i| {
+                (
+                    Rc::clone(&attr_key),
+                    AttrValue::Str(Rc::from(format!("v{i}"))),
+                )
+            })
+            .collect();
+        candidates[0].explicit_attrs = unique_count;
+
+        let done = Rc::new(Cell::new(false));
+        let progress = Rc::new(Cell::new(0u64));
+        let local = tokio::task::LocalSet::new();
+        let attrs = local
+            .run_until(async {
+                let observer = tokio::task::spawn_local({
+                    let done = Rc::clone(&done);
+                    let progress = Rc::clone(&progress);
+                    async move {
+                        while !done.get() {
+                            progress.set(progress.get() + 1);
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                });
+                let mut budget = CooperativeBudget::default();
+                let (_, attrs) =
+                    update_log_attributes(&logs, Some(&existing), &candidates, &mut budget)
+                        .await
+                        .unwrap();
+                done.set(true);
+                observer.await.unwrap();
+                attrs.unwrap()
+            })
+            .await;
+
+        assert!(
+            progress.get() > 32,
+            "high-cardinality native fallback must cooperate across yields, saw {}",
+            progress.get()
+        );
+        assert_eq!(attrs.num_rows(), shared_repeats + unique_count);
+        let str_col = attrs.column_by_name(consts::ATTRIBUTE_STR).unwrap();
+        assert_eq!(str_col.data_type(), &DataType::Utf8);
+        let strs = str_col.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(strs.value(0), shared_text);
+        assert_eq!(strs.value(shared_repeats - 1), shared_text);
+        assert_eq!(strs.value(shared_repeats), "v0");
+        assert_eq!(
+            strs.value(shared_repeats + unique_count - 1),
+            format!("v{}", unique_count - 1)
+        );
     }
 }
