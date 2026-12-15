@@ -163,6 +163,7 @@ pub static PROMETHEUS_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
             create_prometheus_receiver(pipeline, node, node_config, receiver_config)
         },
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: validate_prometheus_config,
