@@ -294,23 +294,36 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    /// Reads a definite-length UTF-8 text string as a borrowed `&str` without allocating.
+    /// Reads a definite-length major type 3 text string as a borrowed raw byte slice without
+    /// checking UTF-8 or allocating.
     ///
     /// For indefinite-length text strings, validates UTF-8 and skips all chunks, returning
-    /// `Ok(None)`.
-    pub fn read_borrowed_text(&mut self, ai: u8) -> Result<Option<&'a str>, CborReadError> {
+    /// `Ok(None)`. Used by OTAP views so UTF-8 validation stays with downstream `Str` consumers
+    /// instead of ending iteration early.
+    pub(crate) fn read_borrowed_text_bytes(
+        &mut self,
+        ai: u8,
+    ) -> Result<Option<&'a [u8]>, CborReadError> {
         match self.read_arg(ai)? {
             CborArg::Val(n) => {
                 let len = usize::try_from(n).map_err(|_| CborReadError)?;
-                let slice = self.take_bytes(len)?;
-                let s = std::str::from_utf8(slice).map_err(|_| CborReadError)?;
-                Ok(Some(s))
+                Ok(Some(self.take_bytes(len)?))
             }
             CborArg::Indefinite => {
                 self.skip_indefinite_string_chunks(CBOR_MAJOR_TEXT, true)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Reads a definite-length UTF-8 text string as a borrowed `&str` without allocating.
+    ///
+    /// For indefinite-length text strings, validates UTF-8 and skips all chunks, returning
+    /// `Ok(None)`.
+    pub fn read_borrowed_text(&mut self, ai: u8) -> Result<Option<&'a str>, CborReadError> {
+        self.read_borrowed_text_bytes(ai)?
+            .map(|slice| std::str::from_utf8(slice).map_err(|_| CborReadError))
+            .transpose()
     }
 
     /// Reads a major type 7 simple value or IEEE 754 float body (binary16, binary32, or binary64).

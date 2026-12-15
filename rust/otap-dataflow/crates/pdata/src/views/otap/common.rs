@@ -80,7 +80,7 @@ impl Iterator for RowGroupIter<'_> {
 pub enum OtapAnyValueView<'a> {
     /// Empty/null value
     Empty,
-    /// String value (UTF-8 bytes)
+    /// String value (UTF-8 bytes; may be unvalidated when borrowed from CBOR `ser` payloads)
     Str(&'a [u8]),
     /// Integer value (64-bit signed)
     Int(i64),
@@ -386,10 +386,8 @@ fn decode_cbor_item<'a>(
             .read_borrowed_bytes(ai)?
             .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Bytes)),
         CBOR_MAJOR_TEXT => Ok(cursor
-            .read_borrowed_text(ai)?
-            .map_or(OtapAnyValueView::Empty, |s| {
-                OtapAnyValueView::Str(s.as_bytes())
-            })),
+            .read_borrowed_text_bytes(ai)?
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Str)),
         CBOR_MAJOR_ARRAY => {
             cursor.skip_array_body_structure(ai, depth)?;
             let len = cursor.position() - start;
@@ -431,23 +429,51 @@ fn cbor_to_any_value(buf: &[u8]) -> OtapAnyValueView<'_> {
 pub struct CborArrayIter<'a> {
     cursor: CborCursor<'a>,
     remaining: Option<u64>,
+    error: Option<CborReadError>,
 }
 
 impl<'a> CborArrayIter<'a> {
     fn new(buf: &'a [u8]) -> Self {
         let mut cursor = CborCursor::new(buf);
-        let remaining = match cursor.read_head().and_then(|(major, ai)| {
+        let (remaining, error) = match cursor.read_head().and_then(|(major, ai)| {
             if major == CBOR_MAJOR_ARRAY {
                 cursor.read_arg(ai)
             } else {
                 Err(CborReadError)
             }
         }) {
-            Ok(CborArg::Indefinite) => None,
-            Ok(CborArg::Val(count)) if count <= cursor.remaining_len() as u64 => Some(count),
-            _ => Some(0),
+            Ok(CborArg::Indefinite) => (None, None),
+            Ok(CborArg::Val(count)) if count <= cursor.remaining_len() as u64 => {
+                (Some(count), None)
+            }
+            _ => (Some(0), Some(CborReadError)),
         };
-        Self { cursor, remaining }
+        Self {
+            cursor,
+            remaining,
+            error,
+        }
+    }
+
+    /// Returns the error that stopped iteration early, if any.
+    ///
+    /// Distinguishes truncated, malformed, or over-deep CBOR payloads from normal
+    /// end-of-iteration. Definite text elements are returned as raw `Str` byte slices without
+    /// validating UTF-8 so callers such as OTLP JSON and CBOR encoders reject invalid UTF-8
+    /// directly rather than seeing a truncated array. Callers reading only through the generic
+    /// `AnyValueView` trait cannot inspect this method and only observe failures on definite
+    /// invalid UTF-8.
+    #[inline]
+    #[must_use]
+    pub const fn error(&self) -> Option<CborReadError> {
+        self.error
+    }
+
+    #[inline]
+    fn fail(&mut self) -> Option<OtapAnyValueView<'a>> {
+        self.remaining = Some(0);
+        self.error = Some(CborReadError);
+        None
     }
 }
 
@@ -457,17 +483,19 @@ impl<'a> Iterator for CborArrayIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self.remaining {
             Some(0) => return None,
-            None => {
-                if self.cursor.peek_byte()? == CBOR_BREAK {
+            None => match self.cursor.peek_byte() {
+                Some(CBOR_BREAK) => {
+                    let _ = self.cursor.read_byte();
                     self.remaining = Some(0);
                     return None;
                 }
-            }
+                Some(_) => {}
+                None => return self.fail(),
+            },
             Some(_) => {}
         }
         let Ok(value) = decode_cbor_item(&mut self.cursor, 1) else {
-            self.remaining = Some(0);
-            return None;
+            return self.fail();
         };
         if let Some(remaining) = self.remaining.as_mut() {
             *remaining -= 1;
@@ -480,23 +508,51 @@ impl<'a> Iterator for CborArrayIter<'a> {
 pub struct CborMapIter<'a> {
     cursor: CborCursor<'a>,
     remaining: Option<u64>,
+    error: Option<CborReadError>,
 }
 
 impl<'a> CborMapIter<'a> {
     fn new(buf: &'a [u8]) -> Self {
         let mut cursor = CborCursor::new(buf);
-        let remaining = match cursor.read_head().and_then(|(major, ai)| {
+        let (remaining, error) = match cursor.read_head().and_then(|(major, ai)| {
             if major == CBOR_MAJOR_MAP {
                 cursor.read_arg(ai)
             } else {
                 Err(CborReadError)
             }
         }) {
-            Ok(CborArg::Indefinite) => None,
-            Ok(CborArg::Val(pairs)) if pairs <= (cursor.remaining_len() / 2) as u64 => Some(pairs),
-            _ => Some(0),
+            Ok(CborArg::Indefinite) => (None, None),
+            Ok(CborArg::Val(pairs)) if pairs <= (cursor.remaining_len() / 2) as u64 => {
+                (Some(pairs), None)
+            }
+            _ => (Some(0), Some(CborReadError)),
         };
-        Self { cursor, remaining }
+        Self {
+            cursor,
+            remaining,
+            error,
+        }
+    }
+
+    /// Returns the error that stopped iteration early, if any.
+    ///
+    /// Distinguishes truncated, malformed, over-deep CBOR payloads and unsupported map keys from
+    /// normal end-of-iteration. Definite text keys and values are returned as raw `Str` byte
+    /// slices without validating UTF-8 so callers such as OTLP JSON and CBOR encoders reject
+    /// invalid UTF-8 directly rather than seeing a truncated map. Callers reading only through the
+    /// generic `AnyValueView` trait cannot inspect this method and only observe failures on
+    /// definite invalid UTF-8.
+    #[inline]
+    #[must_use]
+    pub const fn error(&self) -> Option<CborReadError> {
+        self.error
+    }
+
+    #[inline]
+    fn fail(&mut self) -> Option<OtapAttributeView<'a>> {
+        self.remaining = Some(0);
+        self.error = Some(CborReadError);
+        None
     }
 }
 
@@ -506,40 +562,35 @@ impl<'a> Iterator for CborMapIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self.remaining {
             Some(0) => return None,
-            None => {
-                if self.cursor.peek_byte()? == CBOR_BREAK {
+            None => match self.cursor.peek_byte() {
+                Some(CBOR_BREAK) => {
+                    let _ = self.cursor.read_byte();
                     self.remaining = Some(0);
                     return None;
                 }
-            }
+                Some(_) => {}
+                None => return self.fail(),
+            },
             Some(_) => {}
         }
         // Only definite text keys (and null as empty key) are supported; fail closed otherwise.
         let key = if self.cursor.peek_byte() == Some(CBOR_NULL) {
             if self.cursor.read_byte().is_err() {
-                self.remaining = Some(0);
-                return None;
+                return self.fail();
             }
             &[][..]
         } else {
             match self.cursor.read_head() {
-                Ok((CBOR_MAJOR_TEXT, ai)) => match self.cursor.read_borrowed_text(ai) {
-                    Ok(Some(s)) => s.as_bytes(),
-                    _ => {
-                        self.remaining = Some(0);
-                        return None;
-                    }
+                Ok((CBOR_MAJOR_TEXT, ai)) => match self.cursor.read_borrowed_text_bytes(ai) {
+                    Ok(Some(bytes)) => bytes,
+                    _ => return self.fail(),
                 },
-                _ => {
-                    self.remaining = Some(0);
-                    return None;
-                }
+                _ => return self.fail(),
             }
         };
 
         let Ok(value) = decode_cbor_item(&mut self.cursor, 1) else {
-            self.remaining = Some(0);
-            return None;
+            return self.fail();
         };
 
         if let Some(remaining) = self.remaining.as_mut() {
@@ -1018,17 +1069,75 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    /// Scenario: Iterate an indefinite CBOR array containing an invalid UTF-8 string followed by a valid integer.
-    /// Guarantees: `CborArrayIter` yields valid items before the malformed element and stays fused at `None` once the malformed element is encountered.
+    /// Scenario: Iterate CBOR arrays and maps with valid entries, invalid definite UTF-8 bytes,
+    /// structurally malformed items, unterminated indefinite containers, forged counts, invalid
+    /// indefinite UTF-8 chunks, and unsupported map keys.
+    /// Guarantees: Clean exhaustion leaves `error()` as `None`, definite invalid UTF-8 bytes pass
+    /// through as raw `Str` slices so downstream UTF-8 validators fail instead of truncating, and
+    /// framing/depth/indefinite-UTF-8/unsupported-key errors fuse the iterator at `None` while
+    /// surfacing `Some(CborReadError)` from `error()`.
     #[test]
     fn test_cbor_array_iter_stays_fused_after_malformed_item() {
-        let malformed = [0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff];
-        let mut iter = OtapAnyValueView::Serialized(&malformed)
+        // Valid array leaves error() == None.
+        let valid = [0x9f, 0x01, 0xff];
+        let mut iter = OtapAnyValueView::Serialized(&valid)
             .as_array()
             .expect("array");
         assert_eq!(iter.next().and_then(|v| v.as_int64()), Some(1));
         assert!(iter.next().is_none());
+        assert_eq!(iter.error(), None);
+
+        // Definite invalid UTF-8 string stays intact as raw bytes instead of truncating the array.
+        let invalid_utf8 = [0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff];
+        let mut iter = OtapAnyValueView::Serialized(&invalid_utf8)
+            .as_array()
+            .expect("array");
+        assert_eq!(iter.next().and_then(|v| v.as_int64()), Some(1));
+        let invalid = iter.next().expect("invalid UTF-8 element");
+        assert_eq!(invalid.as_string(), Some([0xff, 0xfe].as_slice()));
+        assert_eq!(iter.next().and_then(|v| v.as_int64()), Some(2));
         assert!(iter.next().is_none());
+        assert_eq!(iter.error(), None);
+
+        // Ill-formed 1-byte simple value (< 32), unterminated indefinite array, forged count,
+        // indefinite text with invalid UTF-8, and discarded tag containing invalid UTF-8 fuse at
+        // None and report CborReadError.
+        for (buf, expected_prefix) in [
+            ([0x9f, 0x01, 0xf8, 0x1f, 0x02, 0xff].as_slice(), 1),
+            ([0x9f, 0x01].as_slice(), 1),
+            ([0x9a, 0x00, 0x10, 0x00, 0x00, 0x01].as_slice(), 0),
+            (
+                [0x9f, 0x01, 0x7f, 0x62, 0xff, 0xfe, 0xff, 0xff].as_slice(),
+                1,
+            ),
+            ([0x81, 0xc0, 0x62, 0xff, 0xfe].as_slice(), 0),
+        ] {
+            let mut iter = OtapAnyValueView::Serialized(buf).as_array().expect("array");
+            let mut count = 0;
+            while iter.next().is_some() {
+                count += 1;
+            }
+            assert_eq!(count, expected_prefix);
+            assert!(iter.next().is_none());
+            assert_eq!(iter.error(), Some(CborReadError));
+        }
+
+        // Map errors: non-text key, indefinite text key, unterminated map, forged pair count, and
+        // malformed map value all fuse at None and report CborReadError.
+        for buf in [
+            [0xa1, 0x01, 0x02].as_slice(),
+            [0xbf, 0x7f, 0x61, b'k', 0xff, 0x01, 0xff].as_slice(),
+            [0xbf, 0x61, b'k', 0x01].as_slice(),
+            [0xba, 0x00, 0x10, 0x00, 0x00, 0x61, b'k', 0x01].as_slice(),
+            [0xbf, 0x61, b'k', 0xf9, 0x3e].as_slice(),
+        ] {
+            let mut iter = OtapAnyValueView::Serialized(buf)
+                .as_kvlist()
+                .expect("kvlist");
+            while iter.next().is_some() {}
+            assert!(iter.next().is_none());
+            assert_eq!(iter.error(), Some(CborReadError));
+        }
     }
 
     /// Scenario: Nested CBOR arrays and maps at `DEFAULT_MAX_DEPTH` vs `DEFAULT_MAX_DEPTH + 1` (and deeper) are iterated via `as_array()` / `as_kvlist()`.
