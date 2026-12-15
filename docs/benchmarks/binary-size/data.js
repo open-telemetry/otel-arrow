@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797280840131,
+  "lastUpdate": 1797294122154,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -110777,6 +110777,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/e6013b91c135f470118af6c80dc8111243da9581"
         },
         "date": 1797280816145,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.82,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 78.97,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.53,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "100889614+juanjosalco@users.noreply.github.com",
+            "name": "Juan Salazar",
+            "username": "juanjosalco"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "2a32fc405f378cbbf9176df08df33fd13dbc509c",
+          "message": "feat(postgresql): make the receiver query timeout configurable (#5078)\n\n# Change summary\n\n<!--Replace with a brief summary of the change in this PR-->\n\nMake the PostgreSQL receiver query timeout configurable. Share one\ndeadline across credential lookup, connection setup, and each database\noperation, while keeping the wait for prior server work outside the new\nattempt's budget.\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\n* Closes #5074\n\n## Validation\n\n<!--How did you confirm your change has the intended effect?-->\n\n* `git diff --check` passed.\n* `cargo check --quiet -p otel-arrow-dfe-contrib-nodes\n--no-default-features --features postgresql --tests` passed.\n* `cargo test --quiet -p otel-arrow-dfe-contrib-nodes\n--no-default-features --features postgresql --lib postgresql_receiver`\npassed (71 passed, 4 live tests ignored).\n* `python tools\\sanitycheck.py` failed on checkout-wide CRLF line\nendings on Windows; the same sanity checks passed when scoped to changed\nfiles.\n* `npx --yes markdownlint-cli2\nrust\\otap-dataflow\\crates\\contrib-nodes\\src\\receivers\\postgresql_receiver\\README.md`\ncould not fetch the linter because the npm registry TLS handshake\nfailed.\n* `cargo xtask check` stopped at structure compliance, reporting stale\ntelemetry definitions across the workspace. It did not reach workspace\nClippy or tests.\n\n## User-facing changes\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->\n\n`query.timeout` accepts a duration from `1s` to `5m` in whole seconds\nand defaults to `30s`. It sets the receiver's operation deadline and its\nPostgreSQL session timeouts. Changing it does not invalidate existing\ncheckpoints.\n\n---------\n\nSigned-off-by: Juan Salazar <100889614+juanjosalco@users.noreply.github.com>\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-14T22:34:32Z",
+          "tree_id": "f2ca97e1748c897a4ff97d262aef95796bb9d3d2",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/2a32fc405f378cbbf9176df08df33fd13dbc509c"
+        },
+        "date": 1797294093174,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
