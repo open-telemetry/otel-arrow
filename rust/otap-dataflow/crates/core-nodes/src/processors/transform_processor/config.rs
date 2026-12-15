@@ -69,7 +69,9 @@ pub struct OttlConfig {
 
     /// OTTL Statements for transforming traces (spans)
     pub trace_statements: Option<Vec<String>>,
-    // TODO add metrics statements
+
+    /// OTTL Statements for transforming metrics
+    pub metric_statements: Option<Vec<String>>,
 }
 
 const fn default_inbound_request_limit() -> NonZeroUsize {
@@ -121,8 +123,11 @@ impl ConfigNodeContextDeclaration for Config {
             }
             Query::Ottl(ottl) => {
                 let parser_options = default_parser_options();
-                let statement_lists =
-                    [ottl.log_statements.as_ref(), ottl.trace_statements.as_ref()];
+                let statement_lists = [
+                    ottl.log_statements.as_ref(),
+                    ottl.trace_statements.as_ref(),
+                    ottl.metric_statements.as_ref(),
+                ];
                 for statements in statement_lists.into_iter().flatten() {
                     for statement in statements {
                         let parser_result =

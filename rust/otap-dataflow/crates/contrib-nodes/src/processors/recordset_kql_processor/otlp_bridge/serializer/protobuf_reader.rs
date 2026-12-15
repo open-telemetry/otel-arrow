@@ -141,40 +141,12 @@ impl<'a> ProtobufReader<'a> {
     }
 
     pub fn read_varint64(&mut self) -> Result<u64, SerializerError> {
-        let mut buffer = [0x00; 10];
-        let size = std::cmp::min(self.data.len(), 10);
-        if size == 0 {
-            return Err(SerializerError::UnexpectedEndOfBuffer);
-        }
-
-        unsafe {
-            buffer
-                .get_unchecked_mut(..size)
-                .copy_from_slice(self.data.get_unchecked(..size));
-
-            let mut ptr = buffer.as_ptr();
-
-            let b = *ptr;
-            if b & 0x80 == 0 {
-                self.data = &self.data[1..];
-                return Ok(b as u64);
-            }
-
-            let mut value = (b as u64) & 0x7f;
-            let mut count = 1;
-            let mut shift = 7;
-            while count < size {
-                ptr = ptr.add(1);
-
-                let b = *ptr;
-                value |= ((b & 0x7f) as u64) << shift;
-                if b & 0x80 == 0 {
-                    self.data = &self.data[count + 1..];
-                    return Ok(value);
-                }
-
-                count += 1;
-                shift += 7;
+        let mut value = 0;
+        for (index, &byte) in self.data.iter().take(10).enumerate() {
+            value |= u64::from(byte & 0x7f) << (7 * index);
+            if byte & 0x80 == 0 {
+                self.data = &self.data[index + 1..];
+                return Ok(value);
             }
         }
 
@@ -186,8 +158,11 @@ impl<'a> ProtobufReader<'a> {
 mod tests {
     use super::*;
 
+    /// Scenario: single-byte, multibyte, and non-canonical varints are decoded.
+    /// Guarantees: each encoding produces the same u64 value, including
+    /// legacy encodings that pad a value or set extra bits in the tenth byte.
     #[test]
-    fn test_read_varint32() {
+    fn test_read_varint64() {
         let run_test = |value: &[u8], expected: u64| {
             let mut reader = ProtobufReader::new(value);
 
@@ -203,6 +178,42 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
             u64::MAX,
         );
+    }
+
+    /// Scenario: a ten-byte u64 varint is followed by another value.
+    /// Guarantees: the reader consumes exactly the first varint and leaves the
+    /// following value available for the next read.
+    #[test]
+    fn test_read_varint64_preserves_following_value() {
+        let mut reader = ProtobufReader::new(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x2a,
+        ]);
+
+        assert_eq!(reader.read_varint64().unwrap(), u64::MAX);
+        assert_eq!(reader.read_varint64().unwrap(), 42);
+        assert_eq!(reader.len(), 0);
+    }
+
+    /// Scenario: input is empty, truncated, or has no terminator in ten bytes.
+    /// Guarantees: decoding returns UnexpectedEndOfBuffer without advancing
+    /// the reader, even if a terminator follows the ten-byte limit.
+    #[test]
+    fn test_read_varint64_does_not_consume_unterminated_input() {
+        for data in [
+            &[][..],
+            &[0x80, 0x80],
+            &[
+                0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,
+            ],
+        ] {
+            let mut reader = ProtobufReader::new(data);
+
+            assert!(matches!(
+                reader.read_varint64(),
+                Err(SerializerError::UnexpectedEndOfBuffer)
+            ));
+            assert_eq!(reader.len(), data.len());
+        }
     }
 
     /// Scenario: a length-delimited field with length 0 is read.

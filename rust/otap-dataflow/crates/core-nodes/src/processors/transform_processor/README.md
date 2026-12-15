@@ -11,7 +11,7 @@
 ## Overview
 
 The transform processor applies query-language transformations to OTAP batches.
-It currently accepts KQL, OPL, or OTTL log statements and may emit zero, one, or
+It currently accepts KQL, OPL, or OTTL statements and may emit zero, one, or
 multiple output batches depending on the transformation.
 
 This processor and its query engine integration are under active development.
@@ -51,11 +51,13 @@ config:
       - set(attributes["processed"], true)
     trace_statements:
       - set(span.name, "renamed")
+    metric_statements:
+      - set(metric.name, "renamed_metric")
 ```
 
-Each statement list is scoped to its signal: `log_statements` run against logs
-and `trace_statements` run against traces (spans). Batches of other signal types
-pass through unchanged.
+Each statement list is scoped to its signal: `log_statements` run against logs,
+`trace_statements` run against traces (spans), and `metric_statements` run
+against metrics.
 
 ## Telemetry
 
@@ -108,9 +110,9 @@ items, channel send failures, and downstream acknowledgement outcomes.
 - `skip_sanitize_result: true` can leave removed data in unused Arrow buffers;
   keep the default when transformations redact sensitive data.
 - OTTL currently supports only `set(...)` statements against logs
-  (`log_statements`) and traces (`trace_statements`). Additional operations such
-  as filtering, function evaluation, and other expression types, as well as
-  applying OTTL transforms to metrics, are not yet supported.
+  (`log_statements`), traces (`trace_statements`), and metrics
+  (`metric_statements`). Additional operations such as filtering, function
+  evaluation, and other expression types are not yet supported.
 
 ## Related Docs
 
