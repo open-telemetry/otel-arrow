@@ -22,6 +22,7 @@ semconv/
   triggers/*.sh
 semconv-live-check/
   internal-events.yaml
+  internal-metrics.yaml
 ```
 
 The manifest imports upstream OpenTelemetry semantic conventions when the
