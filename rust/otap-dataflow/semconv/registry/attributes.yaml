@@ -336,6 +336,10 @@ attributes:
   type: string
   stability: development
   brief: The command_type value recorded by OTAP Dataflow internal telemetry.
+- key: committed_offset
+  type: int
+  stability: development
+  brief: The committed byte offset recorded for a filelog source before a rotation transition.
 - key: completeness
   type: string
   stability: development
