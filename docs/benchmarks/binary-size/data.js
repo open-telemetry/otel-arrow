@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797365461425,
+  "lastUpdate": 1797374764310,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -112071,6 +112071,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/d88eeb7caee242be7123d413cacd700d6137f3b5"
         },
         "date": 1797365431502,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.18,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "222020+pmariani@users.noreply.github.com",
+            "name": "Pierre Mariani",
+            "username": "pmariani"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d6518624a846e568916018b8a1133f40fb4961ca",
+          "message": "docs(crypto): Post Q crypto 1/4: dedupe and centralize crypto-related documentation (#5139)\n\n# Context of the 4 PRs\n\nUpdating crypto providers according to\nhttps://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/\nand #3002: Removing Ring as a crypto provider for rustls as it doesn't\nsupport post quantum cryptography. Windows will use SymCrypt, and\neverything else will use AWS-LC.\n\nWork is split in multiple PRs.\n(I am not able to create stacked PRs in open-telemetry/otel-arrow from\nthe beginning. So I am linking to individual commits which have all the\nchanges that will be in the PRs. As code get merged, I will open new PRs\nagainst main in the upstream repo).\n\n1. (this one) Preparation work related to docs only.\n2. Introduce `crypto-default` build feature that points to\n`crypto-ring`. Update all docs and builds. See\nhttps://github.com/pmariani/otel-arrow/commit/7d5d42513dc9327c6e1f39aa5e0afc2f880ce3b7.\n3. Update `crypto-default` to refer to `crypto-symcrypt` on Windows and\n`crypto-aws-lc` on everything else. Update all tests to use it. See\nhttps://github.com/pmariani/otel-arrow/commit/da5ec86a991432516cafb4e509056fdcd2e861df.\n4. Remove `crypto-ring` provider fully. See\nhttps://github.com/pmariani/otel-arrow/commit/690c27cb2f79ed7dbb88588b8b9872c475883929.\n\n(some crate upgrades will happen in #5017 )\n\nI have run the following commands to test each PRs:\n- cargo xtask check\n- scripts/check-crypto-providers.py (new script which builds packages\nwith crypto-X features and validates that the right crate was included)\n\nI spot-checked the last 2 PRs with various test and build commands that\nI found in workflows and documentation files:\n- bash\nrust/otap-dataflow/crates/contrib-nodes/src/receivers/user_events_receiver/ci/run.sh\n- cargo test --locked -p otel-arrow-dfe-core-nodes --features\ndev-tools,otel-arrow-dfe-otap/crypto-default\nemitted_phase1_metric_shapes_match_weaver_semconv --lib -- --ignored\n- cargo test --locked -p otel-arrow-dfe-contrib-nodes --features\nsql-server --lib 'sql_server_receiver::network_tests::'\n- cargo build --locked --release --no-default-features --features\nmimalloc,crypto-default,dev-tools,core-nodes\n- cargo nextest archive --locked --no-default-features\n--features=crypto-default,jemalloc,azure,aws,azure-monitor,contrib-processors,unsafe-optimizations\n--workspace --exclude otel-arrow-dfe-validation --exclude benchmarks\n--archive-file nextest-archive.tar.zst\n- cargo build --release --no-default-features --features\nmimalloc,crypto-default,dev-tools,core-nodes\n- cargo build --no-default-features --features\nazure-key-vault-user-pass-auth,postgresql,crypto-default --bin df_engine\n- cargo test -p otel-arrow-dfe-contrib-extensions --no-default-features\n--features azure-key-vault-user-pass-auth,crypto-default --lib\n- cargo test -p otel-arrow-dfe-validation --no-default-features\n--features akv-database-bindings,crypto-default --test\nakv_database_bindings\n- cargo build --no-default-features --features crypto-default,oracle\n- cargo check -p otel-arrow-dfe --no-default-features --features\npostgresql,crypto-default\n- cargo build --locked --no-default-features --features\nsql-server,core-nodes,crypto-default --bin df_engine\n- cargo build --locked --no-default-features --features\ncrypto-default,windows-perf-counters --bin df_engine\n- cargo test -p otel-arrow-dfe-validation --no-default-features\n--features akv-database-bindings,crypto-default --test\nakv_database_bindings\n- cargo build --locked -p otel-arrow-dfe --bin df_engine --profile\nrelease-perf --no-default-features --features otlp,otap,crypto-default\n- cargo zigbuild --locked -p otel-arrow-dfe --bin df_engine --profile\nrelease-size --config 'profile.release-size.strip=\"none\"' --target\naarch64-unknown-linux-gnu.2.34 --no-default-features --features\notlp,otap,crypto-default\n\nFor Windows I ran check-crypto-providers.py and the following commands:\n```\n$features = \"crypto-symcrypt,mimalloc,azure,aws,azure-monitor,geneva,contrib-processors,oauth2-client-auth,windows-perf-counters,sql-server,mysql,unsafe-optimizations,wasm\"\n$cargoArgs = @(\n    \"--locked\"\n    \"--no-default-features\"\n    \"--features=$features\"\n    \"--workspace\"\n    \"--exclude\"\n    \"otel-arrow-dfe-component-inventory\"\n)\ncargo xtask structure-check\ncargo xtask component-inventory --check components-baseline.json\ncargo fmt --all\ncargo clippy @cargoArgs --all-targets -- -D warnings\ncargo build -p otel-arrow-dfe-expohisto --no-default-features\ncargo nextest run @cargoArgs\ncargo test @cargoArgs --doc\n```\n\n# Chore Summary\n\n<!-- Briefly describe the maintenance work in this PR. -->\n\nCentralize cryptographic provider documentation in `docs/crypto.md`\nand remove duplicated guidance across the Rust workspace.\n\nCrypto provider selection, default behavior, and build instructions\nwere previously documented independently across multiple components.\nThis duplication makes it difficult to keep documentation consistent,\nparticularly when introducing new providers or changing defaults.\n\nThe new shared documentation covers:\n\n- Available crypto providers and their platform-specific use cases.\n- Default provider selection and custom builds using\n  `--no-default-features`.\n- Process-wide Rustls provider initialization.\n- Admin API provider selection and precedence rules.\n- Crypto feature forwarding across crates.\n- FIPS-oriented deployment considerations.\n- OAuth2 JWT assertion signing and its relationship to the selected\n  crypto provider.\n\nComponent-specific documentation now links to the shared guide while\nretaining requirements and behavior specific to each component.\n\nThis PR also clarifies the existing Admin API provider installation\nbehavior in a source comment and suppresses an unused-method warning\nin the engine.\n\nThis is a preparatory change for upcoming crypto provider selection\nimprovements. It does not change the default provider, build features,\nor runtime behavior.\n\n## Related issue\n\n<!-- Link the related issue if one exists. -->\n\n* Part of open-telemetry/otel-arrow#3002\n\n---------\n\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-15T21:59:10Z",
+          "tree_id": "6b7b2ed13dbe6340a5f910e51cbc8a638f45735e",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d6518624a846e568916018b8a1133f40fb4961ca"
+        },
+        "date": 1797374745527,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
