@@ -941,10 +941,11 @@ pub(super) fn run(
     }
     #[cfg(test)]
     {
-        endpoint.test_clock = probe
-            .as_ref()
-            .and_then(|p| p.sync_clock.as_ref())
-            .map(|clock| clock.now.clone());
+        if let Some(clock) = probe.as_ref().and_then(|p| p.sync_clock.as_ref()) {
+            let now = clock.now.clone();
+            scheduler.set_monotonic_clock(Box::new(move || *now.borrow()));
+            endpoint.test_clock = Some(clock.now.clone());
+        }
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
     let mut next_tracked = 0u64;
@@ -1142,6 +1143,8 @@ pub(super) fn run(
                 }
             }
         }
+        // Refresh after checkpoint sync and admission so scheduler turns do not inherit pre-I/O time.
+        let now = worker_now();
         let mut deadline = None;
         let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);

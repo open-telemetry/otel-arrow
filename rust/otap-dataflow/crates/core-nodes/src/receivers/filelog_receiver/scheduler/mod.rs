@@ -204,7 +204,7 @@ pub(crate) struct Scheduler<I: ReaderIo> {
     deadlines: BTreeSet<(Instant, usize)>,
     resident: BTreeSet<(u64, usize)>,
     clock: u64,
-    eof_clock: Box<dyn Fn() -> Instant>,
+    monotonic_clock: Box<dyn Fn() -> Instant>,
     slots: usize,
     grants: BTreeSet<usize>,
     slot_bytes: usize,
@@ -588,7 +588,7 @@ impl<I: ReaderIo> Scheduler<I> {
             deadlines: BTreeSet::new(),
             resident: BTreeSet::new(),
             clock: 0,
-            eof_clock: Box::new(Instant::now),
+            monotonic_clock: Box::new(Instant::now),
             slots: 0,
             grants: BTreeSet::new(),
             slot_bytes,
@@ -614,6 +614,11 @@ impl<I: ReaderIo> Scheduler<I> {
             self.drain_cursor = Some(0);
             self.clear_probe(None);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_monotonic_clock(&mut self, clock: Box<dyn Fn() -> Instant>) {
+        self.monotonic_clock = clock;
     }
 
     /// Explicit composition notification after batch resolution. Independent
@@ -864,7 +869,7 @@ impl<I: ReaderIo> Scheduler<I> {
         if matches!(reason, Reason::Eof) {
             reader
                 .disappearance
-                .observe_eof(reader.window.end, now, &self.eof_clock);
+                .observe_eof(reader.window.end, now, &self.monotonic_clock);
         }
         // A capacity wait does not abandon another reader's probe handoff:
         // that reader can finish opening before reacquiring a partial slot.
@@ -1389,7 +1394,7 @@ impl<I: ReaderIo> Scheduler<I> {
                             None => {
                                 let at = reader
                                     .last_activity
-                                    .unwrap_or(now)
+                                    .unwrap_or_else(|| (self.monotonic_clock)())
                                     .checked_add(self.limits.force_flush_period)
                                     .ok_or(Fault::DeadlineOverflow)?;
                                 reader.idle_deadline = Some(at);
@@ -1417,7 +1422,8 @@ impl<I: ReaderIo> Scheduler<I> {
                     reader.disappearance.observe_growth();
                     reader.window.append(&self.buffer[..bytes])?;
                     reader.failures = 0;
-                    reader.last_activity = Some(now);
+                    // Sample after the read completes so slow pre-read I/O cannot consume force_flush_period.
+                    reader.last_activity = Some((self.monotonic_clock)());
                     reader.idle_deadline = None;
                     turn.bytes += bytes;
                     reader.needs_input = false;
