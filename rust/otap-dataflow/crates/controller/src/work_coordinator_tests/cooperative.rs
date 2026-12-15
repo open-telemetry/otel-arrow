@@ -443,6 +443,46 @@ impl Drop for Fixture {
     }
 }
 
+/// Scenario: a Cooperative receiver changes its discovery endpoint and requests a larger fleet.
+/// Guarantees: the provider's compatibility check rejects the update before allocating a rollout or generation.
+#[test]
+fn incompatible_settings_rejected_before_rollout() {
+    let live = config("127.0.0.1:1", 1, 0, 2, None);
+    let runtime = test_runtime_with_factory(&live, &COOPERATIVE_FACTORY);
+    register_existing_pipeline(&runtime, &live);
+    let _control =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let counters = || {
+        let state = runtime.state.lock().expect("state");
+        (
+            state.next_rollout_id,
+            state.generation_counters.clone(),
+            state.next_placement_generation,
+        )
+    };
+    let before = counters();
+    let pipeline = config("127.0.0.1:2", 2, 1, 2, None)
+        .resolve()
+        .pipelines
+        .into_iter()
+        .find(|p| p.pipeline_id.as_ref() == "p1")
+        .expect("target")
+        .pipeline;
+    let request = ReconfigureRequest {
+        pipeline,
+        step_timeout_secs: 10,
+        drain_timeout_secs: 10,
+    };
+    let error = runtime
+        .prepare_rollout_plan("g1", "p1", &request)
+        .expect_err("incompatible discovery endpoint");
+    assert!(
+        matches!(error, ControlPlaneError::InvalidRequest { message }
+        if message.contains("incompatible coordinator declaration"))
+    );
+    assert_eq!(counters(), before);
+}
+
 /// Scenario: a running source grows, shrinks, and re-adds the same core under one generation.
 /// Guarantees: discovery survives, work moves only after release, and a re-added core gets a fresh session without duplicate authority.
 #[test]

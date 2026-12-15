@@ -108,6 +108,11 @@ acknowledge acceptance; release confirms worker cleanup.
 
 ## Opt into live reconciliation
 
+Use Cooperative for receiver work that can move before the old instance
+drains. A processor or exporter that needs its grants to finish queued input
+or return Ack/Nack should keep using Basic. Live handoff currently revokes
+the old grants before pipeline drain begins.
+
 The node implementer supplies immutable discovery settings and a side-effect-free
 compatibility predicate:
 
@@ -194,8 +199,9 @@ shutdown remains available. No controller state mutex is held while waiting.
 slots, and queued custom bytes. Pending catalogs have one separate bounded slot.
 Both live settings revisions count toward the catalog limits.
 Unassigned entries and withdrawn offers free capacity in the same catalog update.
-Active entries still count until release. The release deadline starts when the
-coordinator issues the revocation (`release_timeout`, 30 seconds by default).
+Active entries still count until release. The first revocation starts the
+release deadline (`release_timeout`, 30 seconds by default). Catalog changes,
+handoffs, and rollback cannot extend it.
 Expiry fails the logical pipeline and keeps the work reserved through cleanup.
 Custom sends return `Capacity` for the caller to backpressure or retry.
 Lifecycle acknowledgements have their own bounded queue. Custom notices cannot

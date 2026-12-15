@@ -247,11 +247,18 @@ impl<P: WorkProtocol> Fleet<P> {
     fn revoke(&mut self, work: &WorkId) {
         if let Some(entry) = self.catalog.get_mut(work) {
             entry.phase = match entry.phase.take() {
-                Some(AssignmentPhase::Active(grant) | AssignmentPhase::Revoking(grant)) => {
+                Some(AssignmentPhase::Active(grant)) => {
                     grant.lease.lock().state = LeaseState::Closed;
+                    let deadline = Instant::now() + self.domain.limits.release_timeout;
+                    entry.release_deadline = Some(deadline);
+                    let _ = self
+                        .release_deadlines
+                        .insert((deadline, grant.identity().term));
                     Some(AssignmentPhase::Revoking(grant))
                 }
-                _ => None,
+                // A second revocation must not extend the original deadline.
+                revoking @ Some(AssignmentPhase::Revoking(_)) => revoking,
+                Some(AssignmentPhase::Offered(_)) | None => None,
             };
         }
     }
@@ -407,18 +414,8 @@ impl<P: WorkProtocol> Fleet<P> {
                     .map(|_| id.clone())
             })
             .collect();
-        let deadline = Instant::now() + self.domain.limits.release_timeout;
         for id in revoke {
             self.revoke(&id);
-            let entry = self.catalog.get_mut(&id).expect("catalog entry");
-            if let Some(AssignmentPhase::Revoking(grant)) = &entry.phase
-                && entry.release_deadline.is_none()
-            {
-                entry.release_deadline = Some(deadline);
-                let _ = self
-                    .release_deadlines
-                    .insert((deadline, grant.identity().term));
-            }
         }
         self.garbage_collect();
         self.allocate()

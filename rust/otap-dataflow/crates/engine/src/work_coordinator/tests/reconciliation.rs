@@ -139,6 +139,60 @@ async fn revoking(participant: &mut WorkParticipant<Targets>) -> AssignmentGrant
     grant
 }
 
+/// Scenario: the old reader holds a ticket through a handoff and discovery withdraws the work later.
+/// Guarantees: the first revocation sets the deadline, and expiry fails the host without granting the replacement ownership.
+#[tokio::test(start_paused = true)]
+async fn handoff_release_deadline_starts_before_catalog_removal() {
+    bounded(async {
+        let mut h = Harness::start_profile(
+            1,
+            CoordinatorLimits {
+                release_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let mut old = h.participant(0);
+        old.ready_for_assignments().await.expect("initial ready");
+        h.catalog(&["a"]).await.expect("initial catalog");
+        let ticket = install(&mut old, "a").await.try_admit().expect("in flight");
+        let prepared = h
+            .binding
+            .prepare_reconciliation(Arc::new(serde_json::Value::Null))
+            .expect("unchanged settings");
+        let _ = prepared.wait().await.expect("prepared");
+        let mut next = register(&h, spec(0, 8), 0).await;
+        let transition = h.binding.activate_instance(spec(0, 8)).expect("handoff");
+        let retiring = revoking(&mut old).await;
+        assert_eq!(retiring.identity(), ticket.grant());
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        h.catalog(&[]).await.expect("withdraw while revoking");
+        assert!(ticket.is_valid());
+        assert!(transition.resolve().is_none());
+        assert!(
+            next.resynchronize()
+                .expect("replacement")
+                .assignments
+                .is_empty()
+        );
+        let failure = timeout(Duration::from_secs(2), h.errors.recv())
+            .await
+            .expect("release timer must start at handoff")
+            .expect("host failure");
+        assert!(failure.contains("release deadline"));
+        assert!(!ticket.is_valid());
+        assert_eq!(h.binding.status().revoking_assignments, 1);
+        assert!(h.host.await.expect("host joined").is_err());
+        assert!(matches!(
+            transition.resolve(),
+            Some(Err(CoordinatorError::Unavailable))
+        ));
+    })
+    .await;
+}
+
 /// Scenario: a ready replacement arrives while its predecessor has an admitted scrape.
 /// Guarantees: handoff fences admission, retains completion, waits for release, and installs a fresh exact-session term.
 #[tokio::test]
