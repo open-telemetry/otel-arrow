@@ -144,6 +144,9 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     /// Retains recovery thread handles so tests can join all background work.
     #[cfg(test)]
     recovery_workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    work_coordinator_budget: Arc<work_coordinator::HostSupervisor>,
+    /// Some while the single redelivery worker is running. One request per claimed instance sender.
+    coordinator_shutdown_retries: Mutex<Option<Vec<runtime::CoordinatorShutdown>>>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -182,6 +185,7 @@ struct ControllerControlPlane<PData: 'static + Clone + Send + Sync + std::fmt::D
 /// drops it after shutdown is requested so the pipeline can observe control
 /// channel closure once node tasks finish.
 pub(super) struct LaunchedPipelineThread<PData> {
+    coordinator_owner: Option<std::sync::Weak<state::DeploymentCoordinators>>,
     /// Concrete deployed instance key for the launched runtime thread.
     pub(super) pipeline_key: DeployedPipelineKey,
     /// Admin sender used by live control to send shutdown to the instance.
@@ -245,6 +249,7 @@ impl<
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
+                observability_deployment: None,
                 runtime_instances: HashMap::new(),
                 launching_instances: HashMap::new(),
                 pending_instance_failures: HashSet::new(),
@@ -295,6 +300,8 @@ impl<
             before_recovery_failure: Mutex::new(None),
             #[cfg(test)]
             recovery_workers: Mutex::new(Vec::new()),
+            work_coordinator_budget: Arc::new(work_coordinator::HostSupervisor::new(128)),
+            coordinator_shutdown_retries: Mutex::new(None),
         }
     }
 

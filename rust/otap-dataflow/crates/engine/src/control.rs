@@ -488,6 +488,7 @@ pub type PipelineCompletionMsgReceiver<PData> = SharedReceiver<PipelineCompletio
 /// Trait for sending admin commands without depending on the pipeline data type.
 pub trait PipelineAdminSender: Send + Sync {
     /// Attempts to send a shutdown request to the pipeline with the provided deadline.
+    /// A full queue returns `Error::ChannelSendError { closed: false, .. }` and can be retried.
     fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), Error>;
 }
 
