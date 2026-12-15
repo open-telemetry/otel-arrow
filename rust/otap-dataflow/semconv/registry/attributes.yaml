@@ -2667,6 +2667,56 @@ attributes:
   type: string
   stability: development
   brief: The watching_parent value recorded by OTAP Dataflow internal telemetry.
+- key: wef.action
+  type:
+    members:
+    - id: unknown
+      value: unknown
+      brief: HTTP or SOAP validation failed before action classification.
+      stability: development
+    - id: enumerate
+      value: enumerate
+      brief: Subscription discovery.
+      stability: development
+    - id: end
+      value: end
+      brief: Full-duplex termination.
+      stability: development
+    - id: heartbeat
+      value: heartbeat
+      brief: Source heartbeat.
+      stability: development
+    - id: events
+      value: events
+      brief: Event delivery.
+      stability: development
+    - id: subscription_end
+      value: subscription_end
+      brief: Source subscription termination notice.
+      stability: development
+  stability: development
+  brief: Validated WEF action, or unknown before request validation completes.
+- key: wef.outcome
+  type:
+    members:
+    - id: success
+      value: success
+      brief: A success response was prepared; event deliveries have committed.
+      stability: development
+    - id: rejected
+      value: rejected
+      brief: Validation, admission, downstream, or internal failure.
+      stability: development
+    - id: timeout
+      value: timeout
+      brief: Request-body or downstream-feedback deadline expired.
+      stability: development
+    - id: cancelled
+      value: cancelled
+      brief: The request future was dropped before producing a response.
+      stability: development
+  stability: development
+  brief: Terminal WEF application request outcome, independent of response delivery.
 - key: widened_key_type
   type: string
   stability: development
