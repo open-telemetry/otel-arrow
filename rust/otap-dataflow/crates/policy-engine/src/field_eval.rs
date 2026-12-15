@@ -405,13 +405,29 @@ const UNSEEN_DICT_SLOT: u32 = u32::MAX;
 const ERROR_DICT_SLOT: u32 = u32::MAX - 1;
 const DIRECT_DICT_CACHE_LIMIT: usize = 1024;
 const SMALL_DICT_DIRECT_THRESHOLD: usize = 64;
+/// Maximum bytes retained for cached predicate IDs per dictionary evaluator cache (64 KiB,
+/// matching `MAX_REGEX_HYBRID_CACHE_BYTES` and `MAX_REDACTION_EXPANSION_BYTES`).
+pub(crate) const MAX_DICT_CACHE_MATCH_BYTES: usize = 64 * 1024;
+/// Maximum cached `u32` predicate IDs per dictionary evaluator cache (exact power of two so
+/// `Vec` doubling never allocates above `MAX_DICT_CACHE_MATCH_BYTES`).
+pub(crate) const MAX_DICT_CACHE_MATCH_ENTRIES: usize =
+    MAX_DICT_CACHE_MATCH_BYTES / size_of::<u32>();
+/// Maximum distinct dictionary entries retained in [`DictEvalStorage::Sparse`] per cache before
+/// falling back to direct evaluation.
+pub(crate) const MAX_DICT_CACHE_SPARSE_ENTRIES: usize = 2048;
+
+const _: () = {
+    assert!(MAX_DICT_CACHE_MATCH_ENTRIES < ERROR_DICT_SLOT as usize);
+    assert!(MAX_DICT_CACHE_MATCH_ENTRIES.is_power_of_two());
+};
 
 enum DictEvalStorage {
     /// Direct-indexed slots for small dictionaries (`len <= DIRECT_DICT_CACHE_LIMIT`).
     /// Uncached slots store `(UNSEEN_DICT_SLOT, 0)`; error slots store `(ERROR_DICT_SLOT, 0)`;
     /// cached match slots store `(start, len)` into `matched_preds`.
     Direct(Vec<(u32, u32)>),
-    /// Sparse cache for large or sliced dictionaries so caches scale with distinct visited values.
+    /// Sparse cache for large or sliced dictionaries so caches scale with distinct visited values
+    /// up to `MAX_DICT_CACHE_SPARSE_ENTRIES`.
     Sparse(AHashMap<usize, (u32, u32)>),
 }
 
@@ -438,6 +454,14 @@ impl DictEvalStorage {
     }
 
     #[inline]
+    fn can_insert(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Sparse(map) => map.len() < MAX_DICT_CACHE_SPARSE_ENTRIES,
+        }
+    }
+
+    #[inline]
     fn insert(&mut self, dict_idx: usize, slot: (u32, u32)) {
         match self {
             Self::Direct(slots) => slots[dict_idx] = slot,
@@ -448,14 +472,16 @@ impl DictEvalStorage {
     }
 }
 
-/// Lazy per-dictionary-value memoization cache for evaluating a single [`FieldEvaluator`]
-/// across a dictionary-encoded string column.
-struct DictStrEvalCache {
+/// Bounded lazy backing store shared by [`DictStrEvalCache`] and [`DictCborEvalCache`].
+///
+/// Once either the sparse slot map or the `MAX_DICT_CACHE_MATCH_BYTES` match-ID buffer fills up,
+/// uncached entries bypass insertion and stream matches directly to the caller without allocating.
+struct DictMatchCache {
     storage: DictEvalStorage,
-    matched_preds: Vec<usize>,
+    matched_preds: Vec<u32>,
 }
 
-impl DictStrEvalCache {
+impl DictMatchCache {
     fn new(dict_len: usize, candidate_rows: usize) -> Self {
         Self {
             storage: DictEvalStorage::new(dict_len, candidate_rows),
@@ -463,7 +489,56 @@ impl DictStrEvalCache {
         }
     }
 
-    /// Evaluates dictionary entry `dict_idx` at most once and returns its matched predicate IDs.
+    #[inline]
+    fn push_or_overflow(
+        matched_preds: &mut Vec<u32>,
+        start: usize,
+        can_cache: &mut bool,
+        pid: usize,
+    ) {
+        if !*can_cache {
+            return;
+        }
+        if matched_preds.len() < MAX_DICT_CACHE_MATCH_ENTRIES
+            && let Ok(pid_u32) = u32::try_from(pid)
+        {
+            matched_preds.push(pid_u32);
+        } else {
+            *can_cache = false;
+            matched_preds.truncate(start);
+        }
+    }
+
+    #[inline]
+    fn commit(&mut self, dict_idx: usize, start: usize, can_cache: bool) {
+        if !can_cache {
+            return;
+        }
+        let len = self.matched_preds.len() - start;
+        let slot = if len == 0 {
+            (0, 0)
+        } else {
+            (start as u32, len as u32)
+        };
+        self.storage.insert(dict_idx, slot);
+    }
+}
+
+/// Lazy per-dictionary-value memoization cache for evaluating a single [`FieldEvaluator`]
+/// across a dictionary-encoded string column within a fixed memory budget.
+struct DictStrEvalCache {
+    inner: DictMatchCache,
+}
+
+impl DictStrEvalCache {
+    fn new(dict_len: usize, candidate_rows: usize) -> Self {
+        Self {
+            inner: DictMatchCache::new(dict_len, candidate_rows),
+        }
+    }
+
+    /// Evaluates dictionary entry `dict_idx`, memoizing up to the cache memory budget and falling
+    /// back to direct evaluation without growing the cache once full.
     #[inline]
     fn eval_or_get(
         &mut self,
@@ -473,79 +548,105 @@ impl DictStrEvalCache {
         include_exists: bool,
         ev: &FieldEvaluator,
         scratch: &mut StringScanScratch,
-    ) -> &[usize] {
-        if let Some((start, len)) = self.storage.get(dict_idx) {
+        mut on_match: impl FnMut(usize),
+    ) {
+        if let Some((start, len)) = self.inner.storage.get(dict_idx) {
             let s = start as usize;
-            return &self.matched_preds[s..s + len as usize];
+            for &pid in &self.inner.matched_preds[s..s + len as usize] {
+                on_match(pid as usize);
+            }
+            return;
         }
 
-        let start = self.matched_preds.len();
+        let mut can_cache = self.inner.storage.can_insert();
+        let start = self.inner.matched_preds.len();
+        let matched_preds = &mut self.inner.matched_preds;
+        let record = |pid: usize| {
+            DictMatchCache::push_or_overflow(matched_preds, start, &mut can_cache, pid);
+            on_match(pid);
+        };
         let val = dict_values.value(dict_idx);
         if !skip_empty || !val.is_empty() {
             if include_exists {
-                ev.eval_str_only(val, scratch, |pid| {
-                    self.matched_preds.push(pid);
-                });
+                ev.eval_str_only(val, scratch, record);
             } else {
-                ev.eval_str_value_preds(val, scratch, |pid| {
-                    self.matched_preds.push(pid);
-                });
+                ev.eval_str_value_preds(val, scratch, record);
             }
         }
-        let end = self.matched_preds.len();
-        if start < ERROR_DICT_SLOT as usize
-            && let Ok(len_u32) = u32::try_from(end - start)
-        {
-            self.storage.insert(dict_idx, (start as u32, len_u32));
-        }
-        &self.matched_preds[start..end]
+        self.inner.commit(dict_idx, start, can_cache);
     }
 }
 
 /// Lazy per-dictionary-entry memoization cache for CBOR path or `Slice` evaluation, caching both
-/// matched predicate IDs and `CborReadError` outcomes.
-struct DictCborEvalCache {
-    storage: DictEvalStorage,
-    matched_preds: Vec<usize>,
+/// matched predicate IDs and `CborReadError` outcomes within a fixed memory budget.
+pub(crate) struct DictCborEvalCache {
+    inner: DictMatchCache,
 }
 
 impl DictCborEvalCache {
-    fn new(dict_len: usize, candidate_rows: usize) -> Self {
+    pub(crate) fn new(dict_len: usize, candidate_rows: usize) -> Self {
         Self {
-            storage: DictEvalStorage::new(dict_len, candidate_rows),
-            matched_preds: Vec::new(),
+            inner: DictMatchCache::new(dict_len, candidate_rows),
         }
     }
 
-    /// Evaluates dictionary entry `dict_idx` at most once and returns either its matched
-    /// predicate IDs or `Err(CborReadError)`.
+    #[cfg(test)]
+    pub(crate) fn matched_preds_capacity(&self) -> usize {
+        self.inner.matched_preds.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matched_preds_len(&self) -> usize {
+        self.inner.matched_preds.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sparse_len(&self) -> usize {
+        match &self.inner.storage {
+            DictEvalStorage::Direct(_) => 0,
+            DictEvalStorage::Sparse(map) => map.len(),
+        }
+    }
+
+    /// Evaluates dictionary entry `dict_idx`, memoizing matched predicate IDs and `CborReadError`
+    /// outcomes up to the cache memory budget and falling back to direct evaluation once full.
+    ///
+    /// Callers must ensure `eval_fn` only invokes its callback after CBOR validation succeeds,
+    /// because emitted matches are forwarded directly to `on_match`.
     #[inline]
-    fn eval_or_get(
+    pub(crate) fn eval_or_get(
         &mut self,
         dict_idx: usize,
-        eval_fn: impl FnOnce(&mut Vec<usize>) -> Result<(), CborReadError>,
-    ) -> Result<&[usize], CborReadError> {
-        if let Some((start, len)) = self.storage.get(dict_idx) {
+        eval_fn: impl FnOnce(&mut dyn FnMut(usize)) -> Result<(), CborReadError>,
+        mut on_match: impl FnMut(usize),
+    ) -> Result<(), CborReadError> {
+        if let Some((start, len)) = self.inner.storage.get(dict_idx) {
             if start == ERROR_DICT_SLOT {
                 return Err(CborReadError);
             }
             let s = start as usize;
-            return Ok(&self.matched_preds[s..s + len as usize]);
+            for &pid in &self.inner.matched_preds[s..s + len as usize] {
+                on_match(pid as usize);
+            }
+            return Ok(());
         }
 
-        let start = self.matched_preds.len();
-        if let Err(err) = eval_fn(&mut self.matched_preds) {
-            self.matched_preds.truncate(start);
-            self.storage.insert(dict_idx, (ERROR_DICT_SLOT, 0));
+        let mut can_cache = self.inner.storage.can_insert();
+        let start = self.inner.matched_preds.len();
+        let matched_preds = &mut self.inner.matched_preds;
+        let mut record = |pid: usize| {
+            DictMatchCache::push_or_overflow(matched_preds, start, &mut can_cache, pid);
+            on_match(pid);
+        };
+        if let Err(err) = eval_fn(&mut record) {
+            self.inner.matched_preds.truncate(start);
+            if self.inner.storage.can_insert() {
+                self.inner.storage.insert(dict_idx, (ERROR_DICT_SLOT, 0));
+            }
             return Err(err);
         }
-        let end = self.matched_preds.len();
-        if start < ERROR_DICT_SLOT as usize
-            && let Ok(len_u32) = u32::try_from(end - start)
-        {
-            self.storage.insert(dict_idx, (start as u32, len_u32));
-        }
-        Ok(&self.matched_preds[start..end])
+        self.inner.commit(dict_idx, start, can_cache);
+        Ok(())
     }
 }
 
@@ -724,13 +825,10 @@ fn eval_str_column(
                 return;
             }
             if let Some(dict_idx) = str_acc.valid_dict_idx(row) {
-                let matched = cache.eval_or_get(dict_idx, values, true, false, ev, scratch);
-                if !matched.is_empty() {
-                    let row_u32 = row as u32;
-                    for &pid in matched {
-                        pred_bitmaps[pid].insert_with_pool(row_u32, row_words, bitset_pool);
-                    }
-                }
+                let row_u32 = row as u32;
+                cache.eval_or_get(dict_idx, values, true, false, ev, scratch, |pid| {
+                    pred_bitmaps[pid].insert_with_pool(row_u32, row_words, bitset_pool);
+                });
             }
         });
         return;
@@ -949,36 +1047,37 @@ pub(crate) fn evaluate_root_field(
                 if let Some(dict_len) = ser.dict_len() {
                     let mut cbor_cache = DictCborEvalCache::new(dict_len, is_map.len() as usize);
                     for row_u32 in is_map.iter() {
-                        if let Some((dict_idx, raw)) = ser.valid_dict_entry(row_u32 as usize) {
-                            match cbor_cache.eval_or_get(dict_idx, |out| {
-                                eval_cbor_path_preds(
-                                    ev,
-                                    raw,
-                                    &path.path,
-                                    scratch,
-                                    &mut staged_hits,
-                                    |pid| out.push(pid),
-                                )
-                            }) {
-                                Ok(matched) => {
-                                    for &pid in matched {
+                        if let Some((dict_idx, raw)) = ser.valid_dict_entry(row_u32 as usize)
+                            && cbor_cache
+                                .eval_or_get(
+                                    dict_idx,
+                                    |emit| {
+                                        eval_cbor_path_preds(
+                                            ev,
+                                            raw,
+                                            &path.path,
+                                            scratch,
+                                            &mut staged_hits,
+                                            emit,
+                                        )
+                                    },
+                                    |pid| {
                                         pred_bitmaps[pid].insert_with_pool(
                                             row_u32,
                                             row_words,
                                             bitset_pool,
                                         );
-                                    }
-                                }
-                                Err(CborReadError) => {
-                                    record_pred_errors(
-                                        &ev.all_pred_ids,
-                                        row_u32,
-                                        row_words,
-                                        bitset_pool,
-                                        pred_errors,
-                                    );
-                                }
-                            }
+                                    },
+                                )
+                                .is_err()
+                        {
+                            record_pred_errors(
+                                &ev.all_pred_ids,
+                                row_u32,
+                                row_words,
+                                bitset_pool,
+                                pred_errors,
+                            );
                         }
                     }
                 } else {
@@ -1097,11 +1196,9 @@ fn evaluate_body_struct(
                 for row_u32 in is_str.iter() {
                     let row = row_u32 as usize;
                     if let Some(dict_idx) = acc.valid_dict_idx(row) {
-                        let matched =
-                            str_cache.eval_or_get(dict_idx, values, false, false, ev, scratch);
-                        for &pid in matched {
+                        str_cache.eval_or_get(dict_idx, values, false, false, ev, scratch, |pid| {
                             pred_bitmaps[pid].insert_with_pool(row_u32, row_words, bitset_pool);
-                        }
+                        });
                     } else {
                         // Null slot in an AttributeValueType::Str body encodes `""`.
                         ev.eval_str_value_preds("", scratch, |pid| {
@@ -1257,29 +1354,28 @@ fn evaluate_body_struct(
             if let Some(dict_len) = ser.dict_len() {
                 let mut cbor_cache = DictCborEvalCache::new(dict_len, is_slice.len() as usize);
                 for row_u32 in is_slice.iter() {
-                    if let Some((dict_idx, raw)) = ser.valid_dict_entry(row_u32 as usize) {
-                        match cbor_cache.eval_or_get(dict_idx, |out| {
-                            eval_cbor_slice_contains(ev, raw, &mut staged_hits, |pid| out.push(pid))
-                        }) {
-                            Ok(matched) => {
-                                for &pid in matched {
+                    if let Some((dict_idx, raw)) = ser.valid_dict_entry(row_u32 as usize)
+                        && cbor_cache
+                            .eval_or_get(
+                                dict_idx,
+                                |emit| eval_cbor_slice_contains(ev, raw, &mut staged_hits, emit),
+                                |pid| {
                                     pred_bitmaps[pid].insert_with_pool(
                                         row_u32,
                                         row_words,
                                         bitset_pool,
                                     );
-                                }
-                            }
-                            Err(CborReadError) => {
-                                record_contains_errors(
-                                    &ev.contains_preds,
-                                    row_u32,
-                                    row_words,
-                                    bitset_pool,
-                                    pred_errors,
-                                );
-                            }
-                        }
+                                },
+                            )
+                            .is_err()
+                    {
+                        record_contains_errors(
+                            &ev.contains_preds,
+                            row_u32,
+                            row_words,
+                            bitset_pool,
+                            pred_errors,
+                        );
                     }
                 }
             } else {
@@ -1374,27 +1470,27 @@ where
             }
             let cache = self.cbor_caches[ev_idx]
                 .get_or_insert_with(|| DictCborEvalCache::new(dict_len, candidate_rows));
-            match cache.eval_or_get(dict_idx, |out| {
-                eval_cbor_slice_contains(ev, raw, &mut self.staged_cbor_hits, |pid| out.push(pid))
-            }) {
-                Ok(matched) => {
-                    for &pid in matched {
-                        self.pred_bitmaps[pid].insert_with_pool(
-                            target_id,
-                            self.min_words,
-                            self.bitset_pool,
-                        );
-                    }
-                }
-                Err(CborReadError) => {
-                    record_contains_errors(
-                        &ev.contains_preds,
-                        target_id,
-                        self.min_words,
-                        self.bitset_pool,
-                        self.pred_errors,
-                    );
-                }
+            let staged_cbor_hits = &mut self.staged_cbor_hits;
+            let pred_bitmaps = &mut *self.pred_bitmaps;
+            let bitset_pool = &mut *self.bitset_pool;
+            let min_words = self.min_words;
+            if cache
+                .eval_or_get(
+                    dict_idx,
+                    |emit| eval_cbor_slice_contains(ev, raw, staged_cbor_hits, emit),
+                    |pid| {
+                        pred_bitmaps[pid].insert_with_pool(target_id, min_words, bitset_pool);
+                    },
+                )
+                .is_err()
+            {
+                record_contains_errors(
+                    &ev.contains_preds,
+                    target_id,
+                    min_words,
+                    bitset_pool,
+                    self.pred_errors,
+                );
             }
         } else if let Some(raw) = ser.slice_at(attr_row)
             && eval_cbor_slice_contains(ev, raw, &mut self.staged_cbor_hits, |pid| {
@@ -1442,34 +1538,36 @@ where
             }
             let cache = self.cbor_caches[ev_idx]
                 .get_or_insert_with(|| DictCborEvalCache::new(dict_len, candidate_rows));
-            match cache.eval_or_get(dict_idx, |out| {
-                eval_cbor_path_preds(
-                    ev,
-                    raw,
-                    nested_segments,
-                    scratch,
-                    &mut self.staged_cbor_hits,
-                    |pid| out.push(pid),
+            let staged_cbor_hits = &mut self.staged_cbor_hits;
+            let pred_bitmaps = &mut *self.pred_bitmaps;
+            let bitset_pool = &mut *self.bitset_pool;
+            let min_words = self.min_words;
+            if cache
+                .eval_or_get(
+                    dict_idx,
+                    |emit| {
+                        eval_cbor_path_preds(
+                            ev,
+                            raw,
+                            nested_segments,
+                            scratch,
+                            staged_cbor_hits,
+                            emit,
+                        )
+                    },
+                    |pid| {
+                        pred_bitmaps[pid].insert_with_pool(target_id, min_words, bitset_pool);
+                    },
                 )
-            }) {
-                Ok(matched) => {
-                    for &pid in matched {
-                        self.pred_bitmaps[pid].insert_with_pool(
-                            target_id,
-                            self.min_words,
-                            self.bitset_pool,
-                        );
-                    }
-                }
-                Err(CborReadError) => {
-                    record_pred_errors(
-                        &ev.all_pred_ids,
-                        target_id,
-                        self.min_words,
-                        self.bitset_pool,
-                        self.pred_errors,
-                    );
-                }
+                .is_err()
+            {
+                record_pred_errors(
+                    &ev.all_pred_ids,
+                    target_id,
+                    min_words,
+                    bitset_pool,
+                    self.pred_errors,
+                );
             }
         } else if let Some(raw) = ser.slice_at(attr_row)
             && eval_cbor_path_preds(
@@ -1537,21 +1635,20 @@ where
                     let cache = self.str_caches[ev_idx].get_or_insert_with(|| {
                         DictStrEvalCache::new(dict_values.len(), self.num_attr_rows)
                     });
-                    let matched = cache.eval_or_get(
+                    let pred_bitmaps = &mut *self.pred_bitmaps;
+                    let bitset_pool = &mut *self.bitset_pool;
+                    let min_words = self.min_words;
+                    cache.eval_or_get(
                         dict_idx,
                         dict_values,
                         false,
                         include_top_exists,
                         ev,
                         scratch,
+                        |pid| {
+                            pred_bitmaps[pid].insert_with_pool(target_id, min_words, bitset_pool);
+                        },
                     );
-                    for &pid in matched {
-                        self.pred_bitmaps[pid].insert_with_pool(
-                            target_id,
-                            self.min_words,
-                            self.bitset_pool,
-                        );
-                    }
                 } else if include_top_exists {
                     // Null slot in an AttributeValueType::Str attribute encodes `""`.
                     ev.eval_str_only("", scratch, |pid| {
@@ -1905,15 +2002,24 @@ where
                                 continue;
                             };
                             if let Some(dict_idx) = acc.valid_dict_idx(r) {
-                                let matched =
-                                    cache.eval_or_get(dict_idx, values, false, false, ev, scratch);
-                                for &pid in matched {
-                                    self.pred_bitmaps[pid].insert_with_pool(
-                                        target_id,
-                                        self.min_words,
-                                        self.bitset_pool,
-                                    );
-                                }
+                                let pred_bitmaps = &mut *self.pred_bitmaps;
+                                let bitset_pool = &mut *self.bitset_pool;
+                                let min_words = self.min_words;
+                                cache.eval_or_get(
+                                    dict_idx,
+                                    values,
+                                    false,
+                                    false,
+                                    ev,
+                                    scratch,
+                                    |pid| {
+                                        pred_bitmaps[pid].insert_with_pool(
+                                            target_id,
+                                            min_words,
+                                            bitset_pool,
+                                        );
+                                    },
+                                );
                             } else {
                                 ev.eval_str_value_preds("", scratch, |pid| {
                                     self.pred_bitmaps[pid].insert_with_pool(

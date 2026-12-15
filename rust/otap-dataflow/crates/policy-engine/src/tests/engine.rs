@@ -24,13 +24,17 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
 use otel_arrow_dfe_pdata::schema::{FieldExt, consts};
 
 use crate::bitset::DenseBitset;
+use crate::field_eval::{
+    DictCborEvalCache, MAX_DICT_CACHE_MATCH_BYTES, MAX_DICT_CACHE_MATCH_ENTRIES,
+    MAX_DICT_CACHE_SPARSE_ENTRIES,
+};
 use crate::model::{
     Action, AttributePath, CustomPolicy, LogAdd, LogFieldSelector, LogMatcher, LogRecordField,
     LogTargetSelector, LogTransformPolicy, MetricFilterPolicy, NumericValue, Policy,
     PolicyDefinition, PolicyError, Predicate, SamplingConfig, SamplingMode, ScalarValue,
     ScopeField, SpanSamplingPolicy,
 };
-use crate::otap_ops::LogsBatchView;
+use crate::otap_ops::{CborReadError, LogsBatchView};
 use crate::{EvaluationScratch, PolicyEngine, PolicyMatchCount};
 
 use super::helpers::{
@@ -2287,5 +2291,307 @@ fn test_cbor_read_error_fail_open_across_all_sites() {
             .iter()
             .collect::<Vec<_>>(),
         vec![0, 1, 4, 5]
+    );
+}
+
+/// Scenario: Overflow `DictStrEvalCache` and `DictCborEvalCache` past both `MAX_DICT_CACHE_MATCH_BYTES` (including an entry straddling the boundary) and `MAX_DICT_CACHE_SPARSE_ENTRIES`, with repeated valid and corrupt CBOR dictionary entries before and after the caps.
+/// Guarantees: Cached predicate-ID storage stays within `MAX_DICT_CACHE_MATCH_BYTES`, sparse slot storage stays within `MAX_DICT_CACHE_SPARSE_ENTRIES`, straddling entries are not partially cached, and overflowed entries fall back to direct evaluation with exact `PolicyMatchStats` parity against plain columns and fail-open CBOR handling.
+#[test]
+fn test_dict_eval_cache_memory_budget_and_fallback() {
+    // 1. Direct cache-budget and boundary-rollback checks via `DictCborEvalCache` (shares
+    //    `DictMatchCache` with `DictStrEvalCache`).
+    let mut cache = DictCborEvalCache::new(8192, 8192);
+    let preds_per_entry = 250usize;
+    let full_entries = MAX_DICT_CACHE_MATCH_ENTRIES / preds_per_entry; // 65 (65 * 250 = 16_250)
+    let expected: Vec<usize> = (0..preds_per_entry).collect();
+    let mut eval_calls = 0usize;
+
+    for idx in 0..300usize {
+        let mut got = Vec::new();
+        cache
+            .eval_or_get(
+                idx,
+                |emit| {
+                    eval_calls += 1;
+                    for &p in &expected {
+                        emit(p);
+                    }
+                    Ok(())
+                },
+                |p| got.push(p),
+            )
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+    assert_eq!(eval_calls, 300);
+    // Entry `full_entries` straddles `MAX_DICT_CACHE_MATCH_ENTRIES` and must roll back cleanly.
+    assert_eq!(cache.matched_preds_len(), full_entries * preds_per_entry);
+    assert!(cache.matched_preds_capacity() * size_of::<u32>() <= MAX_DICT_CACHE_MATCH_BYTES);
+
+    // Cached entry hits without re-running `eval_fn`.
+    let mut hit_got = Vec::new();
+    cache
+        .eval_or_get(0, |_| panic!("expected cache hit"), |p| hit_got.push(p))
+        .unwrap();
+    assert_eq!(hit_got, expected);
+
+    // Straddling entry was NOT partially cached; re-evaluating falls back directly with all preds.
+    let mut miss_got = Vec::new();
+    let calls_before = eval_calls;
+    cache
+        .eval_or_get(
+            full_entries,
+            |emit| {
+                eval_calls += 1;
+                for &p in &expected {
+                    emit(p);
+                }
+                Ok(())
+            },
+            |p| miss_got.push(p),
+        )
+        .unwrap();
+    assert_eq!(eval_calls, calls_before + 1);
+    assert_eq!(miss_got, expected);
+
+    // Corrupt CBOR still caches in a free sparse slot (0 match-ID bytes consumed).
+    let err_before_cap_idx = 500usize;
+    assert_eq!(
+        cache.eval_or_get(err_before_cap_idx, |_| Err(CborReadError), |_| {}),
+        Err(CborReadError)
+    );
+    assert_eq!(
+        cache.eval_or_get(
+            err_before_cap_idx,
+            |_| panic!("expected cached error"),
+            |_| {},
+        ),
+        Err(CborReadError)
+    );
+
+    // Fill sparse slot table past `MAX_DICT_CACHE_SPARSE_ENTRIES` with 0-match entries.
+    for idx in 1000..(1000 + MAX_DICT_CACHE_SPARSE_ENTRIES + 100) {
+        let mut got = Vec::new();
+        cache.eval_or_get(idx, |_| Ok(()), |p| got.push(p)).unwrap();
+        assert!(got.is_empty());
+    }
+    assert_eq!(cache.sparse_len(), MAX_DICT_CACHE_SPARSE_ENTRIES);
+    assert!(cache.matched_preds_capacity() * size_of::<u32>() <= MAX_DICT_CACHE_MATCH_BYTES);
+
+    // Past the sparse cap, matches and errors bypass insertion and still return exact results.
+    let err_after_cap_idx = 5000usize;
+    let mut err_evals = 0usize;
+    for _ in 0..2 {
+        assert_eq!(
+            cache.eval_or_get(
+                err_after_cap_idx,
+                |_| {
+                    err_evals += 1;
+                    Err(CborReadError)
+                },
+                |_| {},
+            ),
+            Err(CborReadError)
+        );
+    }
+    assert_eq!(err_evals, 2);
+    assert_eq!(cache.sparse_len(), MAX_DICT_CACHE_SPARSE_ENTRIES);
+
+    // 2. End-to-end parity across dictionary-encoded strings and CBOR past the 64 KiB match cap
+    //    (300 distinct values * 80 matching globs = 24_000 > 16_384, each value repeated twice).
+    let num_distinct = 300usize;
+    let num_preds = 80usize;
+    let shared_prefix = "a".repeat(num_preds);
+    let dict_strings: Vec<String> = (0..num_distinct)
+        .map(|i| format!("{shared_prefix}_{i}"))
+        .collect();
+    let row_keys: Vec<u16> = (0..num_distinct as u16)
+        .chain(0..num_distinct as u16)
+        .collect();
+    let plain_strings: Vec<String> = row_keys
+        .iter()
+        .map(|&k| dict_strings[k as usize].clone())
+        .collect();
+    let str_dict_col: ArrayRef = Arc::new(DictionaryArray::<UInt16Type>::new(
+        UInt16Array::from(row_keys.clone()),
+        Arc::new(StringArray::from(dict_strings.clone())),
+    ));
+    let str_plain_col: ArrayRef = Arc::new(StringArray::from(plain_strings));
+
+    let str_policies: Vec<Policy> = (0..num_preds)
+        .map(|p| {
+            Policy::log_filter(
+                format!("keep_g_{p}"),
+                vec![LogMatcher {
+                    field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                    predicate: Predicate::Glob(format!("{}*", &shared_prefix[..=p])),
+                    negate: false,
+                }],
+                Action::Keep,
+            )
+        })
+        .collect();
+    let str_eng = compile_engine(&str_policies);
+
+    let make_sev_batch = |col: ArrayRef| {
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                consts::SEVERITY_TEXT,
+                col.data_type().clone(),
+                true,
+            )])),
+            vec![col],
+        )
+        .unwrap();
+        let mut rec = OtapArrowRecords::Logs(Logs::default());
+        rec.set(ArrowPayloadType::Logs, rb).unwrap();
+        rec
+    };
+    let mut scratch = EvaluationScratch::new();
+    let mut dict_stats = str_eng.new_match_stats();
+    let mut plain_stats = str_eng.new_match_stats();
+    let dict_sel = str_eng
+        .evaluate_filter(
+            &make_sev_batch(str_dict_col),
+            &mut scratch,
+            Some(&mut dict_stats),
+        )
+        .unwrap();
+    let plain_sel = str_eng
+        .evaluate_filter(
+            &make_sev_batch(str_plain_col),
+            &mut scratch,
+            Some(&mut plain_stats),
+        )
+        .unwrap();
+    assert_eq!(dict_sel, plain_sel);
+    assert_eq!(dict_stats, plain_stats);
+    assert_eq!(dict_stats.evaluated_rows(), (num_distinct * 2) as u64);
+    assert!(
+        dict_stats
+            .counts()
+            .iter()
+            .all(|c| c.hits == (num_distinct * 2) as u64 && c.misses == 0)
+    );
+
+    // 3. End-to-end dictionary-encoded CBOR map past the 64 KiB match cap AND sparse entry cap,
+    //    including repeated corrupt CBOR entries before and after overflow.
+    let corrupt_cbor = vec![0xa1u8, 0x61, b'k', 0x65, b'x'];
+    let total_cbor_valid = MAX_DICT_CACHE_SPARSE_ENTRIES + 52; // 2100
+    let mut cbor_dict_vals: Vec<Vec<u8>> = Vec::with_capacity(total_cbor_valid + 2);
+    cbor_dict_vals.push(corrupt_cbor.clone()); // dict idx 0 (before overflow)
+    for s in dict_strings
+        .iter()
+        .cloned()
+        .chain((num_distinct..total_cbor_valid).map(|i| format!("other_{i}")))
+    {
+        cbor_dict_vals.push(encode_cbor(&ciborium::Value::Map(vec![(
+            ciborium::Value::Text("k".into()),
+            ciborium::Value::Text(s),
+        )])));
+    }
+    let corrupt_after_idx = cbor_dict_vals.len() as u16;
+    cbor_dict_vals.push(corrupt_cbor); // dict idx 2101 (after sparse cap)
+
+    // Repeat the 300 glob-matching entries and both corrupt entries to exercise both cached hits
+    // and direct-evaluation fallback; visit all 2100 valid entries once to exceed the sparse cap.
+    let mut cbor_keys: Vec<u16> = Vec::new();
+    cbor_keys.push(0); // row 0: corrupt (first)
+    cbor_keys.push(0); // row 1: corrupt (cached)
+    for i in 1..=(num_distinct as u16) {
+        cbor_keys.push(i);
+    }
+    for i in 1..=(num_distinct as u16) {
+        cbor_keys.push(i);
+    }
+    for i in (num_distinct as u16 + 1)..=(total_cbor_valid as u16) {
+        cbor_keys.push(i);
+    }
+    let corrupt_row_a = cbor_keys.len() as u32;
+    cbor_keys.push(corrupt_after_idx);
+    let corrupt_row_b = cbor_keys.len() as u32;
+    cbor_keys.push(corrupt_after_idx);
+
+    let cbor_rows = cbor_keys.len();
+    let ser_col: ArrayRef = Arc::new(DictionaryArray::<UInt16Type>::new(
+        UInt16Array::from(cbor_keys),
+        Arc::new(BinaryArray::from(
+            cbor_dict_vals.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        )),
+    ));
+    let body_struct = StructArray::new(
+        vec![
+            Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+            Arc::new(Field::new(
+                consts::ATTRIBUTE_SER,
+                ser_col.data_type().clone(),
+                true,
+            )),
+        ]
+        .into(),
+        vec![
+            Arc::new(UInt8Array::from(vec![
+                AttributeValueType::Map as u8;
+                cbor_rows
+            ])),
+            ser_col,
+        ],
+        None,
+    );
+    let cbor_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            consts::BODY,
+            body_struct.data_type().clone(),
+            false,
+        )])),
+        vec![Arc::new(body_struct)],
+    )
+    .unwrap();
+    let mut cbor_batch = OtapArrowRecords::Logs(Logs::default());
+    cbor_batch.set(ArrowPayloadType::Logs, cbor_root).unwrap();
+
+    let mut cbor_policies: Vec<Policy> = (0..num_preds)
+        .map(|p| {
+            Policy::log_filter(
+                format!("keep_cbor_{p}"),
+                vec![LogMatcher {
+                    field: LogFieldSelector::BodyField(AttributePath::single("k")),
+                    predicate: Predicate::Glob(format!("{}*", &shared_prefix[..=p])),
+                    negate: false,
+                }],
+                Action::Keep,
+            )
+        })
+        .collect();
+    cbor_policies.push(Policy::log_filter(
+        "drop_cbor_not_prefix",
+        vec![LogMatcher {
+            field: LogFieldSelector::BodyField(AttributePath::single("k")),
+            predicate: Predicate::Glob("a*".into()),
+            negate: true,
+        }],
+        Action::Drop,
+    ));
+    let cbor_eng = compile_engine(&cbor_policies);
+    let mut cbor_stats = cbor_eng.new_match_stats();
+    let cbor_kept = cbor_eng
+        .evaluate_filter(&cbor_batch, &mut scratch, Some(&mut cbor_stats))
+        .unwrap();
+    // Kept: corrupt rows 0, 1, all 600 matching rows (2..602), and post-cap corrupt rows a, b.
+    assert!(cbor_kept.contains(0));
+    assert!(cbor_kept.contains(1));
+    assert!(cbor_kept.contains(corrupt_row_a));
+    assert!(cbor_kept.contains(corrupt_row_b));
+    assert_eq!(cbor_kept.len(), (num_distinct * 2 + 4) as u64);
+    for c in &cbor_stats.counts()[..num_preds] {
+        assert_eq!(c.hits, (num_distinct * 2) as u64);
+        assert_eq!(c.misses, 0);
+    }
+    assert_eq!(
+        cbor_stats.counts()[num_preds],
+        PolicyMatchCount {
+            hits: (total_cbor_valid - num_distinct) as u64,
+            misses: 0,
+        }
     );
 }
