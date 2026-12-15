@@ -2340,3 +2340,464 @@ fn test_json_nested_map_slice_accessible_in_opl() {
         })
         .validate(|_ctx| async {});
 }
+
+fn str_attrs_batch(rows: &[(u16, &str, &str)]) -> arrow::array::RecordBatch {
+    use arrow::{
+        array::{RecordBatch, StringArray, UInt8Array, UInt16Array},
+        datatypes::{DataType, Field, Schema},
+    };
+    use otel_arrow_dfe_pdata::{
+        otlp::attributes::AttributeValueType,
+        schema::{FieldExt, consts},
+    };
+
+    let parent_ids = UInt16Array::from(rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>());
+    let keys = StringArray::from(rows.iter().map(|(_, k, _)| *k).collect::<Vec<_>>());
+    let types = UInt8Array::from(vec![AttributeValueType::Str as u8; rows.len()]);
+    let strs = StringArray::from(rows.iter().map(|(_, _, v)| *v).collect::<Vec<_>>());
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(parent_ids),
+            Arc::new(keys),
+            Arc::new(types),
+            Arc::new(strs),
+        ],
+    )
+    .unwrap()
+}
+
+fn build_oversized_logs_batch(
+    num_rows: usize,
+    body_overrides: &[(usize, &str)],
+    log_ids: Option<Vec<Option<u16>>>,
+    existing_log_attrs: &[(u16, &str, &str)],
+) -> OtapArrowRecords {
+    use arrow::{
+        array::{
+            ArrayRef, RecordBatch, StringBuilder, StructArray, TimestampNanosecondArray,
+            UInt8Array, UInt16Array,
+        },
+        datatypes::{DataType, Field, Fields, Schema, TimeUnit},
+    };
+    use otel_arrow_dfe_pdata::{
+        otap::Logs,
+        otlp::attributes::AttributeValueType,
+        proto::opentelemetry::arrow::v1::ArrowPayloadType,
+        schema::{FieldExt, consts},
+    };
+
+    let overrides: BTreeMap<usize, &str> = body_overrides.iter().copied().collect();
+    let mut body_str = StringBuilder::with_capacity(num_rows, num_rows * 6);
+    for row in 0..num_rows {
+        body_str.append_value(overrides.get(&row).copied().unwrap_or("plain"));
+    }
+    let body_type: ArrayRef = Arc::new(UInt8Array::from(vec![
+        AttributeValueType::Str as u8;
+        num_rows
+    ]));
+    let body_fields = Fields::from(vec![
+        Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+        Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+    ]);
+    let body = StructArray::new(
+        body_fields.clone(),
+        vec![body_type, Arc::new(body_str.finish())],
+        None,
+    );
+
+    let split_boundary = usize::from(u16::MAX) + 1;
+    let parent_ids: Vec<u16> = (0..num_rows)
+        .map(|row| u16::from(row >= split_boundary))
+        .collect();
+    let id_field = Fields::from(vec![
+        Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),
+    ]);
+    let resource = StructArray::new(
+        id_field.clone(),
+        vec![Arc::new(UInt16Array::from(parent_ids.clone())) as ArrayRef],
+        None,
+    );
+    let scope = StructArray::new(
+        id_field.clone(),
+        vec![Arc::new(UInt16Array::from(parent_ids)) as ArrayRef],
+        None,
+    );
+    let timestamps =
+        TimestampNanosecondArray::from((0..num_rows).map(|row| row as i64 + 1).collect::<Vec<_>>());
+
+    let mut fields = Vec::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    if let Some(ids) = log_ids {
+        fields.push(Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding());
+        columns.push(Arc::new(UInt16Array::from(ids)));
+    }
+    fields.push(Field::new(
+        consts::RESOURCE,
+        DataType::Struct(id_field.clone()),
+        true,
+    ));
+    columns.push(Arc::new(resource));
+    fields.push(Field::new(consts::SCOPE, DataType::Struct(id_field), true));
+    columns.push(Arc::new(scope));
+    fields.push(Field::new(
+        consts::TIME_UNIX_NANO,
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        false,
+    ));
+    columns.push(Arc::new(timestamps));
+    fields.push(Field::new(
+        consts::BODY,
+        DataType::Struct(body_fields),
+        true,
+    ));
+    columns.push(Arc::new(body));
+
+    let logs_rb = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    let mut batch = OtapArrowRecords::Logs(Logs::default());
+    batch.set(ArrowPayloadType::Logs, logs_rb).unwrap();
+    batch
+        .set(
+            ArrowPayloadType::ResourceAttrs,
+            str_attrs_batch(&[(0, "service.name", "svc-0"), (1, "service.name", "svc-1")]),
+        )
+        .unwrap();
+    batch
+        .set(
+            ArrowPayloadType::ScopeAttrs,
+            str_attrs_batch(&[(0, "scope.tag", "sc-0"), (1, "scope.tag", "sc-1")]),
+        )
+        .unwrap();
+    if !existing_log_attrs.is_empty() {
+        batch
+            .set(
+                ArrowPayloadType::LogAttrs,
+                str_attrs_batch(existing_log_attrs),
+            )
+            .unwrap();
+    }
+    batch
+}
+
+/// Scenario: Batches exceeding 65,536 rows perform sparse attribute extraction, mix existing partial-null IDs across chunks, or extract no attributes.
+/// Guarantees: Oversized batches needing u16 log IDs split in exact row order with scoped ResourceAttrs/ScopeAttrs/LogAttrs; batches without attribute extraction stay unsplit.
+#[test]
+fn test_oversized_batch_sparse_extraction_splits_with_order_and_attrs() {
+    use arrow::array::{StringArray, StructArray, TimestampNanosecondArray, UInt16Array};
+    use otel_arrow_dfe_pdata::{proto::opentelemetry::arrow::v1::ArrowPayloadType, schema::consts};
+
+    let split_boundary = usize::from(u16::MAX) + 1;
+    let run_batch = |batch: OtapArrowRecords| -> Vec<OtapArrowRecords> {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let config = json_msg_config(json!({"unpack_all": true}));
+        let processor = try_create_with_config(config, &runtime).unwrap();
+        let out_batches = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = std::rc::Rc::clone(&out_batches);
+        runtime
+            .set_processor(processor)
+            .run_test(move |mut ctx| async move {
+                ctx.process(Message::PData(OtapPdata::new_default(batch.into())))
+                    .await
+                    .unwrap();
+                let codec = CodecService::new().unwrap();
+                let mut results = Vec::new();
+                for pdata in ctx.drain_pdata().await {
+                    results.push(pdata.payload().try_into_otap(&codec).unwrap());
+                }
+                *captured.borrow_mut() = results;
+            })
+            .validate(|_ctx| async {});
+        out_batches.take()
+    };
+
+    // Case 1: 65,537 rows with no Logs.id column and sparse extraction on only the last row.
+    let sparse = build_oversized_logs_batch(
+        split_boundary + 1,
+        &[
+            (0, r#"{"msg":"first"}"#),
+            (split_boundary - 1, r#"{"msg":"boundary"}"#),
+            (split_boundary, r#"{"msg":"tail","sparse":"hit"}"#),
+        ],
+        None,
+        &[],
+    );
+    let chunks = run_batch(sparse);
+    assert_eq!(chunks.len(), 2);
+
+    let root0 = chunks[0].get(ArrowPayloadType::Logs).unwrap();
+    assert_eq!(root0.num_rows(), split_boundary);
+    assert!(root0.column_by_name(consts::ID).is_none());
+    assert!(chunks[0].get(ArrowPayloadType::LogAttrs).is_none());
+    let ts0 = root0
+        .column_by_name(consts::TIME_UNIX_NANO)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    assert_eq!(ts0.value(0), 1);
+    assert_eq!(ts0.value(split_boundary - 1), split_boundary as i64);
+    let body0 = root0
+        .column_by_name(consts::BODY)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .column_by_name(consts::ATTRIBUTE_STR)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(body0.value(0), "first");
+    assert_eq!(body0.value(1), "plain");
+    assert_eq!(body0.value(split_boundary - 1), "boundary");
+    assert_eq!(
+        chunks[0]
+            .get(ArrowPayloadType::ResourceAttrs)
+            .unwrap()
+            .num_rows(),
+        1
+    );
+    assert_eq!(
+        chunks[0]
+            .get(ArrowPayloadType::ScopeAttrs)
+            .unwrap()
+            .num_rows(),
+        1
+    );
+
+    let OtlpProtoMessage::Logs(chunk1_otlp) = otap_to_otlp(&chunks[1]) else {
+        panic!("expected logs");
+    };
+    assert_eq!(chunk1_otlp.resource_logs.len(), 1);
+    assert_eq!(
+        chunk1_otlp.resource_logs[0]
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes,
+        vec![kv_str("service.name", "svc-1")]
+    );
+    assert_eq!(
+        chunk1_otlp.resource_logs[0].scope_logs[0]
+            .scope
+            .as_ref()
+            .unwrap()
+            .attributes,
+        vec![kv_str("scope.tag", "sc-1")]
+    );
+    let tail_records = &chunk1_otlp.resource_logs[0].scope_logs[0].log_records;
+    assert_eq!(tail_records.len(), 1);
+    assert_eq!(tail_records[0].time_unix_nano, (split_boundary + 1) as u64);
+    assert_eq!(tail_records[0].body, Some(AnyValue::new_string("tail")));
+    assert_eq!(
+        attrs_map(&tail_records[0]),
+        BTreeMap::from([("sparse".into(), AnyValue::new_string("hit"))])
+    );
+
+    // Case 2: 65,538 rows with partial-null Logs.id and existing LogAttrs owned by both chunks.
+    let mut ids = vec![None; split_boundary + 2];
+    ids[10] = Some(42);
+    ids[split_boundary] = Some(99);
+    let mixed = build_oversized_logs_batch(
+        split_boundary + 2,
+        &[
+            (split_boundary, r#"{"msg":"c1-first","extra":"c"}"#),
+            (split_boundary + 1, r#"{"msg":"c1-second","tail":"d"}"#),
+        ],
+        Some(ids),
+        &[(42, "existing.0", "kept0"), (99, "existing.1", "kept1")],
+    );
+    let chunks = run_batch(mixed);
+    assert_eq!(chunks.len(), 2);
+    let la0 = chunks[0].get(ArrowPayloadType::LogAttrs).unwrap();
+    assert_eq!(la0.num_rows(), 1);
+    let pid0 = la0
+        .column_by_name(consts::PARENT_ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt16Array>()
+        .unwrap();
+    assert_eq!(pid0.value(0), 42);
+
+    let OtlpProtoMessage::Logs(chunk1_otlp) = otap_to_otlp(&chunks[1]) else {
+        panic!("expected logs");
+    };
+    let records = &chunk1_otlp.resource_logs[0].scope_logs[0].log_records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].time_unix_nano, (split_boundary + 1) as u64);
+    assert_eq!(records[0].body, Some(AnyValue::new_string("c1-first")));
+    assert_eq!(
+        attrs_map(&records[0]),
+        BTreeMap::from([
+            ("existing.1".into(), AnyValue::new_string("kept1")),
+            ("extra".into(), AnyValue::new_string("c")),
+        ])
+    );
+    assert_eq!(records[1].time_unix_nano, (split_boundary + 2) as u64);
+    assert_eq!(records[1].body, Some(AnyValue::new_string("c1-second")));
+    assert_eq!(
+        attrs_map(&records[1]),
+        BTreeMap::from([("tail".into(), AnyValue::new_string("d"))])
+    );
+
+    // Case 3: 65,537 rows with no extracted attributes remain a single batch without splitting.
+    let no_extract = build_oversized_logs_batch(
+        split_boundary + 1,
+        &[(split_boundary, r#"{"msg":"only-body"}"#)],
+        None,
+        &[],
+    );
+    let chunks = run_batch(no_extract);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(
+        chunks[0].get(ArrowPayloadType::Logs).unwrap().num_rows(),
+        split_boundary + 1
+    );
+}
+
+/// Scenario: An oversized batch splits into two ordered chunks while carrying upstream Ack/Nack/RETURN_DATA and flow compute context.
+/// Guarantees: Upstream completion fires exactly once after both chunks settle, preserving flow compute, permanent vs transient Nack semantics, and retained payload.
+#[test]
+fn test_oversized_batch_split_preserves_delivery_ownership() {
+    use otel_arrow_dfe_engine::control::PipelineCompletionMsg;
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        AllAck,
+        AckThenTransientNack,
+        BothTransientNack,
+    }
+
+    let split_boundary = usize::from(u16::MAX) + 1;
+    for outcome in [
+        Outcome::AllAck,
+        Outcome::AckThenTransientNack,
+        Outcome::BothTransientNack,
+    ] {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let config = json_msg_config(json!({"unpack_all": true}));
+        let processor = try_create_with_config(config, &runtime).unwrap();
+        runtime
+            .set_processor(processor)
+            .run_test(move |mut ctx| async move {
+                let (completion_tx, mut completion_rx) = pipeline_completion_msg_channel(2);
+                ctx.set_pipeline_completion_sender(completion_tx);
+                let batch = build_oversized_logs_batch(
+                    split_boundary + 1,
+                    &[(split_boundary, r#"{"msg":"tail","sparse":"hit"}"#)],
+                    None,
+                    &[],
+                );
+                let mut pdata = create_pdata_with_subscriber(
+                    batch,
+                    Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
+                    77,
+                    999,
+                );
+                pdata.start_flow_metric();
+                pdata.add_flow_compute(11);
+                ctx.process(Message::PData(pdata)).await.unwrap();
+                assert!(completion_rx.try_recv().is_err());
+
+                let mut outputs = ctx.drain_pdata().await;
+                assert_eq!(outputs.len(), 2);
+                let flow_sum: u64 = outputs
+                    .iter_mut()
+                    .map(|out| out.take_flow_compute().unwrap())
+                    .sum();
+                assert_eq!(flow_sum, 11);
+
+                let out0 = outputs.remove(0);
+                let out1 = outputs.remove(0);
+                match outcome {
+                    Outcome::AllAck => {
+                        let (_, ack0) = next_ack(AckMsg::new(out0)).unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Ack(ack0)))
+                            .await
+                            .unwrap();
+                        assert!(completion_rx.try_recv().is_err());
+                        let (_, ack1) = next_ack(AckMsg::new(out1)).unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Ack(ack1)))
+                            .await
+                            .unwrap();
+                        match completion_rx.try_recv().unwrap() {
+                            PipelineCompletionMsg::DeliverAck { ack } => {
+                                let (node_id, ack) = next_ack(ack).unwrap();
+                                assert_eq!(node_id, 999);
+                                let calldata: TestCallData =
+                                    ack.unwind.route.calldata.try_into().unwrap();
+                                assert_eq!(calldata, TestCallData::new_with(77, 0));
+                            }
+                            other => panic!("expected DeliverAck, got {other:?}"),
+                        }
+                    }
+                    Outcome::AckThenTransientNack => {
+                        let (_, ack0) = next_ack(AckMsg::new(out0)).unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Ack(ack0)))
+                            .await
+                            .unwrap();
+                        assert!(completion_rx.try_recv().is_err());
+                        let (_, nack1) = next_nack(NackMsg::new_with_cause(
+                            "chunk1 refused",
+                            out1,
+                            NackCause::Refused,
+                        ))
+                        .unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Nack(nack1)))
+                            .await
+                            .unwrap();
+                        match completion_rx.try_recv().unwrap() {
+                            PipelineCompletionMsg::DeliverNack { nack } => {
+                                let (node_id, mut nack) = next_nack(nack).unwrap();
+                                assert_eq!(node_id, 999);
+                                assert!(nack.permanent);
+                                assert_eq!(nack.cause, NackCause::Refused);
+                                assert_eq!(nack.reason, "chunk1 refused");
+                                assert_eq!(nack.refused.num_items(), split_boundary + 1);
+                            }
+                            other => panic!("expected DeliverNack, got {other:?}"),
+                        }
+                    }
+                    Outcome::BothTransientNack => {
+                        let (_, nack0) = next_nack(NackMsg::new_with_cause(
+                            "first transient",
+                            out0,
+                            NackCause::Refused,
+                        ))
+                        .unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Nack(nack0)))
+                            .await
+                            .unwrap();
+                        assert!(completion_rx.try_recv().is_err());
+                        let (_, nack1) = next_nack(NackMsg::new_with_cause(
+                            "second transient",
+                            out1,
+                            NackCause::RouteFull,
+                        ))
+                        .unwrap();
+                        ctx.process(Message::Control(NodeControlMsg::Nack(nack1)))
+                            .await
+                            .unwrap();
+                        match completion_rx.try_recv().unwrap() {
+                            PipelineCompletionMsg::DeliverNack { nack } => {
+                                let (node_id, mut nack) = next_nack(nack).unwrap();
+                                assert_eq!(node_id, 999);
+                                assert!(!nack.permanent);
+                                assert_eq!(nack.cause, NackCause::Refused);
+                                assert_eq!(nack.reason, "first transient");
+                                assert_eq!(nack.refused.num_items(), split_boundary + 1);
+                            }
+                            other => panic!("expected DeliverNack, got {other:?}"),
+                        }
+                    }
+                }
+                assert!(completion_rx.try_recv().is_err());
+            })
+            .validate(|_ctx| async {});
+    }
+}

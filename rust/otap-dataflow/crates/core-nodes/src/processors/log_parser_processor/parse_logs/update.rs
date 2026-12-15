@@ -64,11 +64,13 @@ impl Counts {
     }
 }
 
+const MAX_U16_ROWS: usize = u16::MAX as usize + 1;
+
 impl Parser {
     pub(in super::super) async fn apply(
         &self,
         batch: OtapArrowRecords,
-    ) -> Result<(OtapArrowRecords, Counts)> {
+    ) -> Result<(Vec<OtapArrowRecords>, Counts)> {
         #[cfg(test)]
         let fail_after = self.fail_after;
         #[cfg(not(test))]
@@ -80,20 +82,20 @@ impl Parser {
         &self,
         mut batch: OtapArrowRecords,
         fail_after: Option<usize>,
-    ) -> Result<(OtapArrowRecords, Counts)> {
+    ) -> Result<(Vec<OtapArrowRecords>, Counts)> {
         let mut counts = Counts::default();
         if !matches!(batch, OtapArrowRecords::Logs(_)) {
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         }
         let Some(root) = batch.root_record_batch() else {
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         };
         let Some(body) = root
             .column_by_name(consts::BODY)
             .and_then(|array| array.as_any().downcast_ref::<StructArray>())
         else {
             counts.0[DataError::UnsupportedBody as usize] = root.num_rows() as u64;
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         };
         let time_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let event = column(root, consts::TIME_UNIX_NANO, &time_type)?;
@@ -178,25 +180,78 @@ impl Parser {
             )?;
             output = replace(&output, consts::SEVERITY_TEXT, texts)?;
         }
-        if updated.attributes {
-            let (new_output, new_log_attrs) = update_log_attributes(
-                &output,
-                batch.get(ArrowPayloadType::LogAttrs),
-                &candidates,
-                &mut budget,
-            )
-            .await?;
-            output = new_output;
-            if let Some(log_attrs) = new_log_attrs {
-                batch.set(ArrowPayloadType::LogAttrs, log_attrs)?;
+        let out_batches = if updated.attributes {
+            if needs_split_for_u16_ids(&output, &candidates, &mut budget).await? {
+                let existing_res = batch.get(ArrowPayloadType::ResourceAttrs);
+                let existing_scope = batch.get(ArrowPayloadType::ScopeAttrs);
+                let existing_log_attrs = batch.get(ArrowPayloadType::LogAttrs);
+                let num_rows = output.num_rows();
+                let mut chunks = Vec::with_capacity(num_rows.div_ceil(MAX_U16_ROWS));
+                for start in (0..num_rows).step_by(MAX_U16_ROWS) {
+                    let len = (num_rows - start).min(MAX_U16_ROWS);
+                    let chunk_logs = output.slice(start, len);
+                    let chunk_candidates = &candidates[start..start + len];
+                    let (chunk_logs, chunk_log_attrs) = update_log_attributes(
+                        &chunk_logs,
+                        existing_log_attrs,
+                        chunk_candidates,
+                        true,
+                        &mut budget,
+                    )
+                    .await?;
+                    let chunk_res = filter_parent_attrs_for_chunk(
+                        &chunk_logs,
+                        consts::RESOURCE,
+                        existing_res,
+                        &mut budget,
+                    )
+                    .await?;
+                    let chunk_scope = filter_parent_attrs_for_chunk(
+                        &chunk_logs,
+                        consts::SCOPE,
+                        existing_scope,
+                        &mut budget,
+                    )
+                    .await?;
+                    let mut chunk_batch = OtapArrowRecords::Logs(Default::default());
+                    chunk_batch.set(ArrowPayloadType::Logs, chunk_logs)?;
+                    if let Some(ra) = chunk_res {
+                        chunk_batch.set(ArrowPayloadType::ResourceAttrs, ra)?;
+                    }
+                    if let Some(sa) = chunk_scope {
+                        chunk_batch.set(ArrowPayloadType::ScopeAttrs, sa)?;
+                    }
+                    if let Some(la) = chunk_log_attrs {
+                        chunk_batch.set(ArrowPayloadType::LogAttrs, la)?;
+                    }
+                    chunks.push(chunk_batch);
+                }
+                chunks
+            } else {
+                let (new_output, new_log_attrs) = update_log_attributes(
+                    &output,
+                    batch.get(ArrowPayloadType::LogAttrs),
+                    &candidates,
+                    false,
+                    &mut budget,
+                )
+                .await?;
+                output = new_output;
+                if let Some(log_attrs) = new_log_attrs {
+                    batch.set(ArrowPayloadType::LogAttrs, log_attrs)?;
+                }
+                batch.set(batch.root_payload_type(), output)?;
+                vec![batch]
             }
-        }
+        } else {
+            batch.set(batch.root_payload_type(), output)?;
+            vec![batch]
+        };
         for candidate in candidates {
             budget.consume(candidate.attributes.len().max(1), 0).await;
             drop(candidate);
         }
-        batch.set(batch.root_payload_type(), output)?;
-        Ok((batch, counts))
+        Ok((out_batches, counts))
     }
 
     async fn stage_candidates(
@@ -495,12 +550,91 @@ fn replace_with_field(batch: &RecordBatch, field: Field, array: ArrayRef) -> Res
     RecordBatch::try_new(schema, columns).map_err(arrow_error)
 }
 
-async fn resolve_log_ids(
+async fn needs_split_for_u16_ids(
     output: &RecordBatch,
     candidates: &[StagedCandidate],
     budget: &mut CooperativeBudget,
+) -> Result<bool> {
+    if output.num_rows() <= MAX_U16_ROWS {
+        return Ok(false);
+    }
+    let Some(id_col) = output.column_by_name(consts::ID) else {
+        return Ok(true);
+    };
+    let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+    for (row, candidate) in candidates.iter().enumerate() {
+        budget.consume(1, size_of::<u16>()).await;
+        if !candidate.attributes.is_empty() && accessor.value_at(row).is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn filter_parent_attrs_for_chunk(
+    chunk_logs: &RecordBatch,
+    struct_col_name: &str,
+    attrs: Option<&RecordBatch>,
+    budget: &mut CooperativeBudget,
+) -> Result<Option<RecordBatch>> {
+    let Some(attrs) = attrs.filter(|rb| rb.num_rows() > 0) else {
+        return Ok(None);
+    };
+    let Some(struct_arr) = chunk_logs
+        .column_by_name(struct_col_name)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+    else {
+        return Ok(None);
+    };
+    let Some(id_col) = struct_arr.column_by_name(consts::ID) else {
+        return Ok(None);
+    };
+    let id_accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+    let mut referenced = HashSet::new();
+    for row in 0..chunk_logs.num_rows() {
+        budget.consume(1, size_of::<u16>()).await;
+        if struct_arr.is_valid(row)
+            && let Some(id) = id_accessor.value_at(row)
+        {
+            let _ = referenced.insert(id);
+        }
+    }
+    if referenced.is_empty() {
+        return Ok(None);
+    }
+    let parent_col = attrs
+        .column_by_name(consts::PARENT_ID)
+        .ok_or_else(|| compute_err(format!("{struct_col_name} attrs missing parent_id column")))?;
+    let parent_ids = MaybeDictArrayAccessor::<UInt16Array>::try_new(parent_col)?;
+    let mut mask = BooleanBuilder::with_capacity(attrs.num_rows());
+    let mut kept = 0usize;
+    for row in 0..attrs.num_rows() {
+        budget.consume(1, size_of::<u16>()).await;
+        let keep = parent_ids
+            .value_at(row)
+            .is_some_and(|pid| referenced.contains(&pid));
+        kept += usize::from(keep);
+        mask.append_value(keep);
+    }
+    if kept == 0 {
+        return Ok(None);
+    }
+    if kept == attrs.num_rows() {
+        return Ok(Some(attrs.clone()));
+    }
+    let filtered =
+        arrow::compute::filter_record_batch(attrs, &mask.finish()).map_err(arrow_error)?;
+    Ok(Some(filtered))
+}
+
+async fn resolve_log_ids(
+    output: &RecordBatch,
+    candidates: &[StagedCandidate],
+    restrict_existing: bool,
+    budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Vec<Option<u16>>, Option<HashMap<u16, u16>>)> {
     let num_rows = output.num_rows();
+    let has_extracted = candidates.iter().any(|c| !c.attributes.is_empty());
     let (mut row_ids, needs_fill) = match output.column_by_name(consts::ID) {
         Some(id_col) => {
             let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
@@ -514,12 +648,24 @@ async fn resolve_log_ids(
             }
             (row_ids, needs_fill)
         }
-        None => (Vec::new(), true),
+        None => (Vec::new(), has_extracted),
     };
     if !needs_fill {
-        return Ok((output.clone(), row_ids, None));
+        let filter_map = if restrict_existing {
+            // Restrict existing LogAttrs to parent_ids owned by this split chunk
+            // (empty map drops attrs owned by sibling chunks or orphans).
+            let mut map = HashMap::new();
+            for id in row_ids.iter().copied().flatten() {
+                budget.consume(1, size_of::<u16>()).await;
+                let _ = map.insert(id, id);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        return Ok((output.clone(), row_ids, filter_map));
     }
-    if num_rows > usize::from(u16::MAX) + 1 {
+    if num_rows > MAX_U16_ROWS {
         return Err(compute_err("log batch exceeds u16 id limit"));
     }
     row_ids.resize(num_rows, None);
@@ -1062,10 +1208,11 @@ async fn update_log_attributes<'a>(
     output: &RecordBatch,
     existing_attrs: Option<&'a RecordBatch>,
     candidates: &'a [StagedCandidate],
+    restrict_existing: bool,
     budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Option<RecordBatch>)> {
     let (updated_output, row_ids, parent_id_remap) =
-        resolve_log_ids(output, candidates, budget).await?;
+        resolve_log_ids(output, candidates, restrict_existing, budget).await?;
 
     let existing = match existing_attrs {
         Some(rb)
@@ -1552,7 +1699,9 @@ mod tests {
             "limits":{"max_input_bytes":16384,"max_scratch_bytes":262144,"max_pattern_bytes":100,
                 "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let (mut output, counts) = parser.apply(batch).await.unwrap();
+        let (mut outputs, counts) = parser.apply(batch).await.unwrap();
+        assert_eq!(outputs.len(), 1);
+        let mut output = outputs.pop().unwrap();
         assert_eq!(
             counts.0[DataError::Extraction as usize],
             repeated_rows as u64
@@ -1636,7 +1785,9 @@ mod tests {
             "on_error":"preserve", "limits":{"max_input_bytes":1024,"max_scratch_bytes":8192,
                 "max_pattern_bytes":100,"max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let (mut output, counts) = parser.apply(batch).await.unwrap();
+        let (mut outputs, counts) = parser.apply(batch).await.unwrap();
+        assert_eq!(outputs.len(), 1);
+        let mut output = outputs.pop().unwrap();
         assert_eq!(
             counts.0[DataError::Extraction as usize],
             (repeated_rows + 1) as u64
@@ -1854,12 +2005,12 @@ mod tests {
                 })
                 .finish(),
         ]);
-        let (output, counts) = parser.apply(batch.clone()).await.unwrap();
-        assert_eq!(output, batch);
+        let (outputs, counts) = parser.apply(batch.clone()).await.unwrap();
+        assert_eq!(outputs, vec![batch]);
         assert_eq!(counts.0[DataError::UnsupportedBody as usize], 2);
         let batch = OtapArrowRecords::Metrics(Default::default());
-        let (output, counts) = parser.apply(batch.clone()).await.unwrap();
-        assert_eq!(output, batch);
+        let (outputs, counts) = parser.apply(batch.clone()).await.unwrap();
+        assert_eq!(outputs, vec![batch]);
         assert_eq!(counts.0, [0; 7]);
     }
 
@@ -1880,8 +2031,8 @@ mod tests {
         }
     }
 
-    /// Scenario: `resolve_log_ids` processes exact u16 boundaries (65536 and 65537 rows) and partial-null IDs with or without attribute needs.
-    /// Guarantees: 65536 rows succeed, 65537 rows fail with a u16 limit error, and partial-null batches skip remapping when null rows have no attributes.
+    /// Scenario: `resolve_log_ids` processes exact u16 boundaries (65536 and 65537 rows), attribute-less chunks, and partial-null IDs.
+    /// Guarantees: 65536 rows succeed, 65537 rows requiring ID fill fail in single-chunk resolution, attribute-less chunks skip ID synthesis, and partial-null batches skip remapping when null rows have no attributes.
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_log_ids_enforces_u16_bounds_and_partial_null_paths() {
         let no_id = |rows| {
@@ -1891,11 +2042,13 @@ mod tests {
                 Arc::new(UInt8Array::from(vec![0u8; rows])),
             )])
         };
-        let max_rows = usize::from(u16::MAX) + 1;
-        let candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        let max_rows = MAX_U16_ROWS;
+        let mut candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        candidates[0] = cand("k", AttrValue::Int(1));
         let (updated, ids, remap) = resolve_log_ids(
             &no_id(max_rows),
             &candidates,
+            false,
             &mut CooperativeBudget::default(),
         )
         .await
@@ -1905,13 +2058,29 @@ mod tests {
         assert_eq!(remap, Some(HashMap::new()));
         assert!(updated.column_by_name(consts::ID).is_some());
 
+        // Attribute-less chunk with no ID column does not synthesize IDs even at max size.
+        let empty_candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        let (unchanged, ids, remap) = resolve_log_ids(
+            &no_id(max_rows),
+            &empty_candidates,
+            true,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert!(unchanged.column_by_name(consts::ID).is_none());
+        assert!(ids.is_empty());
+        assert_eq!(remap, Some(HashMap::new()));
+
         let over_rows = max_rows + 1;
         let mut over_candidates: Vec<_> =
             (0..over_rows).map(|_| StagedCandidate::default()).collect();
+        over_candidates[over_rows - 1] = cand("k", AttrValue::Int(1));
         assert!(
             resolve_log_ids(
                 &no_id(over_rows),
                 &over_candidates,
+                false,
                 &mut CooperativeBudget::default(),
             )
             .await
@@ -1925,11 +2094,11 @@ mod tests {
             true,
             Arc::new(UInt16Array::from(id_vals)),
         )]);
-        over_candidates[over_rows - 1] = cand("k", AttrValue::Int(1));
         assert!(
             resolve_log_ids(
                 &over_with_null,
                 &over_candidates,
+                false,
                 &mut CooperativeBudget::default(),
             )
             .await
@@ -1948,6 +2117,7 @@ mod tests {
                 StagedCandidate::default(),
                 cand("b", AttrValue::Int(2)),
             ],
+            false,
             &mut CooperativeBudget::default(),
         )
         .await
@@ -1994,6 +2164,7 @@ mod tests {
             &logs_no_id,
             Some(&orphan_attrs),
             &[cand("new", AttrValue::Int(1)), StagedCandidate::default()],
+            false,
             &mut CooperativeBudget::default(),
         )
         .await
@@ -2081,6 +2252,7 @@ mod tests {
                 StagedCandidate::default(),
                 cand("added", AttrValue::Str(Rc::from("ok"))),
             ],
+            false,
             &mut CooperativeBudget::default(),
         )
         .await
@@ -2167,6 +2339,7 @@ mod tests {
                     &logs_with_id,
                     Some(bad),
                     &one_cand,
+                    false,
                     &mut CooperativeBudget::default(),
                 )
                 .await
@@ -2347,7 +2520,7 @@ mod tests {
                 });
                 let mut budget = CooperativeBudget::default();
                 let (_, attrs) =
-                    update_log_attributes(&logs, Some(&existing), &candidates, &mut budget)
+                    update_log_attributes(&logs, Some(&existing), &candidates, false, &mut budget)
                         .await
                         .unwrap();
                 done.set(true);

@@ -34,7 +34,10 @@ compiled before records arrive.
 default when parsing removes sensitive data: unused Arrow buffer values are
 sanitized after parsing. Setting it to `true` permits unused values to remain.
 Channel capacity and pipeline resource policies provide runtime backpressure;
-this default-output-only processor does not allocate routing completion slots.
+single-batch forwarding allocates no completion slots, while oversized
+(> 65,536-row) batches that must assign u16 log IDs for attribute extraction
+are split into ordered chunks with bounded internal Ack/Nack completion
+tracking.
 
 ## Examples
 
