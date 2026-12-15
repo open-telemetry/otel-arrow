@@ -1275,7 +1275,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parsed.body.as_deref(), Some("failed\n  detail"));
-        assert_eq!(parsed.severity, Some(("E".into(), 17)));
+        assert_eq!(parsed.severity, Some(("E", 17)));
         assert_eq!(
             glog_parser.parse("2026-04-12T10:15:30Z stdout F not glog", 0, 0),
             Err(DataError::Extraction)
@@ -1351,7 +1351,7 @@ mod tests {
             .parse("I0412 10:15:30.123456 7 main.cc:1] ok", 0, 0)
             .unwrap();
         assert_eq!(parsed.body.as_deref(), Some("ok"));
-        assert_eq!(parsed.severity, Some(("I".into(), 9)));
+        assert_eq!(parsed.severity, Some(("I", 9)));
         // Strictly reject limits too small for even the forward NFA.
         let mut tiny = glog;
         tiny["limits"]["max_compiled_regex_bytes"] = 64.into();
