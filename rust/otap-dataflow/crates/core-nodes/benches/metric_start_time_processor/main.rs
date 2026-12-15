@@ -16,7 +16,7 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_dfe_channel::mpsc;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::Interests;
@@ -29,7 +29,6 @@ use otel_arrow_dfe_engine::node::{NodeWithPDataReceiver, NodeWithPDataSender};
 use otel_arrow_dfe_engine::processor::{ProcessorWrapper, ProcessorWrapperRuntime};
 use otel_arrow_dfe_engine::testing::node::test_node;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_pdata::otap::{Metrics, OtapArrowRecords};
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
     AnyValue, InstrumentationScope, KeyValue,
@@ -349,9 +348,7 @@ fn bench_process_batch(c: &mut Criterion) {
     let mut preset_harness = create_harness(&rt, json!({}));
     let preset_batch = build_sum_batch(20_000_000_000, 2_000, 5_000_000_000);
 
-    let mut drop_harness = create_harness(&rt, json!({ "gc_interval": "1ns" }));
     let drop_batch = build_mixed_batch(10_000_000_000, 1, 50, true);
-    let empty_batch = OtapPdata::new_default(OtapArrowRecords::Metrics(Metrics::default()).into());
 
     let mut group = c.benchmark_group("ProcessBatch");
     let _ = group.throughput(Throughput::Elements(1_000));
@@ -374,11 +371,11 @@ fn bench_process_batch(c: &mut Criterion) {
 
     let _ = group.throughput(Throughput::Elements(250));
     let _ = group.bench_function("case=initial_drop_mixed_250dp", |b| {
-        b.iter(|| {
-            run_one(&rt, &mut drop_harness, drop_batch.clone());
-            run_one(&rt, &mut drop_harness, empty_batch.clone());
-            run_one(&rt, &mut drop_harness, empty_batch.clone());
-        });
+        b.iter_batched(
+            || (create_harness(&rt, json!({})), drop_batch.clone()),
+            |(mut harness, batch)| run_one(&rt, &mut harness, batch),
+            BatchSize::PerIteration,
+        );
     });
 
     group.finish();
