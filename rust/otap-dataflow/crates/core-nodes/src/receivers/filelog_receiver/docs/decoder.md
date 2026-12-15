@@ -169,6 +169,11 @@ undelivered source is bounded to three distinct bytes after a successful call
 and four after a fatal failure. These are logical source-byte bounds, not
 measurements of the decoder object's layout.
 
+The standalone line scheduler may advance an already validated UTF-8 prefix
+through an internal clean-boundary helper. It cannot bypass a BOM probe,
+incomplete unit, replay or terminal error. The [framer](framer.md) bounds that
+bulk work; the public scalar decoder API and its four-byte bound are unchanged.
+
 Input scratch buffers, unconsumed input, and raw/text frame retention remain
 caller-owned. Callers must bound those buffers independently and account for
 separate copies. See [memory resource management][memory] for the distinction

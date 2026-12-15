@@ -65,7 +65,7 @@ impl Reconciler {
         let mut locators = HashSet::with_capacity(changes.len());
         let mut retired = HashSet::with_capacity(changes.len());
         let mut added = 0;
-        for change in &mut changes {
+        for change in &changes {
             if !tokens.insert(change.token)
                 || !ids.insert(change.file.id)
                 || !locators.insert(change.file.locator)
@@ -103,8 +103,6 @@ impl Reconciler {
                     return Err(ReconcileError::Tracked.into());
                 }
             }
-            // Bound caller-owned spare capacity before the durable callback.
-            change.file.binding = change.file.binding.as_ref().map(|p| p.to_path_buf());
         }
         if retired.iter().any(|id| ids.contains(id)) {
             return Err(ReconcileError::Tracked.into());
@@ -121,7 +119,7 @@ impl Reconciler {
 
         let mut publications = Vec::with_capacity(changes.len());
         let mut superseded = HashSet::with_capacity(changes.len());
-        for change in &changes {
+        for change in &mut changes {
             let candidate = self.candidates.offer(change.token)?.candidate;
             let file = &change.file;
             let mut replacing = None;
@@ -178,6 +176,9 @@ impl Reconciler {
                 self.validate_binding(file, change.replace_id.or(replacing))?;
             }
             let (parent, parent_changed) = self.parent_baseline(file.binding.as_deref());
+            // Copy only validated native paths. Caller spare capacity does not
+            // cross the durable callback or enter the published record.
+            change.file.binding = file.binding.as_ref().map(|p| p.to_path_buf());
             publications.push(Publication {
                 replacing,
                 parent,

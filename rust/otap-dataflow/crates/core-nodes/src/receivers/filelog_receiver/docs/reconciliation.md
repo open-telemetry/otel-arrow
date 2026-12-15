@@ -336,12 +336,16 @@ so rotation/admission latency still needs integrated qualification.
 
 ### Memory accounting
 
-Explicit limits bound records, candidates, offers, paths and fingerprints.
-Construction checks arithmetic and a standalone 1 GiB guard. `retained_bytes`
-includes spare capacity; some table accounting depends on the pinned toolchain
-and must be rechecked on upgrades. It is not process RSS. The accepted integrated
-budget is unchanged; resolve [Task 36's memory proposal][memory] before wiring
-this representation into that budget.
+The [conformance budget][memory] defines the standalone reconciler and receiver
+startup allowances. The [Linux heap fixture][fixture] checks retained and peak
+reconciler allocations, including spare capacity, not whole-receiver RSS. Run
+it from `rust/otap-dataflow`:
+
+```sh
+cargo test -p otel-arrow-dfe-core-nodes --features experimental-filelog --test filelog_reconcile_memory -- --nocapture
+```
+
+[fixture]: ../../../../tests/filelog_reconcile_memory.rs
 
 ## Validation and integration limits
 
@@ -354,15 +358,12 @@ blanket zero-allocation claim. See the implementation's [binding
 rules][bindings] and [storage][storage]
 for detailed invariants.
 
-This is not a registered receiver. Durable recovery, worker/channel wiring,
-retention, finalization and whole-receiver performance remain integration work.
-The lifecycle contract is #4443 at
-`d9781ee3f122647b050840f93869ea8bb068aa31`; it does not approve the separate memory
-allowance. Integrated accounting must include scanner, checkpoint, reader and
-transport storage without double counting.
+These measurements do not qualify integrated worker/channel behavior,
+retention, finalization or whole-receiver performance. The lifecycle contract
+is #4443 at `d9781ee3f122647b050840f93869ea8bb068aa31`.
 
 [architecture]: ../../../../../../docs/filelog-receiver.md#phase-1-architecture
-[memory]: reconciliation-memory-proposal.md
+[memory]: ../../../../../../docs/filelog-receiver-phase1-conformance.md#candidate-and-identity-reconciliation
 [bindings]: ../discovery/reconcile/bindings.rs
 [storage]: ../discovery/reconcile/storage.rs
 

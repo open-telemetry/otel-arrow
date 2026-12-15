@@ -151,7 +151,7 @@ fn make_output_size_metrics(
 /// - `has_input`: whether to register input metrics (false for receivers).
 /// - `has_outputs`: whether to register output metrics (false for exporters).
 /// - `node_interests`: the effective metric interests for this node.
-fn make_node_metric_handles(
+pub(crate) fn make_node_metric_handles(
     telemetry_handle: &Option<NodeTelemetryHandle>,
     pipeline_context: &PipelineContext,
     has_input: bool,
@@ -1413,6 +1413,7 @@ mod tests {
     static STARTUP_FAILURE_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[ReceiverFactory {
         name: "urn:test:receiver:startup-failure",
         create: create_startup_failing_receiver,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -1421,6 +1422,7 @@ mod tests {
     static PENDING_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[ExporterFactory {
         name: "urn:test:exporter:pending",
         create: create_pending_exporter,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: otel_arrow_dfe_config::validation::no_config,
