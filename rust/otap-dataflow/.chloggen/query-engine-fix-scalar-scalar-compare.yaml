@@ -8,10 +8,10 @@ change_type: bug_fix
 component: query-engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Fix case-insensitive equals (=~) failing with an error when both sides of the comparison are fields rather than literals.
+note: Fix scalar-scalar comparisons in the compare UDF returning a 1-element array instead of a scalar value.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [4963]
+issues: [5001]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
@@ -19,4 +19,4 @@ issues: [4963]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  A query such as `logs | where event_name =~ severity_text` now evaluates correctly instead of returning an "Unsupported operation for compare" error. Case-insensitive equals also folds non-ASCII letters, so values such as `Resume` and `resume` with accents match.
+  A query such as `logs | where contains(now() as String, "t") == contains(replace(now() as String, "x", "y"), "z") or event_name == "foo"` now works correctly when processing multiple rows, instead of failing with a length mismatch error.

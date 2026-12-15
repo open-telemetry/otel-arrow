@@ -392,7 +392,7 @@ impl MultilineFramer {
         }
         let text = std::str::from_utf8(body).ok()?;
         let start = self.line.start;
-        let end = self.decoder.advance_ascii_line(start, lf + 1)?;
+        let end = self.decoder.advance_utf8(start, lf + 1)?;
         Some((text, start, end))
     }
 

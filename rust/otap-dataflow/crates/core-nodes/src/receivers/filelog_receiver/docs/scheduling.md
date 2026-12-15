@@ -17,6 +17,12 @@ worker. It consumes `ReaderSeed` values from the identity component and retains
 their leases independently of open file handles.
 
 Reading and framing have separate turn budgets, including buffered replay.
+Standalone UTF-8 framing scans at most 4 KiB between cancellation and sink
+preflight checks. Each started 512 bytes consumed costs one processing step;
+zero-consumption replay still costs one step. Input is capped to the remaining
+step allowance before framing, so bulk processing cannot overrun the turn
+budget. This preserves the former maximum source bytes per processing step.
+The next turn services batch deadlines and permits another ready reader.
 Readers share one source buffer and reserve capacity before framing. Eviction
 preserves unfinished state; reopening validates source continuity before work
 resumes. Unresolved batch progress and lifecycle pins prevent eviction. A halt

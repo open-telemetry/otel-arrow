@@ -11,6 +11,14 @@ changes. See [`RELEASING.md`](../RELEASING.md) for the versioning policy.
 
 <!-- next version -->
 
+## v0.60.6
+
+### :bulb: Enhancements :bulb:
+
+- `dependencies`: Upgrade various Go dependencies. ([#5099](https://github.com/open-telemetry/otel-arrow/issues/5099))
+
+<!-- previous-version -->
+
 ## v0.60.5
 
 ### :bulb: Enhancements :bulb:
