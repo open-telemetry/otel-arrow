@@ -1033,6 +1033,39 @@ impl<
                 }
             };
 
+            // The activation wait can time out while a candidate is installing
+            // grants. Never retry or release the worker token with an unfenced
+            // cooperative candidate still able to start work.
+            let cleanup = |reason| {
+                let result = self.shutdown_instance(
+                    &target_key,
+                    policy.startup_timeout.as_secs().max(1),
+                    reason,
+                );
+                let owner = &attempt.deployment.work_coordinators;
+                if let Err(error) = result
+                    && owner
+                        .hosts
+                        .get()
+                        .is_some_and(|hosts| hosts.as_ref().is_ok_and(|h| h.is_cooperative()))
+                    && !matches!(
+                        self.instance_exit(&target_key),
+                        Some(RuntimeInstanceExit::Success)
+                            | Some(RuntimeInstanceExit::Error(RuntimeInstanceError {
+                                coordinator_cleanup_proven: true,
+                                ..
+                            }))
+                    )
+                {
+                    self.fail_coordinated_deployment(
+                        &pipeline_key,
+                        owner,
+                        format!("{reason}: {error}"),
+                    );
+                    return false;
+                }
+                true
+            };
             let ready_deadline = Instant::now() + policy.startup_timeout;
             match self.wait_for_runtime_recovery_ready(
                 &pipeline_key,
@@ -1103,11 +1136,10 @@ impl<
                                 })
                                 || state.recovery_preempted(&pipeline_key)
                         };
-                        let _ = self.shutdown_instance(
-                            &target_key,
-                            policy.startup_timeout.as_secs().max(1),
-                            "runtime recovery replacement was not promoted",
-                        );
+                        if !cleanup("runtime recovery replacement was not promoted") {
+                            self.clear_failed_recovery_worker(&pipeline_key, core_id, worker_id);
+                            return;
+                        }
                         if cancelled {
                             self.release_cancelled_runtime_recovery_worker(
                                 &pipeline_key,
@@ -1143,11 +1175,10 @@ impl<
                     return;
                 }
                 Err(RecoveryReadyError::Cancelled) => {
-                    let _ = self.shutdown_instance(
-                        &target_key,
-                        policy.startup_timeout.as_secs().max(1),
-                        "runtime recovery cancelled",
-                    );
+                    if !cleanup("runtime recovery cancelled") {
+                        self.clear_failed_recovery_worker(&pipeline_key, core_id, worker_id);
+                        return;
+                    }
                     self.release_cancelled_runtime_recovery_worker(
                         &pipeline_key,
                         core_id,
@@ -1159,11 +1190,10 @@ impl<
                 }
                 Err(RecoveryReadyError::Failed(error)) => {
                     last_error = error;
-                    let _ = self.shutdown_instance(
-                        &target_key,
-                        policy.startup_timeout.as_secs().max(1),
-                        "runtime recovery attempt failed",
-                    );
+                    if !cleanup("runtime recovery attempt failed") {
+                        self.clear_failed_recovery_worker(&pipeline_key, core_id, worker_id);
+                        return;
+                    }
                     self.clear_runtime_recovery_candidate(&pipeline_key, core_id, worker_id);
                 }
             }
@@ -1444,6 +1474,18 @@ impl<
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    // Failed cleanup stops the deployment. Keep the unconfirmed candidate
+    // tracked for shutdown, but unblock callers joining the recovery worker.
+    fn clear_failed_recovery_worker(&self, key: &PipelineKey, core_id: usize, worker_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(recovery) = state.runtime_recoveries.get_mut(&(key.clone(), core_id))
+            && recovery.worker_id == Some(worker_id)
+        {
+            recovery.worker_id = None;
+        }
+        self.state_changed.notify_all();
     }
 
     /// Clears one worker's candidate generation while preserving its streak.

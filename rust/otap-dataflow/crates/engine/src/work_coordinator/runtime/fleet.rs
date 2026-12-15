@@ -7,13 +7,24 @@ use std::collections::BTreeSet;
 struct Session<P: WorkProtocol> {
     port: Port<P>,
     state: ParticipantState,
-    eligible: bool,
+    placement: Placement,
+    load: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Serving,
+    Candidate(OperationId),
+    Recovery,
+    Retired,
 }
 struct Entry<P: WorkProtocol> {
     versions: BTreeMap<u64, Arc<WorkSpec<P>>>,
     phase: Option<AssignmentPhase>,
     target: Option<ParticipantSession>,
     release_deadline: Option<Instant>,
+    // Index in the owner's dense snapshot while phase is Some.
+    slot: usize,
 }
 struct Stage {
     operation: OperationId,
@@ -51,6 +62,9 @@ pub(super) struct Fleet<P: WorkProtocol> {
     initializing: bool,
     stage: Option<Stage>,
     activation: Option<Activation>,
+    // Rebuild on structural changes. Individual acknowledgements only touch
+    // their own work ID, even while a full fleet handoff is pending.
+    waiting: BTreeSet<WorkId>,
     pub(super) provider_pending: Option<oneshot::Receiver<Result<(), CoordinatorError>>>,
 }
 
@@ -85,7 +99,8 @@ impl<P: WorkProtocol> Fleet<P> {
                         Session {
                             port,
                             state: ParticipantState::Initializing,
-                            eligible: true,
+                            load: 0,
+                            placement: Placement::Serving,
                         },
                     )
                 })
@@ -101,6 +116,7 @@ impl<P: WorkProtocol> Fleet<P> {
             initializing: true,
             stage: None,
             activation: None,
+            waiting: BTreeSet::new(),
             provider_pending: None,
         }
     }
@@ -139,7 +155,7 @@ impl<P: WorkProtocol> Fleet<P> {
     }
     fn eligible(&self, session: ParticipantSession, work: &WorkId) -> bool {
         self.sessions.get(&session).is_some_and(|session| {
-            session.eligible
+            session.placement == Placement::Serving
                 && session.state == ParticipantState::ReadyForAssignments
                 && session.port.member.alive.load(Ordering::Acquire)
                 && self
@@ -177,20 +193,22 @@ impl<P: WorkProtocol> Fleet<P> {
             .keys()
             .map(|session| (*session, Vec::new()))
             .collect();
-        for entry in self.catalog.values() {
+        self.refresh_waiting();
+        for entry in self.catalog.values_mut() {
             if let Some(phase) = &entry.phase {
                 let grant = identity(phase);
                 let work = entry
                     .versions
                     .get(&grant.revision)
                     .ok_or(CoordinatorError::Stale)?;
-                snapshots
+                let snapshot = snapshots
                     .get_mut(&grant.session)
-                    .ok_or(CoordinatorError::Stale)?
-                    .push(WorkAssignment {
-                        work: Arc::clone(work),
-                        phase: phase.clone(),
-                    });
+                    .ok_or(CoordinatorError::Stale)?;
+                entry.slot = snapshot.len();
+                snapshot.push(WorkAssignment {
+                    work: Arc::clone(work),
+                    phase: phase.clone(),
+                });
             }
         }
         for (id, session) in &self.sessions {
@@ -276,53 +294,135 @@ impl<P: WorkProtocol> Fleet<P> {
             }
             self.initializing = false;
         }
-        let mut loads: BTreeMap<_, usize> =
-            self.sessions.keys().map(|session| (*session, 0)).collect();
-        for entry in self.catalog.values() {
+        for session in self.sessions.values_mut() {
+            session.load = 0;
+        }
+        let mut unassigned = Vec::new();
+        for (id, entry) in &self.catalog {
             if let Some(phase) = &entry.phase {
-                *loads
+                self.sessions
                     .get_mut(&identity(phase).session)
-                    .ok_or(CoordinatorError::Stale)? += 1;
+                    .ok_or(CoordinatorError::Stale)?
+                    .load += 1;
+            } else {
+                unassigned.push(id.clone());
             }
         }
-        let ids: Vec<_> = self
-            .catalog
-            .iter()
-            .filter(|(_, entry)| entry.phase.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            let entry = &self.catalog[&id];
-            let target = entry
-                .target
-                .filter(|target| self.eligible(*target, &id))
-                .or_else(|| {
-                    loads
-                        .iter()
-                        .filter(|(session, _)| self.eligible(**session, &id))
-                        .min_by_key(|(session, load)| (**load, **session))
-                        .map(|(session, _)| *session)
-                });
-            if let Some(target) = target {
-                self.term = self
-                    .term
-                    .checked_add(1)
-                    .ok_or_else(|| CoordinatorError::Failed("assignment term overflow".into()))?;
-                let revision = self.sessions[&target].port.member.revision;
-                let entry = self.catalog.get_mut(&id).expect("catalog entry");
-                entry.phase = Some(AssignmentPhase::Offered(GrantIdentity {
-                    incarnation: self.incarnation,
-                    work_id: id,
-                    session: target,
-                    revision,
-                    term: self.term,
-                }));
-                entry.target = None;
-                *loads.get_mut(&target).expect("target load") += 1;
-            }
+        for id in unassigned {
+            let _ = self.offer(&id)?;
         }
         self.publish()
     }
+
+    fn offer(&mut self, id: &WorkId) -> Result<Option<ParticipantSession>, CoordinatorError> {
+        let target = self.catalog[id]
+            .target
+            .filter(|target| self.eligible(*target, id))
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .filter(|(session, _)| self.eligible(**session, id))
+                    .min_by_key(|(session, state)| (state.load, **session))
+                    .map(|(session, _)| *session)
+            });
+        if let Some(target) = target {
+            self.term = self
+                .term
+                .checked_add(1)
+                .ok_or_else(|| CoordinatorError::Failed("assignment term overflow".into()))?;
+            let session = self.sessions.get_mut(&target).expect("eligible session");
+            let entry = self.catalog.get_mut(id).expect("catalog entry");
+            entry.phase = Some(AssignmentPhase::Offered(GrantIdentity {
+                incarnation: self.incarnation,
+                work_id: id.clone(),
+                session: target,
+                revision: session.port.member.revision,
+                term: self.term,
+            }));
+            entry.target = None;
+            session.load += 1;
+        }
+        Ok(target)
+    }
+
+    // A release changes one entry and at most two session snapshots. Keep
+    // retained views immutable and repair the index of the swapped-in item.
+    fn released(&mut self, grant: &GrantIdentity) -> Result<(), CoordinatorError> {
+        let id = &grant.work_id;
+        let entry = self.catalog.get_mut(id).expect("revoking entry");
+        if let Some(deadline) = entry.release_deadline.take() {
+            let _ = self.release_deadlines.remove(&(deadline, grant.term));
+        }
+        entry.phase = None;
+        entry.versions.retain(|revision, _| {
+            self.desired
+                .get(revision)
+                .is_some_and(|desired| desired.contains(id))
+        });
+        let slot = entry.slot;
+        if entry.versions.is_empty() {
+            let _ = self.catalog.remove(id);
+        }
+        let old = self
+            .sessions
+            .get_mut(&grant.session)
+            .expect("releasing session");
+        let _ = old.port.member.owned.fetch_sub(1, Ordering::AcqRel);
+        old.load -= 1;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| CoordinatorError::Failed("assignment revision overflow".into()))?;
+        old.port.assignments.send_modify(|view| {
+            let view = Arc::make_mut(view);
+            let _ = view.assignments.swap_remove(slot);
+            if let Some(moved) = view.assignments.get(slot) {
+                self.catalog
+                    .get_mut(&moved.work.id)
+                    .expect("moved assignment")
+                    .slot = slot;
+            }
+            view.revision = self.revision;
+        });
+
+        let mut offered = false;
+        if self.catalog.contains_key(id)
+            && !self.domain.admission.is_stopping()
+            && let Some(target) = self.offer(id)?
+        {
+            // Rollback can reoffer to the same reader. Its removal and new
+            // offer are separate observable snapshots, even if coalesced.
+            if target == grant.session {
+                self.revision = self.revision.checked_add(1).ok_or_else(|| {
+                    CoordinatorError::Failed("assignment revision overflow".into())
+                })?;
+            }
+            let entry = self.catalog.get_mut(id).expect("offered entry");
+            let next = &self.sessions[&target];
+            let work = Arc::clone(&entry.versions[&next.port.member.revision]);
+            let phase = entry.phase.clone().expect("new offer");
+            next.port.assignments.send_modify(|view| {
+                let view = Arc::make_mut(view);
+                entry.slot = view.assignments.len();
+                view.assignments.push(WorkAssignment { work, phase });
+                view.revision = self.revision;
+            });
+            offered = true;
+        }
+        if !offered
+            || self
+                .activation
+                .as_ref()
+                .is_some_and(|a| !a.required.contains(id))
+        {
+            let _ = self.waiting.remove(id);
+        }
+        let mut status = self.domain.status.lock();
+        status.revoking_assignments -= 1;
+        status.catalog_items = self.catalog.len();
+        Ok(())
+    }
+
     pub fn catalog(
         &mut self,
         revision: u64,
@@ -394,6 +494,7 @@ impl<P: WorkProtocol> Fleet<P> {
                     phase: None,
                     target: None,
                     release_deadline: None,
+                    slot: 0,
                 });
             let _ = entry
                 .versions
@@ -482,15 +583,12 @@ impl<P: WorkProtocol> Fleet<P> {
                     .assignments
                     .send_modify(|snapshot| {
                         let snapshot = Arc::make_mut(snapshot);
-                        let index = snapshot
-                            .assignments
-                            .binary_search_by(|a| a.work.id.cmp(&grant.work_id))
-                            .expect("offered work in session snapshot");
-                        snapshot.assignments[index].phase = phase;
+                        let slot = self.catalog[&grant.work_id].slot;
+                        snapshot.assignments[slot].phase = phase;
                         snapshot.revision = self.revision;
                     });
                 self.domain.status.lock().active_assignments += 1;
-                return Ok(());
+                Ok(())
             }
             (AckKind::Activated, AssignmentPhase::Active(active)) if active.identity() == grant => {
                 self.domain
@@ -502,7 +600,8 @@ impl<P: WorkProtocol> Fleet<P> {
                     return Err(CoordinatorError::Stale);
                 }
                 lease.state = LeaseState::Accepting;
-                return Ok(());
+                let _ = self.waiting.remove(&grant.work_id);
+                Ok(())
             }
             (AckKind::Released, AssignmentPhase::Revoking(active))
                 if active.identity() == grant =>
@@ -518,24 +617,10 @@ impl<P: WorkProtocol> Fleet<P> {
                         "retirement was not confirmed".into(),
                     ));
                 }
-                let entry = self
-                    .catalog
-                    .get_mut(&grant.work_id)
-                    .expect("revoking entry");
-                if let Some(deadline) = entry.release_deadline.take() {
-                    let _ = self.release_deadlines.remove(&(deadline, grant.term));
-                }
-                entry.phase = None;
-                let _ = self.sessions[&control.session]
-                    .port
-                    .member
-                    .owned
-                    .fetch_sub(1, Ordering::AcqRel);
-                self.garbage_collect();
+                self.released(grant)
             }
-            _ => return Err(CoordinatorError::Stale),
+            _ => Err(CoordinatorError::Stale),
         }
-        self.allocate()
     }
     pub async fn command(&mut self, command: HostControl<P>) -> Result<(), CoordinatorError> {
         match command {
@@ -560,11 +645,24 @@ impl<P: WorkProtocol> Fleet<P> {
                         Session {
                             port,
                             state: ParticipantState::Initializing,
-                            eligible: false,
+                            load: 0,
+                            placement: match self.stage.as_ref() {
+                                Some(stage)
+                                    if !matches!(
+                                        stage.phase,
+                                        ReconciliationPhase::Committed
+                                            | ReconciliationPhase::Aborted
+                                            | ReconciliationPhase::CommitDecided
+                                    ) =>
+                                {
+                                    Placement::Candidate(stage.operation)
+                                }
+                                _ => Placement::Recovery,
+                            },
                         },
                     );
-                    receipt.finish(Ok(ReconciliationOutcome::Registered(session)));
                     self.publish()?;
+                    receipt.finish(Ok(ReconciliationOutcome::Registered(session)));
                 } else {
                     port.member.alive.store(false, Ordering::Release);
                     let _ = self
@@ -579,14 +677,8 @@ impl<P: WorkProtocol> Fleet<P> {
             HostControl::Prepare(settings, receipt) => {
                 self.prepare(settings, receipt)?;
             }
-            HostControl::Activate(spec, departing, receipt) => {
-                if self.activation.is_some() {
-                    receipt.finish(Err(CoordinatorError::Invalid(
-                        "ownership transition already pending",
-                    )));
-                } else {
-                    self.activate(spec, departing, receipt)?;
-                }
+            HostControl::Activate(session, departing, receipt) => {
+                self.activate(session, departing, receipt)?;
             }
             HostControl::Finish(operation, commit, receipt) => {
                 self.finish(operation, commit, receipt)?;
@@ -624,7 +716,8 @@ impl<P: WorkProtocol> Fleet<P> {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.eligible && session.port.member.alive.load(Ordering::Acquire)
+                session.placement == Placement::Serving
+                    && session.port.member.alive.load(Ordering::Acquire)
             })
             .map(|(id, session)| (id.core_id, (id.generation, session.port.member.revision)))
             .collect();
@@ -678,12 +771,13 @@ impl<P: WorkProtocol> Fleet<P> {
             stage.prepare_cleanup_confirmed = result.is_err() && definite;
             stage.provider_done = true;
             let succeeded = result.is_ok();
-            if let Some(receipt) = stage.prepare.take() {
-                receipt
-                    .finish(result.map(|()| ReconciliationOutcome::Prepared(stage.new_revision)));
-            }
+            let revision = stage.new_revision;
+            let receipt = stage.prepare.take();
             if succeeded {
                 self.phase(ReconciliationPhase::Prepared);
+            }
+            if let Some(receipt) = receipt {
+                receipt.finish(result.map(|()| ReconciliationOutcome::Prepared(revision)));
             }
         }
     }
@@ -692,28 +786,38 @@ impl<P: WorkProtocol> Fleet<P> {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.eligible
+                session.placement == Placement::Serving
                     && session.state == ParticipantState::ReadyForAssignments
                     && session.port.member.alive.load(Ordering::Acquire)
             })
             .map(|(id, _)| (*id, 0))
             .collect();
-        for entry in self.catalog.values() {
+        // Account for work already moving off retiring sessions first. A
+        // one-for-one replacement should not also revoke a balanced peer.
+        let mut retained = Vec::new();
+        let mut unplaced = Vec::new();
+        for (id, entry) in &self.catalog {
             if let Some(phase) = &entry.phase
                 && let Some(load) = loads.get_mut(&identity(phase).session)
             {
                 *load += 1;
+                retained.push((id.clone(), identity(phase).session));
+            } else {
+                unplaced.push(id.clone());
             }
         }
-        let ids: Vec<_> = self.catalog.keys().cloned().collect();
-        for id in ids {
-            let owner = self.catalog[&id]
-                .phase
-                .as_ref()
-                .map(|phase| identity(phase).session);
-            let Some(owner) = owner else {
-                continue;
-            };
+        for id in unplaced {
+            let target = loads
+                .iter()
+                .filter(|(session, _)| self.eligible(**session, &id))
+                .min_by_key(|(session, load)| (**load, **session))
+                .map(|(session, _)| *session);
+            if let Some(target) = target {
+                *loads.get_mut(&target).expect("target load") += 1;
+            }
+            self.catalog.get_mut(&id).expect("entry").target = target;
+        }
+        for (id, owner) in retained {
             let target = loads
                 .iter()
                 .filter(|(session, _)| self.eligible(**session, &id))
@@ -731,9 +835,51 @@ impl<P: WorkProtocol> Fleet<P> {
             }
         }
     }
+    // Only a registration from the current operation may displace a reader.
+    // Rollback can relaunch an exited predecessor with a fresh nonce.
+    fn may_activate(&self, id: ParticipantSession) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return false;
+        };
+        if !self.live(id) || session.state != ParticipantState::ReadyForAssignments {
+            return false;
+        }
+        let revision = session.port.member.revision;
+        match (session.placement, &self.stage) {
+            (Placement::Candidate(operation), Some(stage)) if operation == stage.operation => {
+                match stage.phase {
+                    ReconciliationPhase::Prepared | ReconciliationPhase::Activated => {
+                        revision == stage.new_revision
+                    }
+                    ReconciliationPhase::Aborting => {
+                        stage.prior.get(&id.core_id) == Some(&(id.generation, revision))
+                    }
+                    _ => false,
+                }
+            }
+            (Placement::Recovery, stage) => {
+                revision == self.domain.current_revision.load(Ordering::Acquire)
+                    && !self.sessions.iter().any(|(other, session)| {
+                        other.core_id == id.core_id
+                            && session.placement == Placement::Serving
+                            && self.live(*other)
+                    })
+                    && stage.as_ref().is_none_or(|s| {
+                        matches!(
+                            s.phase,
+                            ReconciliationPhase::Committed
+                                | ReconciliationPhase::Aborted
+                                | ReconciliationPhase::CommitDecided
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn activate(
         &mut self,
-        spec: ParticipantSpec,
+        target: ParticipantSession,
         departing: bool,
         receipt: ReceiptCompleter,
     ) -> Result<(), CoordinatorError> {
@@ -741,41 +887,50 @@ impl<P: WorkProtocol> Fleet<P> {
             receipt.finish(Err(CoordinatorError::Unavailable));
             return Ok(());
         }
-        let target = self
-            .sessions
-            .iter()
-            .find(|(id, session)| {
-                id.core_id == spec.core_id
-                    && id.generation == spec.generation
-                    && session.port.member.alive.load(Ordering::Acquire)
-            })
-            .map(|(id, _)| *id);
-        if !departing
-            && target
-                .is_none_or(|id| self.sessions[&id].state != ParticipantState::ReadyForAssignments)
-        {
+        if !departing && !self.may_activate(target) {
             receipt.finish(Err(CoordinatorError::Stale));
             return Ok(());
         }
-        let retiring: BTreeSet<_> = self
-            .sessions
-            .keys()
-            .copied()
-            .filter(|id| {
-                id.core_id == spec.core_id
-                    && if departing {
-                        id.generation == spec.generation
-                    } else {
-                        Some(*id) != target
-                    }
-            })
-            .collect();
-        for (id, session) in &mut self.sessions {
-            if retiring.contains(id) {
-                session.eligible = false;
+        if let Some(active) = &self.activation {
+            if departing
+                && self.sessions.get(&target).is_some_and(|session| {
+                    matches!(
+                        session.placement,
+                        Placement::Candidate(_) | Placement::Recovery
+                    )
+                })
+            {
+                // An unrelated core may still be recovering. An unpromoted
+                // standby owns no work and can drain without displacing it.
+                self.sessions.get_mut(&target).expect("standby").placement = Placement::Retired;
+                receipt.finish(Ok(ReconciliationOutcome::Activated));
+                return Ok(());
             }
-            if !departing && Some(*id) == target {
-                session.eligible = true;
+            if departing && active.target == Some(target) {
+                // A recovery deadline can expire after Accept but before
+                // Activated. Revoke the exact candidate and await its release.
+                self.activation
+                    .take()
+                    .expect("pending activation")
+                    .receipt
+                    .finish(Err(CoordinatorError::Stale));
+            } else {
+                receipt.finish(Err(CoordinatorError::Invalid(
+                    "ownership transition already pending",
+                )));
+                return Ok(());
+            }
+        }
+        let mut retiring = BTreeSet::new();
+        for (id, session) in &mut self.sessions {
+            if id.core_id != target.core_id {
+                continue;
+            }
+            if !departing && *id == target {
+                session.placement = Placement::Serving;
+            } else if !departing || *id == target {
+                session.placement = Placement::Retired;
+                let _ = retiring.insert(*id);
             }
         }
         let revoke: Vec<_> = self
@@ -803,7 +958,7 @@ impl<P: WorkProtocol> Fleet<P> {
             receipt,
             retiring,
             required,
-            target: if departing { None } else { target },
+            target: (!departing).then_some(target),
         });
         self.phase(ReconciliationPhase::Activating);
         self.allocate()
@@ -858,15 +1013,18 @@ impl<P: WorkProtocol> Fleet<P> {
                 .store(new_revision, Ordering::Release);
         } else {
             for (id, session) in &mut self.sessions {
-                session.eligible =
-                    stage
-                        .prior
-                        .get(&id.core_id)
-                        .is_some_and(|(generation, revision)| {
-                            *generation == id.generation
-                                && *revision == session.port.member.revision
-                        })
-                        && session.port.member.alive.load(Ordering::Acquire);
+                let restore = stage
+                    .prior
+                    .get(&id.core_id)
+                    .is_some_and(|(generation, revision)| {
+                        *generation == id.generation && *revision == session.port.member.revision
+                    })
+                    && session.port.member.alive.load(Ordering::Acquire);
+                session.placement = if restore {
+                    Placement::Serving
+                } else {
+                    Placement::Retired
+                };
             }
             let revoke: Vec<_> = self
                 .catalog
@@ -875,7 +1033,9 @@ impl<P: WorkProtocol> Fleet<P> {
                     entry
                         .phase
                         .as_ref()
-                        .filter(|phase| !self.sessions[&identity(phase).session].eligible)
+                        .filter(|phase| {
+                            self.sessions[&identity(phase).session].placement != Placement::Serving
+                        })
                         .map(|_| id.clone())
                 })
                 .collect();
@@ -965,33 +1125,34 @@ impl<P: WorkProtocol> Fleet<P> {
         self.garbage_collect();
         self.allocate()
     }
-    fn settled(
-        &self,
-        required: &BTreeSet<WorkId>,
-        retiring: &BTreeSet<ParticipantSession>,
-    ) -> bool {
-        if self.catalog.values().any(|entry| {
-            entry
-                .phase
-                .as_ref()
-                .is_some_and(|phase| retiring.contains(&identity(phase).session))
-        }) {
-            return false;
+    fn refresh_waiting(&mut self) {
+        self.waiting.clear();
+        let aborting = self
+            .stage
+            .as_ref()
+            .is_some_and(|stage| stage.phase == ReconciliationPhase::Aborting);
+        if self.activation.is_none() && !aborting {
+            return;
         }
-        required.iter().all(|id| {
-            !self.wanted(id)
-                || self
-                    .catalog
-                    .get(id)
-                    .and_then(|entry| entry.phase.as_ref())
-                    .is_some_and(|phase| match phase {
-                        AssignmentPhase::Active(grant) => {
-                            grant.lease.lock().state == LeaseState::Accepting
-                        }
-                        _ => false,
-                    })
-        })
+        for (id, entry) in &self.catalog {
+            let required = match &self.activation {
+                Some(activation) => {
+                    activation.required.contains(id) && self.wanted(id)
+                        || entry.phase.as_ref().is_some_and(|phase| {
+                            activation.retiring.contains(&identity(phase).session)
+                        })
+                }
+                None => self.wanted(id),
+            };
+            if required
+                && !matches!(&entry.phase, Some(AssignmentPhase::Active(grant))
+                if grant.lease.lock().state == LeaseState::Accepting)
+            {
+                let _ = self.waiting.insert(id.clone());
+            }
+        }
     }
+
     fn reclaim_unbound_candidates(&mut self) {
         // Match the registration lock order. Binding an endpoint and discarding
         // it must be atomic with respect to take(); a bound node owns cleanup.
@@ -1002,7 +1163,7 @@ impl<P: WorkProtocol> Fleet<P> {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                !session.eligible
+                session.placement != Placement::Serving
                     && !prior.get(&session.port.member.session.core_id).is_some_and(
                         |(generation, revision)| {
                             *generation == session.port.member.session.generation
@@ -1031,13 +1192,20 @@ impl<P: WorkProtocol> Fleet<P> {
                     .expect("activation")
                     .receipt
                     .finish(Err(CoordinatorError::Unavailable));
-            } else if self.settled(&activation.required, &activation.retiring) {
-                self.activation
-                    .take()
-                    .expect("activation")
+            } else if self.waiting.is_empty() {
+                let activation = self.activation.take().expect("activation");
+                self.domain.serving.store(
+                    self.sessions
+                        .values()
+                        .filter(|session| session.placement == Placement::Serving)
+                        .count(),
+                    Ordering::Release,
+                );
+                self.phase(ReconciliationPhase::Activated);
+                activation
                     .receipt
                     .finish(Ok(ReconciliationOutcome::Activated));
-                self.phase(ReconciliationPhase::Activated);
+                self.refresh_waiting();
             }
         }
         let Some(stage) = &self.stage else {
@@ -1052,21 +1220,25 @@ impl<P: WorkProtocol> Fleet<P> {
             return Ok(());
         }
         let commit = stage.phase == ReconciliationPhase::CommitDecided;
-        if self
-            .catalog
-            .values()
-            .any(|entry| matches!(entry.phase, Some(AssignmentPhase::Revoking(_))))
-        {
+        if !self.release_deadlines.is_empty() || self.activation.is_some() {
             return Ok(());
         }
         if !commit {
-            let required: BTreeSet<_> = self
-                .catalog
-                .keys()
-                .filter(|id| self.wanted(id))
-                .cloned()
-                .collect();
-            if !self.settled(&required, &BTreeSet::new()) {
+            if !self.waiting.is_empty() {
+                return Ok(());
+            }
+            // An empty set of currently placeable targets is not evidence of
+            // restoration. A switched-out core may still need to relaunch.
+            if !stage.prior.iter().all(|(core, (generation, revision))| {
+                self.sessions.iter().any(|(id, session)| {
+                    id.core_id == *core
+                        && id.generation == *generation
+                        && session.port.member.revision == *revision
+                        && session.placement == Placement::Serving
+                        && session.state == ParticipantState::ReadyForAssignments
+                        && session.port.member.alive.load(Ordering::Acquire)
+                })
+            }) {
                 return Ok(());
             }
         }
@@ -1101,14 +1273,15 @@ impl<P: WorkProtocol> Fleet<P> {
         } else {
             ReconciliationOutcome::Aborted
         };
-        if let Some(receipt) = self.stage.as_mut().expect("stage").finish.take() {
-            receipt.finish(Ok(outcome));
-        }
+        self.publish()?;
         self.phase(if commit {
             ReconciliationPhase::Committed
         } else {
             ReconciliationPhase::Aborted
         });
-        self.publish()
+        if let Some(receipt) = self.stage.as_mut().expect("stage").finish.take() {
+            receipt.finish(Ok(outcome));
+        }
+        Ok(())
     }
 }

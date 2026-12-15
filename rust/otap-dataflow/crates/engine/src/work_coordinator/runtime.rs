@@ -80,7 +80,7 @@ struct Domain {
     members: Mutex<BTreeMap<ParticipantSession, Arc<Member>>>,
     nonce: AtomicU64,
     operation: AtomicU64,
-    active_operation: AtomicU64,
+    serving: AtomicUsize,
     commit_decision: AtomicU64,
     current_revision: AtomicU64,
     revision_counter: AtomicU64,
@@ -228,7 +228,7 @@ enum HostControl<P: WorkProtocol> {
     Participant(Control),
     Register(Port<P>, ReceiptCompleter),
     Prepare(Arc<serde_json::Value>, ReceiptCompleter),
-    Activate(ParticipantSpec, bool, ReceiptCompleter),
+    Activate(ParticipantSession, bool, ReceiptCompleter),
     Finish(OperationId, bool, ReceiptCompleter),
 }
 
@@ -274,9 +274,6 @@ impl<P: WorkProtocol> ErasedBinding for Binding<P> {
             ));
         }
         let operation = next_operation(&self.domain)?;
-        self.domain
-            .active_operation
-            .store(operation.0, Ordering::Release);
         self.domain.commit_decision.store(0, Ordering::Release);
         status.reconciliation = Some((operation, ReconciliationPhase::Preparing));
         let (receipt, completer) = ReconciliationReceipt::pair(operation);
@@ -353,7 +350,27 @@ impl<P: WorkProtocol> ErasedBinding for Binding<P> {
             .try_reserve()
             .map_err(|_| CoordinatorError::Capacity)?;
         let (receipt, completer) = ReconciliationReceipt::pair(next_operation(&self.domain)?);
-        permit.send(HostControl::Activate(spec, departing, completer));
+        // Pin the nonce before enqueueing. A re-registration on the same core
+        // and generation must never inherit an outstanding transition.
+        let session = self
+            .domain
+            .members
+            .lock()
+            .values()
+            .find(|member| {
+                member.session.core_id == spec.core_id
+                    && member.session.generation == spec.generation
+                    && member.alive.load(Ordering::Acquire)
+            })
+            .map(|member| member.session);
+        if let Some(session) = session {
+            permit.send(HostControl::Activate(session, departing, completer));
+        } else if departing {
+            // A failed candidate may already have exited before rollback.
+            completer.finish(Ok(ReconciliationOutcome::Activated));
+        } else {
+            return Err(CoordinatorError::Stale);
+        }
         Ok(receipt)
     }
     fn finish(
@@ -365,9 +382,15 @@ impl<P: WorkProtocol> ErasedBinding for Binding<P> {
         let mut cached = self.final_receipt.lock();
         if let Some((id, kind, receipt)) = &*cached
             && *id == operation
-            && *kind == commit
         {
-            return Ok(receipt.clone());
+            // Latch either decision at submission, before the host is polled.
+            return if *kind == commit {
+                Ok(receipt.clone())
+            } else {
+                Err(CoordinatorError::Invalid(
+                    "opposite reconciliation decision already submitted",
+                ))
+            };
         }
         let permit = self
             .controls
@@ -390,6 +413,11 @@ impl<P: WorkProtocol> ErasedBinding for Binding<P> {
                 return Err(CoordinatorError::Invalid(
                     "commit requires acknowledged activation",
                 ));
+            }
+            // A core swap may temporarily overlap two fleets, but the
+            // committed fleet must still fit at the next cold start.
+            if self.domain.serving.load(Ordering::Acquire) > self.domain.limits.participants {
+                return Err(CoordinatorError::Capacity);
             }
             self.domain
                 .commit_decision
@@ -675,7 +703,7 @@ pub struct WorkAssignment<P: WorkProtocol> {
 pub struct AssignmentSnapshot<P: WorkProtocol> {
     /// Monotonic snapshot revision; consumers replace their entire local view.
     pub revision: u64,
-    /// All responsibilities currently offered, active or revoking for this session.
+    /// Current responsibilities. Track work by ID and term, as positions can change.
     pub assignments: Vec<WorkAssignment<P>>,
 }
 
@@ -1134,7 +1162,7 @@ where
         members: Mutex::new(BTreeMap::new()),
         nonce: AtomicU64::new(sessions.iter().map(|s| s.nonce).max().unwrap_or(0)),
         operation: AtomicU64::new(0),
-        active_operation: AtomicU64::new(0),
+        serving: AtomicUsize::new(sessions.len()),
         commit_decision: AtomicU64::new(0),
         current_revision: AtomicU64::new(0),
         revision_counter: AtomicU64::new(0),

@@ -174,7 +174,7 @@ pub struct CoordinatorLimits {
     pub catalog_items: usize,
     /// Maximum retained catalog bytes across live settings revisions.
     pub catalog_bytes: usize,
-    /// Initial participant limit; at most twice this many sessions may coexist.
+    /// Maximum committed fleet size. Two fleets may overlap during handoff.
     pub participants: usize,
     /// Slots in the custom request queue and each custom notice queue.
     pub message_items: usize,

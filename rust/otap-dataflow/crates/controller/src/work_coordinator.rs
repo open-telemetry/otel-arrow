@@ -64,6 +64,7 @@ pub(crate) fn validate_update<PData: 'static + Clone + fmt::Debug>(
     factory: &PipelineFactory<PData>,
     current: &PipelineConfig,
     target: &PipelineConfig,
+    target_participants: usize,
 ) -> Result<bool, String> {
     let old = descriptors(factory, current)?;
     let next = descriptors(factory, target)?;
@@ -80,6 +81,9 @@ pub(crate) fn validate_update<PData: 'static + Clone + fmt::Debug>(
         return Err("coordinator identities changed; restart required".into());
     }
     for (key, descriptor) in &old {
+        if target_participants > descriptor.limits.participants {
+            return Err("coordinator participant limit exceeded".into());
+        }
         let old_node = &current.nodes()[&key.0];
         let new_node = &target.nodes()[&key.0];
         if old_node.kind() != new_node.kind() || old_node.r#type != new_node.r#type {
@@ -243,21 +247,36 @@ impl PipelineCoordinators {
                 .validate_update(&next[key])
                 .map_err(|e| e.to_string())?;
         }
-        if self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            return Err("coordinator finalization or abort is still pending".into());
-        }
         let pending = Arc::new(PendingReconciliation {
             operations: Mutex::new(Vec::new()),
             descriptors: next.clone(),
             decided: AtomicBool::new(false),
             final_receipts: Mutex::new(Vec::new()),
         });
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&pending));
+        {
+            let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = slot.as_ref() {
+                // A controller deadline only ends the wait. Late acknowledgements
+                // can complete cleanup without another rollout to drive it.
+                let operations = previous
+                    .operations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let receipts = previous
+                    .final_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if receipts.is_empty()
+                    || receipts.len() != operations.len()
+                    || !receipts
+                        .iter()
+                        .all(|receipt| matches!(receipt.resolve(), Some(Ok(_))))
+                {
+                    return Err("coordinator finalization or abort is still pending".into());
+                }
+            }
+            *slot = Some(Arc::clone(&pending));
+        }
         for (key, binding) in self.bindings.iter() {
             let receipt = binding
                 .prepare_reconciliation(Arc::clone(&next[key].settings))
@@ -413,7 +432,13 @@ impl PipelineCoordinators {
         for receipt in Self::submit_finish(&pending, commit)? {
             let _ = receipt.wait_until(deadline).map_err(|e| e.to_string())?;
         }
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &pending))
+        {
+            *slot = None;
+        }
         Ok(())
     }
 

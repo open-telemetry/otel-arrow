@@ -1017,6 +1017,7 @@ impl<
                 self.pipeline_factory,
                 &current.resolved.pipeline,
                 &resolved_pipeline.pipeline,
+                target_assigned_cores.len(),
             )
         });
         if coordinator_update.is_ok() {

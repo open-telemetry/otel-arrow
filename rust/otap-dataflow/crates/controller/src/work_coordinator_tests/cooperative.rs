@@ -76,15 +76,15 @@ fn cooperative_declarations(
 ) -> Result<Vec<CoordinatorDeclaration>, otel_arrow_dfe_config::error::Error> {
     let settings = json!({"sink": config.config["sink"], "version": config.config["version"], "targets": config.config["targets"]});
     let initial = settings.clone();
-    Ok(vec![
-        CoordinatorDeclaration::new::<Scrapes, _>("targets", move || {
-            Box::new(CooperativeDiscovery {
-                settings: initial,
-                _local: Rc::new(()),
-            })
+    let mut declaration = CoordinatorDeclaration::new::<Scrapes, _>("targets", move || {
+        Box::new(CooperativeDiscovery {
+            settings: initial,
+            _local: Rc::new(()),
         })
-        .with_reconciliation(settings, |old, next| old["sink"] == next["sink"]),
-    ])
+    })
+    .with_reconciliation(settings, |old, next| old["sink"] == next["sink"]);
+    declaration.limits.participants = 2;
+    Ok(vec![declaration])
 }
 
 struct CooperativeScraper {
@@ -483,6 +483,89 @@ fn incompatible_settings_rejected_before_rollout() {
     assert_eq!(counters(), before);
 }
 
+/// Scenario: a resize would consume the second fleet reserved for replacement.
+/// Guarantees: planning rejects it before mutation and the largest permitted fleet can still roll.
+#[test]
+fn resize_preserves_replacement_capacity() {
+    let fixture = Fixture::start(1, 2);
+    let pipeline = config(
+        &fixture.sink.local_addr().expect("sink").to_string(),
+        3,
+        0,
+        2,
+        None,
+    )
+    .resolve()
+    .pipelines
+    .into_iter()
+    .find(|p| p.pipeline_id.as_ref() == "p1")
+    .expect("target")
+    .pipeline;
+    let error = fixture
+        .runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline,
+                step_timeout_secs: 10,
+                drain_timeout_secs: 10,
+            },
+        )
+        .expect_err("oversized target fleet");
+    assert!(
+        matches!(error, ControlPlaneError::InvalidRequest { message }
+        if message.contains("coordinator participant limit"))
+    );
+    assert_eq!(
+        fixture.rollout(2, 0, None).state,
+        ApiPipelineRolloutState::Succeeded
+    );
+    assert_eq!(
+        fixture.rollout(2, 1, None).state,
+        ApiPipelineRolloutState::Succeeded
+    );
+}
+
+/// Scenario: the controller stops waiting for an abort and its receipt completes later.
+/// Guarantees: the first subsequent rollout consumes the completed cleanup and succeeds.
+#[test]
+fn late_final_receipt_allows_the_next_rollout() {
+    let fixture = Fixture::start(1, 2);
+    let hosts = fixture.hosts();
+    let target = config(
+        &fixture.sink.local_addr().expect("sink").to_string(),
+        1,
+        1,
+        2,
+        None,
+    )
+    .resolve()
+    .pipelines
+    .into_iter()
+    .find(|p| p.pipeline_id.as_ref() == "p1")
+    .expect("target")
+    .pipeline;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _ = hosts
+        .prepare(&COOPERATIVE_FACTORY, &target, deadline)
+        .expect("prepare");
+    let binding = hosts.bindings.iter().next().expect("host").1;
+    let operation = binding.status().reconciliation.expect("prepared").0;
+    hosts.begin_abort().expect("submit without waiting");
+    // Observe the replayed receipt directly, leaving the controller's pending
+    // slot untouched, just as it would be after a controller wait timed out.
+    let _ = binding
+        .abort(operation)
+        .expect("same abort")
+        .wait_until(deadline)
+        .expect("late cleanup");
+    assert_eq!(
+        fixture.rollout(1, 2, None).state,
+        ApiPipelineRolloutState::Succeeded
+    );
+}
+
 /// Scenario: a running source grows, shrinks, and re-adds the same core under one generation.
 /// Guarantees: discovery survives, work moves only after release, and a re-added core gets a fresh session without duplicate authority.
 #[test]
@@ -821,4 +904,90 @@ fn rollback_preempts_unfinished_installation_before_candidate_drain() {
         ApiPipelineRolloutState::Succeeded
     );
     assert!(fixture.runtime.take_runtime_error().is_none());
+}
+
+/// Scenario: a recovery candidate accepts authority and stalls before installation, outside any rollout.
+/// Guarantees: controller cleanup cancels the handoff, drains the exact candidate and confirms exit before a retry can serve.
+#[test]
+fn recovery_cleanup_retires_uninstalled_candidate_before_retry() {
+    let mut fixture = Fixture::start(1, 1);
+    let hosts = fixture.hosts();
+    // Manual recovery has no worker token to retain terminal records for
+    // wait_for_instance_exit. A reservation provides the same retention.
+    let _reservation = fixture
+        .runtime
+        .begin_pipeline_operation_reservation(
+            PipelineKey::new("g1".into(), "p1".into()),
+            PipelineOperationKind::Rollout,
+        )
+        .expect("retain exit records");
+    let deployment = fixture
+        .runtime
+        .state
+        .lock()
+        .expect("state")
+        .logical_pipelines
+        .values()
+        .next()
+        .expect("deployment")
+        .clone();
+    fixture
+        .runtime
+        .shutdown_instance(&deployed_key("g1", "p1", 0, 0), 10, "clean exit")
+        .expect("prior reader exited");
+
+    // Drive the same launch and cleanup paths as the recovery worker, with
+    // an explicit installation barrier instead of waiting out a wall clock.
+    let mut blocked = deployment.clone();
+    blocked.resolved.pipeline = config_with_block(
+        &fixture.sink.local_addr().expect("sink").to_string(),
+        1,
+        0,
+        1,
+        None,
+        Some(0),
+    )
+    .resolve()
+    .pipelines
+    .into_iter()
+    .find(|p| p.pipeline_id.as_ref() == "p1")
+    .expect("blocked reader")
+    .pipeline;
+    let key = fixture
+        .runtime
+        .launch_regular_pipeline_instance(&blocked, 0, 1)
+        .expect("recovery launch");
+    fixture.until(|events| events.iter().any(|e| e.starts_with("ready 0 1 ")));
+    let binding = hosts.bindings.iter().next().expect("binding").1;
+    let activation = binding
+        .activate_instance(ParticipantSpec {
+            core_id: 0,
+            generation: 1,
+        })
+        .expect("start activation");
+    fixture.until(|events| events.iter().any(|e| e == "uninstalled 0 1"));
+    assert!(matches!(
+        activation.wait_until(Instant::now()),
+        Err(CoordinatorError::Timeout)
+    ));
+    fixture
+        .runtime
+        .shutdown_instance(&key, 10, "recovery attempt expired")
+        .expect("candidate drained");
+    assert!(matches!(
+        activation.resolve(),
+        Some(Err(CoordinatorError::Stale))
+    ));
+    assert_eq!(binding.status().revoking_assignments, 0);
+    assert_eq!(binding.status().active_assignments, 0);
+    let retry = fixture
+        .runtime
+        .launch_regular_pipeline_instance(&deployment, 0, 2)
+        .expect("retry launch");
+    fixture
+        .runtime
+        .wait_for_pipeline_ready(&retry, Instant::now() + Duration::from_secs(10))
+        .expect("retry owns work");
+    fixture.until(|events| events.iter().any(|e| e.starts_with("active 0 2 0 ")));
+    assert_eq!(binding.status().active_assignments, 1);
 }

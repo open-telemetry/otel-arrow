@@ -741,3 +741,382 @@ async fn lost_commit_receipt_retains_winner_and_blocks_new_revision() {
     })
     .await;
 }
+
+async fn prepare_unchanged(h: &Harness) -> OperationId {
+    let receipt = h
+        .binding
+        .prepare_reconciliation(Arc::new(serde_json::Value::Null))
+        .expect("prepare");
+    assert!(matches!(
+        receipt.wait().await,
+        Ok(ReconciliationOutcome::Prepared(0))
+    ));
+    receipt.operation()
+}
+
+/// Scenario: a recovery deadline expires after Accept but before the candidate installs the grant.
+/// Guarantees: retirement cancels activation and fences late installation, then waits for release before retry.
+#[tokio::test]
+async fn recovery_retirement_cancels_pending_installation() {
+    bounded(async {
+        let h = cooperative(1).await;
+        let old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        drop(old);
+        assert!(h.binding.confirm_instance_exit(spec(0, 7)));
+        h.catalog(&["a"]).await.expect("catalog");
+        let mut next = register(&h, spec(0, 8), 0).await;
+        let activation = h.binding.activate_instance(spec(0, 8)).expect("activate");
+        let offer = assignment(&mut next, |p| matches!(p, AssignmentPhase::Offered(_))).await;
+        let AssignmentPhase::Offered(id) = offer.phase else {
+            unreachable!()
+        };
+        next.accept(&id).await.expect("accept");
+        assert!(matches!(
+            activation.wait_until(std::time::Instant::now()),
+            Err(CoordinatorError::Timeout)
+        ));
+        let cleanup = h
+            .binding
+            .retire_instance(spec(0, 8))
+            .expect("retire pending recovery");
+        let revoked = revoking(&mut next).await;
+        assert!(matches!(
+            activation.resolve(),
+            Some(Err(CoordinatorError::Stale))
+        ));
+        assert!(cleanup.resolve().is_none());
+        assert!(matches!(
+            next.activated(&revoked).await,
+            Err(CoordinatorError::Stale)
+        ));
+        assert!(revoked.try_admit().is_err());
+        next.released(&revoked).await.expect("release");
+        let _ = cleanup.wait().await.expect("retired");
+        drop(next);
+        assert!(h.binding.confirm_instance_exit(spec(0, 8)));
+        let mut retry = register(&h, spec(0, 9), 0).await;
+        let activation = h.binding.activate_instance(spec(0, 9)).expect("retry");
+        let fresh = install(&mut retry, "a").await;
+        let _ = activation.wait().await.expect("promotable");
+        assert!(fresh.try_admit().is_ok());
+        h.binding.begin_shutdown();
+        drop(retry);
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: rollback starts after the only prior reader has physically exited.
+/// Guarantees: abort waits for the prior generation to relaunch and install a fresh grant.
+#[tokio::test]
+async fn rollback_waits_for_exited_predecessor() {
+    bounded(async {
+        let h = cooperative(1).await;
+        let mut old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        h.catalog(&["a"]).await.expect("catalog");
+        let initial = install(&mut old, "a").await;
+        let op = prepare_unchanged(&h).await;
+        let mut next = register(&h, spec(0, 8), 0).await;
+        let transition = h.binding.activate_instance(spec(0, 8)).expect("handoff");
+        let _ = revoking(&mut old).await;
+        old.released(&initial).await.expect("retire old");
+        let candidate = install(&mut next, "a").await;
+        let _ = transition.wait().await.expect("active");
+        drop(old);
+        assert!(h.binding.confirm_instance_exit(spec(0, 7)));
+        let abort = h.binding.abort(op).expect("rollback");
+        let _ = revoking(&mut next).await;
+        next.released(&candidate).await.expect("retire candidate");
+        // Processing another command proves the host evaluated the release.
+        h.catalog(&["a"])
+            .await
+            .expect("refresh committed discovery");
+        assert!(abort.resolve().is_none());
+        let mut restored = register(&h, spec(0, 7), 0).await;
+        let relaunch = h.binding.activate_instance(spec(0, 7)).expect("relaunch");
+        let _ = assignment(&mut restored, |p| matches!(p, AssignmentPhase::Offered(_))).await;
+        assert!(abort.resolve().is_none());
+        let fresh = install(&mut restored, "a").await;
+        assert!(fresh.identity().term > candidate.identity().term);
+        let _ = relaunch.wait().await.expect("installed");
+        assert!(matches!(
+            abort.wait().await,
+            Ok(ReconciliationOutcome::Aborted)
+        ));
+        h.binding.begin_shutdown();
+        drop((restored, next));
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: an unactivated candidate from an aborted rollout remains bound across the next prepare.
+/// Guarantees: even with identical settings a late activation cannot revoke the restored owner.
+#[tokio::test]
+async fn obsolete_candidate_cannot_displace_serving_reader() {
+    bounded(async {
+        let h = cooperative(1).await;
+        let mut old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        h.catalog(&["a"]).await.expect("catalog");
+        let grant = install(&mut old, "a").await;
+        let op = prepare_unchanged(&h).await;
+        let next = register(&h, spec(0, 8), 0).await;
+        let _ = h
+            .binding
+            .abort(op)
+            .expect("abort")
+            .wait()
+            .await
+            .expect("restored");
+        let op = prepare_unchanged(&h).await;
+        let late = h
+            .binding
+            .activate_instance(spec(0, 8))
+            .expect("submit late command");
+        assert!(matches!(late.wait().await, Err(CoordinatorError::Stale)));
+        assert!(grant.try_admit().is_ok());
+        assert_eq!(h.binding.status().revoking_assignments, 0);
+        let _ = h
+            .binding
+            .abort(op)
+            .expect("abort")
+            .wait()
+            .await
+            .expect("restored");
+        h.binding.begin_shutdown();
+        drop((old, next));
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: a controller wakes synchronously when a lifecycle receipt becomes available.
+/// Guarantees: the phase that permits the next command is visible before each wakeup.
+#[tokio::test]
+async fn phase_precedes_receipt_notification() {
+    use std::task::{Context, Wake, Waker};
+    struct ObservePhase(CoordinatorBinding, ReconciliationPhase);
+    impl Wake for ObservePhase {
+        fn wake(self: Arc<Self>) {
+            assert_eq!(
+                self.0.status().reconciliation.map(|(_, phase)| phase),
+                Some(self.1)
+            );
+        }
+    }
+    async fn observe(h: &Harness, receipt: &ReconciliationReceipt, expected: ReconciliationPhase) {
+        let waker = Waker::from(Arc::new(ObservePhase(h.binding.clone(), expected)));
+        let mut waiting = std::pin::pin!(receipt.wait());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let _ = receipt.wait().await.expect("acknowledged");
+    }
+    bounded(async {
+        let h = cooperative(1).await;
+        let old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        let prep = h
+            .binding
+            .prepare_reconciliation(Arc::new(serde_json::Value::Null))
+            .expect("prepare");
+        observe(&h, &prep, ReconciliationPhase::Prepared).await;
+        let next = register(&h, spec(0, 8), 0).await;
+        let activation = h.binding.activate_instance(spec(0, 8)).expect("activate");
+        observe(&h, &activation, ReconciliationPhase::Activated).await;
+        let commit = h
+            .binding
+            .commit(prep.operation())
+            .expect("immediate commit");
+        observe(&h, &commit, ReconciliationPhase::Committed).await;
+        let op = prepare_unchanged(&h).await;
+        let abort = h.binding.abort(op).expect("abort");
+        observe(&h, &abort, ReconciliationPhase::Aborted).await;
+        h.binding.begin_shutdown();
+        drop((old, next));
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: the controller submits abort and commit in one turn after activation.
+/// Guarantees: the first decision wins before the host runs and replay returns the same outcome.
+#[tokio::test]
+async fn abort_decision_cannot_be_overwritten() {
+    bounded(async {
+        let h = cooperative(1).await;
+        let old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        let op = prepare_unchanged(&h).await;
+        let next = register(&h, spec(0, 8), 0).await;
+        let _ = h
+            .binding
+            .activate_instance(spec(0, 8))
+            .expect("activate")
+            .wait()
+            .await
+            .expect("active");
+        let abort = h.binding.abort(op).expect("first decision");
+        assert!(matches!(
+            h.binding.commit(op),
+            Err(CoordinatorError::Invalid(_))
+        ));
+        let replay = h.binding.abort(op).expect("replay abort");
+        assert!(matches!(
+            abort.wait().await,
+            Ok(ReconciliationOutcome::Aborted)
+        ));
+        assert!(matches!(
+            replay.resolve(),
+            Some(Ok(ReconciliationOutcome::Aborted))
+        ));
+        h.binding.begin_shutdown();
+        drop((old, next));
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: a caller bypasses controller planning and activates an oversized temporary fleet.
+/// Guarantees: a swap may overlap two sessions, but committing both exceeds the steady-state limit.
+#[tokio::test]
+async fn overlap_budget_cannot_be_committed() {
+    bounded(async {
+        let h = Harness::start_profile(
+            1,
+            CoordinatorLimits {
+                participants: 1,
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let old = h.participant(0);
+        old.ready_for_assignments().await.expect("ready");
+        let op = prepare_unchanged(&h).await;
+        let added = register(&h, spec(1, 7), 0).await;
+        let _ = h
+            .binding
+            .activate_instance(spec(1, 7))
+            .expect("overlap")
+            .wait()
+            .await
+            .expect("active");
+        assert!(matches!(
+            h.binding.commit(op),
+            Err(CoordinatorError::Capacity)
+        ));
+        let _ = h
+            .binding
+            .retire_instance(spec(0, 7))
+            .expect("retire")
+            .wait()
+            .await
+            .expect("retired");
+        let _ = h
+            .binding
+            .commit(op)
+            .expect("commit swap")
+            .wait()
+            .await
+            .expect("committed");
+        h.binding.begin_shutdown();
+        drop((old, added));
+        h.finish().await;
+    })
+    .await;
+}
+
+/// Scenario: a reader releases three grants out of order while a peer serves other work.
+/// Guarantees: retained snapshots stay immutable, moved entries still match their grants, and an unaffected peer receives no release notifications.
+#[tokio::test]
+async fn releases_update_only_affected_snapshots() {
+    bounded(async {
+        let h = cooperative(2).await;
+        let mut old = h.participant(0);
+        let mut peer = h.participant(1);
+        old.ready_for_assignments().await.expect("ready");
+        peer.ready_for_assignments().await.expect("peer ready");
+        h.catalog(&["a", "b", "c", "d", "e", "f"])
+            .await
+            .expect("catalog");
+        for reader in [&mut old, &mut peer] {
+            let offers = reader.resynchronize().expect("offers");
+            for assignment in &offers.assignments {
+                let AssignmentPhase::Offered(id) = &assignment.phase else {
+                    panic!("offer")
+                };
+                reader.accept(id).await.expect("accept");
+            }
+            let grants = reader.resynchronize().expect("grants");
+            for assignment in &grants.assignments {
+                let AssignmentPhase::Active(grant) = &assignment.phase else {
+                    panic!("grant")
+                };
+                reader.activated(grant).await.expect("install");
+            }
+        }
+        let op = prepare_unchanged(&h).await;
+        let mut next = register(&h, spec(0, 8), 0).await;
+        let activation = h.binding.activate_instance(spec(0, 8)).expect("handoff");
+        let _ = revoking(&mut old).await;
+        let original = old.resynchronize().expect("revocations");
+        let _ = peer.resynchronize().expect("peer");
+        assert_eq!(original.assignments.len(), 3);
+        for (remaining, index) in [(2, 1), (1, 0), (0, 2)] {
+            let AssignmentPhase::Revoking(grant) = &original.assignments[index].phase else {
+                panic!("revoking")
+            };
+            old.released(grant).await.expect("release");
+            let current = old.resynchronize().expect("remaining");
+            assert_eq!(current.assignments.len(), remaining);
+            assert_eq!(h.binding.status().revoking_assignments, remaining);
+            assert!(
+                current
+                    .assignments
+                    .iter()
+                    .all(|a| a.work.id != grant.identity().work_id)
+            );
+        }
+        let offers = next.resynchronize().expect("offers");
+        assert_eq!(offers.assignments.len(), 3);
+        for offered in offers.assignments.iter().rev() {
+            let AssignmentPhase::Offered(id) = &offered.phase else {
+                panic!("new offer")
+            };
+            next.accept(id).await.expect("accept offer");
+            let view = next.resynchronize().expect("active snapshot");
+            let assignment = view
+                .assignments
+                .iter()
+                .find(|a| a.work.id == id.work_id)
+                .expect("matching entry");
+            let AssignmentPhase::Active(grant) = &assignment.phase else {
+                panic!("new grant")
+            };
+            assert_eq!(grant.identity(), id);
+            assert!(activation.resolve().is_none());
+            next.activated(grant).await.expect("install");
+        }
+        let _ = activation.wait().await.expect("all grants installed");
+        assert!(peer.recv().now_or_never().is_none());
+        assert_eq!(h.binding.status().active_assignments, 6);
+        let _ = h
+            .binding
+            .commit(op)
+            .expect("commit")
+            .wait()
+            .await
+            .expect("committed");
+        h.binding.begin_shutdown();
+        drop((old, peer, next));
+        h.finish().await;
+    })
+    .await;
+}
