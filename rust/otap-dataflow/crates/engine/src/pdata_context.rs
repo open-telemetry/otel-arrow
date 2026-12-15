@@ -38,10 +38,8 @@ pub use error::ContextError;
 pub use layout::*;
 pub use materialization::*;
 pub use merge::{MergeBinding, MergeInput, MetadataMerger};
-pub use metadata::{
-    AuthorizedClaimValue, AuthorizedIdentityEntries, AuthorizedIdentityEntriesIter,
-    AuthorizedIdentityEntry, Metadata, PeerAddrMerger,
-};
+pub use metadata::Metadata;
+use metadata::PeerAddrMerger;
 pub use propagation::CompiledHeaderPropagationPolicy;
 #[doc(hidden)]
 pub use propagation::PreparedHeaderPropagationPolicy;

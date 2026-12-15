@@ -1,0 +1,799 @@
+params:
+  schema: otap-dataflow/metric-sets/1
+  metric_sets:
+  - id: admission.rate_limiter
+    rust:
+      package: otel-arrow-dfe-engine
+      type: RateAdmissionMetrics
+  - id: channel.receiver
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: ChannelReceiverMetrics
+        metrics:
+        - channel.receiver.messages
+      - type: ChannelReceiverStateMetrics
+        metrics:
+        - channel.receiver.capacity
+        - channel.receiver.queue.depth
+      - type: ControlChannelReceiverMetrics
+        overrides:
+          channel.receiver.capacity:
+            brief: Configured maximum number of buffered control messages.
+          channel.receiver.messages:
+            brief: Control messages successfully dequeued from the channel.
+          channel.receiver.queue.depth:
+            brief: Current number of control messages buffered in the channel.
+        metrics:
+        - channel.receiver.capacity
+        - channel.receiver.messages
+        - channel.receiver.queue.depth
+  - id: channel.sender
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: ChannelSenderFailureMetrics
+        metrics:
+        - channel.sender.failures
+      - type: ChannelSenderMetrics
+        metrics:
+        - channel.sender.messages
+      - type: ControlChannelSenderFailureMetrics
+        overrides:
+          channel.sender.failures:
+            brief: Failed or refused immediate control-message send attempts.
+        metrics:
+        - channel.sender.failures
+      - type: ControlChannelSenderMetrics
+        overrides:
+          channel.sender.messages:
+            brief: Control messages whose immediate channel send attempt terminated.
+        metrics:
+        - channel.sender.messages
+  - id: controller.monitor
+    rust:
+      package: otel-arrow-dfe-controller
+      type: ControllerMonitorMetrics
+  - id: engine
+    rust:
+      package: otel-arrow-dfe-engine
+      type: EngineMetrics
+  - id: engine.console_output
+    rust:
+      package: otel-arrow-dfe-engine
+      type: ConsoleOutputMetrics
+  - id: exporter.attempted
+    rust:
+      package: otel-arrow-dfe-otap
+      types:
+      - type: ExporterAttemptedDurationBasicMetrics
+        metrics:
+        - exporter.attempted.duration
+      - type: ExporterAttemptedDurationDetailedMetrics
+        overrides:
+          exporter.attempted.duration:
+            instrument: HistogramDetailed
+        metrics:
+        - exporter.attempted.duration
+      - type: ExporterAttemptedDurationNormalMetrics
+        overrides:
+          exporter.attempted.duration:
+            instrument: HistogramNormal
+        metrics:
+        - exporter.attempted.duration
+      - type: ExporterAttemptedItemsMetrics
+        metrics:
+        - exporter.attempted.items
+      - type: ExporterAttemptedMetrics
+        metrics:
+        - exporter.attempted.messages
+      - type: ExporterAttemptedPayloadMetrics
+        metrics:
+        - exporter.attempted.payload.size
+  - id: exporter.azure_data_explorer
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: AzureDataExplorerExporterBatchMetrics
+  - id: exporter.azure_data_explorer.http
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: AzureDataExplorerExporterHttpMetrics
+  - id: exporter.azure_monitor
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      types:
+      - type: AzureMonitorExporterBatchMetrics
+        metrics:
+        - exporter.azure_monitor.batch_size
+        - exporter.azure_monitor.batch_uncompressed_size
+        - exporter.azure_monitor.batches
+      - type: AzureMonitorExporterOperationalMetrics
+        metrics:
+        - exporter.azure_monitor.in_flight_exports
+        - exporter.azure_monitor.in_flight_log_records
+        - exporter.azure_monitor.log_entries_too_large
+  - id: exporter.azure_monitor.heartbeats
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: AzureMonitorExporterHeartbeatMetrics
+  - id: exporter.azure_monitor.http
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: AzureMonitorExporterHttpMetrics
+  - id: exporter.azure_monitor.state
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: AzureMonitorExporterStateMetrics
+  - id: exporter.clickhouse.batches
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: ClickhouseBatchMetrics
+  - id: exporter.clickhouse.rows
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: ClickhouseRowMetrics
+  - id: exporter.console.failures
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: ConsoleExporterFailureMetrics
+  - id: exporter.exports
+    rust:
+      package: otel-arrow-dfe-otap
+      type: ExporterExportMetrics
+  - id: exporter.file
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: FileFailureMetrics
+        metrics:
+        - exporter.file.failures
+      - type: FileSignalMetrics
+        metrics:
+        - exporter.file.bytes
+        - exporter.file.items
+        - exporter.file.tail.recovered.bytes
+        - exporter.file.tail.recoveries
+  - id: exporter.file.exports
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: FileExporterExportMetrics
+  - id: exporter.geneva.encoding
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: GenevaEncodingMetrics
+  - id: exporter.geneva.failures
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: GenevaFailureMetrics
+  - id: exporter.geneva.skipped
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: GenevaSkippedMetrics
+  - id: exporter.kafka.exports
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaExporterExportMetrics
+  - id: exporter.kafka.failures
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaExporterFailureMetrics
+  - id: exporter.kafka.operations
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaExporterOperationMetrics
+  - id: exporter.kafka.routing
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaExporterRoutingMetrics
+  - id: exporter.otap.failures
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtapExporterFailureMetrics
+  - id: exporter.otap.streams
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtapExporterStreamMetrics
+  - id: exporter.otlp_grpc.authentication
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtlpGrpcExporterAuthMetrics
+  - id: exporter.otlp_grpc.failures
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtlpGrpcExporterFailureMetrics
+  - id: exporter.otlp_http.authentication
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtlpHttpExporterAuthMetrics
+  - id: exporter.otlp_http.failures
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtlpHttpExporterFailureMetrics
+  - id: exporter.parquet.file
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: ParquetExporterFileMetrics
+  - id: exporter.parquet.rows
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: ParquetExporterRowMetrics
+  - id: exporter.topic
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicOperationalMetrics
+  - id: exporter.topic.rejections
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicRejectionMetrics
+  - id: exporter.topic.tracked
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicTrackedMetrics
+  - id: exporter.validation
+    rust:
+      package: otel-arrow-dfe-validation
+      type: ValidationExporterMetrics
+  - id: extension.azure_identity_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: AzureIdentityAuthMetrics
+  - id: extension.azure_key_vault_sasl_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: AzureKeyVaultSaslAuthMetrics
+  - id: extension.azure_key_vault_user_pass_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: AzureKeyVaultUserPassAuthMetrics
+  - id: extension.flat_file_api_key_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: FlatFileApiKeyAuthMetrics
+  - id: extension.flat_file_sasl_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: FlatFileSaslAuthMetrics
+  - id: extension.flat_file_user_pass_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: FlatFileUserPassAuthMetrics
+  - id: extension.gcp_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: GcpAuthMetrics
+  - id: extension.lifecycle
+    rust:
+      package: otel-arrow-dfe-engine
+      type: ExtensionLifecycleMetrics
+  - id: extension.oauth2_client_auth
+    rust:
+      package: otel-arrow-dfe-contrib-extensions
+      type: OAuth2ClientAuthMetrics
+  - id: flow.compute
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: FlowDurationBasicMetrics
+        metrics:
+        - flow.compute.duration
+      - type: FlowDurationDetailedMetrics
+        overrides:
+          flow.compute.duration:
+            instrument: HistogramDetailed
+        metrics:
+        - flow.compute.duration
+      - type: FlowDurationNormalMetrics
+        overrides:
+          flow.compute.duration:
+            instrument: HistogramNormal
+        metrics:
+        - flow.compute.duration
+  - id: flow.dropped
+    rust:
+      package: otel-arrow-dfe-engine
+      type: FlowDroppedItemsMetrics
+  - id: flow.input
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: FlowInputItemsMetrics
+        metrics:
+        - flow.input.items
+      - type: FlowInputMessageMetrics
+        metrics:
+        - flow.input.messages
+      - type: FlowInputSizeMetrics
+        metrics:
+        - flow.input.size
+  - id: flow.output
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: FlowOutputItemsMetrics
+        metrics:
+        - flow.output.items
+      - type: FlowOutputMessageMetrics
+        metrics:
+        - flow.output.messages
+      - type: FlowOutputSizeMetrics
+        metrics:
+        - flow.output.size
+  - id: node.completion
+    rust:
+      package: otel-arrow-dfe-engine
+      type: NodeCompletionMetrics
+  - id: node.completion_emission
+    rust:
+      package: otel-arrow-dfe-engine
+      type: CompletionEmissionMetrics
+  - id: node.input
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: NodeInputItemMetrics
+        metrics:
+        - node.input.items
+      - type: NodeInputMetrics
+        metrics:
+        - node.input.messages
+      - type: NodeInputSizeMetrics
+        metrics:
+        - node.input.size
+  - id: node.local_wakeup.scheduler
+    rust:
+      package: otel-arrow-dfe-engine
+      type: NodeLocalWakeupSchedulerMetrics
+  - id: node.output
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: NodeOutputItemMetrics
+        metrics:
+        - node.output.items
+      - type: NodeOutputMetrics
+        metrics:
+        - node.output.messages
+      - type: NodeOutputSizeMetrics
+        metrics:
+        - node.output.size
+  - id: otap.processor.batch
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: BatchProcessorMetrics
+  - id: pipeline
+    rust:
+      package: otel-arrow-dfe-engine
+      type: PipelineMetrics
+  - id: pipeline.completion
+    rust:
+      package: otel-arrow-dfe-engine
+      type: PipelineCompletionMetrics
+  - id: pipeline.runtime_control
+    rust:
+      package: otel-arrow-dfe-engine
+      type: RuntimeControlMetrics
+  - id: processor.attributes
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: AttributesProcessorTransformMetrics
+  - id: processor.attributes.modified
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: AttributesProcessorModifiedMetrics
+  - id: processor.compute
+    rust:
+      package: otel-arrow-dfe-engine
+      type: ComputeDurationMetrics
+  - id: processor.content_router
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: ContentRouterMeasurementMetrics
+  - id: processor.debug
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DebugMetrics
+  - id: processor.durable_buffer
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DurableBufferOperationalMetrics
+  - id: processor.durable_buffer.bundles
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DurableBufferBundleMetrics
+  - id: processor.durable_buffer.ingest
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DurableBufferIngestMetrics
+  - id: processor.durable_buffer.items
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DurableBufferItemMetrics
+  - id: processor.durable_buffer.loss
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: DurableBufferLossItemMetrics
+        metrics:
+        - processor.durable_buffer.loss.items
+      - type: DurableBufferLossMetrics
+        metrics:
+        - processor.durable_buffer.loss.bundles
+        - processor.durable_buffer.loss.bytes
+  - id: processor.durable_buffer.reclaimed
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DurableBufferReclaimedMetrics
+  - id: processor.fanout
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: FanoutOperationalMetrics
+        metrics:
+        - processor.fanout.active
+        - processor.fanout.max.inflight.config
+        - processor.fanout.throttle.episodes
+        - processor.fanout.throttled
+      - type: FanoutTimeoutMetrics
+        metrics:
+        - processor.fanout.timed.out
+  - id: processor.filter
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: FilterDropMetrics
+  - id: processor.log_parser
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: FailureMetrics
+        metrics:
+        - processor.log_parser.failures
+      - type: OperationMetrics
+        metrics:
+        - processor.log_parser.operations
+      - type: ParsingMetrics
+        metrics:
+        - processor.log_parser.records
+  - id: processor.log_sampling
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: LogSamplingMetrics
+  - id: processor.partition
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: Metrics
+  - id: processor.resource_validator
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: ResourceValidatorFailureMetrics
+  - id: processor.retry
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: RetryOperationalMetrics
+  - id: processor.retry.messages
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: RetryMessageMetrics
+  - id: processor.temporal_reaggregation
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: FailureMetrics
+        metrics:
+        - processor.temporal_reaggregation.failures
+      - type: FlushMetrics
+        metrics:
+        - processor.temporal_reaggregation.flushes
+      - type: MetricPopulationMetrics
+        metrics:
+        - processor.temporal_reaggregation.metrics
+      - type: OperationMetrics
+        metrics:
+        - processor.temporal_reaggregation.operations
+  - id: processor.transform
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: TransformFailureMetrics
+        metrics:
+        - processor.transform.failures
+      - type: TransformOperationMetrics
+        metrics:
+        - processor.transform.operations
+  - id: processor.type_router
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: SignalTypeRouterMeasurementMetrics
+  - id: processor.wasm_processor.pdata
+    rust:
+      package: otel-arrow-dfe-wasm-host
+      type: WasmProcessorMetrics
+  - id: processor.wasm_processor.pdata.records
+    rust:
+      package: otel-arrow-dfe-wasm-host
+      type: WasmProcessorRecordMetrics
+  - id: receiver.database
+    rust:
+      package: otel-arrow-dfe-scraper
+      type: DatabaseOperationalMetrics
+  - id: receiver.database.checkpoints
+    rust:
+      package: otel-arrow-dfe-scraper
+      type: DatabaseCheckpointMetrics
+  - id: receiver.database.feedback
+    rust:
+      package: otel-arrow-dfe-scraper
+      type: DatabaseFeedbackMetrics
+  - id: receiver.database.lifecycle
+    rust:
+      package: otel-arrow-dfe-scraper
+      type: DatabaseLifecycleMetrics
+  - id: receiver.etw.decode
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: EtwDecodeMetrics
+  - id: receiver.etw.drops
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: EtwDropMetrics
+  - id: receiver.etw.events
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: EtwEventMetrics
+  - id: receiver.etw.session
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      types:
+      - type: EtwSessionBufferLossMetrics
+        metrics:
+        - receiver.etw.session.buffers.lost
+      - type: EtwSessionMetrics
+        metrics:
+        - receiver.etw.session.buffers.written
+        - receiver.etw.session.events.lost
+  - id: receiver.host_metrics
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: HostMetricsGeneralMetrics
+  - id: receiver.host_metrics.errors
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: HostMetricsErrorMetrics
+  - id: receiver.journald.acknowledgements
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: JournaldAcknowledgmentMetrics
+  - id: receiver.journald.checkpoints
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: JournaldCheckpointMetrics
+  - id: receiver.journald.lifecycle
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: JournaldLifecycleMetrics
+  - id: receiver.journald.output
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: JournaldOutputMetrics
+  - id: receiver.journald.source
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: JournaldSourceErrorMetrics
+  - id: receiver.kafka.acknowledgements
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverAcknowledgementMetrics
+  - id: receiver.kafka.consumer
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverConsumerMetrics
+  - id: receiver.kafka.messages
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverMessageMetrics
+  - id: receiver.kafka.offset_commits
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverOffsetCommitMetrics
+  - id: receiver.kafka.rejections
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverRejectionMetrics
+  - id: receiver.kafka.transport
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: KafkaReceiverTransportMetrics
+  - id: receiver.messages
+    rust:
+      package: otel-arrow-dfe-otap
+      type: ReceiverMessageMetrics
+  - id: receiver.microsoft_json
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: MicrosoftJsonReceiverDiagnosticMetrics
+  - id: receiver.otap.acknowledgements
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtapAcknowledgementMetrics
+  - id: receiver.otap.batches
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtapBatchMetrics
+  - id: receiver.otap.rejections
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: OtapRejectionMetrics
+  - id: receiver.otlp.acknowledgements
+    rust:
+      package: otel-arrow-dfe-otap
+      type: OtlpAcknowledgementMetrics
+  - id: receiver.otlp.requests
+    rust:
+      package: otel-arrow-dfe-otap
+      types:
+      - type: OtlpRejectionMetrics
+        metrics:
+        - receiver.otlp.requests.rejected
+      - type: OtlpRequestMetrics
+        metrics:
+        - receiver.otlp.requests.accepted
+  - id: receiver.otlp.transport
+    rust:
+      package: otel-arrow-dfe-otap
+      type: OtlpTransportErrorMetrics
+  - id: receiver.processing
+    rust:
+      package: otel-arrow-dfe-otap
+      types:
+      - type: ReceiverProcessingBasicMetrics
+        metrics:
+        - receiver.processing.duration
+      - type: ReceiverProcessingDetailedMetrics
+        overrides:
+          receiver.processing.duration:
+            instrument: HistogramDetailed
+        metrics:
+        - receiver.processing.duration
+      - type: ReceiverProcessingNormalMetrics
+        overrides:
+          receiver.processing.duration:
+            brief: >-
+              Node-defined receiver-local processing time. Each receiver documents its stable start
+              and end boundary. Downstream processing, batching wait, handoff wait, and Ack/Nack
+              completion are excluded.
+            instrument: HistogramNormal
+        metrics:
+        - receiver.processing.duration
+  - id: receiver.prometheus
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: PrometheusReceiverMetrics
+  - id: receiver.pulled
+    rust:
+      package: otel-arrow-dfe-otap
+      type: ReceiverPulledMetrics
+  - id: receiver.received
+    rust:
+      package: otel-arrow-dfe-otap
+      types:
+      - type: ReceiverReceivedMetrics
+        metrics:
+        - receiver.received.messages
+      - type: ReceiverReceivedPayloadMetrics
+        metrics:
+        - receiver.received.payload.size
+  - id: receiver.syslog_cef.connections
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: SyslogCefConnectionMetrics
+  - id: receiver.syslog_cef.rejections
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: SyslogCefRejectionMetrics
+  - id: receiver.syslog_cef.transport
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: SyslogCefTransportMetrics
+  - id: receiver.syslog_cef.truncations
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: SyslogCefTruncationMetrics
+  - id: receiver.topic
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicGeneralMetrics
+  - id: receiver.topic.bridge
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicBridgeMetrics
+  - id: receiver.topic.downstream.blocked
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      types:
+      - type: TopicBlockedDurationBasicMetrics
+        metrics:
+        - receiver.topic.downstream.blocked.duration
+      - type: TopicBlockedDurationDetailedMetrics
+        overrides:
+          receiver.topic.downstream.blocked.duration:
+            instrument: HistogramDetailed
+        metrics:
+        - receiver.topic.downstream.blocked.duration
+      - type: TopicBlockedDurationNormalMetrics
+        overrides:
+          receiver.topic.downstream.blocked.duration:
+            instrument: HistogramNormal
+        metrics:
+        - receiver.topic.downstream.blocked.duration
+  - id: receiver.topic.lag
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicLagEventMetrics
+  - id: receiver.traffic_generator
+    rust:
+      package: otel-arrow-dfe-dev-nodes
+      type: TrafficGeneratorOtherMetrics
+  - id: receiver.traffic_generator.smooth.payload.sends
+    rust:
+      package: otel-arrow-dfe-dev-nodes
+      type: TrafficGeneratorSmoothSendMetrics
+      measurement:
+        type: SmoothSendAttributes
+        shared_enums:
+          outcome: otel_arrow_dfe_telemetry::common_attributes::Outcome
+  - id: receiver.traffic_generator.smooth.runs
+    rust:
+      package: otel-arrow-dfe-dev-nodes
+      type: TrafficGeneratorSmoothRunTerminationMetrics
+  - id: receiver.user_events
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: UserEventsOperationalMetrics
+  - id: receiver.user_events.drops
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: UserEventsDropMetrics
+  - id: receiver.windows_perf_counters
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      types:
+      - type: CounterOperationFailureMetrics
+        metrics:
+        - receiver.windows_perf_counters.counter.failures
+      - type: WindowsPerfCountersMetrics
+        metrics:
+        - receiver.windows_perf_counters.active.counters
+        - receiver.windows_perf_counters.batches.dropped
+        - receiver.windows_perf_counters.counter.add.failures
+        - receiver.windows_perf_counters.scrape.overruns
+  - id: tokio.runtime
+    rust:
+      package: otel-arrow-dfe-engine
+      types:
+      - type: BucketMetrics
+        metrics:
+        - tokio.runtime.poll.time.histogram.bucket.count
+      - type: TokioRuntimeMetrics
+        metrics:
+        - tokio.runtime.blocking.task.queue.size
+        - tokio.runtime.blocking.thread.count
+        - tokio.runtime.blocking.thread.idle.count
+        - tokio.runtime.budget.forced.yield.count
+        - tokio.runtime.global.task.queue.size
+        - tokio.runtime.io.driver.fd.deregistered.count
+        - tokio.runtime.io.driver.fd.registered.count
+        - tokio.runtime.io.driver.ready.count
+        - tokio.runtime.poll.time.histogram.enabled
+        - tokio.runtime.remote.schedule.count
+        - tokio.runtime.spawned.tasks.count
+        - tokio.runtime.task.active.count
+        - tokio.runtime.worker.busy.time
+        - tokio.runtime.worker.count
+        - tokio.runtime.worker.local.queue.size
+        - tokio.runtime.worker.local.schedule.count
+        - tokio.runtime.worker.noop.count
+        - tokio.runtime.worker.overflow.count
+        - tokio.runtime.worker.park.count
+        - tokio.runtime.worker.park.unpark.count
+        - tokio.runtime.worker.poll.count
+        - tokio.runtime.worker.steal.attempt.count
+        - tokio.runtime.worker.steal.success.count

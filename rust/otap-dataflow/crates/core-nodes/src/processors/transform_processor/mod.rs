@@ -77,7 +77,7 @@ use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_query_engine::{
     parser::default_parser_options,
     pipeline::{
-        Pipeline, PipelineOptions, SignalContext, SignalKind,
+        MetricTypeContext, Pipeline, PipelineOptions, SignalContext, SignalKind,
         routing::RouterExtType,
         state::{ExecutionCounters, ExecutionState},
     },
@@ -188,8 +188,23 @@ impl TransformProcessor {
             }
             Query::Ottl(ottl_config) => {
                 let mut transforms = Vec::new();
-                if let Some(log_statements) = &ottl_config.log_statements {
-                    for statement in log_statements {
+
+                // OTTL statements carry no source keyword, so the signal context
+                // is fixed per statement list rather than inferred like KQL/OPL.
+                let statement_lists = [
+                    (ottl_config.log_statements.as_ref(), SignalKind::Logs),
+                    (ottl_config.trace_statements.as_ref(), SignalKind::Traces),
+                    (
+                        ottl_config.metric_statements.as_ref(),
+                        SignalKind::Metrics(MetricTypeContext::All),
+                    ),
+                ];
+
+                for (statements, signal_kind) in statement_lists {
+                    let Some(statements) = statements else {
+                        continue;
+                    };
+                    for statement in statements {
                         let pipeline_expr =
                             OttlParser::parse_with_options(statement, parser_options.clone())
                                 .map_err(map_parser_err)?
@@ -197,7 +212,7 @@ impl TransformProcessor {
 
                         let pipeline_options = PipelineOptions {
                             filter_attribute_keys_case_sensitive,
-                            signal_context: SignalContext::Single(SignalKind::Logs),
+                            signal_context: SignalContext::Single(signal_kind),
                             node_bindings: Arc::clone(&node_bindings),
                         };
                         transforms.push(Transform {
@@ -671,8 +686,8 @@ mod test {
         local::message::LocalSender,
         message::Sender,
         node::NodeWithPDataSender,
-        pdata_context::Metadata,
         testing::{
+            context::{ContextFixture, captured_headers, headers_metadata, peer},
             processor::{TEST_OUT_PORT_NAME, TestContext, TestRuntime},
             single_node_test_context, test_node, test_nodes,
         },
@@ -1187,20 +1202,16 @@ mod test {
             });
     }
 
-    /// Scenario: Two configured OTTL statements transform one incoming logs message.
-    /// Guarantees: The message is counted as one successful OTTL operation, not once per statement.
-    #[test]
-    fn test_simple_ottl_pipeline() {
-        let runtime = TestRuntime::<OtapPdata>::new();
+    /// Helper to run a transform processor with the given OTTL log statements over one batch
+    /// of two log records, asserting that every output record has severity_text "ERROR" and
+    /// event_name "processed" and that exactly one successful OTTL operation is reported.
+    fn run_ottl_statements(statements: &[&str], runtime: TestRuntime<OtapPdata>) {
         let telemetry_registry = runtime.metrics_registry();
         let metrics_reporter = runtime.metrics_reporter();
         let processor = try_create_with_config(
             json!({
                 "ottl": {
-                    "log_statements": [
-                        "set(severity_text, \"ERROR\")",
-                        "set(event_name, \"processed\")"
-                    ]
+                    "log_statements": statements
                 }
             }),
             &runtime,
@@ -1209,17 +1220,12 @@ mod test {
         runtime
             .set_processor(processor)
             .run_test(|mut ctx| async move {
-                let log_records = vec![
-                    LogRecord::build().severity_text("INFO").finish(),
-                    LogRecord::build().severity_text("ERROR").finish(),
-                ];
-
                 let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData {
                     resource_logs: vec![ResourceLogs::new(
                         Resource::default(),
                         vec![ScopeLogs::new(
                             InstrumentationScope::default(),
-                            log_records.clone(),
+                            create_log_records(&["INFO", "ERROR"]),
                         )],
                     )],
                 }));
@@ -1280,6 +1286,232 @@ mod test {
                         &[
                             ("language", "ottl"),
                             ("signal", "logs"),
+                            ("outcome", "success"),
+                        ],
+                    ),
+                    Some(1)
+                );
+            });
+    }
+
+    /// Scenario: Two configured OTTL statements transform one incoming logs message.
+    /// Guarantees: The message is counted as one successful OTTL operation, not once per statement.
+    #[test]
+    fn test_simple_ottl_pipeline() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        run_ottl_statements(
+            &[
+                "set(severity_text, \"ERROR\")",
+                "set(event_name, \"processed\")",
+            ],
+            runtime,
+        );
+    }
+
+    /// Scenario: Two OTTL statements written as record-prefixed field paths transform one
+    /// incoming logs message.
+    /// Guarantees: log.column_name maps to the column_name inside log_statements
+    #[test]
+    fn test_simple_ottl_pipeline_field_paths() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        run_ottl_statements(
+            &[
+                "set(log.severity_text, \"ERROR\")",
+                "set(log.event_name, \"processed\")",
+            ],
+            runtime,
+        );
+    }
+
+    /// Scenario: An OTTL `trace_statements` set statement transforms one incoming traces message.
+    /// Guarantees: The span's targeted field is updated and the operation is reported once as a
+    /// successful OTTL operation on the `traces` signal.
+    #[test]
+    fn test_ottl_trace_statements() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let telemetry_registry = runtime.metrics_registry();
+        let metrics_reporter = runtime.metrics_reporter();
+        let processor = try_create_with_config(
+            json!({
+                "ottl": {
+                    "trace_statements": ["set(span.name, \"renamed\")"]
+                }
+            }),
+            &runtime,
+        )
+        .expect("created processor");
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                let span = Span::build()
+                    .name("original")
+                    .trace_id([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .span_id([0, 0, 0, 0, 0, 0, 0, 0])
+                    .status(Status {
+                        message: String::new(),
+                        code: 0,
+                    })
+                    .finish();
+                let otap_batch = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+                    resource_spans: vec![ResourceSpans::new(
+                        Resource::default(),
+                        vec![ScopeSpans::new(
+                            InstrumentationScope::default(),
+                            vec![span.clone()],
+                        )],
+                    )],
+                }));
+
+                let pdata = OtapPdata::new_default(otap_batch.into());
+                ctx.process(Message::PData(pdata))
+                    .await
+                    .expect("no process error");
+
+                let out = ctx
+                    .drain_pdata()
+                    .await
+                    .into_iter()
+                    .map(OtapPdata::payload)
+                    .map(OtapArrowRecords::try_from_with_default)
+                    .map(Result::unwrap);
+                let otap_batch = out.into_iter().next().unwrap();
+                let result = otap_to_otlp(&otap_batch);
+
+                match result {
+                    OtlpProtoMessage::Traces(traces_data) => {
+                        assert_eq!(traces_data.resource_spans.len(), 1);
+                        assert_eq!(traces_data.resource_spans[0].scope_spans.len(), 1);
+                        assert_eq!(
+                            &traces_data.resource_spans[0].scope_spans[0].spans[0],
+                            &Span {
+                                name: "renamed".into(),
+                                ..span
+                            }
+                        );
+                    }
+                    invalid => {
+                        panic!(
+                            "invalid signal type from output. Expected traces, received {invalid:?}"
+                        )
+                    }
+                }
+
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter,
+                }))
+                .await
+                .expect("collect transform metrics");
+            })
+            .validate(|_ctx| async move {
+                telemetry_registry
+                    .flush_pending_metrics()
+                    .await
+                    .expect("flush transform metrics");
+
+                let points = transform_metric_points(&telemetry_registry);
+                assert_eq!(
+                    transform_metric_value(
+                        &points,
+                        "operations",
+                        &[
+                            ("language", "ottl"),
+                            ("signal", "traces"),
+                            ("outcome", "success"),
+                        ],
+                    ),
+                    Some(1)
+                );
+            });
+    }
+
+    /// Scenario: An OTTL `metric_statements` set statement transforms one incoming metrics message.
+    /// Guarantees: The metric's targeted field is updated and the operation is reported once as a
+    /// successful OTTL operation on the `metrics` signal.
+    #[test]
+    fn test_ottl_metric_statements() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let telemetry_registry = runtime.metrics_registry();
+        let metrics_reporter = runtime.metrics_reporter();
+        let processor = try_create_with_config(
+            json!({
+                "ottl": {
+                    "metric_statements": ["set(metric.name, \"renamed\")"]
+                }
+            }),
+            &runtime,
+        )
+        .expect("created processor");
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                let metric = Metric::build()
+                    .name("original")
+                    .data_gauge(Gauge::new(vec![NumberDataPoint::build().finish()]))
+                    .finish();
+                let otap_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(MetricsData {
+                    resource_metrics: vec![ResourceMetrics::new(
+                        Resource::default(),
+                        vec![ScopeMetrics::new(
+                            InstrumentationScope::default(),
+                            vec![metric.clone()],
+                        )],
+                    )],
+                }));
+
+                let pdata = OtapPdata::new_default(otap_batch.into());
+                ctx.process(Message::PData(pdata))
+                    .await
+                    .expect("no process error");
+
+                let out = ctx
+                    .drain_pdata()
+                    .await
+                    .into_iter()
+                    .map(OtapPdata::payload)
+                    .map(OtapArrowRecords::try_from_with_default)
+                    .map(Result::unwrap);
+                let otap_batch = out.into_iter().next().unwrap();
+                let result = otap_to_otlp(&otap_batch);
+
+                match result {
+                    OtlpProtoMessage::Metrics(metrics_data) => {
+                        assert_eq!(metrics_data.resource_metrics.len(), 1);
+                        assert_eq!(metrics_data.resource_metrics[0].scope_metrics.len(), 1);
+                        assert_eq!(
+                            &metrics_data.resource_metrics[0].scope_metrics[0].metrics[0],
+                            &Metric {
+                                name: "renamed".into(),
+                                ..metric
+                            }
+                        );
+                    }
+                    invalid => {
+                        panic!(
+                            "invalid signal type from output. Expected metrics, received {invalid:?}"
+                        )
+                    }
+                }
+
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter,
+                }))
+                .await
+                .expect("collect transform metrics");
+            })
+            .validate(|_ctx| async move {
+                telemetry_registry
+                    .flush_pending_metrics()
+                    .await
+                    .expect("flush transform metrics");
+
+                let points = transform_metric_points(&telemetry_registry);
+                assert_eq!(
+                    transform_metric_value(
+                        &points,
+                        "operations",
+                        &[
+                            ("language", "ottl"),
+                            ("signal", "metrics"),
                             ("outcome", "success"),
                         ],
                     ),
@@ -1971,7 +2203,7 @@ mod test {
     fn test_conditional_on_signal_type() {
         // test ensure it will only operate on all signals
         let runtime = TestRuntime::<OtapPdata>::new();
-        let query = r#"signals | 
+        let query = r#"signals |
             if (is Log) {
                 set attributes["is_log"] = true
             } else if (is Metric) {
@@ -2218,9 +2450,8 @@ mod test {
                     "bar".to_string(),
                 ));
 
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // create another batch that doesn't have the transport header
@@ -2272,9 +2503,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch1.into());
 
                 // batch without the transport header -- should be filtered out
@@ -2330,9 +2560,8 @@ mod test {
                     ContextEntryName::try_from("foo").unwrap(),
                     "bar".to_string(),
                 ));
-                let mut metadata = Metadata::default();
-                metadata.set_transport_headers(transport_headers);
-                let context = Context::default().with_metadata(metadata);
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
                 let pdata1 = OtapPdata::new(context, batch.clone().into());
 
                 // create another batch that doesn't have the transport header
@@ -2351,6 +2580,74 @@ mod test {
                 assert_eq!(out[1].payload_ref().otap_ref().unwrap().num_items(), 0);
             })
             .validate(|_ctx| async move {})
+    }
+
+    /// Scenario: an OPL program conditionally routes batches based on the string value of a
+    /// transport header
+    /// Guarantees: transport_header_string_value is correctly planned and executed through the
+    /// full transform processor lifecycle including context declaration and node binding wiring
+    #[test]
+    fn test_route_based_on_transport_header_string_value() {
+        let runtime = TestRuntime::<OtapPdata>::new();
+        let query = r#"signals | if (transport_header_string_value("tenant") == "acme") {
+            route_to "acme_route"
+        } else {
+            route_to "other_route"
+        }
+        "#;
+
+        let mut processor = try_create_with_opl_query(query, &runtime).expect("created processor");
+        let acme_rx = set_pdata_sender("acme_route", &mut processor);
+        let other_rx = set_pdata_sender("other_route", &mut processor);
+
+        runtime
+            .set_processor(processor)
+            .run_test(|mut ctx| async move {
+                // batch with tenant=acme header -- should route to acme_route
+                let batch1 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("acme_batch").finish(),
+                ])));
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("tenant").unwrap(),
+                    "acme".to_string(),
+                ));
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
+                let pdata1 = OtapPdata::new(context, batch1.into());
+
+                // batch with tenant=other header -- should route to other_route
+                let batch2 = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(vec![
+                    LogRecord::build().event_name("other_batch").finish(),
+                ])));
+                let mut transport_headers = TransportHeaders::new();
+                transport_headers.push(TransportHeader::text(
+                    ContextEntryName::try_from("tenant").unwrap(),
+                    "other".to_string(),
+                ));
+                let context =
+                    Context::default().with_metadata(headers_metadata(&transport_headers));
+                let pdata2 = OtapPdata::new(context, batch2.into());
+
+                ctx.process(Message::PData(pdata1.clone())).await.unwrap();
+                ctx.process(Message::PData(pdata2.clone())).await.unwrap();
+
+                let out = ctx.drain_pdata().await;
+                assert!(out.is_empty(), "everything should be routed");
+
+                let acme_batch = acme_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata1.payload_ref().otap_ref().unwrap(),
+                    acme_batch.payload_ref().otap_ref().unwrap()
+                );
+
+                let other_batch = other_rx.try_recv().unwrap();
+                assert_eq!(
+                    pdata2.payload_ref().otap_ref().unwrap(),
+                    other_batch.payload_ref().otap_ref().unwrap()
+                );
+            })
+            .validate(|_ctx| async move {});
     }
 
     #[test]
@@ -2730,8 +3027,13 @@ mod test {
                     1,
                     upstream_node_id,
                 )
-                .with_transport_headers(headers.clone())
-                .with_peer_addr(peer_addr);
+                .with_metadata(
+                    ContextFixture::builder()
+                        .capture(&headers)
+                        .retain_original_names()
+                        .compile_standalone()
+                        .form_captured(&headers, Some(peer_addr)),
+                );
 
                 ctx.process(Message::PData(pdata))
                     .await
@@ -2748,14 +3050,12 @@ mod test {
                     ("info_port", &info_ctx),
                 ] {
                     assert_eq!(
-                        context
-                            .transport_headers()
-                            .expect("transport headers retained"),
-                        &headers,
+                        captured_headers(context.metadata()).expect("transport headers retained"),
+                        headers,
                         "{port} lost the inbound transport headers"
                     );
                     assert_eq!(
-                        context.peer_addr(),
+                        peer(context.metadata()),
                         Some(peer_addr),
                         "{port} lost the inbound peer address"
                     );

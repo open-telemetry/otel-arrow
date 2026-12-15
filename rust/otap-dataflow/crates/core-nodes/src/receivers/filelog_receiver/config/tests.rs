@@ -56,6 +56,11 @@ fn defaults() {
     assert_eq!(s.limits.max_tracked_files, 10000);
     assert_eq!(s.limits.max_pending_candidates, 10000);
     assert_eq!(s.limits.max_open_files, 512);
+    assert_eq!(
+        c.inputs().resources().identity_reconciliation_bytes,
+        983_425_088
+    );
+    assert_eq!(c.inputs().resources().reader_table_bytes, 748_521_072);
     assert_eq!(s.limits.max_read_bytes_per_turn, 128 * 1024);
     assert_eq!(s.limits.max_partial_state_bytes, 256 * 1024 * 1024);
     assert_eq!(s.batch.max_records, 1024);
@@ -730,7 +735,7 @@ fn windows_paths() {
 #[test]
 fn exact_identity_ceiling() {
     let c = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24945, max_open_files: 512}",
+        "limits: {max_tracked_files: 11144, max_pending_candidates: 9982, max_open_files: 435}",
     )
     .unwrap();
     assert_eq!(
@@ -738,11 +743,53 @@ fn exact_identity_ceiling() {
         1 << 30
     );
     let e = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24946, max_open_files: 512}",
+        "limits: {max_tracked_files: 11144, max_pending_candidates: 9983, max_open_files: 435}",
     )
     .unwrap_err();
     assert!(e.reason.contains("ceiling=1073741824"));
-    assert!(e.reason.contains("max_pending_candidates=24946"));
+    assert!(e.reason.contains("max_pending_candidates=9983"));
+}
+
+/// Scenario: Tracked-heavy configurations use one pending slot or the default pending and open limits.
+/// Guarantees: Sparse discovery still fits at 12,000 tracked; with other defaults, 11,076 fits and the next tracked slot is rejected.
+#[test]
+fn tracked_heavy_identity_budget() {
+    let sparse = compiled(
+        "limits: {max_tracked_files: 12000, max_pending_candidates: 1, max_open_files: 512}",
+    )
+    .unwrap();
+    assert_eq!(
+        sparse.inputs().resources().identity_reconciliation_bytes,
+        1_044_229_792
+    );
+    for (tracked, expected) in [(11_050, 1_071_537_938), (11_076, 1_073_719_780)] {
+        let c = compiled(&format!("limits: {{max_tracked_files: {tracked}}}")).unwrap();
+        assert_eq!(
+            c.inputs().resources().identity_reconciliation_bytes,
+            expected
+        );
+    }
+    let error = compiled("limits: {max_tracked_files: 11077}").unwrap_err();
+    assert!(
+        error
+            .reason
+            .contains("identity_reconciliation_bytes=1073803697")
+    );
+    assert!(error.reason.contains("reduce max_tracked_files"));
+}
+
+/// Scenario: Pending slots fit the population sum but their storage product overflows.
+/// Guarantees: An arithmetic failure is distinguished from a computed ceiling rejection.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn identity_storage_overflow() {
+    let error = compiled("limits: {max_pending_candidates: 4000000000000000}").unwrap_err();
+    assert!(error.reason.contains("arithmetic overflow"));
+    assert!(
+        error
+            .reason
+            .contains("max_pending_candidates=4000000000000000")
+    );
 }
 
 /// Scenario: Scanner root capacity exactly equals a derived native root length.

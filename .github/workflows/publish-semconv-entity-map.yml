@@ -1,0 +1,77 @@
+name: Publish semconv entity map
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - rust/otap-dataflow/semconv/entity-signal-graph.svg
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'open-telemetry/otel-arrow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    concurrency:
+      group: publish-semconv-entity-map
+      cancel-in-progress: false
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      # Read current main even on a rerun of an older workflow.
+      - name: Check out the validated map
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: source
+          sparse-checkout: /rust/otap-dataflow/semconv/entity-signal-graph.svg
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check out the Pages branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: benchmarks
+          path: site
+          sparse-checkout: /docs/semconv/entity-map.svg
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Update the published SVG
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dest=docs/semconv/entity-map.svg
+          install -D -m 0644 ../source/rust/otap-dataflow/semconv/entity-signal-graph.svg "$dest"
+          git add -- "$dest"
+          if git diff --cached --quiet; then
+            echo "Pages already has the current map."
+            exit 0
+          fi
+
+          gh auth setup-git --hostname github.com
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish semconv entity map"
+          # Benchmark publishers also write here. Preserve their commits; never force-push.
+          for attempt in 1 2 3; do
+            git pull --rebase origin benchmarks
+            if git push origin HEAD:refs/heads/benchmarks; then exit 0; fi
+            echo "Pages branch push failed (attempt $attempt)." >&2
+          done
+          exit 1
+
+      # A GITHUB_TOKEN push alone doesn't trigger branch-based Pages builds.
+      # Request one even after a no-op, so a manual dispatch can recover a failed build.
+      - name: Request a GitHub Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent

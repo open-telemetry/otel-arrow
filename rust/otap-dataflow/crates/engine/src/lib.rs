@@ -1420,7 +1420,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
     }
 
     /// Validate output fanout and combine topic requirements for directly connected destinations.
-    fn resolve_connection_wiring_contracts(
+    pub fn resolve_connection_wiring_contracts(
         &self,
         config: &PipelineConfig,
     ) -> Result<HashMap<NodeName, wiring_contract::TopicRequirements>, Error> {
@@ -1473,6 +1473,14 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             _ = contracts_by_node.insert(node_name.as_ref().to_string().into(), contract);
         }
 
+        // Count distinct connected ports for nodes whose contract spans all outputs.
+        let mut single_outputs: HashMap<_, usize> = contracts_by_node
+            .iter()
+            .filter(|(_, c)| {
+                c.output_fanout == wiring_contract::OutputFanoutRule::ExactlyOneDestination
+            })
+            .map(|(name, _)| (name, 0))
+            .collect();
         let mut destinations_by_source_output: HashMap<(NodeName, PortName), HashSet<NodeName>> =
             HashMap::new();
         for connection in config.connection_iter() {
@@ -1504,6 +1512,9 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             };
             let mut destinations: Vec<NodeName> = destination_set.into_iter().collect();
             destinations.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+            if let Some(count) = single_outputs.get_mut(&source) {
+                *count += 1;
+            }
             contract.validate_output_destinations(&source, &output, &destinations)?;
             if !contract.topic_requirements.is_empty() {
                 for destination in destinations {
@@ -1513,6 +1524,17 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             }
         }
 
+        for (node, count) in single_outputs {
+            if count != 1 {
+                return Err(Error::ConfigError(Box::new(
+                    otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                        error: format!(
+                            "node `{node}` requires exactly one connected output port, found {count}"
+                        ),
+                    },
+                )));
+            }
+        }
         Ok(topic_requirements)
     }
 

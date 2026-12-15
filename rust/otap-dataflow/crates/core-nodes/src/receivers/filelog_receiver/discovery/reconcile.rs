@@ -21,6 +21,7 @@ pub use admission::{AdmissionChange, AdmissionError};
 pub use bindings::PublishedReaderBinding;
 pub use candidates::{Candidate, CandidateOffer, IdentityFeedback, OfferToken, Replacement};
 
+use super::super::discovery_memory;
 use super::{FileLocator, Observation, ScanCompletion, ScanReason};
 use candidates::Candidates;
 use std::ffi::OsStr;
@@ -37,7 +38,7 @@ use storage::{RecordIndex, Records};
 pub struct TrackedId(pub u64);
 
 /// Independent resource inputs; no dependency on receiver configuration types.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReconcileLimits {
     /// Maximum tracked records, including nonresident and terminal records.
     pub tracked: usize,
@@ -69,52 +70,63 @@ impl ReconcileLimits {
         }
     }
 
-    fn validate(self) -> Result<Self, ReconcileError> {
+    fn validate(self) -> Result<Self, ReconcileConfigError> {
         if self.tracked == 0
             || self.pending == 0
             || self.offers == 0
             || !super::valid_evidence_limits(self.path_bytes, self.fingerprint_bytes)
         {
-            return Err(ReconcileError::Limits);
+            return Err(ReconcileConfigError::Limits(self));
         }
-        // Conservative allocation admission, including full paths, slot/index
-        // overhead and candidate copies. Three path buffers are capped by L.
-        // 512 bytes cover a packed record, three ID worklists and five ID/slot
-        // tables reserved at 2N (including worst power-of-two bucket rounding).
-        // See the storage-bound regression when changing these types or hashbrown.
-        // This is not an RSS measurement.
-        let tracked = self
-            .path_bytes
-            .checked_mul(3)
-            .and_then(|n| n.checked_add(512))
-            .and_then(|n| n.checked_mul(self.tracked))
-            .and_then(|n| n.checked_add(4096))
-            // One path/fingerprint replacement can transiently own old and new
-            // buffers. This scratch is charged once, not once per record.
-            .and_then(|n| n.checked_add(self.path_bytes))
-            .and_then(|n| n.checked_add(self.fingerprint_bytes));
-        let candidates = self.pending.checked_add(self.offers).and_then(|n| {
-            self.path_bytes
-                .checked_add(self.fingerprint_bytes)
-                .and_then(|bytes| bytes.checked_mul(2))
-                .and_then(|bytes| bytes.checked_add(512))
-                .and_then(|bytes| bytes.checked_mul(n))
-        });
-        if tracked
-            .and_then(|a| candidates.and_then(|b| a.checked_add(b)))
-            .is_none_or(|n| n > 1024 * 1024 * 1024)
-        {
-            return Err(ReconcileError::Limits);
+        let bytes = self.storage_bound()?;
+        if bytes > discovery_memory::CEILING {
+            return Err(ReconcileConfigError::StorageCeiling {
+                bytes,
+                limits: self,
+            });
         }
         Ok(self)
     }
+
+    /// Checked construction allowance in bytes, before applying the ceiling.
+    pub fn storage_bound(self) -> Result<u64, ReconcileConfigError> {
+        let bytes = (|| {
+            discovery_memory::standalone(
+                u64::try_from(self.tracked).ok()?,
+                u64::try_from(self.pending).ok()?,
+                u64::try_from(self.offers).ok()?,
+                u64::try_from(self.path_bytes).ok()?,
+                u64::try_from(self.fingerprint_bytes).ok()?,
+            )
+        })();
+        bytes.ok_or(ReconcileConfigError::StorageOverflow(self))
+    }
+}
+
+/// Startup-only diagnostics; per-observation results do not carry configuration inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ReconcileConfigError {
+    /// Invalid population or evidence length.
+    #[error("invalid reconciliation limits: {0:?}")]
+    Limits(ReconcileLimits),
+    /// The configured storage formula cannot be represented.
+    #[error("reconciliation storage arithmetic overflow: {0:?}")]
+    StorageOverflow(ReconcileLimits),
+    /// The computed allowance exceeds the constructor ceiling.
+    #[error("reconciliation storage={bytes} exceeds ceiling={ceiling}: {limits:?}; reduce tracked, pending, or offer limits", ceiling = discovery_memory::CEILING)]
+    StorageCeiling {
+        /// Computed standalone estimate.
+        bytes: u64,
+        /// Constructor inputs.
+        limits: ReconcileLimits,
+    },
 }
 
 /// A caller error never authorizes a negative conclusion or binding change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ReconcileError {
-    /// Invalid limits or checked storage admission exceeded.
-    #[error("invalid reconciliation limits or storage bound exceeds 1 GiB")]
+    /// Invalid admission group size.
+    #[error("invalid reconciliation limits")]
     Limits,
     /// The requested operation is outside its pass phase.
     #[error("invalid reconciliation phase")]
@@ -457,6 +469,7 @@ struct Pass {
 /// is unsupported. Transport/channel integration must preserve this ordering.
 pub struct Reconciler {
     limits: ReconcileLimits,
+    identity_capacity_available: bool,
     tracked: Records,
     locators: RecordIndex<FileLocator>,
     bindings: RecordIndex<OsStr>,
@@ -475,10 +488,11 @@ pub struct Reconciler {
 
 impl Reconciler {
     /// Validates all storage arithmetic before allocating population indexes.
-    pub fn new(limits: ReconcileLimits) -> Result<Self, ReconcileError> {
+    pub fn new(limits: ReconcileLimits) -> Result<Self, ReconcileConfigError> {
         let limits = limits.validate()?;
         Ok(Self {
             limits,
+            identity_capacity_available: true,
             tracked: Records::new(limits.tracked),
             locators: RecordIndex::new(limits.tracked, |t| Some(&t.file.locator)),
             bindings: RecordIndex::new(limits.tracked, |t| {
@@ -504,6 +518,13 @@ impl Reconciler {
             binding_work: Vec::with_capacity(limits.tracked),
             binding_cursor: 0,
         })
+    }
+
+    /// Supplies the durable owner's capacity independently of discovered readers.
+    /// Recovered or nonresident identities can fill that table before this one.
+    /// Unclassified candidates remain eligible so existing identities can reconnect.
+    pub fn set_identity_capacity_available(&mut self, available: bool) {
+        self.identity_capacity_available = available;
     }
 
     /// Restores an identity-owner view during recovery/bootstrap between passes.
@@ -1492,7 +1513,7 @@ impl Reconciler {
         };
         self.candidates.finish(
             complete,
-            self.tracked.len() < self.limits.tracked,
+            self.identity_capacity_available && self.tracked.len() < self.limits.tracked,
             |locator| {
                 self.locators
                     .records(&locator, &self.tracked)

@@ -1012,35 +1012,50 @@ fn payload_peak_estimate() {
 }
 
 /// Scenario: UTF-8 input mixes BOM, empty, CRLF, multibyte, malformed, oversized and unterminated lines.
-/// Guarantees: Changing buffer boundaries preserves scalar frames, including raw shadows, ranges and EOF completion.
+/// Guarantees: Only complete standalone UTF-8 steps may omit the scalar shadow; fallback and EOF frames match exactly.
 #[test]
-fn short_ascii_matches_scalar_frames() {
+fn utf8_bulk_matches_scalar_frames() {
     let mut data = b"\xef\xbb\xbfhello\n\nplain\nhello\r\nnonascii\xc3\xa9\nbad\xff\n".to_vec();
-    for len in [32, 33, 34, 511, 512, 513] {
+    for len in [32, 33, 34, 511, 512, 513, 1024, 4095, 4096, 4097, 16384] {
         data.extend(std::iter::repeat_n(b'x', len - 1));
         data.push(b'\n');
     }
     data.extend_from_slice(b"last\npartial");
     for policy in [OnDecodeError::PreserveRaw, OnDecodeError::Replace] {
         for oversize in [OversizeBehavior::Split, OversizeBehavior::Truncate] {
-            for limit in [32, 1024] {
+            for limit in [32, 1024, 32768] {
                 let cfg = LineConfig {
                     oversize,
                     ..config(Encoding::Utf8, policy, limit)
                 };
-                let mut scalar = new(cfg);
-                let mut expected = Vec::new();
-                feed(&mut scalar, &data, &mut expected).unwrap();
-                expected.extend(finish(&mut scalar, PartialCompletion::PermanentEof).unwrap());
-
-                for chunk in [1, 7, 127, 512, data.len()] {
+                for chunk in [1, 7, 127, 512, 4096, data.len()] {
+                    let mut scalar = new(cfg);
+                    let mut expected = Vec::new();
+                    feed(&mut scalar, &data, &mut expected).unwrap();
+                    expected.extend(finish(&mut scalar, PartialCompletion::PermanentEof).unwrap());
                     let mut fast = new(cfg);
                     let mut actual = Vec::new();
                     for mut input in data.chunks(chunk) {
                         loop {
+                            let start = fast.next_expected_input_offset();
                             let step = fast.scheduler_step(input).unwrap();
+                            if let Some(frame) = step.frame {
+                                // A whole UTF-8 line was present and consumed by this single call.
+                                // Leave the full scalar expectation intact for every fallback.
+                                let consumed = &input[..step.consumed];
+                                if policy == OnDecodeError::PreserveRaw
+                                    && frame.frame_range.start == start
+                                    && consumed.len() <= MAX_SCHEDULER_BYTES
+                                    && std::str::from_utf8(consumed).is_ok()
+                                    && let Some(body) = consumed.strip_suffix(b"\n")
+                                    && body.len() <= limit
+                                {
+                                    let reference: &mut LineFrame = &mut expected[actual.len()];
+                                    assert_eq!(reference.source_body.take().as_deref(), Some(body));
+                                }
+                                actual.push(frame);
+                            }
                             input = &input[step.consumed..];
-                            actual.extend(step.frame);
                             if !step.advanced {
                                 assert!(input.is_empty());
                                 break;
@@ -1058,25 +1073,34 @@ fn short_ascii_matches_scalar_frames() {
 }
 
 /// Scenario: The first of two buffered records ends at the lookahead or configured body limit.
-/// Guarantees: Each eligible call emits exactly one record; exceeding either bound takes a scalar step.
+/// Guarantees: Each eligible call emits exactly one record; other calls consume only a bounded fitting prefix.
 #[test]
-fn short_ascii_step_includes_lf_in_lookahead_only() {
+fn utf8_step_includes_lf_in_lookahead_only() {
     for (len, limit, eligible) in [
         (511, 1024, true),
         (512, 1024, true),
-        (513, 1024, false),
+        (513, 1024, true),
+        (4096, 8192, true),
+        (4097, 8192, false),
         (33, 32, true),
         (34, 32, false),
     ] {
         let cfg = LineConfig {
             max_record_bytes: limit,
-            ..config(Encoding::Utf8, OnDecodeError::Fail, 1024)
+            ..config(Encoding::Utf8, OnDecodeError::Fail, limit)
         };
         let mut framer = LineFramer::new(cfg, LineStart::ResumeAt(17)).unwrap();
         let mut data = vec![b'x'; len - 1];
         data.extend_from_slice(b"\nnext\n");
         let step = framer.scheduler_step(&data).unwrap();
-        assert_eq!(step.consumed, if eligible { len } else { 1 });
+        assert_eq!(
+            step.consumed,
+            if eligible {
+                len
+            } else {
+                limit.min(MAX_SCHEDULER_BYTES)
+            }
+        );
         assert_eq!(step.frame.is_some(), eligible);
     }
 }
@@ -1125,4 +1149,306 @@ fn short_ascii_line_then_sticky_decode_failure() {
             error: failure.error
         }
     );
+}
+
+/// Scenario: A complete clean line is followed by an incomplete ASCII prefix and an invalid byte in the next read.
+/// Guarantees: Only the clean standalone frame omits its shadow; fallback preserves exact bytes and both frames remain owned.
+#[test]
+fn short_ascii_no_shadow_then_malformed_prefix() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 32);
+    let start = LineStart::ResumeAt(17);
+    let mut scalar = LineFramer::new(cfg, start).unwrap();
+    let mut fast = LineFramer::new(cfg, start).unwrap();
+    let first_read = b"clean\ngood";
+    let clean = fast.scheduler_step(first_read).unwrap();
+    assert_eq!(clean.consumed, 6);
+    let held = clean.frame.unwrap();
+    assert_eq!(held.body, text("clean"));
+    assert_eq!(held.source_body, None);
+
+    let mut expected = Vec::new();
+    feed(&mut scalar, first_read, &mut expected).unwrap();
+    let mut scalar_clean = expected.pop().unwrap();
+    assert_eq!(
+        scalar_clean.source_body.take().as_deref(),
+        Some(&b"clean"[..])
+    );
+    assert_eq!(held, scalar_clean);
+
+    let mut prefix = &first_read[clean.consumed..];
+    while !prefix.is_empty() {
+        let step = fast.scheduler_step(prefix).unwrap();
+        assert!(step.consumed > 0 && step.frame.is_none());
+        prefix = &prefix[step.consumed..];
+    }
+
+    let second_read = b"\xff\n";
+    feed(&mut scalar, second_read, &mut expected).unwrap();
+    let invalid = fast.scheduler_step(second_read).unwrap();
+    assert_eq!(invalid.consumed, 1);
+    assert!(invalid.frame.is_none());
+    let lf = fast
+        .scheduler_step(&second_read[invalid.consumed..])
+        .unwrap();
+    assert_eq!(lf.consumed, 1);
+    let frame = lf.frame.unwrap();
+    assert_eq!(frame.body, bytes(b"good\xff"));
+    assert_eq!(frame.body_range, range(23, 28));
+    assert_eq!(frame.frame_range, range(23, 29));
+    assert_eq!(expected, [frame]);
+    assert_eq!(held, scalar_clean);
+}
+
+fn scheduler_trace(
+    cfg: LineConfig,
+    start: LineStart,
+    data: &[u8],
+    chunk: usize,
+    bulk: bool,
+) -> (Vec<LineFrame>, Option<LineError>, u64, Option<u64>) {
+    let mut f = LineFramer::new(cfg, start).unwrap();
+    let mut frames = Vec::new();
+    let mut failure = None;
+    'input: for mut input in data.chunks(chunk) {
+        loop {
+            let offset = f.next_expected_input_offset();
+            let result = if bulk {
+                f.scheduler_step(input)
+            } else {
+                f.next(offset, input)
+            };
+            match result {
+                Ok(step) => {
+                    assert!(step.consumed <= if bulk { MAX_SCHEDULER_BYTES } else { 4 });
+                    if let Some(frame) = step.frame {
+                        frames.push(frame);
+                    }
+                    input = &input[step.consumed..];
+                    if !step.advanced {
+                        assert!(input.is_empty());
+                        break;
+                    }
+                }
+                Err(error) => {
+                    assert_eq!(
+                        f.next_expected_input_offset(),
+                        offset + error.consumed as u64
+                    );
+                    failure = Some(error.error);
+                    break 'input;
+                }
+            }
+        }
+    }
+    if failure.is_none() {
+        match finish(&mut f, PartialCompletion::PermanentEof) {
+            Ok(tail) => frames.extend(tail),
+            Err(error) => {
+                assert_eq!(error.consumed, 0);
+                failure = Some(error.error);
+            }
+        }
+    }
+    if let Some(error) = failure {
+        let expected = LineFailure { consumed: 0, error };
+        assert_eq!(f.scheduler_step(b"ignored").unwrap_err(), expected);
+        assert_eq!(
+            f.complete_partial(PartialCompletion::Idle).unwrap_err(),
+            expected
+        );
+        assert_eq!(f.terminal_error(), Some(error));
+    }
+    (
+        frames,
+        failure,
+        f.next_expected_input_offset(),
+        f.pending_source_start(),
+    )
+}
+
+fn assert_scheduler_equivalent(cfg: LineConfig, start: LineStart, data: &[u8], chunk: usize) {
+    let mut actual = scheduler_trace(cfg, start, data, chunk, true);
+    let mut expected = scheduler_trace(cfg, start, data, chunk, false);
+    assert_eq!(
+        actual.0.len(),
+        expected.0.len(),
+        "{cfg:?}, {start:?}, chunk {chunk}"
+    );
+    for (a, e) in actual.0.iter_mut().zip(&mut expected.0) {
+        if a.source_body.is_none() && e.source_body.is_some() {
+            assert_eq!(a.ending, LineEnding::Lf);
+            assert!(a.fragment.is_none() && !a.truncated && a.malformed_units == 0);
+            let LineBody::Text(text) = &a.body else {
+                panic!("only exact clean text may omit its shadow");
+            };
+            assert_eq!(e.source_body.take().unwrap(), text.as_bytes());
+        }
+    }
+    assert_eq!(actual, expected, "{cfg:?}, {start:?}, chunk {chunk}");
+}
+
+/// Scenario: Bulk and read boundaries bisect UTF-8 scalars, followed by malformed or incomplete input.
+/// Guarantees: All policies preserve scalar bodies, source ranges, failure consumption, completion and sticky errors.
+#[test]
+fn utf8_bulk_boundaries_and_failure_match_scalar() {
+    for suffix in [
+        "\u{e9}\u{6771}\u{1f600}\0\r\n\n".as_bytes(),
+        b"\xe2\x82A\xed\xa0\x80\xff\n",
+        b"\xf0\x9f\x98",
+    ] {
+        for padding in 4093..=4097 {
+            let mut data = b"\xef\xbb\xbf".to_vec();
+            data.extend(std::iter::repeat_n(b'x', padding));
+            data.extend_from_slice(suffix);
+            for policy in [
+                OnDecodeError::PreserveRaw,
+                OnDecodeError::Replace,
+                OnDecodeError::Fail,
+            ] {
+                for oversize in [OversizeBehavior::Split, OversizeBehavior::Truncate] {
+                    for limit in [4, 4095, 4096, 8192] {
+                        let cfg = LineConfig {
+                            oversize,
+                            ..config(Encoding::Utf8, policy, limit)
+                        };
+                        for chunk in [1, 2, 3, 7, 4095, 4096, 4097, data.len()] {
+                            assert_scheduler_equivalent(cfg, LineStart::NewStream, &data, chunk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scenario: Long clean records cross source reads, and split recovery or offset overflow interrupts bulk framing.
+/// Guarantees: Incremental work is bounded rather than scalar per character; continuation and overflow match the scalar path.
+#[test]
+fn long_utf8_bulk_progress_and_recovery() {
+    for width in [511, 512, 513, 1024, 4096, 4097, 16384, 2 * 131072 + 17] {
+        for utf8 in [false, true] {
+            let mut data = vec![b'x'; width - 1];
+            if utf8 {
+                for at in [0, width / 2, width - 5] {
+                    data[at..at + 4].copy_from_slice("\u{1f600}".as_bytes());
+                }
+            }
+            data.push(b'\n');
+            let cfg = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 4 * 131072);
+            let mut f = LineFramer::new(cfg, LineStart::ResumeAt(0)).unwrap();
+            let mut calls = 0;
+            let mut frames = Vec::new();
+            for mut input in data.chunks(131072) {
+                while !input.is_empty() {
+                    let step = f.scheduler_step(input).unwrap();
+                    assert!((1..=MAX_SCHEDULER_BYTES).contains(&step.consumed));
+                    calls += 1;
+                    input = &input[step.consumed..];
+                    if let Some(frame) = step.frame {
+                        frames.push(frame);
+                    }
+                }
+            }
+            assert!(
+                calls <= width.div_ceil(MAX_SCHEDULER_BYTES) + 6,
+                "{width}: {calls}"
+            );
+            assert_eq!(frames.len(), 1);
+            assert_eq!(
+                frames[0].body,
+                text(std::str::from_utf8(&data[..width - 1]).unwrap())
+            );
+            assert_eq!(frames[0].frame_range, range(0, width as u64));
+            assert_eq!(f.retained_capacity(), 0);
+            for chunk in [127, 131071, 131072, data.len()] {
+                assert_scheduler_equivalent(cfg, LineStart::NewStream, &data, chunk);
+            }
+        }
+    }
+    for policy in [
+        OnDecodeError::PreserveRaw,
+        OnDecodeError::Replace,
+        OnDecodeError::Fail,
+    ] {
+        let cfg = config(Encoding::Utf8, policy, 4096);
+        let data = [vec![b'x'; 8193], b"\xc3\xa9\n".to_vec()].concat();
+        assert_scheduler_equivalent(
+            cfg,
+            LineStart::Continuation {
+                offset: 17,
+                continuation: LineContinuation {
+                    record_start_offset: 0,
+                    next_fragment_index: 3,
+                },
+            },
+            &data,
+            4095,
+        );
+        assert_scheduler_equivalent(cfg, LineStart::ResumeAt(u64::MAX - 19), &data, data.len());
+    }
+}
+
+/// Scenario: Malformed input precedes a long valid suffix, followed by a clean UTF-8 line.
+/// Guarantees: The affected frame stays on scalar steps without bulk rescanning; emission restores clean-line batching and releases retained storage.
+#[test]
+fn malformed_frame_uses_scalar_steps_then_restores_bulk() {
+    let cfg = config(Encoding::Utf8, OnDecodeError::PreserveRaw, 16384);
+    let mut f = LineFramer::new(cfg, LineStart::ResumeAt(0)).unwrap();
+    let invalid = f.scheduler_step(b"\xff").unwrap();
+    assert_eq!(invalid.consumed, 1);
+    let suffix = vec![b'x'; 8192];
+    let step = f.scheduler_step(&suffix).unwrap();
+    assert!(step.consumed <= StreamDecoder::MAX_INPUT_BYTES_PER_CALL);
+    assert!(step.frame.is_none());
+    let mut frames = Vec::new();
+    feed(&mut f, &suffix[step.consumed..], &mut frames).unwrap();
+    assert!(frames.is_empty());
+    let frame = f.scheduler_step(b"\n").unwrap().frame.unwrap();
+    let mut original = vec![0xff];
+    original.extend_from_slice(&suffix);
+    assert_eq!(frame.body, LineBody::Bytes(original));
+    assert_eq!(frame.malformed_units, 1);
+    assert_eq!(frame.frame_range, range(0, 8194));
+    let clean = "clean \u{6771}\u{1f600}\n";
+    let step = f.scheduler_step(clean.as_bytes()).unwrap();
+    assert_eq!(step.consumed, clean.len());
+    let frame = step.frame.unwrap();
+    assert_eq!(frame.body, text(clean.trim_end_matches('\n')));
+    assert_eq!(frame.source_body, None);
+    assert_eq!(frame.frame_range, range(8194, 8194 + clean.len() as u64));
+    assert_eq!(f.retained_capacity(), 0);
+}
+
+/// Scenario: Sustained malformed patterns span source reads and overflow under both decoding policies.
+/// Guarantees: Split and truncate preserve scalar-equivalent bodies, byte ranges, malformed counts, completion, and recovery to clean input.
+#[test]
+fn sustained_malformed_input_matches_scalar() {
+    for pattern in [
+        &b"\xff"[..],
+        &b"a\xff"[..],
+        &b"\xe2\x82"[..],
+        &b"\xed\xa0\x80"[..],
+        &b"\xf0\x9fA\xff"[..],
+    ] {
+        let mut data = pattern
+            .iter()
+            .copied()
+            .cycle()
+            .take(131072 + 17)
+            .collect::<Vec<_>>();
+        data.extend_from_slice("\nclean \u{e9}\u{6771}\u{1f600}\n".as_bytes());
+        for policy in [OnDecodeError::PreserveRaw, OnDecodeError::Replace] {
+            for oversize in [OversizeBehavior::Split, OversizeBehavior::Truncate] {
+                for limit in [4096, 1048576] {
+                    let cfg = LineConfig {
+                        oversize,
+                        ..config(Encoding::Utf8, policy, limit)
+                    };
+                    for chunk in [17, 4096, 131072] {
+                        assert_scheduler_equivalent(cfg, LineStart::NewStream, &data, chunk);
+                    }
+                }
+            }
+        }
+    }
 }

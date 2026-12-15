@@ -4,9 +4,11 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 `OtapArrowRecords` log batches (tracked in [issue #4726][i4726] and
 [issue #4718][i4718]).
 
-> **Work in progress:** This crate currently provides the policy data model and
-> core matching helpers. Policy compilation, columnar log filtering, and log
-> transforms are not yet implemented.
+> **Work in progress:** This crate currently provides the policy data model,
+> core matching helpers, pooled dense bitsets, the per-field required n-gram
+> string index, OTAP Arrow accessors with a streaming RFC 8949 CBOR reader,
+> and columnar SIMD predicate kernels. Policy compilation, filter orchestration,
+> and log transforms are not yet implemented.
 
 ## Implemented
 
@@ -19,13 +21,29 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   nesting depth 64, 256 KiB NFA size, and 64 KiB hybrid DFA cache),
   non-exponential (`O(|P| * |T|)`, linear in text length for fixed pattern
   length) `glob` matching, and exact `i64`/`f64` numeric comparison.
-- Zero C/C++ build dependencies, relying only on crates already present in
-  `rust/otap-dataflow/Cargo.lock`.
+- Lazily allocated dense bitset (`DenseBitset`) with bounded scratch buffer
+  pooling (`BitsetBufferPool`) and Apache Arrow `BooleanArray` / `NullBuffer` /
+  `BooleanBuffer` interop.
+- Per-field required n-gram inverted index (`FieldStringIndex`) backed by
+  `aho-corasick` (`MatchKind::Standard`) with HIR/glob n-gram extraction and
+  monotonic generation-stamped scan scratch buffers (`StringScanScratch`).
+- Columnar OTAP `OtapArrowRecords` accessors (`LogsBatchView`, `ParentIdColumn`,
+  `extract_anyval`, and `filter_otap_logs_by_bitmap`) reusing `pdata`'s
+  `MaybeDictArrayAccessor` and `ByteArrayAccessor`, plus a zero-copy streaming
+  RFC 8949 CBOR reader with depth-bounded validation and map-entry slicing.
+- Columnar predicate kernels backed by `arrow-ord` (`arrow_ord::cmp`) for
+  `AnyValue` typed scalars, `logs.body` existence, root string existence,
+  `SeverityNumber` (treating `0` as absent), and fixed-size `TraceId`/`SpanId`
+  columns with IEEE-754 `NaN`/`-0.0` and exact `i64`/`f64` precision.
+- No C/C++ dependencies added by the policy matcher itself, relying only on
+  crates already in `rust/otap-dataflow/Cargo.lock` (`otel-arrow-dfe-pdata`
+  transitively enables `arrow-ipc` and `tonic`'s workspace `zstd` features /
+  `zstd-sys`).
 
 ## Not Yet Implemented & Limitations
 
-- **Evaluation engine**: Policy compilation, columnar log filtering, and
-  4-stage log transforms are not yet implemented.
+- **Evaluation engine**: Policy compilation, filter orchestration, and 4-stage
+  log transforms are not yet implemented.
 - **Unsupported policy types**: Per `policy.md` ("Conformance"),
   `MetricFilterPolicy`, `SpanSamplingPolicy`, and `Policy.custom_policy`
   (`CustomPolicy`) are modeled for compile-time rejection rather than
