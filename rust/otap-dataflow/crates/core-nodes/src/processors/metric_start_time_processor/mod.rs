@@ -4423,6 +4423,342 @@ mod tests {
         }
     }
 
+    /// Scenario: Direct Arrow RecordBatches with null Histogram bucket_counts/explicit_bounds rows, null ExpHistogram positive/negative struct rows alongside an upward offset shift trimming a leading zero bucket, and pre-existing min/max nulls merged via NullBuffer::union with and without dropped rows.
+    /// Guarantees: Null list and struct validity bitmaps are preserved across steady and filtered rebuilds, upward offset shifts trimming zero buckets do not reset, and pre-existing min/max nulls union cleanly with cleared extrema on both Histogram and ExpHistogram.
+    #[test]
+    fn test_histogram_and_exp_histogram_null_lists_structs_and_extrema_union() {
+        let mut proc = test_processor(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let tag = |v: &str| vec![kv_str("s", v)];
+
+        let attach_col_nulls = |otap: &mut OtapArrowRecords,
+                                pt: ArrowPayloadType,
+                                col_names: &[&str],
+                                valid: &[bool]| {
+            let rb = otap.get(pt).unwrap();
+            let mut fields: Vec<FieldRef> = rb.schema().fields().to_vec();
+            let mut cols: Vec<ArrayRef> = rb.columns().to_vec();
+            for &name in col_names {
+                let idx = rb.schema().index_of(name).unwrap();
+                fields[idx] = Arc::new(fields[idx].as_ref().clone().with_nullable(true));
+                let nulls = Some(NullBuffer::from(valid.to_vec()));
+                if let Some(list) = cols[idx].as_any().downcast_ref::<ListArray>() {
+                    let DataType::List(item_field) = list.data_type() else {
+                        panic!("expected List data type");
+                    };
+                    cols[idx] = Arc::new(ListArray::new(
+                        Arc::clone(item_field),
+                        list.offsets().clone(),
+                        Arc::clone(list.values()),
+                        nulls,
+                    ));
+                } else if let Some(st) = cols[idx].as_any().downcast_ref::<StructArray>() {
+                    cols[idx] = Arc::new(StructArray::new(
+                        st.fields().clone(),
+                        st.columns().to_vec(),
+                        nulls,
+                    ));
+                } else {
+                    panic!("unexpected column type for {name}");
+                }
+            }
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                rb.schema().metadata().clone(),
+            ));
+            let rebuilt = RecordBatch::try_new(schema, cols).unwrap();
+            otap.set(pt, rebuilt).unwrap();
+        };
+
+        // 1. Histogram with null bucket_counts/explicit_bounds rows (steady + filtered).
+        let mk_hist =
+            |ts: u64, with_drop: bool, c0: u64, s0: f64, c1: u64, s1: f64, b1: Vec<u64>| {
+                let mut pts = Vec::new();
+                let mut valid = Vec::new();
+                if with_drop {
+                    pts.push(hist_dp(0, ts, tag("drop_h"), 1, 2.0, vec![5.0], vec![1, 0]));
+                    valid.push(true);
+                }
+                pts.push(hist_dp(
+                    0,
+                    ts,
+                    tag("null_bkt"),
+                    c0,
+                    s0,
+                    vec![5.0],
+                    vec![0, 0],
+                ));
+                valid.push(false);
+                pts.push(hist_dp(0, ts, tag("valid_bkt"), c1, s1, vec![5.0], b1));
+                valid.push(true);
+                let mut otap =
+                    otlp_to_otap(&OtlpProtoMessage::Metrics(one_batch(vec![hist_metric(
+                        "h_null_list",
+                        CUM,
+                        pts,
+                    )])));
+                attach_col_nulls(
+                    &mut otap,
+                    ArrowPayloadType::HistogramDataPoints,
+                    &[
+                        consts::HISTOGRAM_BUCKET_COUNTS,
+                        consts::HISTOGRAM_EXPLICIT_BOUNDS,
+                    ],
+                    &valid,
+                );
+                otap
+            };
+
+        let mut hb1 = mk_hist(10_000_000, false, 2, 10.0, 2, 10.0, vec![1, 1]);
+        let hs1 = proc.engine.process_metrics_batch(&mut hb1, t0).unwrap();
+        assert_eq!(
+            (
+                hs1.dropped_initial,
+                hs1.adjusted_points,
+                hs1.resets_detected
+            ),
+            (2, 0, 0)
+        );
+
+        for (ts, with_drop, c0, s0, c1, s1, b1, exp_dropped) in [
+            (20_000_000, false, 5, 25.0, 6, 30.0, vec![2, 4], 0),
+            (30_000_000, true, 8, 40.0, 9, 45.0, vec![3, 6], 1),
+        ] {
+            let mut hb = mk_hist(ts, with_drop, c0, s0, c1, s1, b1);
+            let hs = proc.engine.process_metrics_batch(&mut hb, t0).unwrap();
+            assert_eq!(
+                (hs.dropped_initial, hs.adjusted_points, hs.resets_detected),
+                (exp_dropped, 2, 0)
+            );
+            let out_rb = hb.get(ArrowPayloadType::HistogramDataPoints).unwrap();
+            assert_eq!(out_rb.num_rows(), 2);
+            let bkt_col = out_rb
+                .column_by_name(consts::HISTOGRAM_BUCKET_COUNTS)
+                .unwrap();
+            let bnd_col = out_rb
+                .column_by_name(consts::HISTOGRAM_EXPLICIT_BOUNDS)
+                .unwrap();
+            assert!(bkt_col.is_null(0) && !bkt_col.is_null(1));
+            assert!(bnd_col.is_null(0) && !bnd_col.is_null(1));
+        }
+
+        // 2. ExpHistogram with null positive/negative structs and upward offset shift trimming a zero bucket.
+        let mk_eh = |ts: u64, with_drop: bool, z0: u64, c1: u64, s1: f64, po: i32, pb: Vec<u64>| {
+            let mut pts = Vec::new();
+            let mut valid = Vec::new();
+            if with_drop {
+                pts.push(exp_hist_dp(
+                    0,
+                    ts,
+                    tag("drop_eh"),
+                    1,
+                    1,
+                    2.0,
+                    0,
+                    Buckets::new(0, vec![1]),
+                    Buckets::new(0, vec![]),
+                ));
+                valid.push(true);
+            }
+            pts.push(exp_hist_dp(
+                0,
+                ts,
+                tag("null_st"),
+                1,
+                z0,
+                0.0,
+                z0,
+                Buckets::new(0, vec![0]),
+                Buckets::new(0, vec![0]),
+            ));
+            valid.push(false);
+            pts.push(exp_hist_dp(
+                0,
+                ts,
+                tag("shift_up"),
+                1,
+                c1,
+                s1,
+                0,
+                Buckets::new(po, pb),
+                Buckets::new(0, vec![0]),
+            ));
+            valid.push(true);
+            let mut otap = otlp_to_otap(&OtlpProtoMessage::Metrics(one_batch(vec![
+                exp_hist_metric("eh_null_struct", CUM, pts),
+            ])));
+            attach_col_nulls(
+                &mut otap,
+                ArrowPayloadType::ExpHistogramDataPoints,
+                &[
+                    consts::EXP_HISTOGRAM_POSITIVE,
+                    consts::EXP_HISTOGRAM_NEGATIVE,
+                ],
+                &valid,
+            );
+            otap
+        };
+
+        let mut eb1 = mk_eh(10_000_000, false, 2, 5, 20.0, 0, vec![0, 2, 3]);
+        let es1 = proc.engine.process_metrics_batch(&mut eb1, t0).unwrap();
+        assert_eq!(
+            (
+                es1.dropped_initial,
+                es1.adjusted_points,
+                es1.resets_detected
+            ),
+            (2, 0, 0)
+        );
+
+        for (ts, with_drop, z0, c1, s1, po, pb, exp_dropped) in [
+            (20_000_000, false, 5, 8, 35.0, 1, vec![3, 5], 0),
+            (30_000_000, true, 7, 10, 45.0, 1, vec![4, 6], 1),
+        ] {
+            let mut eb = mk_eh(ts, with_drop, z0, c1, s1, po, pb);
+            let es = proc.engine.process_metrics_batch(&mut eb, t0).unwrap();
+            assert_eq!(
+                (es.dropped_initial, es.adjusted_points, es.resets_detected),
+                (exp_dropped, 2, 0)
+            );
+            let out_rb = eb.get(ArrowPayloadType::ExpHistogramDataPoints).unwrap();
+            assert_eq!(out_rb.num_rows(), 2);
+            let pos_col = out_rb
+                .column_by_name(consts::EXP_HISTOGRAM_POSITIVE)
+                .unwrap();
+            let neg_col = out_rb
+                .column_by_name(consts::EXP_HISTOGRAM_NEGATIVE)
+                .unwrap();
+            assert!(pos_col.is_null(0) && !pos_col.is_null(1));
+            assert!(neg_col.is_null(0) && !neg_col.is_null(1));
+        }
+
+        // 3. OptExtremaCols unioning pre-existing min/max nulls with cleared rows (steady and filtered).
+        let h_mm =
+            |st: u64, ts: u64, attrs, c: u64, sum: f64, bkt: &[u64], mm: Option<(f64, f64)>| {
+                let mut b = HistogramDataPoint::build()
+                    .start_time_unix_nano(st)
+                    .time_unix_nano(ts)
+                    .attributes(attrs)
+                    .count(c)
+                    .sum(sum)
+                    .explicit_bounds(vec![5.0])
+                    .bucket_counts(bkt.to_vec());
+                if let Some((mn, mx)) = mm {
+                    b = b.min(mn).max(mx);
+                }
+                b.finish()
+            };
+        let eh_mm = |st: u64, ts: u64, attrs, c: u64, sum: f64, mm: Option<(f64, f64)>| {
+            let mut b = ExponentialHistogramDataPoint::build()
+                .start_time_unix_nano(st)
+                .time_unix_nano(ts)
+                .attributes(attrs)
+                .scale(1)
+                .count(c)
+                .sum(sum)
+                .positive(Buckets::new(0, vec![c]));
+            if let Some((mn, mx)) = mm {
+                b = b.min(mn).max(mx);
+            }
+            b.finish()
+        };
+
+        // Seed zero_null, sub (non-zero baseline), and zero_set on both Histogram and ExpHistogram.
+        assert_step(
+            &mut proc,
+            t0,
+            one_batch(vec![
+                hist_metric(
+                    "h_union",
+                    CUM,
+                    vec![
+                        h_mm(0, 10_000_000, tag("zero_null"), 0, 0.0, &[0, 0], None),
+                        h_mm(
+                            0,
+                            10_000_000,
+                            tag("sub"),
+                            2,
+                            10.0,
+                            &[1, 1],
+                            Some((1.0, 9.0)),
+                        ),
+                        h_mm(0, 10_000_000, tag("zero_set"), 0, 0.0, &[0, 0], None),
+                    ],
+                ),
+                exp_hist_metric(
+                    "eh_union",
+                    CUM,
+                    vec![
+                        eh_mm(0, 10_000_000, tag("zero_null"), 0, 0.0, None),
+                        eh_mm(0, 10_000_000, tag("sub"), 2, 10.0, Some((1.0, 9.0))),
+                        eh_mm(0, 10_000_000, tag("zero_set"), 0, 0.0, None),
+                    ],
+                ),
+            ]),
+            (6, 0, 0),
+            None,
+        );
+
+        // Steady (no drops) then filtered (1 drop per table): pre-existing null stays None,
+        // subtracted row is cleared to None, and zero-baseline row keeps Some((4.0, 7.0)).
+        for (ts, drop_tag) in [(20_000_000, None), (30_000_000, Some("drop_u"))] {
+            let mut h_in = vec![
+                h_mm(0, ts, tag("zero_null"), 1, 3.0, &[1, 0], None),
+                h_mm(0, ts, tag("sub"), 3, 16.0, &[1, 2], Some((1.0, 9.0))),
+                h_mm(0, ts, tag("zero_set"), 2, 11.0, &[1, 1], Some((4.0, 7.0))),
+            ];
+            let mut eh_in = vec![
+                eh_mm(0, ts, tag("zero_null"), 1, 3.0, None),
+                eh_mm(0, ts, tag("sub"), 3, 16.0, Some((1.0, 9.0))),
+                eh_mm(0, ts, tag("zero_set"), 2, 11.0, Some((4.0, 7.0))),
+            ];
+            let exp_drops = if let Some(dt) = drop_tag {
+                h_in.push(h_mm(0, ts, tag(dt), 1, 2.0, &[1, 0], Some((2.0, 2.0))));
+                eh_in.push(eh_mm(0, ts, tag(dt), 1, 2.0, Some((2.0, 2.0))));
+                2
+            } else {
+                0
+            };
+            assert_step(
+                &mut proc,
+                t0,
+                one_batch(vec![
+                    hist_metric("h_union", CUM, h_in),
+                    exp_hist_metric("eh_union", CUM, eh_in),
+                ]),
+                (exp_drops, 6, 0),
+                Some(one_batch(vec![
+                    hist_metric(
+                        "h_union",
+                        CUM,
+                        vec![
+                            h_mm(10_000_000, ts, tag("zero_null"), 1, 3.0, &[1, 0], None),
+                            h_mm(10_000_000, ts, tag("sub"), 1, 6.0, &[0, 1], None),
+                            h_mm(
+                                10_000_000,
+                                ts,
+                                tag("zero_set"),
+                                2,
+                                11.0,
+                                &[1, 1],
+                                Some((4.0, 7.0)),
+                            ),
+                        ],
+                    ),
+                    exp_hist_metric(
+                        "eh_union",
+                        CUM,
+                        vec![
+                            eh_mm(10_000_000, ts, tag("zero_null"), 1, 3.0, None),
+                            eh_mm(10_000_000, ts, tag("sub"), 1, 6.0, None),
+                            eh_mm(10_000_000, ts, tag("zero_set"), 2, 11.0, Some((4.0, 7.0))),
+                        ],
+                    ),
+                ])),
+            );
+        }
+    }
+
     /// Scenario: ExponentialHistogram exercises scale changes (including > i16::MAX), zero_count decrease, negative bucket offset shift + growth across 3 scrapes, negative decrease reset, and consecutive same-length resets.
     /// Guarantees: Packed bucket state stays aligned across reallocations, scales outside i16 do not cause false resets, and every reset cause produces exact start times and bucket counts.
     #[test]
