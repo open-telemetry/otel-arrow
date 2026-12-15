@@ -41,7 +41,8 @@ impl<'a> ValueOrRef<'a> {
         }
     }
 
-    /// Updates a non-empty scalar path, preserving source sharing when no write is reached.
+    /// Updates a non-empty scalar path, reusing uniquely owned descendants.
+    /// Unreachable paths and identical primitive assignments preserve source sharing.
     /// Dictionary accessors require row context and warn instead of updating single values.
     pub fn with_value_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         &mut self,
@@ -338,6 +339,192 @@ mod tests {
                 panic!("expected shared maps");
             };
             assert!(Rc::ptr_eq(original, output));
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: A uniquely owned map/array tree receives a nested write followed by a rejected dictionary accessor.
+    /// Guarantees: Descent preserves parent and child storage, and rejected selectors restore every moved child.
+    #[test]
+    fn scalar_path_updates_preserve_unique_descendant_storage() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let mut source = ValueOrRef::Map(
+            [(
+                "child".into(),
+                ValueOrRef::Array(
+                    [ValueOrRef::Map(
+                        [
+                            ("leaf".into(), ValueOrRef::Integer(0)),
+                            ("kept".into(), ValueOrRef::Boolean(true)),
+                        ]
+                        .into(),
+                    )]
+                    .into(),
+                ),
+            )]
+            .into(),
+        );
+        let ValueOrRef::Map(MapValueOrRef::Owned(root)) = &source else {
+            panic!("expected owned root");
+        };
+        let ValueOrRef::Array(ArrayValueOrRef::Owned(children)) = &root.get_values()["child"]
+        else {
+            panic!("expected owned array");
+        };
+        let ValueOrRef::Map(MapValueOrRef::Owned(child)) = &children.get_values()[0] else {
+            panic!("expected owned child");
+        };
+        let root_pointer = Rc::as_ptr(root);
+        let array_pointer = Rc::as_ptr(children);
+        let child_pointer = Rc::as_ptr(child);
+        let kept_pointer = std::ptr::from_ref(&child.get_values()["kept"]);
+        for rejected in [false, true] {
+            let mut path = vec![
+                ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("child"),
+                },
+                ColumnarEngineSelectionPath::Index {
+                    expression: &expression,
+                    value: 0,
+                },
+            ];
+            path.push(if rejected {
+                ColumnarEngineSelectionPath::Dictionary {
+                    expression: &expression,
+                    value: Dictionary::new_null(DictionaryKeyType::Int8, 1),
+                }
+            } else {
+                ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("leaf"),
+                }
+            });
+            source.with_value_and_path(&receiver, &path, ValueOrRef::Integer(7));
+            let ValueOrRef::Map(MapValueOrRef::Owned(root)) = &source else {
+                panic!("expected owned root");
+            };
+            let ValueOrRef::Array(ArrayValueOrRef::Owned(children)) = &root.get_values()["child"]
+            else {
+                panic!("expected owned array");
+            };
+            let ValueOrRef::Map(MapValueOrRef::Owned(child)) = &children.get_values()[0] else {
+                panic!("expected owned child");
+            };
+            assert_eq!(Rc::as_ptr(root), root_pointer);
+            assert_eq!(Rc::as_ptr(children), array_pointer);
+            assert_eq!(Rc::as_ptr(child), child_pointer);
+            assert_eq!(
+                std::ptr::from_ref(&child.get_values()["kept"]),
+                kept_pointer
+            );
+            assert_eq!(child.get_values()["leaf"], ValueOrRef::Integer(7));
+            assert_eq!(child.get_values()["kept"], ValueOrRef::Boolean(true));
+        }
+        let diagnostics = diagnostics.borrow();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].get_message(),
+            "Cannot update a single value using a dictionary accessor",
+        );
+    }
+
+    /// Scenario: Shared map and array leaves receive equal primitives, distinct float bits, or a new timestamp offset.
+    /// Guarantees: Only identical primitive writes retain sharing; map nulls still delete keys and timestamp offsets are replaced.
+    #[test]
+    fn scalar_path_updates_skip_identical_primitive_writes() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let timestamp = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap();
+        let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        for (source, replacement, unchanged) in [
+            (ValueOrRef::Boolean(true), ValueOrRef::Boolean(true), true),
+            (ValueOrRef::Integer(7), ValueOrRef::Integer(7), true),
+            (ValueOrRef::Double(nan), ValueOrRef::Double(nan), true),
+            (ValueOrRef::Double(0.0), ValueOrRef::Double(-0.0), false),
+            (
+                ValueOrRef::Double(nan),
+                ValueOrRef::Double(f64::from_bits(0x7ff8_0000_0000_0002)),
+                false,
+            ),
+            (
+                ValueOrRef::DateTime(timestamp),
+                ValueOrRef::DateTime(timestamp),
+                true,
+            ),
+            (
+                ValueOrRef::DateTime(timestamp),
+                ValueOrRef::DateTime(
+                    DateTime::parse_from_rfc3339("2024-01-01T01:00:00+01:00").unwrap(),
+                ),
+                false,
+            ),
+            (
+                ValueOrRef::TimeSpan(TimeDelta::seconds(1)),
+                ValueOrRef::TimeSpan(TimeDelta::seconds(1)),
+                true,
+            ),
+            (ValueOrRef::Null, ValueOrRef::Null, true),
+        ] {
+            for map in [false, true] {
+                let (original, path) = if map {
+                    (
+                        ValueOrRef::Map([("leaf".into(), source.clone())].into()),
+                        ColumnarEngineSelectionPath::Key {
+                            expression: &expression,
+                            value: StringValueOrRef::new_ref("leaf"),
+                        },
+                    )
+                } else {
+                    (
+                        ValueOrRef::Array([source.clone()].into()),
+                        ColumnarEngineSelectionPath::Index {
+                            expression: &expression,
+                            value: 0,
+                        },
+                    )
+                };
+                let mut output = original.clone();
+                output.with_value_and_path(&receiver, &[path], replacement.clone());
+                let actual = match (&original, &output) {
+                    (
+                        ValueOrRef::Map(MapValueOrRef::Owned(original)),
+                        ValueOrRef::Map(MapValueOrRef::Owned(output)),
+                    ) => {
+                        let deleted = matches!(replacement, ValueOrRef::Null);
+                        assert_eq!(Rc::ptr_eq(original, output), unchanged && !deleted);
+                        assert_eq!(output.get_values().contains_key("leaf"), !deleted);
+                        output
+                            .get_values()
+                            .get("leaf")
+                            .cloned()
+                            .unwrap_or(ValueOrRef::Null)
+                    }
+                    (
+                        ValueOrRef::Array(ArrayValueOrRef::Owned(original)),
+                        ValueOrRef::Array(ArrayValueOrRef::Owned(output)),
+                    ) => {
+                        assert_eq!(Rc::ptr_eq(original, output), unchanged);
+                        output.get_values()[0].clone()
+                    }
+                    _ => panic!("expected matching owned containers"),
+                };
+                assert_eq!(actual, replacement);
+                if let (ValueOrRef::DateTime(actual), ValueOrRef::DateTime(expected)) =
+                    (&actual, &replacement)
+                {
+                    assert_eq!(actual.offset(), expected.offset());
+                }
+            }
         }
         assert!(diagnostics.borrow().is_empty());
     }

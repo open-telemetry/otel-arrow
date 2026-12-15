@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::rc::Rc;
+
 use ahash::{AHashMap, RandomState};
 use arrow::{array::PrimitiveArray, datatypes::*};
 use indexmap::IndexSet;
@@ -517,12 +519,25 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
         let expression = self.expression(depth);
         match current_path {
             ValueOrRef::String(key) => {
-                if let ValueOrRef::Map(map) = source {
+                if let ValueOrRef::Map(mut map) = source {
                     let leaf = depth + 1 == self.path.len();
                     let value = if leaf {
-                        if matches!(value, ValueOrRef::Null)
-                            && !map.as_map_value().contains_key(key.get_value())
-                        {
+                        let unchanged = if matches!(value, ValueOrRef::Null) {
+                            !map.as_map_value().contains_key(key.get_value())
+                        } else {
+                            match &map {
+                                MapValueOrRef::Ref(map) => {
+                                    map.get(key.get_value()).is_some_and(|current| {
+                                        same_primitive_value(&current.to_value().into(), &value)
+                                    })
+                                }
+                                MapValueOrRef::Owned(map) => map
+                                    .get_values()
+                                    .get(key.get_value())
+                                    .is_some_and(|current| same_primitive_value(current, &value)),
+                            }
+                        };
+                        if unchanged {
                             return (ValueOrRef::Map(map), false);
                         }
                         value
@@ -538,20 +553,38 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                         let Some(current) = current else {
                             return (ValueOrRef::Map(map), false);
                         };
+                        if let MapValueOrRef::Owned(owned) = &mut map
+                            && let Some(owned) = Rc::get_mut(owned)
+                        {
+                            // Release the lookup clone before descending into an owned child.
+                            drop(current);
+                            let current = owned
+                                .get_values_mut()
+                                .get_mut(key.get_value())
+                                .expect("child exists");
+                            let source = std::mem::replace(current, ValueOrRef::Null);
+                            let (updated, changed) =
+                                self.update_next(key_index, depth, source, value);
+                            *current = updated;
+                            return (ValueOrRef::Map(map), changed);
+                        }
                         let (updated, changed) = self.update_next(key_index, depth, current, value);
                         if !changed {
                             return (ValueOrRef::Map(map), false);
                         }
                         updated
                     };
-                    let mut map: OwnedMapValue = map.into();
-                    let values = map.get_values_mut();
+                    let mut map = match map {
+                        MapValueOrRef::Owned(map) => map,
+                        MapValueOrRef::Ref(map) => Rc::new(map.into()),
+                    };
+                    let values = Rc::make_mut(&mut map).get_values_mut();
                     if leaf && matches!(value, ValueOrRef::Null) {
                         values.remove(key.get_value());
                     } else {
                         values.insert(key.get_value().into(), value);
                     }
-                    (ValueOrRef::Map(MapValueOrRef::Owned(map.into())), true)
+                    (ValueOrRef::Map(MapValueOrRef::Owned(map)), true)
                 } else {
                     self.diagnostic_receiver.add_diagnostic_if_enabled(
                         ColumnarEngineDiagnosticLevel::Warn,
@@ -568,7 +601,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                 }
             }
             ValueOrRef::Integer(mut index) => {
-                if let ValueOrRef::Array(array) = source {
+                if let ValueOrRef::Array(mut array) = source {
                     let len = array.len() as i64;
                     if index < 0 {
                         index += len;
@@ -581,17 +614,26 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                         );
                         return (ValueOrRef::Array(array), false);
                     }
+                    if let ArrayValueOrRef::Owned(owned) = &mut array
+                        && let Some(owned) = Rc::get_mut(owned)
+                    {
+                        let current = &mut owned.get_values_mut()[index as usize];
+                        let source = std::mem::replace(current, ValueOrRef::Null);
+                        let (updated, changed) = self.update_next(key_index, depth, source, value);
+                        *current = updated;
+                        return (ValueOrRef::Array(array), changed);
+                    }
                     let (updated, changed) =
                         self.update_next(key_index, depth, array.get(index as usize), value);
                     if !changed {
                         return (ValueOrRef::Array(array), false);
                     }
-                    let mut array: OwnedArrayValue = array.into();
-                    array.get_values_mut()[index as usize] = updated;
-                    (
-                        ValueOrRef::Array(ArrayValueOrRef::Owned(array.into())),
-                        true,
-                    )
+                    let mut array = match array {
+                        ArrayValueOrRef::Owned(array) => array,
+                        array => Rc::new(array.into()),
+                    };
+                    Rc::make_mut(&mut array).get_values_mut()[index as usize] = updated;
+                    (ValueOrRef::Array(ArrayValueOrRef::Owned(array)), true)
                 } else {
                     self.diagnostic_receiver.add_diagnostic_if_enabled(
                         ColumnarEngineDiagnosticLevel::Warn,
@@ -627,6 +669,9 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
     ) -> (ValueOrRef<'a>, bool) {
         let depth = depth + 1;
         if depth == self.path.len() {
+            if same_primitive_value(&source, &value) {
+                return (source, false);
+            }
             return (value, true);
         }
         match self.resolve(depth, key_index) {
@@ -644,6 +689,24 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                 );
             }
         }
+    }
+}
+
+fn same_primitive_value(source: &ValueOrRef<'_>, value: &ValueOrRef<'_>) -> bool {
+    match (source, value) {
+        // Equal instants can still have observably different offsets.
+        (ValueOrRef::DateTime(source), ValueOrRef::DateTime(value)) => {
+            source == value && source.offset() == value.offset()
+        }
+        (
+            ValueOrRef::Boolean(_)
+            | ValueOrRef::Double(_)
+            | ValueOrRef::Integer(_)
+            | ValueOrRef::Null
+            | ValueOrRef::TimeSpan(_),
+            _,
+        ) => source == value,
+        _ => false,
     }
 }
 

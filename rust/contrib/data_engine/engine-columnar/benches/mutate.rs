@@ -12,7 +12,7 @@ use benchmark_engine::*;
 use std::{cell::RefCell, hint::black_box};
 
 use arrow::array::*;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
 
@@ -290,10 +290,309 @@ fn bench_source_failures(c: &mut Criterion) {
     group.finish();
 }
 
+fn nested_scalar(target: i64) -> ValueOrRef<'static> {
+    let mut children = (0..64).map(ValueOrRef::Integer).collect::<Vec<_>>();
+    children[0] = map_value(0, target, 0);
+    ValueOrRef::Map(
+        [(
+            "child".into(),
+            ValueOrRef::Array(ArrayValueOrRef::Owned(
+                OwnedArrayValue::from(children).into(),
+            )),
+        )]
+        .into(),
+    )
+}
+
+fn bench_scalar_ownership(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [
+        ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref("child"),
+        },
+        ColumnarEngineSelectionPath::Index {
+            expression: &expression,
+            value: 0,
+        },
+        ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref(LONG_KEY),
+        },
+    ];
+    let mut group = c.benchmark_group("mutate/scalar_ownership");
+    for (name, shared) in [("unique", false), ("shared", true)] {
+        for (operation, target) in [("change", 7), ("same", 0)] {
+            let original = nested_scalar(0);
+            let setup = || {
+                if shared {
+                    original.clone()
+                } else {
+                    nested_scalar(0)
+                }
+            };
+            let mut actual = setup();
+            actual.with_value_and_path(&receiver, &path, ValueOrRef::Integer(target));
+            assert_eq!(actual, nested_scalar(target));
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(name, operation), |b| {
+                // Bound live fixtures; setup and output destruction stay outside mutation timing.
+                b.iter_batched(
+                    setup,
+                    |input| {
+                        let mut input = black_box(input);
+                        input.with_value_and_path(
+                            &receiver,
+                            black_box(&path),
+                            black_box(ValueOrRef::Integer(target)),
+                        );
+                        diagnostics.borrow_mut().clear();
+                        black_box(input)
+                    },
+                    BatchSize::NumIterations(32),
+                );
+            });
+            assert_eq!(original, nested_scalar(0));
+        }
+    }
+    group.finish();
+}
+
+fn bench_high_cardinality_maps(c: &mut Criterion) {
+    let rows = 4_096;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let source = common::indexed(
+        rows,
+        (0..rows)
+            .map(|id| map_value(id, 0, 0))
+            .collect::<Vec<_>>()
+            .into(),
+        rows,
+        0,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let mut group = c.benchmark_group("mutate/high_cardinality");
+    group.throughput(Throughput::Elements(rows as u64));
+    for (name, target) in [("change", 7), ("same", 0)] {
+        let replacement =
+            Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(target));
+        assert_output(
+            source
+                .clone()
+                .with_values_and_path(&receiver, None, &path, &replacement),
+            &source,
+            |row| map_value(row, target, 0),
+        );
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(BenchmarkId::new(name, rows), |b| {
+            b.iter(|| {
+                black_box(black_box(source.clone()).with_values_and_path(
+                    &receiver,
+                    None,
+                    black_box(&path),
+                    black_box(&replacement),
+                ));
+                diagnostics.borrow_mut().clear();
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_shared_set_empty_filters(c: &mut Criterion) {
+    let rows = 4_096;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let values: DictionaryValueArray<'_> = (0..rows)
+        .map(|id| map_value(id, 0, 0))
+        .collect::<ValueOrRefSet<'_>>()
+        .into();
+    let sources = [
+        ("indexed", common::indexed(rows, values.clone(), rows, 0)),
+        (
+            "implicit",
+            Dictionary::new_unique_values(DictionaryKeyType::Int32, values),
+        ),
+    ];
+    let empty = RoaringBitmap::new();
+    let replacement = Dictionary::new_null(DictionaryKeyType::Int32, rows);
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let mut group = c.benchmark_group("mutate/shared_set_empty");
+    group.throughput(Throughput::Elements(rows as u64));
+    for (name, source) in sources {
+        for nested in [false, true] {
+            let apply = |input: Dictionary<'static>| {
+                if nested {
+                    input.with_values_and_path(&receiver, Some(&empty), &path, &replacement)
+                } else {
+                    input.with_values(&receiver.bind(&expression), Some(&empty), &replacement)
+                }
+            };
+            assert_output(apply(source.clone()), &source, |row| map_value(row, 0, 0));
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(
+                BenchmarkId::new(name, if nested { "path" } else { "replace" }),
+                |b| {
+                    b.iter(|| {
+                        black_box(apply(black_box(source.clone())));
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+fn bench_noncanonical_null_paths(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let mut group = c.benchmark_group("mutate/noncanonical_null");
+    group.throughput(Throughput::Elements(rows as u64));
+    for invalid in [false, true] {
+        let source = common::indexed(
+            rows,
+            UInt64Array::from(vec![invalid.then_some(u64::MAX)]).into(),
+            1,
+            0,
+        );
+        for (level_name, level) in [
+            ("warn", ColumnarEngineDiagnosticLevel::Warn),
+            ("error", ColumnarEngineDiagnosticLevel::Error),
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, None, &path, &replacement),
+                &source,
+                |_| ValueOrRef::Null,
+            );
+            let warnings = if invalid && level == ColumnarEngineDiagnosticLevel::Warn {
+                vec![
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'"
+                        .into(),
+                ]
+            } else {
+                vec![]
+            };
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(
+                BenchmarkId::new(if invalid { "invalid" } else { "null" }, level_name),
+                |b| {
+                    b.iter(|| {
+                        black_box(black_box(source.clone()).with_values_and_path(
+                            &receiver,
+                            None,
+                            black_box(&path),
+                            black_box(&replacement),
+                        ));
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+fn bench_sparse_paths(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let filter = (0..rows)
+        .step_by(64)
+        .map(|row| u32::try_from(row + 63).expect("fixture row fits u32"))
+        .collect::<RoaringBitmap>();
+    let mut group = c.benchmark_group("mutate/sparse_path");
+    group.throughput(Throughput::Elements(rows as u64));
+    for (name, null_stride) in [("non_null", 0), ("nullable", 128)] {
+        let source = common::indexed(
+            rows,
+            (0..16)
+                .map(|id| map_value(id, 0, 0))
+                .collect::<Vec<_>>()
+                .into(),
+            16,
+            null_stride,
+        );
+        assert_output(
+            source
+                .clone()
+                .with_values_and_path(&receiver, Some(&filter), &path, &replacement),
+            &source,
+            |row| {
+                if null_stride != 0 && (row + 1) % null_stride == 0 {
+                    ValueOrRef::Null
+                } else {
+                    let target =
+                        i64::from(filter.contains(u32::try_from(row).expect("row fits u32")));
+                    map_value(row % 16, target * 7, 0)
+                }
+            },
+        );
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(BenchmarkId::new(name, rows), |b| {
+            b.iter(|| {
+                black_box(black_box(source.clone()).with_values_and_path(
+                    &receiver,
+                    Some(black_box(&filter)),
+                    black_box(&path),
+                    black_box(&replacement),
+                ));
+                diagnostics.borrow_mut().clear();
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_replacements,
     bench_path_updates,
-    bench_source_failures
+    bench_source_failures,
+    bench_scalar_ownership,
+    bench_high_cardinality_maps,
+    bench_shared_set_empty_filters,
+    bench_noncanonical_null_paths,
+    bench_sparse_paths
 );
 criterion_main!(benches);
