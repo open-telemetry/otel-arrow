@@ -3277,3 +3277,130 @@ fn multi_in_flight_hard_pressure_pauses_reads_with_partial_window() {
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 14);
 }
+
+/// Scenario: Two files emit concurrent pipelined batches (`max_in_flight: 3`, `max_records: 2`) that experience out-of-order Ack, head Nack/retry, and a later shutdown with an Acked tail behind an unresolved head.
+/// Guarantees: Out-of-order Acks release tail payloads without advancing either file's checkpoint, head Nack retries only the head batch, contiguous Acks commit per-file offsets together, and restart recovers each file from its last contiguous checkpoint and replays both unresolved head and Acked tail batches.
+#[test]
+fn multi_file_multi_in_flight_out_of_order_ack_nack_and_restart_recovery() {
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["batch"]["max_records"] = 2.into();
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let peer = fixture.temp.path().join("peer.log");
+    std::fs::write(&peer, b"").unwrap();
+    let app_path = fixture.path.to_str().unwrap().to_owned();
+    let peer_path = peer.to_str().unwrap().to_owned();
+    let clock = fixture.clock();
+    let mut pipeline = Pipeline::start(&fixture, None);
+    pipeline.wait_for_file_eofs(2);
+
+    // Pause intake before writing both files so both readers wake together and fill
+    // two concurrent 2-record batches without a flush-period split.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"a1\na2\n");
+    append_file(&peer, b"b1\nb2\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    let b0 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let b1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(b0.rows.len(), 2);
+    assert_eq!(b1.rows.len(), 2);
+    let mut phase1_rows = b0.rows.clone();
+    phase1_rows.extend(b1.rows.iter().cloned());
+    phase1_rows.sort();
+    let mut expected_phase1 = vec![
+        ("a1".to_owned(), app_path.clone()),
+        ("a2".to_owned(), app_path.clone()),
+        ("b1".to_owned(), peer_path.clone()),
+        ("b2".to_owned(), peer_path.clone()),
+    ];
+    expected_phase1.sort();
+    assert_eq!(phase1_rows, expected_phase1);
+    let zero_offsets =
+        std::collections::BTreeMap::from([(app_path.clone(), 0), (peer_path.clone(), 0)]);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets.clone(), 4));
+
+    // Ack the tail batch out of order: payload releases immediately, checkpoints stay at 0.
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets.clone(), 4));
+    assert_eq!(pipeline.retained_item_counts(), vec![2, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    // Nack the head batch: only b0 retries and neither file's checkpoint advances.
+    b0.reply.send(false).unwrap();
+    pipeline.expect_completed(&b0.route, false);
+    let retry_at = pipeline.wait_for_retry();
+    let _ = clock.send_replace(retry_at);
+    let retry0 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(retry0.rows, b0.rows);
+    assert_eq!(retry0.route, [b0.route[0], b0.route[1] + 1]);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets, 4));
+    assert!(pipeline.applied.is_empty());
+
+    // Acking the retried head commits both b0 and b1 in order and updates both per-file offsets.
+    retry0.reply.send(true).unwrap();
+    pipeline.expect_completed(&retry0.route, true);
+    let phase1_offsets =
+        std::collections::BTreeMap::from([(app_path.clone(), 6), (peer_path.clone(), 6)]);
+    assert_eq!(pipeline.files_snapshot(), (phase1_offsets.clone(), 4));
+    while pipeline.applied.try_recv().is_ok() {}
+
+    // Stage a second pair of concurrent batches across both files.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"a3\na4\n");
+    append_file(&peer, b"b3\nb4\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    let b2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let b3 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(b2.rows.len(), 2);
+    assert_eq!(b3.rows.len(), 2);
+
+    // Ack b3 out of order (releasing its payload) while leaving b2 unresolved across drain timeout.
+    b3.reply.send(true).unwrap();
+    pipeline.expect_completed(&b3.route, true);
+    assert_eq!(pipeline.files_snapshot(), (phase1_offsets.clone(), 8));
+    assert_eq!(pipeline.retained_item_counts(), vec![2, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    pipeline.shutdown();
+    let err = pipeline
+        .join_result()
+        .expect_err("unresolved head across multiple files must cause drain timeout");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(b2.reply.is_closed());
+    assert_eq!(fixture.saved_offsets(), phase1_offsets);
+
+    // Restart with start_at=end: each file must recover from its saved offset (6)
+    // and replay both the unresolved head (b2) and already-Acked tail (b3).
+    fixture.sync_clock = None;
+    fixture.config["start_at"] = "end".into();
+    fixture.config["drain_timeout"] = "10s".into();
+    let restarted = Pipeline::start(&fixture, None);
+    let mut replayed = Vec::new();
+    while replayed.len() < 4 {
+        let batch = restarted.received.recv_timeout(LIMIT).unwrap();
+        replayed.extend(batch.rows);
+        batch.reply.send(true).unwrap();
+        restarted.expect_completed(&batch.route, true);
+    }
+    replayed.sort();
+    let mut expected_phase2 = b2.rows;
+    expected_phase2.extend(b3.rows);
+    expected_phase2.sort();
+    assert_eq!(replayed, expected_phase2);
+    let final_offsets = std::collections::BTreeMap::from([(app_path, 12), (peer_path, 12)]);
+    assert_eq!(restarted.files_snapshot().0, final_offsets);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offsets(), final_offsets);
+}
