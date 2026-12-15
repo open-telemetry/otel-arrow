@@ -2717,6 +2717,7 @@ pub static WASM_PROCESSOR_FACTORY: otel_arrow_dfe_engine::ProcessorFactory<OtapP
              _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
                 create_wasm_processor(pipeline, node, node_config, proc_cfg)
             },
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
         validate_config: |value| {

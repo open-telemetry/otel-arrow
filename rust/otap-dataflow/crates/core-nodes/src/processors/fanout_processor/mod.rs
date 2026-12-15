@@ -1189,6 +1189,7 @@ pub static FANOUT_PROCESSOR_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFact
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
             create_fanout_processor(pipeline_ctx, node, node_config, proc_cfg)
         },
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::at_most_per_output(1),
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<FanoutConfig>,

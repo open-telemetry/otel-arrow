@@ -159,6 +159,7 @@ fn with_fixture_factories<PData: 'static + Clone>(
     receivers.push(crate::ReceiverFactory {
         name: ARRIVAL_RECEIVER_URN,
         create: compile_only_receiver::<PData>,
+        work_coordinators: None,
         context_declarations: Some(ContextDeclarationProvider::arriving()),
         wiring_contract: crate::wiring_contract::WiringContract::UNRESTRICTED,
         validate_config: accept_any_config,
@@ -167,6 +168,7 @@ fn with_fixture_factories<PData: 'static + Clone>(
     processors.push(crate::ProcessorFactory {
         name: DECLARING_PROCESSOR_URN,
         create: compile_only_processor::<PData>,
+        work_coordinators: None,
         context_declarations: Some(ContextDeclarationProvider {
             declarations: declaring_processor_declarations,
         }),
@@ -177,6 +179,7 @@ fn with_fixture_factories<PData: 'static + Clone>(
     exporters.push(crate::ExporterFactory {
         name: SINK_EXPORTER_URN,
         create: compile_only_exporter::<PData>,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: crate::wiring_contract::WiringContract::UNRESTRICTED,
         validate_config: accept_any_config,
