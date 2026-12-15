@@ -359,7 +359,7 @@ impl PolicyEngine {
         view: &LogsBatchView<'_>,
         scratch: &mut EvaluationScratch,
         stats: Option<&mut PolicyMatchStats>,
-    ) -> DenseBitset {
+    ) -> Result<DenseBitset, PolicyError> {
         self.evaluate_filter_view(view, scratch, stats)
     }
 
@@ -369,14 +369,14 @@ impl PolicyEngine {
         view: &LogsBatchView<'_>,
         scratch: &mut EvaluationScratch,
         active_rows: Option<&DenseBitset>,
-    ) -> StageEvalResult {
+    ) -> Result<StageEvalResult, PolicyError> {
         let mut pred_bitmaps = vec![DenseBitset::new(); plan.num_predicates];
         let mut pred_errors = vec![DenseBitset::new(); plan.num_predicates];
         if plan.num_predicates == 0 {
-            return StageEvalResult {
+            return Ok(StageEvalResult {
                 bitmaps: pred_bitmaps,
                 errors: pred_errors,
-            };
+            });
         }
 
         scratch.ensure_string_scratches(plan.field_evaluators.len());
@@ -396,7 +396,7 @@ impl PolicyEngine {
                 &mut scratch.bitset_pool,
                 &mut pred_bitmaps,
                 &mut pred_errors,
-            );
+            )?;
         }
 
         // 2. Evaluate LogAttrs in a single pass over the LogAttrs RecordBatch.
@@ -422,7 +422,7 @@ impl PolicyEngine {
                     },
                     &mut pred_bitmaps,
                     &mut pred_errors,
-                );
+                )?;
             }
         }
 
@@ -440,7 +440,7 @@ impl PolicyEngine {
                 |parent_id| Some(u32::from(parent_id)),
                 &mut pred_bitmaps,
                 &mut pred_errors,
-            );
+            )?;
         }
 
         // 4. Evaluate ScopeAttrs in scope-ID space (bitmap stores matching scope.id values).
@@ -457,13 +457,13 @@ impl PolicyEngine {
                 |parent_id| Some(u32::from(parent_id)),
                 &mut pred_bitmaps,
                 &mut pred_errors,
-            );
+            )?;
         }
 
-        StageEvalResult {
+        Ok(StageEvalResult {
             bitmaps: pred_bitmaps,
             errors: pred_errors,
-        }
+        })
     }
 
     fn eval_row_conjunction<'a>(
@@ -706,7 +706,7 @@ impl PolicyEngine {
         view: &LogsBatchView<'_>,
         scratch: &mut EvaluationScratch,
         mut stats: Option<&mut PolicyMatchStats>,
-    ) -> DenseBitset {
+    ) -> Result<DenseBitset, PolicyError> {
         let num_rows_u64 = view.num_rows as u64;
         if let Some(s) = stats.as_deref_mut() {
             s.evaluated_rows += num_rows_u64;
@@ -715,13 +715,13 @@ impl PolicyEngine {
 
         let short_circuit = stats.is_none();
         if !self.has_filter_rules() || (self.drop_rules.is_empty() && short_circuit) {
-            return all_rows;
+            return Ok(all_rows);
         }
 
         // 1. Evaluate Keep rules first so `keep_exempt` is known before running Drop rules.
         let mut keep_exempt = DenseBitset::new();
         if !self.keep_rules.is_empty() {
-            let keep_eval = self.evaluate_predicates(&self.keep_plan, view, scratch, None);
+            let keep_eval = self.evaluate_predicates(&self.keep_plan, view, scratch, None)?;
             let mut keep_all = false;
             for rule in &self.keep_rules {
                 let matched = Self::eval_rule_matchers(
@@ -751,13 +751,13 @@ impl PolicyEngine {
             keep_eval.recycle(&mut scratch.bitset_pool);
             if keep_all {
                 scratch.bitset_pool.recycle(keep_exempt);
-                return all_rows;
+                return Ok(all_rows);
             }
         }
 
         if self.drop_rules.is_empty() {
             scratch.bitset_pool.recycle(keep_exempt);
-            return all_rows;
+            return Ok(all_rows);
         }
 
         // 2. Evaluate Drop rules.
@@ -770,7 +770,8 @@ impl PolicyEngine {
                 all_rows
             };
             let active_mask = (!keep_exempt.is_empty()).then_some(&undecided);
-            let drop_eval = self.evaluate_predicates(&self.drop_plan, view, scratch, active_mask);
+            let drop_eval =
+                self.evaluate_predicates(&self.drop_plan, view, scratch, active_mask)?;
             let mut is_subset = !keep_exempt.is_empty();
             for rule in &self.drop_rules {
                 if rule.matchers.resource_matchers.is_empty()
@@ -810,16 +811,16 @@ impl PolicyEngine {
             drop_eval.recycle(&mut scratch.bitset_pool);
             if keep_exempt.is_empty() {
                 scratch.bitset_pool.recycle(keep_exempt);
-                undecided
+                Ok(undecided)
             } else {
                 keep_exempt.or_assign_with_pool(&undecided, &mut scratch.bitset_pool);
                 scratch.bitset_pool.recycle(undecided);
-                keep_exempt
+                Ok(keep_exempt)
             }
         } else {
             // Exact per-policy stats mode: evaluate Drop predicates across all rows so
             // overridden Drop rules record exact `miss` counts against `keep_exempt`.
-            let drop_eval = self.evaluate_predicates(&self.drop_plan, view, scratch, None);
+            let drop_eval = self.evaluate_predicates(&self.drop_plan, view, scratch, None)?;
             let mut drop_matched = DenseBitset::new();
             for rule in &self.drop_rules {
                 let matched = Self::eval_rule_matchers(
@@ -851,7 +852,7 @@ impl PolicyEngine {
             all_rows.sub_assign(&drop_matched);
             scratch.bitset_pool.recycle(keep_exempt);
             scratch.bitset_pool.recycle(drop_matched);
-            all_rows
+            Ok(all_rows)
         }
     }
 
@@ -864,7 +865,7 @@ impl PolicyEngine {
         let Some(view) = LogsBatchView::try_new(batch)? else {
             return Ok(DenseBitset::new());
         };
-        Ok(self.evaluate_filter_view(&view, scratch, stats))
+        self.evaluate_filter_view(&view, scratch, stats)
     }
 
     /// Evaluates filter policies against a `Logs` batch using reusable `scratch` and returns the
@@ -874,9 +875,11 @@ impl PolicyEngine {
     /// `Drop` rules exist, skipping `Drop` plans when `Keep` covers all rows, gating `Drop`
     /// predicates to undecided rows, and stopping once all undecided rows are dropped). When
     /// `stats` is `Some`, evaluates all rules and accumulates `evaluated_rows` and per-policy
-    /// filter `hit`/`miss` outcomes. Returns [`PolicyError::Evaluation`] if `batch` is not
-    /// [`OtapArrowRecords::Logs`] or if `stats` was created for a different compiled
-    /// [`PolicyEngine`].
+    /// filter `hit`/`miss` outcomes only if `evaluate_filter` returns `Ok`, leaving `stats`
+    /// unchanged on error. Returns [`PolicyError::Evaluation`] if `batch` is not
+    /// [`OtapArrowRecords::Logs`], if `stats` was created for a different compiled
+    /// [`PolicyEngine`], or if an inspected `body` struct or attribute table has an invalid OTAP
+    /// `AnyValue` schema.
     pub fn evaluate_filter(
         &self,
         batch: &OtapArrowRecords,
@@ -908,17 +911,27 @@ impl PolicyEngine {
             });
         }
 
-        // Root-only filter plans do not read parent/entity IDs, avoiding batch clone and ID decoding.
-        if !self.filter_uses_attributes() {
-            let bitmap = self.evaluate_filter_normalized(batch, scratch, stats)?;
-            return Ok(RowSelection { bitmap });
+        // Stage stats in reusable scratch so `stats` stays unchanged if evaluation fails.
+        let mut staged_stats = stats.as_ref().map(|_| scratch.take_staged_stats(self));
+        let result = if !self.filter_uses_attributes() {
+            // Root-only filter plans do not read parent/entity IDs, avoiding batch clone and ID decoding.
+            self.evaluate_filter_normalized(batch, scratch, staged_stats.as_mut())
+        } else {
+            let mut normalized = batch.clone();
+            normalized
+                .decode_transport_optimized_ids()
+                .map_err(|e| PolicyError::Evaluation(e.to_string()))
+                .and_then(|()| {
+                    self.evaluate_filter_normalized(&normalized, scratch, staged_stats.as_mut())
+                })
+        };
+        if result.is_ok()
+            && let (Some(target), Some(delta)) = (stats, staged_stats.as_ref())
+        {
+            target.merge_from(delta);
         }
-
-        let mut normalized = batch.clone();
-        normalized
-            .decode_transport_optimized_ids()
-            .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
-        let bitmap = self.evaluate_filter_normalized(&normalized, scratch, stats)?;
+        scratch.restore_staged_stats(staged_stats);
+        let bitmap = result?;
         Ok(RowSelection { bitmap })
     }
 
@@ -928,8 +941,9 @@ impl PolicyEngine {
     /// Takes `batch` by shared reference so callers retain ownership of the original payload to
     /// nack on error. When `stats` is `Some`, accumulates `evaluated_rows` and per-policy
     /// `hit`/`miss` outcomes only if `evaluate` returns `Ok`, leaving `stats` unchanged on error.
-    /// Returns [`PolicyError::Evaluation`] if `batch` is not [`OtapArrowRecords::Logs`] or if
-    /// `stats` was created for a different compiled [`PolicyEngine`].
+    /// Returns [`PolicyError::Evaluation`] if `batch` is not [`OtapArrowRecords::Logs`], if
+    /// `stats` was created for a different compiled [`PolicyEngine`], or if an inspected `body`
+    /// struct or attribute table has an invalid OTAP `AnyValue` schema.
     pub fn evaluate(
         &self,
         batch: &OtapArrowRecords,

@@ -25,7 +25,9 @@ use crate::columnar::{
     eval_anyval_str_eq_into, eval_anyval_type_mask, eval_fixed_id_columnar,
     eval_severity_number_columnar, eval_str_exists_bitmap, is_numeric_pred,
 };
-use crate::model::{LogFieldSelector, LogRecordField, Predicate, ScalarValue, ScopeField};
+use crate::model::{
+    LogFieldSelector, LogRecordField, PolicyError, Predicate, ScalarValue, ScopeField,
+};
 use crate::otap_ops::{
     CborPathResult, CborReadError, ExtractedValue, LogsBatchView, ParentIdColumn, extract_anyval,
     extract_cbor_path_status, visit_cbor_path_status,
@@ -347,17 +349,19 @@ struct AnyValColumns<'a> {
 }
 
 impl<'a> AnyValColumns<'a> {
-    fn from_struct_array(sa: &'a StructArray) -> Option<Self> {
-        let arrays = AnyValueArrays::try_from(sa).ok()?;
-        Some(Self {
+    fn from_struct_array(sa: &'a StructArray) -> Result<Self, PolicyError> {
+        let arrays =
+            AnyValueArrays::try_from(sa).map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+        Ok(Self {
             struct_validity: sa.nulls(),
             arrays,
         })
     }
 
-    fn from_attr_batch(rb: &'a RecordBatch) -> Option<Self> {
-        let arrays = AnyValueArrays::try_from(rb).ok()?;
-        Some(Self {
+    fn from_attr_batch(rb: &'a RecordBatch) -> Result<Self, PolicyError> {
+        let arrays =
+            AnyValueArrays::try_from(rb).map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+        Ok(Self {
             struct_validity: None,
             arrays,
         })
@@ -859,7 +863,7 @@ pub(crate) fn evaluate_root_field(
     bitset_pool: &mut BitsetBufferPool,
     pred_bitmaps: &mut [DenseBitset],
     pred_errors: &mut [DenseBitset],
-) {
+) -> Result<(), PolicyError> {
     let num_rows = view.num_rows;
 
     match &ev.field {
@@ -879,7 +883,7 @@ pub(crate) fn evaluate_root_field(
                         bitset_pool,
                         pred_bitmaps,
                         pred_errors,
-                    );
+                    )?;
                 }
             }
             LogRecordField::SeverityText => {
@@ -1011,19 +1015,17 @@ pub(crate) fn evaluate_root_field(
         }
         LogFieldSelector::BodyField(path) => {
             if path.path.is_empty() {
-                return;
+                return Ok(());
             }
             let Some(body_col) = view.root.column_by_name(consts::BODY) else {
-                return;
+                return Ok(());
             };
             let Some(body_struct) = body_col.as_any().downcast_ref::<StructArray>() else {
-                return;
+                return Ok(());
             };
-            let Some(cols) = AnyValColumns::from_struct_array(body_struct) else {
-                return;
-            };
+            let cols = AnyValColumns::from_struct_array(body_struct)?;
             let Some(ser) = &cols.arrays.attr_ser else {
-                return;
+                return Ok(());
             };
             let base_mask = body_struct.nulls().map(|nulls| {
                 DenseBitset::from_validity_buffers(
@@ -1119,6 +1121,7 @@ pub(crate) fn evaluate_root_field(
         | LogFieldSelector::ResourceAttribute(_)
         | LogFieldSelector::ScopeAttribute(_) => {}
     }
+    Ok(())
 }
 
 fn evaluate_body_struct(
@@ -1131,10 +1134,8 @@ fn evaluate_body_struct(
     bitset_pool: &mut BitsetBufferPool,
     pred_bitmaps: &mut [DenseBitset],
     pred_errors: &mut [DenseBitset],
-) {
-    let Some(cols) = AnyValColumns::from_struct_array(body_struct) else {
-        return;
-    };
+) -> Result<(), PolicyError> {
+    let cols = AnyValColumns::from_struct_array(body_struct)?;
     let base_mask = body_struct.nulls().map(|nulls| {
         DenseBitset::from_validity_buffers(num_rows, None, Some(nulls), active_rows, bitset_pool)
     });
@@ -1142,7 +1143,7 @@ fn evaluate_body_struct(
         if let Some(bm) = base_mask {
             bitset_pool.recycle(bm);
         }
-        return;
+        return Ok(());
     }
     let eff_mask = base_mask.as_ref().or(active_rows);
 
@@ -1160,7 +1161,7 @@ fn evaluate_body_struct(
             if let Some(bm) = base_mask {
                 bitset_pool.recycle(bm);
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -1403,6 +1404,7 @@ fn evaluate_body_struct(
     if let Some(bm) = base_mask {
         bitset_pool.recycle(bm);
     }
+    Ok(())
 }
 
 /// Shared execution context for evaluating one OTAP attribute table (`LogAttrs`, `ResourceAttrs`,
@@ -2132,22 +2134,21 @@ pub(crate) fn evaluate_attr_table<R>(
     resolve_target: R,
     pred_bitmaps: &mut [DenseBitset],
     pred_errors: &mut [DenseBitset],
-) where
+) -> Result<(), PolicyError>
+where
     R: FnMut(u16) -> Option<u32>,
 {
     let num_attr_rows = rb.num_rows();
     if num_attr_rows == 0 {
-        return;
+        return Ok(());
     }
     let Some(key_col) = rb.column_by_name(consts::ATTRIBUTE_KEY) else {
-        return;
+        return Ok(());
     };
     let Some(parent_ids) = ParentIdColumn::from_batch(rb) else {
-        return;
+        return Ok(());
     };
-    let Some(cols) = AnyValColumns::from_attr_batch(rb) else {
-        return;
-    };
+    let cols = AnyValColumns::from_attr_batch(rb)?;
     let key_acc = StringArrayAccessor::try_new(key_col).ok();
     let key_dict_values = key_acc.as_ref().and_then(StringArrayAccessor::dict_values);
 
@@ -2201,13 +2202,13 @@ pub(crate) fn evaluate_attr_table<R>(
                 }
             }
             if present_keys == 0 {
-                return;
+                return Ok(());
             }
             if present_keys == 1
                 && let Some((_, key, ev_indices)) = first_hit
             {
                 ctx.evaluate_attr_key_columnar(key, ev_indices);
-                return;
+                return Ok(());
             }
 
             for attr_row in 0..num_attr_rows {
@@ -2225,14 +2226,14 @@ pub(crate) fn evaluate_attr_table<R>(
                 };
                 ctx.evaluate_attr_row(attr_row, target_id, ev_indices, true);
             }
-            return;
+            return Ok(());
         }
 
         if key_map.len() == 1
             && let Some((key, indices)) = key_map.iter().next()
         {
             ctx.evaluate_attr_key_columnar(key, indices.as_slice());
-            return;
+            return Ok(());
         }
 
         let mut key_cache = DictKeyLookupCache::new();
@@ -2251,11 +2252,11 @@ pub(crate) fn evaluate_attr_table<R>(
             };
             ctx.evaluate_attr_row(attr_row, target_id, ev_indices, true);
         }
-        return;
+        return Ok(());
     }
 
     let Some(plain_keys) = key_col.as_any().downcast_ref::<StringArray>() else {
-        return;
+        return Ok(());
     };
 
     // Plain `StringArray` key column: use selectivity-gated SIMD `cmp::eq` for small watched
@@ -2264,7 +2265,7 @@ pub(crate) fn evaluate_attr_table<R>(
         for (key, indices) in key_map {
             ctx.evaluate_attr_key_columnar(key, indices.as_slice());
         }
-        return;
+        return Ok(());
     }
 
     for attr_row in 0..num_attr_rows {
@@ -2282,4 +2283,5 @@ pub(crate) fn evaluate_attr_table<R>(
         };
         ctx.evaluate_attr_row(attr_row, target_id, indices.as_slice(), true);
     }
+    Ok(())
 }

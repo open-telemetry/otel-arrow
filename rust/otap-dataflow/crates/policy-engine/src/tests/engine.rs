@@ -23,10 +23,11 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
 use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
 use otel_arrow_dfe_pdata::schema::{FieldExt, consts, get_field_metadata};
 
-use crate::bitset::DenseBitset;
+use crate::bitset::{BitsetBufferPool, DenseBitset};
+use crate::compile::compile_policies;
 use crate::field_eval::{
     DictCborEvalCache, MAX_DICT_CACHE_MATCH_BYTES, MAX_DICT_CACHE_MATCH_ENTRIES,
-    MAX_DICT_CACHE_SPARSE_ENTRIES,
+    MAX_DICT_CACHE_SPARSE_ENTRIES, evaluate_attr_table,
 };
 use crate::model::{
     Action, AttributePath, CustomPolicy, LogAdd, LogFieldSelector, LogMatcher, LogRecordField,
@@ -35,6 +36,7 @@ use crate::model::{
     ScopeField, SpanSamplingPolicy,
 };
 use crate::otap_ops::{CborReadError, LogsBatchView};
+use crate::string_index::StringScanScratch;
 use crate::{EvaluationScratch, PolicyEngine, PolicyMatchCount};
 
 use super::helpers::{
@@ -1604,7 +1606,9 @@ fn test_resource_scope_id_conjunctions_and_otlp_roundtrip() {
     let mut normalized = otap_batch.clone();
     normalized.decode_transport_optimized_ids().unwrap();
     let view = LogsBatchView::try_new(&normalized).unwrap().unwrap();
-    let _ = root_only.evaluate_filter_view_for_test(&view, &mut scratch, None);
+    let _ = root_only
+        .evaluate_filter_view_for_test(&view, &mut scratch, None)
+        .unwrap();
     assert!(!view.is_log_index_built());
 }
 
@@ -2864,5 +2868,195 @@ fn test_zero_column_non_empty_logs_batch_with_attribute_policies() {
             neg_stats.counts(),
             &[PolicyMatchCount { hits: 3, misses: 0 }]
         );
+    }
+}
+
+/// Scenario: Evaluate policies reading a `logs.body` `StructArray` missing its required `type` column (under both negated and positive `Body Exists`, `BodyField`, and an unrelated `SeverityText` rule), check `evaluate_filter` stats atomicity when `keep` matches before `drop` reads the malformed body, and call `evaluate_attr_table` on attribute batches missing `type` or holding a mistyped `str` column.
+/// Guarantees: Invalid OTAP `AnyValue` layouts return `Err(PolicyError::Evaluation)` instead of matching negated rules as absent, `evaluate_filter` leaves caller `PolicyMatchStats` unchanged on error, and unrelated policies that do not read the malformed field continue to succeed.
+#[test]
+fn test_malformed_anyval_schema_returns_evaluation_error() {
+    let bad_body = StructArray::new(
+        vec![Arc::new(Field::new(
+            consts::ATTRIBUTE_STR,
+            DataType::Utf8,
+            true,
+        ))]
+        .into(),
+        vec![Arc::new(StringArray::from(vec!["hello", "world"]))],
+        None,
+    );
+    let bad_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::BODY, bad_body.data_type().clone(), true),
+            Field::new(consts::SEVERITY_TEXT, DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(bad_body),
+            Arc::new(StringArray::from(vec!["INFO", "DEBUG"])),
+        ],
+    )
+    .unwrap();
+    let mut bad_batch = OtapArrowRecords::Logs(Logs::default());
+    bad_batch.set(ArrowPayloadType::Logs, bad_root).unwrap();
+
+    let mut scratch = EvaluationScratch::new();
+
+    for (id, field, negate) in [
+        (
+            "drop_missing_body",
+            LogFieldSelector::RecordField(LogRecordField::Body),
+            true,
+        ),
+        (
+            "drop_present_body",
+            LogFieldSelector::RecordField(LogRecordField::Body),
+            false,
+        ),
+        (
+            "drop_missing_body_field",
+            LogFieldSelector::BodyField(AttributePath::single("k")),
+            true,
+        ),
+    ] {
+        let engine = compile_engine(&[Policy::log_filter(
+            id,
+            vec![LogMatcher {
+                field,
+                predicate: Predicate::Exists,
+                negate,
+            }],
+            Action::Drop,
+        )]);
+        assert!(matches!(
+            engine.evaluate_filter(&bad_batch, &mut scratch, None),
+            Err(PolicyError::Evaluation(_))
+        ));
+        assert!(matches!(
+            engine.evaluate(&bad_batch, &mut scratch, None),
+            Err(PolicyError::Evaluation(_))
+        ));
+    }
+
+    // Unrelated policy does not inspect `body` and succeeds.
+    let unrelated = compile_engine(&[Policy::log_filter(
+        "drop_debug",
+        vec![LogMatcher {
+            field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+            predicate: Predicate::Equals(ScalarValue::String("DEBUG".into())),
+            negate: false,
+        }],
+        Action::Drop,
+    )]);
+    assert_eq!(
+        unrelated
+            .evaluate_filter(&bad_batch, &mut scratch, None)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // `evaluate_filter` leaves caller stats unchanged when `keep` succeeds on `severity_text`
+    // and `drop` subsequently fails reading malformed `body`.
+    let keep_and_bad_drop = compile_engine(&[
+        Policy::log_filter(
+            "keep_info",
+            vec![LogMatcher {
+                field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                predicate: Predicate::Equals(ScalarValue::String("INFO".into())),
+                negate: false,
+            }],
+            Action::Keep,
+        ),
+        Policy::log_filter(
+            "drop_missing_body",
+            vec![LogMatcher {
+                field: LogFieldSelector::RecordField(LogRecordField::Body),
+                predicate: Predicate::Exists,
+                negate: true,
+            }],
+            Action::Drop,
+        ),
+    ]);
+    let valid_batch = build_custom_test_batch(
+        vec![Some("ok")],
+        vec![9],
+        vec!["INFO"],
+        vec![[0u8; 16]],
+        vec![[0u8; 8]],
+        vec![],
+        vec![],
+    );
+    let mut stats = keep_and_bad_drop.new_match_stats();
+    let _ = keep_and_bad_drop
+        .evaluate_filter(&valid_batch, &mut scratch, Some(&mut stats))
+        .unwrap();
+    let snapshot = stats.clone();
+    assert!(matches!(
+        keep_and_bad_drop.evaluate_filter(&bad_batch, &mut scratch, Some(&mut stats)),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert_eq!(stats, snapshot);
+
+    // Malformed attribute batches (`AnyValColumns::from_attr_batch`): missing `type` and mistyped `str`.
+    let compiled = compile_policies(&[Policy::log_filter(
+        "drop_missing_attr",
+        vec![LogMatcher {
+            field: LogFieldSelector::LogAttribute(AttributePath::single("k")),
+            predicate: Predicate::Exists,
+            negate: true,
+        }],
+        Action::Drop,
+    )])
+    .unwrap();
+    let plan = &compiled.drop_plan;
+
+    let missing_type_attr = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16])),
+            Arc::new(StringArray::from(vec!["k"])),
+            Arc::new(StringArray::from(vec!["v"])),
+        ],
+    )
+    .unwrap();
+    let mistyped_str_attr = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16])),
+            Arc::new(StringArray::from(vec!["k"])),
+            Arc::new(UInt8Array::from(vec![AttributeValueType::Str as u8])),
+            Arc::new(Int64Array::from(vec![42i64])),
+        ],
+    )
+    .unwrap();
+
+    for bad_attr_rb in [missing_type_attr, mistyped_str_attr] {
+        let mut scratches = Vec::new();
+        scratches.resize_with(plan.field_evaluators.len(), StringScanScratch::default);
+        let mut pool = BitsetBufferPool::default();
+        let mut bitmaps = vec![DenseBitset::new(); plan.num_predicates];
+        let mut errors = vec![DenseBitset::new(); plan.num_predicates];
+        let res = evaluate_attr_table(
+            plan,
+            &bad_attr_rb,
+            &plan.log_attr_evaluators,
+            1,
+            &mut scratches,
+            &mut pool,
+            |pid| Some(u32::from(pid)),
+            &mut bitmaps,
+            &mut errors,
+        );
+        assert!(matches!(res, Err(PolicyError::Evaluation(_))));
     }
 }
