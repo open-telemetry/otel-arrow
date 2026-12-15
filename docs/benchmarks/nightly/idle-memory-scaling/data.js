@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797299939568,
+  "lastUpdate": 1797356054223,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -6004,6 +6004,82 @@ window.BENCHMARK_DATA = {
             "value": 41.42,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=41.1 MiB, error=0.7%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ben Du",
+            "username": "bendu",
+            "email": "5668844+bendu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "afff3c820f8f943b8938de595682d1eaefff000e",
+          "message": "fix(sql): resume catch-up sooner after temporary backpressure (#5093)\n\n# Change summary\n\nResume SQL catch-up after a brief output queue stall using a cooldown of\n`min(interval, 1s)`, rather than the full polling interval. Recovery\nwaits for successful send, ACK, and checkpoint completion and preserves\nthe current cycle's page/time budgets.\n\n## Related issue\n\nAddresses the non-blocking feedback on #4161:\n\nhttps://github.com/open-telemetry/otel-arrow/pull/4161#discussion_r4122594792\n\n## Validation\n\n90 controller tests passed, including seven recovery regressions.\nCompile, Clippy, formatting, and documentation checks passed.\n\n## User-facing changes\n\nLess backlog delay after temporary output backpressure; no new\nconfiguration. Hard memory pressure, exhausted budgets, snapshots, and\nsingle-page cycles retain the full interval.\n\nChangelog: `sql-backpressure-recovery.yaml`.\n\n---------\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Tina Tan <43687093+athomas9195@users.noreply.github.com>",
+          "timestamp": "2026-12-15T16:05:42Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/afff3c820f8f943b8938de595682d1eaefff000e"
+        },
+        "date": 1797356053068,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.29,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.86,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9991,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.21,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.1 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 14.98,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.0 MiB, error=0.2%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.08,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=16.7 MiB, error=2.1%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.02,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.2 MiB, error=0.7%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.52,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.0 MiB, error=1.9%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.8 MiB, error=0.6%"
           }
         ]
       }
