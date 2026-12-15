@@ -4617,13 +4617,106 @@ mod tests {
         );
 
         let s_ready = Arc::new(Schema::new(vec![
-            pid_f,
+            pid_f.clone(),
             Field::new(consts::START_TIME_UNIX_NANO, utc_dt.clone(), true),
         ]));
         assert!(Arc::ptr_eq(
             &s_ready,
             &cache.get_or_build(0, &s_ready, &utc_dt)
         ));
+
+        // Non-nullable sum/min/max with already-ready START_TIME_UNIX_NANO upgrades only those
+        // three fields to nullable while preserving unrelated non-nullable columns and metadata.
+        let meta = std::collections::HashMap::from([("schema.tag".to_string(), "v1".to_string())]);
+        let s_non_null_vals = Arc::new(Schema::new_with_metadata(
+            vec![
+                pid_f,
+                Field::new(consts::START_TIME_UNIX_NANO, utc_dt.clone(), true),
+                Field::new(consts::COUNT, DataType::UInt64, false),
+                Field::new(consts::SUM, DataType::Float64, false),
+                Field::new(consts::HISTOGRAM_MIN, DataType::Float64, false),
+                Field::new(consts::HISTOGRAM_MAX, DataType::Float64, false),
+            ],
+            meta.clone(),
+        ));
+        let out_vals = cache.get_or_build(2, &s_non_null_vals, &utc_dt);
+        assert!(!out_vals.field(0).is_nullable());
+        assert!(out_vals.field(1).is_nullable());
+        assert!(!out_vals.field(2).is_nullable());
+        assert!(out_vals.field(3).is_nullable());
+        assert!(out_vals.field(4).is_nullable());
+        assert!(out_vals.field(5).is_nullable());
+        assert_eq!(out_vals.metadata(), &meta);
+        assert!(Arc::ptr_eq(
+            &out_vals,
+            &cache.get_or_build(2, &s_non_null_vals, &utc_dt)
+        ));
+
+        // End-to-end HistogramDataPoints batch with non-nullable sum/min/max fields:
+        // clearing sum (unknown initial NaN) and min/max (ref_count > 0) succeeds via schema upgrade.
+        let mut h_proc = test_processor(Duration::from_secs(600));
+        let h_t0 = Instant::now();
+        let make_non_null_hist = |ts: u64, c: u64, sum: f64, bkt: Vec<u64>, mn: f64, mx: f64| {
+            let md = one_batch(vec![hist_metric(
+                "h_non_null",
+                CUM,
+                vec![
+                    HistogramDataPoint::build()
+                        .time_unix_nano(ts)
+                        .count(c)
+                        .sum(sum)
+                        .explicit_bounds(vec![5.0])
+                        .bucket_counts(bkt)
+                        .min(mn)
+                        .max(mx)
+                        .finish(),
+                ],
+            )]);
+            let mut otap = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+            let rb = otap.get(ArrowPayloadType::HistogramDataPoints).unwrap();
+            let fields: Vec<FieldRef> = rb
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| {
+                    if matches!(
+                        f.name().as_str(),
+                        consts::SUM | consts::HISTOGRAM_MIN | consts::HISTOGRAM_MAX
+                    ) {
+                        Arc::new(f.as_ref().clone().with_nullable(false))
+                    } else {
+                        Arc::clone(f)
+                    }
+                })
+                .collect();
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                rb.schema().metadata().clone(),
+            ));
+            let strict_rb = RecordBatch::try_new(schema, rb.columns().to_vec()).unwrap();
+            otap.set(ArrowPayloadType::HistogramDataPoints, strict_rb)
+                .unwrap();
+            otap
+        };
+        let mut h_b1 = make_non_null_hist(10_000_000, 2, f64::NAN, vec![1, 1], 1.0, 9.0);
+        let s_h1 = h_proc
+            .engine
+            .process_metrics_batch(&mut h_b1, h_t0)
+            .unwrap();
+        assert_eq!((s_h1.dropped_initial, s_h1.adjusted_points), (1, 0));
+
+        let mut h_b2 = make_non_null_hist(20_000_000, 3, 16.0, vec![1, 2], 1.0, 9.0);
+        let s_h2 = h_proc
+            .engine
+            .process_metrics_batch(&mut h_b2, h_t0)
+            .unwrap();
+        assert_eq!((s_h2.dropped_initial, s_h2.adjusted_points), (0, 1));
+        let out_rb = h_b2.get(ArrowPayloadType::HistogramDataPoints).unwrap();
+        for col_name in [consts::SUM, consts::HISTOGRAM_MIN, consts::HISTOGRAM_MAX] {
+            let idx = out_rb.schema().index_of(col_name).unwrap();
+            assert!(out_rb.schema().field(idx).is_nullable());
+            assert!(out_rb.column(idx).is_null(0));
+        }
 
         let mut proc = test_processor(Duration::from_secs(60));
         let t0 = Instant::now();
