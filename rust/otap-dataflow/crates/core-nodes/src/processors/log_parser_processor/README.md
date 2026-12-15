@@ -94,7 +94,9 @@ are omitted. With `unpack_all: true`, `exclude` accepts named capture names to
 omit, `skip_consumed` (default `true`) omits captures used by `body`,
 `timestamp`, or `severity`, and `mapping` source and target names take
 precedence over `unpack_all`. `exclude` and explicit `skip_consumed` require
-`unpack_all: true`.
+`unpack_all: true`. Existing log attributes (such as `log.file.path`) are
+preserved on key collisions under `unpack_all`, while explicit `mapping`
+entries overwrite existing attributes.
 
 ### JSON
 
@@ -150,16 +152,18 @@ config:
 ```
 
 JSON unpacking preserves scalar types (`string`, `int64`, `float64`, `bool`),
-falls back to `string` for unsigned integers larger than `i64::MAX`, serializes
-nested objects and arrays as compact JSON strings, and omits JSON `null` values
-and empty top-level keys. With `unpack_all: true`, `exclude` accepts top-level
-RFC 6901 JSON Pointers (such as `[/secret]`), `skip_consumed` (default `true`)
-omits top-level keys selected by `body`, `timestamp`, or `severity`, and
-`mapping` top-level sources and target keys take precedence over `unpack_all`.
-`exclude` and explicit `skip_consumed` require `unpack_all: true`. Existing log
-attributes on each record (such as `log.file.path`) are preserved, while
-matching keys are upserted. All JSON entries remain bounded by
-`limits.max_entries` and `limits.max_json_depth`.
+falls back to `string` for unsigned integers larger than `i64::MAX`, preserves
+nested objects and arrays as native OTAP `Map` and `Slice` values (so
+downstream queries retain structured access), and omits top-level JSON `null`
+values and empty top-level keys. With `unpack_all: true`, `exclude` accepts
+top-level RFC 6901 JSON Pointers (such as `[/secret]`), `skip_consumed`
+(default `true`) omits top-level keys selected by `body`, `timestamp`, or
+`severity`, and `mapping` top-level sources and target keys take precedence
+over `unpack_all`. `exclude` and explicit `skip_consumed` require
+`unpack_all: true`. Existing log attributes on each record (such as
+`log.file.path`) are preserved on key collisions under `unpack_all`, while
+explicit `mapping` entries overwrite existing attributes. All JSON entries
+remain bounded by `limits.max_entries` and `limits.max_json_depth`.
 
 ### CSV
 
@@ -236,8 +240,8 @@ Regex workspace stays tied to its compiled pattern and its conservative bound.
 Workspace is initialized lazily after the per-record limit checks.
 
 Staged successful updates share equal body, severity, and extracted attribute
-strings (keys and string values) within the batch, retaining one shared copy per
-distinct string plus per-row references. Parsing still runs per record;
+strings (keys and string values) and serialized nested values within the batch,
+retaining one shared copy per distinct value plus per-row references. Parsing still runs per record;
 timestamp fallback, errors and counters remain row-specific. Rebuilt body and
 severity-text columns preserve dictionary sharing instead of expanding unchanged
 strings per row. Output string and `LogAttrs` byte columns are checked against

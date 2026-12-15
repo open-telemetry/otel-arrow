@@ -1616,7 +1616,7 @@ fn attrs_map(record: &LogRecord) -> BTreeMap<String, AnyValue> {
 }
 
 /// Scenario: JSON log records unpack top-level scalar and nested fields into OTAP log attributes.
-/// Guarantees: Native types are preserved, nulls/consumed/excluded keys are skipped, and existing attributes survive.
+/// Guarantees: Native scalar/Map/Slice types are preserved, nulls/consumed/excluded keys are skipped, `unpack_all` preserves existing attributes on collision, and explicit `mapping` overwrites them.
 #[test]
 fn test_json_attributes_unpack_all_types_and_preserve_existing() {
     let mut config = parsing_config("json");
@@ -1624,14 +1624,18 @@ fn test_json_attributes_unpack_all_types_and_preserve_existing() {
     config["attributes"] = json!({
         "unpack_all": true,
         "exclude": ["/secret"],
-        "mapping": {"/nested/req_id": "request.id"}
+        "mapping": {
+            "/nested/req_id": "request.id",
+            "/mapped_src": "explicit_existing"
+        }
     });
     let record = log_rec(
-        r#"{"message":"handled request","ts":"1970-01-01T00:00:02Z","sev":"INFO","http_status":200,"delta":-5,"latency_ms":12.5,"ok":true,"empty":null,"secret":"drop-me","existing":"overwritten","nested":{"req_id":"abc-123","k":1},"tags":["a","b"]}"#,
+        r#"{"message":"handled request","ts":"1970-01-01T00:00:02Z","sev":"INFO","http_status":200,"delta":-5,"latency_ms":12.5,"ok":true,"empty":null,"secret":"drop-me","log.file.path":"/spoofed/path.log","existing":"unpacked-should-not-overwrite","mapped_src":"overwritten-by-mapping","nested":{"req_id":"abc-123","k":1},"tags":["a","b"]}"#,
         vec![
             kv_str("log.file.path", "/var/log/app.log"),
             kv_str("log.file.name", "app.log"),
             kv_str("existing", "old-value"),
+            kv_str("explicit_existing", "old-mapped"),
             KeyValue::new("kept_int", AnyValue::new_int(7)),
         ],
     );
@@ -1653,7 +1657,11 @@ fn test_json_attributes_unpack_all_types_and_preserve_existing() {
             ),
             ("log.file.name".into(), AnyValue::new_string("app.log")),
             ("kept_int".into(), AnyValue::new_int(7)),
-            ("existing".into(), AnyValue::new_string("overwritten")),
+            ("existing".into(), AnyValue::new_string("old-value")),
+            (
+                "explicit_existing".into(),
+                AnyValue::new_string("overwritten-by-mapping")
+            ),
             ("http_status".into(), AnyValue::new_int(200)),
             ("delta".into(), AnyValue::new_int(-5)),
             ("latency_ms".into(), AnyValue::new_double(12.5)),
@@ -1661,9 +1669,15 @@ fn test_json_attributes_unpack_all_types_and_preserve_existing() {
             ("request.id".into(), AnyValue::new_string("abc-123")),
             (
                 "nested".into(),
-                AnyValue::new_string(r#"{"req_id":"abc-123","k":1}"#)
+                AnyValue::new_kvlist(vec![
+                    kv_str("req_id", "abc-123"),
+                    KeyValue::new("k", AnyValue::new_int(1)),
+                ])
             ),
-            ("tags".into(), AnyValue::new_string(r#"["a","b"]"#)),
+            (
+                "tags".into(),
+                AnyValue::new_array(vec![AnyValue::new_string("a"), AnyValue::new_string("b")])
+            ),
         ])
     );
 
@@ -1794,8 +1808,20 @@ fn test_regex_glog_named_captures_to_attributes() {
         ])
     );
 
-    config["attributes"] = json!({"unpack_all": true, "exclude": ["glog_ts"]});
-    let (_otap, records) = run_parser_batch(config, vec![line1]);
+    // unpack_all preserves existing attributes on collision while explicit mapping overwrites them.
+    config["attributes"] = json!({
+        "unpack_all": true,
+        "exclude": ["glog_ts"],
+        "mapping": {"component": "component"}
+    });
+    let mut line1_with_existing = line1;
+    line1_with_existing
+        .attributes
+        .push(kv_str("source_file", "preserved.go"));
+    line1_with_existing
+        .attributes
+        .push(kv_str("component", "old-component"));
+    let (_otap, records) = run_parser_batch(config, vec![line1_with_existing]);
     assert_eq!(
         attrs_map(&records[0]),
         BTreeMap::from([
@@ -1803,7 +1829,7 @@ fn test_regex_glog_named_captures_to_attributes() {
                 "log.file.path".into(),
                 AnyValue::new_string("/var/log/kubelet.log")
             ),
-            ("source_file".into(), AnyValue::new_string("kubelet.go")),
+            ("source_file".into(), AnyValue::new_string("preserved.go")),
             ("source_line".into(), AnyValue::new_string("2345")),
             ("pid".into(), AnyValue::new_string("1234")),
             ("component".into(), AnyValue::new_string("sync")),
@@ -1812,10 +1838,13 @@ fn test_regex_glog_named_captures_to_attributes() {
 }
 
 /// Scenario: A mixed batch combines valid and malformed rows with and without existing attributes.
-/// Guarantees: Parent IDs stay aligned per row, valid rows unpack/merge attributes, and failed rows preserve everything.
+/// Guarantees: Parent IDs stay aligned per row, valid rows unpack without overwriting existing attributes unless mapped, and failed rows preserve everything.
 #[test]
 fn test_attributes_mixed_batch_preserves_parent_ids_and_failed_rows() {
-    let config = json_msg_config(json!({"unpack_all": true}));
+    let config = json_msg_config(json!({
+        "unpack_all": true,
+        "mapping": {"/mapped_override": "mapped_override"}
+    }));
     let (_otap, records) = run_parser_batch(
         config,
         vec![
@@ -1828,10 +1857,11 @@ fn test_attributes_mixed_batch_preserves_parent_ids_and_failed_rows() {
                 ],
             ),
             log_rec(
-                r#"{"msg":"row2","status":503,"override":"new"}"#,
+                r#"{"msg":"row2","status":503,"override":"new","mapped_override":"mapped-new"}"#,
                 vec![
                     kv_str("log.file.path", "/var/log/row2.log"),
                     kv_str("override", "old"),
+                    kv_str("mapped_override", "mapped-old"),
                 ],
             ),
             log_rec("not-json-row3", vec![]),
@@ -1859,7 +1889,8 @@ fn test_attributes_mixed_batch_preserves_parent_ids_and_failed_rows() {
                     "log.file.path".into(),
                     AnyValue::new_string("/var/log/row2.log"),
                 ),
-                ("override".into(), AnyValue::new_string("new")),
+                ("override".into(), AnyValue::new_string("old")),
+                ("mapped_override".into(), AnyValue::new_string("mapped-new")),
                 ("status".into(), AnyValue::new_int(503)),
             ]),
         ),
@@ -2068,8 +2099,16 @@ fn test_attributes_preserves_all_existing_types_defaults_and_cross_type_overwrit
     let bytes_val = AnyValue {
         value: Some(Av::BytesValue(vec![0xde, 0xad])),
     };
+    let overwrite_cfg = json_msg_config(json!({
+        "unpack_all": true,
+        "mapping": {
+            "/str_to_int": "str_to_int",
+            "/int_to_bool": "int_to_bool",
+            "/map_to_str": "map_to_str"
+        }
+    }));
     let rich = log_rec(
-        r#"{"msg":"rich","str_to_int":99,"int_to_bool":false,"map_to_str":"flat"}"#,
+        r#"{"msg":"rich","keep_double":"ignored","str_to_int":99,"int_to_bool":false,"map_to_str":"flat"}"#,
         vec![
             KeyValue::new("keep_double", AnyValue::new_double(3.5)),
             KeyValue::new("keep_bool", AnyValue::new_bool(false)),
@@ -2081,7 +2120,7 @@ fn test_attributes_preserves_all_existing_types_defaults_and_cross_type_overwrit
             KeyValue::new("map_to_str", kvlist.clone()),
         ],
     );
-    let (_otap, records) = run_parser_batch(config, vec![rich]);
+    let (_otap, records) = run_parser_batch(overwrite_cfg, vec![rich]);
     assert_eq!(
         attrs_map(&records[0]),
         BTreeMap::from([
@@ -2195,13 +2234,13 @@ fn test_attributes_configured_no_extractions_skips_log_attrs() {
     }
 }
 
-/// Scenario: An unpacked JSON attribute overwrites a sensitive existing `LogAttrs` string value.
+/// Scenario: An explicitly mapped JSON attribute overwrites a sensitive existing `LogAttrs` string value.
 /// Guarantees: The overwritten sensitive string does not remain in output `LogAttrs` Arrow buffers under default sanitization.
 #[test]
 fn test_attributes_sanitization_removes_overwritten_sensitive_values() {
     use otel_arrow_dfe_pdata::{proto::opentelemetry::arrow::v1::ArrowPayloadType, schema::consts};
 
-    let config = json_msg_config(json!({"unpack_all": true}));
+    let config = json_msg_config(json!({"mapping": {"/token": "token"}}));
     let rec = log_rec(
         r#"{"msg":"ok","token":"redacted"}"#,
         vec![kv_str("token", "super-secret-token")],
@@ -2227,4 +2266,77 @@ fn test_attributes_sanitization_removes_overwritten_sensitive_values() {
         !has_secret,
         "overwritten secret must not remain in LogAttrs buffers"
     );
+}
+
+/// Scenario: Nested JSON objects and arrays unpacked by `log_parser` flow into a downstream OPL `transform` processor.
+/// Guarantees: Native OTAP `Map` and `Slice` attributes support structured nested path queries in OPL.
+#[cfg(feature = "transform")]
+#[test]
+fn test_json_nested_map_slice_accessible_in_opl() {
+    use crate::processors::transform_processor::TRANSFORM_PROCESSOR_FACTORY;
+    use std::{cell::RefCell, rc::Rc};
+
+    let parsed = Rc::new(RefCell::new(None));
+    let result = parsed.clone();
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let config = json_msg_config(json!({"unpack_all": true}));
+    let processor = try_create_with_config(config, &runtime).unwrap();
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            let batch = to_otap_logs(vec![log_rec(
+                r#"{"msg":"ok","http":{"method":"GET","status":200},"tags":["edge","prod"]}"#,
+                vec![kv_str("log.file.path", "/var/log/app.log")],
+            )]);
+            ctx.process(Message::PData(OtapPdata::new_default(batch.into())))
+                .await
+                .unwrap();
+            let mut outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 1);
+            *result.borrow_mut() = outputs.pop();
+        })
+        .validate(|_ctx| async {});
+
+    let input = parsed.borrow_mut().take().unwrap();
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let controller = ControllerContext::new(runtime.metrics_registry());
+    let pipeline = controller.pipeline_context_with("group".into(), "pipeline".into(), 0, 1, 0);
+    let mut node = NodeUserConfig::new_processor_config(TRANSFORM_PROCESSOR_FACTORY.name);
+    node.config = json!({
+        "opl_query": r#"logs | set attributes["method"] = attributes["http"]["method"] | set attributes["status"] = attributes["http"]["status"] | set attributes["first_tag"] = attributes["tags"][0]"#
+    });
+    node.default_output = Some(TEST_OUT_PORT_NAME.into());
+    let processor = (TRANSFORM_PROCESSOR_FACTORY.create)(
+        pipeline,
+        test_node("transform"),
+        Arc::new(node),
+        runtime.config(),
+        &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+    )
+    .unwrap();
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            ctx.process(Message::PData(input)).await.unwrap();
+            let mut outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 1);
+            let batch = outputs
+                .pop()
+                .unwrap()
+                .payload()
+                .try_into_otap(&CodecService::new().unwrap())
+                .unwrap();
+            let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&batch) else {
+                panic!("expected logs");
+            };
+            let map = attrs_map(&logs.resource_logs[0].scope_logs[0].log_records[0]);
+            assert_eq!(map.get("method"), Some(&AnyValue::new_string("GET")));
+            assert_eq!(map.get("status"), Some(&AnyValue::new_int(200)));
+            assert_eq!(map.get("first_tag"), Some(&AnyValue::new_string("edge")));
+            assert_eq!(
+                map.get("log.file.path"),
+                Some(&AnyValue::new_string("/var/log/app.log"))
+            );
+        })
+        .validate(|_ctx| async {});
 }

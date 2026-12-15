@@ -34,7 +34,7 @@ use std::{
 #[derive(Default)]
 pub(in super::super) struct Counts([u64; 7]);
 
-type StagedCandidate = Candidate<Rc<str>>;
+type StagedCandidate = Candidate<Rc<str>, Rc<[u8]>>;
 
 #[derive(Default)]
 struct UpdatedFields {
@@ -217,14 +217,24 @@ impl Parser {
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
-        // Use HashSet<Rc<str>> so lookups probe by &str without per-row allocations on cache hits.
+        // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so lookups probe by borrowed slice without
+        // per-row allocations on cache hits.
         let mut staged_strings = HashSet::<Rc<str>>::new();
-        let mut intern = |value: &str| -> Rc<str> {
+        let mut intern_str = |value: &str| -> Rc<str> {
             if let Some(shared) = staged_strings.get(value) {
                 return Rc::clone(shared);
             }
             let shared: Rc<str> = Rc::from(value);
             let _ = staged_strings.insert(Rc::clone(&shared));
+            shared
+        };
+        let mut staged_bytes = HashSet::<Rc<[u8]>>::new();
+        let mut intern_bytes = |value: &[u8]| -> Rc<[u8]> {
+            if let Some(shared) = staged_bytes.get(value) {
+                return Rc::clone(shared);
+            }
+            let shared: Rc<[u8]> = Rc::from(value);
+            let _ = staged_bytes.insert(Rc::clone(&shared));
             shared
         };
         let mut candidates = Vec::with_capacity(body.len());
@@ -254,7 +264,8 @@ impl Parser {
                     } else {
                         0
                     },
-                    &mut intern,
+                    &mut intern_str,
+                    &mut intern_bytes,
                 ),
             };
             match candidate {
@@ -269,6 +280,7 @@ impl Parser {
                     for (key, value) in &candidate.attributes {
                         let val_bytes = match value {
                             AttrValue::Str(s) => s.len(),
+                            AttrValue::Map(b) | AttrValue::Slice(b) => b.len(),
                             _ => 0,
                         };
                         budget.consume(1, key.len() + val_bytes).await;
@@ -282,6 +294,10 @@ impl Parser {
             }
         }
         for shared in staged_strings {
+            budget.consume(1, 0).await;
+            drop(shared);
+        }
+        for shared in staged_bytes {
             budget.consume(1, 0).await;
             drop(shared);
         }
@@ -578,20 +594,31 @@ async fn update_log_attributes<'a>(
         ByteColBudget::new(),
     );
 
+    let mut preserved_existing: HashSet<(u16, &'a str)> = HashSet::new();
+
     if let Some(existing) = existing_attrs
         && existing.num_rows() > 0
         && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty)
     {
-        let overridden_cap: usize = candidates.iter().map(|c| c.attributes.len()).sum();
-        let mut overridden: HashSet<(u16, &str)> = HashSet::with_capacity(overridden_cap);
+        let explicit_cap: usize = candidates.iter().map(|c| c.explicit_attrs).sum();
+        let unpacked_cap: usize = candidates
+            .iter()
+            .map(|c| c.attributes.len() - c.explicit_attrs)
+            .sum();
+        let mut overridden: HashSet<(u16, &str)> = HashSet::with_capacity(explicit_cap);
+        let mut unpacked_keys: HashSet<(u16, &str)> = HashSet::with_capacity(unpacked_cap);
         for (row, candidate) in candidates.iter().enumerate() {
             if candidate.attributes.is_empty() {
                 continue;
             }
             let parent_id = row_ids[row].expect("assigned parent id");
-            for (key, _) in &candidate.attributes {
+            for (idx, (key, _)) in candidate.attributes.iter().enumerate() {
                 budget.consume(1, 0).await;
-                let _ = overridden.insert((parent_id, key.as_ref()));
+                if idx < candidate.explicit_attrs {
+                    let _ = overridden.insert((parent_id, key.as_ref()));
+                } else {
+                    let _ = unpacked_keys.insert((parent_id, key.as_ref()));
+                }
             }
         }
 
@@ -652,6 +679,9 @@ async fn update_log_attributes<'a>(
             };
             if overridden.contains(&(parent_id, key)) {
                 continue;
+            }
+            if unpacked_keys.contains(&(parent_id, key)) {
+                let _ = preserved_existing.insert((parent_id, key));
             }
             let value_type = AttributeValueType::try_from(raw_type)
                 .map_err(|_| compute_err(format!("unsupported LogAttrs value type {raw_type}")))?;
@@ -722,6 +752,10 @@ async fn update_log_attributes<'a>(
             budget.consume(1, 0).await;
             let _ = entry;
         }
+        for entry in unpacked_keys {
+            budget.consume(1, 0).await;
+            let _ = entry;
+        }
     }
 
     for (row, candidate) in candidates.iter().enumerate() {
@@ -729,10 +763,16 @@ async fn update_log_attributes<'a>(
             continue;
         }
         let parent_id = row_ids[row].expect("assigned parent id");
-        builder.append_parent_id_n(&parent_id, candidate.attributes.len());
-        for (key, value) in &candidate.attributes {
+        for (idx, (key, value)) in candidate.attributes.iter().enumerate() {
+            if idx >= candidate.explicit_attrs
+                && preserved_existing.contains(&(parent_id, key.as_ref()))
+            {
+                budget.consume(1, 0).await;
+                continue;
+            }
             key_budget.record(key.as_bytes())?;
             budget.consume(1, key.len()).await;
+            builder.append_parent_id(&parent_id);
             builder.append_key(key.as_ref());
             match value {
                 AttrValue::Str(s) => {
@@ -743,8 +783,22 @@ async fn update_log_attributes<'a>(
                 AttrValue::Int(v) => builder.any_values_builder.append_int(*v),
                 AttrValue::Double(v) => builder.any_values_builder.append_double(*v),
                 AttrValue::Bool(v) => builder.any_values_builder.append_bool(*v),
+                AttrValue::Map(b) => {
+                    ser_budget.record(b.as_ref())?;
+                    budget.consume(0, b.len()).await;
+                    builder.any_values_builder.append_map(b.as_ref());
+                }
+                AttrValue::Slice(b) => {
+                    ser_budget.record(b.as_ref())?;
+                    budget.consume(0, b.len()).await;
+                    builder.any_values_builder.append_slice(b.as_ref());
+                }
             }
         }
+    }
+    for entry in preserved_existing {
+        budget.consume(1, 0).await;
+        let _ = entry;
     }
 
     let attrs_batch = builder.finish().map_err(arrow_error)?;
@@ -1261,9 +1315,10 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
-    fn cand(k: &str, v: AttrValue<Rc<str>>) -> StagedCandidate {
+    fn cand(k: &str, v: AttrValue<Rc<str>, Rc<[u8]>>) -> StagedCandidate {
         StagedCandidate {
             attributes: vec![(Rc::from(k), v)],
+            explicit_attrs: 1,
             ..StagedCandidate::default()
         }
     }
@@ -1563,12 +1618,15 @@ mod tests {
         }
     }
 
-    /// Scenario: Many rows unpack identical JSON attribute keys and repeated string values.
-    /// Guarantees: Staging interns attribute keys and repeated string values into single shared `Rc<str>` allocations.
+    /// Scenario: Many rows unpack identical JSON attribute keys, string values, and nested maps/arrays.
+    /// Guarantees: Staging interns attribute keys, repeated string values, and CBOR map/slice bytes into single shared `Rc` allocations.
     #[tokio::test(flavor = "current_thread")]
     async fn stage_candidates_shares_attribute_string_allocations() {
         let rows = 32;
-        let strings = StringArray::from(vec![r#"{"service":"checkout","env":"prod"}"#; rows]);
+        let strings = StringArray::from(vec![
+            r#"{"service":"checkout","meta":{"k":"v"},"tags":["a","b"]}"#;
+            rows
+        ]);
         let body = StructArray::from(vec![
             (
                 Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
@@ -1603,19 +1661,26 @@ mod tests {
             .unwrap();
         assert!(updated.attributes);
         let mut key_ptrs = HashSet::new();
-        let mut val_ptrs = HashSet::new();
+        let mut str_ptrs = HashSet::new();
+        let mut bytes_ptrs = HashSet::new();
         for candidate in &candidates {
-            assert_eq!(candidate.attributes.len(), 2);
+            assert_eq!(candidate.attributes.len(), 3);
             for (k, v) in &candidate.attributes {
                 let _ = key_ptrs.insert(k.as_ptr());
-                let AttrValue::Str(s) = v else {
-                    panic!("expected string attribute");
-                };
-                let _ = val_ptrs.insert(s.as_ptr());
+                match v {
+                    AttrValue::Str(s) => {
+                        let _ = str_ptrs.insert(s.as_ptr());
+                    }
+                    AttrValue::Map(b) | AttrValue::Slice(b) => {
+                        let _ = bytes_ptrs.insert(b.as_ptr());
+                    }
+                    other => panic!("unexpected attr value: {other:?}"),
+                }
             }
         }
-        assert_eq!(key_ptrs.len(), 2);
-        assert_eq!(val_ptrs.len(), 2);
+        assert_eq!(key_ptrs.len(), 3);
+        assert_eq!(str_ptrs.len(), 1);
+        assert_eq!(bytes_ptrs.len(), 2);
     }
 
     /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16::MAX distinct entries.

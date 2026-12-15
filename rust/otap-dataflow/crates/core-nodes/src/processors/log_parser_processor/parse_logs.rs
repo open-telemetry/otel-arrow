@@ -28,20 +28,26 @@ pub(super) enum DataError {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum AttrValue<S = String> {
+pub(super) enum AttrValue<S = String, B = Vec<u8>> {
     Str(S),
     Int(i64),
     Double(f64),
     Bool(bool),
+    Map(B),
+    Slice(B),
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Candidate<S = String> {
+pub(super) struct Candidate<S = String, B = Vec<u8>> {
     pub body: Option<S>,
     pub timestamp: Option<u64>,
     pub severity: Option<(S, u8)>,
     pub fallback: bool,
-    pub attributes: Vec<(S, AttrValue<S>)>,
+    pub attributes: Vec<(S, AttrValue<S, B>)>,
+    /// Number of leading `attributes` entries produced by explicit `attributes.mapping`
+    /// rules (which overwrite existing attributes). Remaining entries come from
+    /// `attributes.unpack_all` and preserve existing attributes on key collision.
+    pub explicit_attrs: usize,
 }
 
 /// Lazy DFA cache capacity for non-onepass regex patterns.
@@ -60,6 +66,7 @@ pub(super) struct Parser {
     csv_workspace: RefCell<Option<Box<CsvWorkspace>>>,
     sources: Vec<Vec<String>>,
     regex_attr_groups: Vec<(usize, String)>,
+    regex_explicit_attr_count: usize,
     json_attr_mappings: Vec<(Vec<String>, String)>,
     json_unpack_all: bool,
     json_skip_keys: HashSet<String>,
@@ -88,6 +95,7 @@ impl Parser {
             (None, 0)
         };
         let mut regex_attr_groups = Vec::new();
+        let mut regex_explicit_attr_count = 0;
         if let Some(regex) = &regex {
             let group_info = regex.group_info();
             let group_index = |name: &str| {
@@ -102,6 +110,7 @@ impl Parser {
                 for (source, target) in &attrs.mapping {
                     regex_attr_groups.push((group_index(source)?, target.clone()));
                 }
+                regex_explicit_attr_count = regex_attr_groups.len();
                 for excluded in &attrs.exclude {
                     let _ = group_index(excluded)?;
                 }
@@ -175,6 +184,7 @@ impl Parser {
             csv_workspace: RefCell::new(None),
             sources,
             regex_attr_groups,
+            regex_explicit_attr_count,
             json_attr_mappings,
             json_unpack_all,
             json_skip_keys,
@@ -230,8 +240,10 @@ impl Parser {
         if self.config.attributes.is_none() {
             return Some(0);
         }
-        let slot_size = size_of::<(String, AttrValue)>()
-            .max(size_of::<(std::rc::Rc<str>, AttrValue<std::rc::Rc<str>>)>());
+        let slot_size = size_of::<(String, AttrValue)>().max(size_of::<(
+            std::rc::Rc<str>,
+            AttrValue<std::rc::Rc<str>, std::rc::Rc<[u8]>>,
+        )>());
         fn sum_key_lens<T>(items: &[(T, String)]) -> Option<usize> {
             items
                 .iter()
@@ -243,14 +255,14 @@ impl Parser {
                 let mappings = self.json_attr_mappings.len();
                 let slots = mappings.checked_add(if self.json_unpack_all { entries } else { 0 })?;
                 let keys = sum_key_lens(&self.json_attr_mappings)?;
-                // Each JSON float node can expand up to 24 bytes when re-serialized via ryu;
-                // strings and punctuation never exceed raw JSON input bytes.
-                let float_exp = entries.checked_mul(24)?;
+                // Each JSON node encoded to CBOR adds at most 9 bytes for float64 plus a
+                // key/string length header (<= 7 bytes over JSON quotes), bounded by 24 bytes/entry.
+                let node_exp = entries.checked_mul(24)?;
                 let passes = mappings.checked_add(usize::from(self.json_unpack_all))?;
-                let output = passes.checked_mul(input_len.checked_add(float_exp)?)?;
-                // Cover reusable json_buf growth on float-heavy containers while keeping 1 MiB
-                // unpack_all configs within the 8 MiB default scratch budget.
-                let buf_overhead = float_exp.checked_mul(2 * usize::from(passes > 0))?;
+                let output = passes.checked_mul(input_len.checked_add(node_exp)?)?;
+                // Cover reusable CBOR scratch buffer growth while keeping 1 MiB unpack_all
+                // configs within the 8 MiB default scratch budget.
+                let buf_overhead = node_exp.checked_mul(2 * usize::from(passes > 0))?;
                 slots
                     .checked_mul(slot_size)?
                     .checked_add(keys)?
@@ -275,16 +287,23 @@ impl Parser {
         event: u64,
         observed: u64,
     ) -> Result<Candidate, DataError> {
-        self.parse_with(input, event, observed, &mut str::to_owned)
+        self.parse_with(
+            input,
+            event,
+            observed,
+            &mut str::to_owned,
+            &mut <[u8]>::to_vec,
+        )
     }
 
-    pub(super) fn parse_with<S: Default>(
+    pub(super) fn parse_with<S: Default, B>(
         &self,
         input: &str,
         event: u64,
         observed: u64,
-        intern: &mut impl FnMut(&str) -> S,
-    ) -> Result<Candidate<S>, DataError> {
+        intern_str: &mut impl FnMut(&str) -> S,
+        intern_bytes: &mut impl FnMut(&[u8]) -> B,
+    ) -> Result<Candidate<S, B>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
         }
@@ -311,10 +330,15 @@ impl Parser {
                     |index| document.lookup(&self.sources[index]),
                     event,
                     observed,
-                    intern,
+                    intern_str,
                 )?;
                 if !self.json_attr_mappings.is_empty() || self.json_unpack_all {
-                    self.extract_json_attributes(&document, &mut candidate.attributes, intern);
+                    self.extract_json_attributes(
+                        &document,
+                        &mut candidate,
+                        intern_str,
+                        intern_bytes,
+                    );
                 }
                 Ok(candidate)
             }
@@ -339,16 +363,21 @@ impl Parser {
                     },
                     event,
                     observed,
-                    intern,
+                    intern_str,
                 )?;
                 if !self.regex_attr_groups.is_empty() {
                     candidate.attributes.reserve(self.regex_attr_groups.len());
-                    for (group_index, target_key) in &self.regex_attr_groups {
+                    for (idx, (group_index, target_key)) in
+                        self.regex_attr_groups.iter().enumerate()
+                    {
                         if let Some(span) = captures.get_group(*group_index) {
                             candidate.attributes.push((
-                                intern(target_key.as_str()),
-                                AttrValue::Str(intern(&input[span.start..span.end])),
+                                intern_str(target_key.as_str()),
+                                AttrValue::Str(intern_str(&input[span.start..span.end])),
                             ));
+                            if idx < self.regex_explicit_attr_count {
+                                candidate.explicit_attrs += 1;
+                            }
                         }
                     }
                 }
@@ -363,7 +392,7 @@ impl Parser {
                     .ok_or(DataError::Extraction)?
                     .as_bytes()[0];
                 if input.is_empty() && columns.len() == 1 {
-                    return self.map(|_| Ok(Some("")), event, observed, intern);
+                    return self.map(|_| Ok(Some("")), event, observed, intern_str);
                 }
                 let fields = validate_csv(input, delimiter)?;
                 if fields > self.config.limits.max_entries.get() {
@@ -415,20 +444,27 @@ impl Parser {
                     },
                     event,
                     observed,
-                    intern,
+                    intern_str,
                 )
             }
         }
     }
 
-    fn map<'input, S: Default>(
+    fn map<'input, S: Default, B>(
         &self,
         mut lookup: impl FnMut(usize) -> Result<Option<&'input str>, ()>,
         event: u64,
         observed: u64,
         intern: &mut impl FnMut(&str) -> S,
-    ) -> Result<Candidate<S>, DataError> {
-        let mut result = Candidate::default();
+    ) -> Result<Candidate<S, B>, DataError> {
+        let mut result = Candidate {
+            body: None,
+            timestamp: None,
+            severity: None,
+            fallback: false,
+            attributes: Vec::new(),
+            explicit_attrs: 0,
+        };
         let mut index = 0;
         let body = if self.config.body.is_some() {
             let value = lookup(index)
@@ -471,29 +507,40 @@ impl Parser {
         Ok(result)
     }
 
-    fn extract_json_attributes<S>(
+    fn extract_json_attributes<S, B>(
         &self,
         document: &json::Document,
-        attributes: &mut Vec<(S, AttrValue<S>)>,
-        intern: &mut impl FnMut(&str) -> S,
+        candidate: &mut Candidate<S, B>,
+        intern_str: &mut impl FnMut(&str) -> S,
+        intern_bytes: &mut impl FnMut(&[u8]) -> B,
     ) {
-        attributes.reserve(
+        candidate.attributes.reserve(
             self.json_attr_mappings.len()
                 + document.top_level_count * usize::from(self.json_unpack_all),
         );
-        let mut json_buf = Vec::new();
+        let mut scratch_buf = Vec::new();
         for (tokens, target_key) in &self.json_attr_mappings {
-            if let Some(value) = document.lookup_attr_with(tokens, &mut json_buf, intern) {
-                attributes.push((intern(target_key.as_str()), value));
+            if let Some(value) =
+                document.lookup_attr_with(tokens, &mut scratch_buf, intern_str, intern_bytes)
+            {
+                candidate
+                    .attributes
+                    .push((intern_str(target_key.as_str()), value));
             }
         }
+        candidate.explicit_attrs = candidate.attributes.len();
         if self.json_unpack_all {
             for (key, node_index) in document.top_level_entries() {
                 if key.is_empty() || self.json_skip_keys.contains(key) {
                     continue;
                 }
-                if let Some(value) = document.node_to_attr_with(node_index, &mut json_buf, intern) {
-                    attributes.push((intern(key), value));
+                if let Some(value) = document.node_to_attr_with(
+                    node_index,
+                    &mut scratch_buf,
+                    intern_str,
+                    intern_bytes,
+                ) {
+                    candidate.attributes.push((intern_str(key), value));
                 }
             }
         }
@@ -1044,6 +1091,7 @@ mod tests {
                     severity: Some((severity.0.into(), severity.1)),
                     fallback: false,
                     attributes: Vec::new(),
+                    explicit_attrs: 0,
                 }),
                 "{format}"
             );
@@ -1619,19 +1667,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(present.body.as_deref(), Some("hi"));
+        assert_eq!(present.explicit_attrs, 3);
+        let present_map: BTreeMap<_, _> = present.attributes.into_iter().collect();
         assert_eq!(
-            present.attributes.into_iter().collect::<BTreeMap<_, _>>(),
-            BTreeMap::from([
-                ("dst".into(), AttrValue::Str("renamed".into())),
-                ("foo".into(), AttrValue::Str("mapped".into())),
-                ("keep".into(), AttrValue::Bool(true)),
-                (
-                    "nested".into(),
-                    AttrValue::Str(r#"{"msg":"hi","foo":"mapped"}"#.into())
-                ),
-                ("slash.key".into(), AttrValue::Str("val".into())),
-            ])
+            present_map.get("dst"),
+            Some(&AttrValue::Str("renamed".into()))
         );
+        assert_eq!(
+            present_map.get("foo"),
+            Some(&AttrValue::Str("mapped".into()))
+        );
+        assert_eq!(present_map.get("keep"), Some(&AttrValue::Bool(true)));
+        assert_eq!(
+            present_map.get("slash.key"),
+            Some(&AttrValue::Str("val".into()))
+        );
+        let Some(AttrValue::Map(nested_cbor)) = present_map.get("nested") else {
+            panic!("expected native Map for nested object: {present_map:?}");
+        };
+        assert_eq!(present_map.len(), 5);
+        assert!(!nested_cbor.is_empty());
         // Absent mapped pointer keeps target key "foo" reserved (matching regex) and skips null "src".
         let absent = parser
             .parse(
@@ -1640,13 +1695,11 @@ mod tests {
                 0,
             )
             .unwrap();
-        assert_eq!(
-            absent.attributes.into_iter().collect::<BTreeMap<_, _>>(),
-            BTreeMap::from([
-                ("keep".into(), AttrValue::Int(1)),
-                ("nested".into(), AttrValue::Str(r#"{"msg":"hi"}"#.into())),
-            ])
-        );
+        assert_eq!(absent.explicit_attrs, 0);
+        let absent_map: BTreeMap<_, _> = absent.attributes.into_iter().collect();
+        assert_eq!(absent_map.get("keep"), Some(&AttrValue::Int(1)));
+        assert!(matches!(absent_map.get("nested"), Some(AttrValue::Map(_))));
+        assert_eq!(absent_map.len(), 2);
     }
 
     /// Scenario: Regex combines unpack_all, skip_consumed=false, and explicit mapping colliding with another named capture.
@@ -1664,6 +1717,7 @@ mod tests {
         let parser = Parser::new(serde_json::from_value(cfg).unwrap()).unwrap();
         let matched = parser.parse("alpha beta gamma hello", 0, 0).unwrap();
         assert_eq!(matched.body.as_deref(), Some("hello"));
+        assert_eq!(matched.explicit_attrs, 2);
         assert_eq!(
             matched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
             BTreeMap::from([
@@ -1673,6 +1727,7 @@ mod tests {
             ])
         );
         let unmatched = parser.parse("beta gamma world", 0, 0).unwrap();
+        assert_eq!(unmatched.explicit_attrs, 1);
         assert_eq!(
             unmatched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
             BTreeMap::from([
@@ -1691,16 +1746,26 @@ mod tests {
             r#"{"message":"drop-me-ts","ts":"bad","sev":"INFO"}"#,
             r#"{"message":"drop-me-sev","ts":"1970-01-01T00:00:02Z","sev":"UNKNOWN"}"#,
         ] {
-            let mut interned = 0usize;
+            let mut interned_str = 0usize;
+            let mut interned_bytes = 0usize;
             assert!(
                 parser
-                    .parse_with(input, 0, 0, &mut |s| {
-                        interned += 1;
-                        s.to_owned()
-                    })
+                    .parse_with(
+                        input,
+                        0,
+                        0,
+                        &mut |s| {
+                            interned_str += 1;
+                            s.to_owned()
+                        },
+                        &mut |b| {
+                            interned_bytes += 1;
+                            b.to_vec()
+                        },
+                    )
                     .is_err()
             );
-            assert_eq!(interned, 0, "{input}");
+            assert_eq!(interned_str + interned_bytes, 0, "{input}");
         }
     }
 }
