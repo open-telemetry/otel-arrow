@@ -17,3 +17,6 @@
 
 # contrib/data_engine CI uses a committed resolution for reproducible checks.
 !/contrib/data_engine/Cargo.lock
+
+# Standalone WASM guest plugins are built with --locked in CI.
+!/otap-dataflow/crates/wasm-host/plugins/*/Cargo.lock

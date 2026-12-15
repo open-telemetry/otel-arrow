@@ -51,6 +51,7 @@ pub struct BindingBatch<'a, P, C> {
     cancelled: C,
     failure: Option<Failure>,
     handoff_expired: bool,
+    all_roots: bool,
 }
 
 impl<P: MatchPolicy> Scanner<P> {
@@ -60,9 +61,32 @@ impl<P: MatchPolicy> Scanner<P> {
     pub fn binding_batch<'a, C: FnMut() -> bool>(
         &'a mut self,
         budget: &'a ProbeBudget,
+        cancelled: C,
+    ) -> Result<BindingBatch<'a, P, C>, BindingBatchError<'a>> {
+        self.binding_batch_inner(None, budget, cancelled)
+    }
+
+    /// Positive candidate evidence needs its applicable include roots and every
+    /// exclusion mapping. Missing unrelated includes still invalidate inventory,
+    /// but cannot veto an independently validated candidate. No negative binding
+    /// conclusion is authorized by this narrower context.
+    #[cfg(feature = "experimental-filelog")]
+    pub(crate) fn candidate_batch<'a, C: FnMut() -> bool>(
+        &'a mut self,
+        path: &Path,
+        budget: &'a ProbeBudget,
+        cancelled: C,
+    ) -> Result<BindingBatch<'a, P, C>, BindingBatchError<'a>> {
+        self.binding_batch_inner(Some(path), budget, cancelled)
+    }
+
+    fn binding_batch_inner<'a, C: FnMut() -> bool>(
+        &'a mut self,
+        candidate: Option<&Path>,
+        budget: &'a ProbeBudget,
         mut cancelled: C,
     ) -> Result<BindingBatch<'a, P, C>, BindingBatchError<'a>> {
-        if let Err(failure) = self.refresh_binding_roots(&mut cancelled) {
+        if let Err(failure) = self.refresh_binding_roots(candidate, &mut cancelled) {
             return Err(BindingBatchError {
                 reason: failure.reason,
                 errno: failure.errno,
@@ -79,6 +103,7 @@ impl<P: MatchPolicy> Scanner<P> {
             cancelled,
             failure: None,
             handoff_expired: false,
+            all_roots: candidate.is_none(),
         })
     }
 
@@ -94,13 +119,14 @@ impl<P: MatchPolicy> Scanner<P> {
     ) -> Result<(), InvalidBindingPath> {
         // A single request always has a consumer, so preserve its combined
         // result. Multi-request callers receive root failures at construction.
-        let failure = self.refresh_binding_roots(&mut cancelled).err();
+        let failure = self.refresh_binding_roots(None, &mut cancelled).err();
         let mut batch = BindingBatch {
             scanner: self,
             budget,
             cancelled,
             failure,
             handoff_expired: false,
+            all_roots: true,
         };
         consume(batch.check(path, expected_parent)?);
         Ok(())
@@ -108,9 +134,14 @@ impl<P: MatchPolicy> Scanner<P> {
 
     fn refresh_binding_roots(
         &mut self,
+        candidate: Option<&Path>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Failure> {
         for (index, root) in self.config.include_roots.iter().enumerate() {
+            if candidate.is_some_and(|path| !path.starts_with(root)) {
+                self.binding_roots[index].clear();
+                continue;
+            }
             if cancelled() {
                 return Err(Failure::coverage(ScanReason::Cancelled, None));
             }
@@ -390,7 +421,8 @@ impl<P: MatchPolicy, C: FnMut() -> bool> BindingBatch<'_, P, C> {
             BindingCheck {
                 observation: &scanner.batch[0],
                 parent,
-                context_valid: scope == BindingScope::Binding
+                context_valid: self.all_roots
+                    && scope == BindingScope::Binding
                     && parent.is_some()
                     && parent == expected_parent,
                 scope,

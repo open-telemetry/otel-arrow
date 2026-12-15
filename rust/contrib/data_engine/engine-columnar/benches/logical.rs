@@ -9,15 +9,11 @@ mod benchmark_engine {
 
 use benchmark_engine::*;
 
-use std::{cell::RefCell, collections::HashMap, hint::black_box};
+use std::{collections::HashMap, hint::black_box};
 
 use arrow::array::BooleanArray;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use otel_arrow_contrib_data_engine_expressions::{
-    AndLogicalExpression, BooleanScalarExpression, LogicalExpression, NullScalarExpression,
-    OrLogicalExpression, PipelineExpression, QueryLocation, ScalarExpression,
-    StaticScalarExpression,
-};
+use otel_arrow_contrib_data_engine_expressions::*;
 
 mod common;
 
@@ -34,7 +30,6 @@ fn operand(name: &str, scalar: Option<Option<bool>>) -> LogicalExpression {
 }
 
 fn bench_logical(c: &mut Criterion) {
-    let pipeline = PipelineExpression::default();
     for is_and in [true, false] {
         let mut group = c.benchmark_group(if is_and { "logical/and" } else { "logical/or" });
         for rows in [65, common::ROWS] {
@@ -105,25 +100,20 @@ fn bench_logical(c: &mut Criterion) {
                         Dictionary::new_boolean(DictionaryKeyType::Int32, right),
                     ),
                 ]));
-                let diagnostics = RefCell::new(Vec::new());
-                let context = execution_context::ExecutionContext::new(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    &diagnostics,
-                    &pipeline,
-                    Some(records),
-                );
+                let fixture = common::BenchmarkContext::default();
+                let context = fixture.context(ColumnarEngineDiagnosticLevel::Warn, records);
                 common::assert_logical_output(
                     logical_expressions::execute_logical_expression(&context, &expression),
                     &expected,
                 );
-                common::assert_diagnostics(&diagnostics, &[]);
+                fixture.assert_diagnostics(&[]);
                 group.bench_function(BenchmarkId::new(name, rows), |b| {
                     b.iter(|| {
                         black_box(logical_expressions::execute_logical_expression(
                             black_box(&context),
                             black_box(&expression),
                         ));
-                        diagnostics.borrow_mut().clear();
+                        fixture.clear_diagnostics();
                     });
                 });
             }

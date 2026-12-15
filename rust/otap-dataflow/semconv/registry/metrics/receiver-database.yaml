@@ -144,6 +144,22 @@ metrics:
       - otap.node
       - otap.node.custom
       metric_set: receiver.database
+- name: receiver.database.retained.bytes
+  brief: Encoded payload bytes retained for delivery or replay until a matching ACK.
+  instrument: gauge
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.database
 - name: receiver.database.rows.sent
   brief: Database rows sent downstream.
   instrument: counter
