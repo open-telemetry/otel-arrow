@@ -95,6 +95,24 @@ two edge means gives `8`. See the [merge table] for other metric kinds.
 
 [merge table]: https://github.com/jmacd/otel-arrow/blob/730e79cdb77086d292c7db042798027ca7814714/rust/otap-dataflow/docs/metrics-integrator/accumulators.md#the-merge-table
 
+## Counting SDKs that report by push
+
+How many of the SDK instances we expect are reporting? A discovery writer
+publishes a **target roster** after relabeling. Each SDK independently
+reports a heartbeat. The integrator preserves the roster's membership
+changes and the SDKs' observation times. A [recording rule] starts with the
+roster and left joins the evidence, so it can name a target that never sent
+a point.
+
+Suppose the roster selects `a`, `b` and `c` at second 0. Only `a` and `b`
+report, both at second 20. With a 30-second deadline and both inputs covered,
+the rule records `up` levels `1, 1, 0` at second 30. At second 50 neither
+heartbeat is in `(20,50]`: the sum is now zero. The evaluator advanced time
+without receiving another SDK point. At either instant, sum the levels
+across distinct subjects, even if two jobs select the same subject.
+
+[recording rule]: https://github.com/open-telemetry/otel-arrow/pull/5150
+
 ## Extending OpenTelemetry Metrics data model
 
 This RFC proposes the following point flags and attribute conventions.
@@ -191,7 +209,7 @@ same snapshot.
 
 A **cursor** records how far a reader has read. A reader can request a
 point-in-time value or an incremental update since its saved cursor.
-For a sum, each `__temporal` revision represents the total since
+For a cumulative sum, each `__temporal` revision represents the total since
 the start of the series epoch. A delta reader gets `new_value - old_value`,
 the same calculation a Metrics SDK uses to convert cumulative observations
 of an asynchronous counter to delta. Here the reader supplies the
@@ -214,6 +232,20 @@ becomes visible when the integrator publishes the corresponding result.
 A scrape reads one published snapshot from start to finish, even if a
 newer one appears mid-response. Scraping neither closes a window nor
 advances another reader's cursor.
+
+Return **coverage** with a snapshot, including scopes with no points. A
+reader can distinguish an intake that processed an empty interval from one
+whose progress is unknown. In the `up` example, the rule needs both roster
+and reporting-path coverage to infer a missed deadline. A point flag alone
+cannot describe a source that has never emitted a point.
+
+One correction can affect several series. Suppose a late roster revision
+reassigns seven errors in the same minute from blue to green. Publish the
+change from `(12,6)` to `(5,13)` in one snapshot. `__temporal` orders each
+series' revisions; the snapshot makes both replacements visible together.
+A revision-aware reader must also handle withdrawal of a group that loses
+its last member. Removing seven from blue is a correction to the old result,
+not a negative counter measurement in the next minute.
 
 ### Cluster and global aggregation during a WAN outage
 
@@ -299,9 +331,9 @@ its signal-writer identity to ensure inputs are not counted
 twice. When data arrives from SDKs sending directly, single-writer is
 presumed.
 
-Resolve each writer's contributions **before** dropping its identity. A
-delta sum supplies the change for its interval; a cumulative sum is
-differenced against that writer's own baseline. Two writers can each
+Resolve each writer's contributions **before** dropping its identity. For
+interval changes, a delta sum supplies the change directly; a cumulative
+sum is differenced against that writer's own baseline. Two writers can each
 contribute `7`. A retry of one writer's point, with the same series,
 start and end timestamps, revision (if present), value and flags, adds
 nothing. A newer revision can leave the value unchanged but end the series.
@@ -381,18 +413,19 @@ leave a reader observing a gap instead.
 
 ### Entities
 
-The rules for aggregation outlined here are meant to safely remove
-input timeseries identity and produce new timeseries identity with
-aggregated output timeseries identity. OpenTelemetry distinguishes
-between identitying and descriptive attributes in its [Entities data
-model][ENTITIES].
+OpenTelemetry distinguishes identifying and descriptive attributes in
+its [Entities data model][ENTITIES]. Configure which entities identify
+each writer. Resolve contributions before aggregating away their identity.
 
-Integrator supports a configurable set of recognized entities it will
-use to associate with a single-writer. In general, it is not safe to
-remove identifying attributes without aggregation. However, it always
-safe to remove descriptive attributes from metric timeseries, even on
-arrival since by definition removing a descriptive property should not
-cause an identity conflict.
+Distinguish the **writer** producing a stream, the **subject** it describes
+and the **output series** retained after aggregation. Discovery and an SDK
+are different writers describing the same pod. A process restart changes
+the SDK's epoch; it need not change the expected subject.
+
+Dropping a descriptive attribute can preserve writer identity yet lose a
+dimension needed by a reader. Keep or recover the subject's contributions
+and applicable descriptions for as long as attribution can be revised.
+The blue total of twelve alone cannot tell us which seven errors to move.
 
 When stored in a metric snapshot, the complete identity for data
 points is defined by point resource and/or point scope attribute
@@ -485,9 +518,16 @@ epoch, respecting any explicit `END_OF_SERIES`.
 
 ### Counter interpolation
 
+Spatial additivity does not prescribe interpolation. For a declared
+membership indicator, a cumulative non-monotonic Sum reports a step:
+the first `1` establishes presence immediately and `0` closes it. With
+continuous coverage, an open at 12:00 and close at 12:04 give `1` at
+12:02. Preserve the effective transition times. A recorded `up` is also
+a level, evaluated at each scheduled boundary; a missed evaluation is a gap.
+
 OpenTelemetry Counters and UpDownCounters produce monotonic and non-monotonic
-sums, respectively, in either cumulative or delta form. When an input interval
-crosses an output window boundary, linear interpolation allocates its change
+sums, respectively, in either cumulative or delta form. When allocating
+interval changes across a window boundary, linear interpolation splits them
 in proportion to the time spent on each side. For cumulative input, use the
 reading at the boundary if present; otherwise, interpolate between the
 immediately preceding and following observations in the same series epoch.
