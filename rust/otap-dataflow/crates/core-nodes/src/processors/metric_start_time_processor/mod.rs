@@ -461,8 +461,10 @@ impl SubtractInitialEngine {
         now: Instant,
     ) -> Result<BatchAdjustStats, PdataError> {
         self.cache.maybe_clear_stale(now);
+        // Sweep before processing so expired entries are evicted rather than resurrected
+        // and entries observed in the GC-triggering batch retain their mark for the next cycle.
+        self.cache.maybe_gc(now);
         if !self.scan_and_index_metrics(records)? {
-            self.cache.maybe_gc(now);
             return Ok(BatchAdjustStats::default());
         }
 
@@ -476,7 +478,6 @@ impl SubtractInitialEngine {
             self.prune_empty_metrics(records)?;
         }
 
-        self.cache.maybe_gc(now);
         Ok(stats)
     }
 
@@ -3312,6 +3313,61 @@ mod tests {
             make("svc-a", 0, 90_000_000, post, 99),
             (1, 0, 0),
             None,
+        );
+    }
+
+    /// Scenario: Series A is unmarked at t1 by a batch for series B, then B arrives after the next GC cycle triggered by series C, while A returns after a gap between gc_interval and 2 * gc_interval.
+    /// Guarantees: Pre-processing GC preserves series seen in the GC-triggering batch across the next sweep and evicts unmarked stale series instead of resurrecting them.
+    #[test]
+    fn test_pre_processing_gc_prevents_resurrection_and_premature_eviction() {
+        let mut proc = test_processor(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let make = |svc: &str, st: u64, ts: u64, val: i64| {
+            metrics_batch(
+                vec![kv_str("service.name", svc)],
+                vec![sum_metric(
+                    "requests_total",
+                    CUM,
+                    vec![num_dp(st, ts, vec![], val)],
+                )],
+            )
+        };
+
+        // 1. Seed svc-a at t0.
+        assert_step(
+            &mut proc,
+            t0,
+            make("svc-a", 0, 10_000_000, 10),
+            (1, 0, 0),
+            None,
+        );
+
+        // 2. At t1 = t0 + 61s, svc-b triggers sweep 1 (unmarking svc-a) and then seeds svc-b (marked).
+        let t1 = t0 + Duration::from_secs(61);
+        assert_step(
+            &mut proc,
+            t1,
+            make("svc-b", 0, 20_000_000, 20),
+            (1, 0, 0),
+            None,
+        );
+
+        // 3. At t2 = t1 + 89s (150s since svc-a was seen; gap since t1 is > gc_interval and <= 2*gc_interval),
+        //    sweep 2 runs before processing: svc-a is evicted (drops as initial) while svc-b survives (unmarked).
+        let t2 = t1 + Duration::from_secs(89);
+        assert_step(
+            &mut proc,
+            t2,
+            make("svc-a", 0, 30_000_000, 50),
+            (1, 0, 0),
+            None,
+        );
+        assert_step(
+            &mut proc,
+            t2,
+            make("svc-b", 0, 30_000_000, 35),
+            (0, 1, 0),
+            Some(make("svc-b", 20_000_000, 30_000_000, 15)),
         );
     }
 
