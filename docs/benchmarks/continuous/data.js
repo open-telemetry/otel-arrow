@@ -1,428 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797359709019,
+  "lastUpdate": 1797360317048,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "email": "drewrelmas@gmail.com",
-            "name": "Drew Relmas",
-            "username": "drewrelmas"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "5f6277ff48f39eee0418fbe206145849a2ed8cce",
-          "message": "chore(perf): Implement target_endpoints for adopted Kubernetes pods (#4866)\n\n# Chore Summary\n\nScrape metrics from adopted Kubernetes pods through provider-owned\nlocalhost port-forwards, using the component-target contract from #4864.\n\n```text\nKubernetes adoption -> per-pod targets + named endpoints\nPrometheus -> localhost tunnel -> authenticated Kubernetes API\n                                            |\n                                    pod localhost:port\n```\n\nAdoption owns discovery, fixed pod/container identity checks and\nreusable tunnels, shared per pod/port. Scrapers stop before tunnels and\nclient access are released or replaced; caller-owned workloads stay\nrunning. Startup is bounded, and failed tunnels surface errors.\n\nPort-forwarding reaches localhost-only listeners. Proxy support could be\nadded later if needed.\n\n```yaml\nexisting:\n  kubernetes:\n    namespace: telemetry\n    label_selector: app=my-service\n    endpoints:\n      metrics:\n        port: 8080\n        path: /api/v1/metrics\nmonitoring:\n  prometheus:\n    target_endpoint: metrics\n```\n\nRequires `kubectl`, `list`/`get` on `pods`, and `pods/portforward`\naccess in the selected namespace. Local tunnels bind only to\n`127.0.0.1`.\n\n## Related issue\n\n- Closes #4789\n- Closes #4787",
-          "timestamp": "2026-11-24T19:51:37Z",
-          "tree_id": "38f74645e7c77d291eb0505c4baf40c5b8b9b998",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/5f6277ff48f39eee0418fbe206145849a2ed8cce"
-        },
-        "date": 1795553245565,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "dropped_logs_percentage",
-            "value": 0,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.90973450580324,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 65.2585308277683,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 17.915234375,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 18.4609375,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 94988.7438338557,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94988.7438338557,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.00237,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 2810913.825258038,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 3036915.3016949114,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 29.59207282680348,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": -0.019903715699911118,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 39.371187631514395,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 39.97734755860136,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 19.449609375,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 19.578125,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 94975.26227587061,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94983.26153993832,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.00184,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 1218484.1646769843,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 1141413.9426311296,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 12.828409394687286,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": 0,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.69673140463914,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 64.97895109742011,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 19.470703125,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 20.203125,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 94986.90130630985,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94986.90130630985,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.002758,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 1214910.6877640227,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 3029894.5468691187,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 12.790297094188057,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": 0,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.89217011704957,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 65.29260545905707,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 17.8859375,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 18.76171875,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 94965.2121157278,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94965.2121157278,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.001935,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 2887036.1405869187,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 3027135.202045417,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 30.400986595688106,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": -0.019926272332668304,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.90445115685553,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 65.3874194538202,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 17.94921875,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 18.78515625,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 94969.16466435645,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94951.56889525913,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.004809,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 2738724.444105019,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 1133477.9439887828,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 28.843382747325638,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": -0.019890600815415382,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 31.147821654523977,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 32.473464892152364,
-            "unit": "%",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 27.20625,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 27.7890625,
-            "unit": "MiB",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 99990.65587320866,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 94760.74460841635,
-            "unit": "logs/sec",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 20.001869,
-            "unit": "seconds",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 776373.4885308661,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 1121649.6899578106,
-            "unit": "bytes/sec",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 8.19298636517796,
-            "unit": "bytes/log",
-            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Egress Bytes Per Log"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -41998,6 +41578,426 @@ window.BENCHMARK_DATA = {
           {
             "name": "egress_bytes_per_log",
             "value": 12.820818583107817,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Egress Bytes Per Log"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1cd6b7f23040e887c06e133686be58739c50aaa7",
+          "message": "perf(log-parser): eliminate per-record String and Rc<String> staging allocations (#5024)\n\nDuring `log_parser_processor` staging, `Parser::parse()` allocates a\nheap `String` (`to_owned()`) for every extracted `body` and `severity`,\nand `stage_candidates()` wraps each body in `Rc<String>` and inserts it\ninto a `HashSet<Rc<String>>`. On high-entropy log streams (4,000-8,000\nunique lines per batch), that causes two heap allocations and a\nfull-body SipHash per row, followed by another copy into Arrow's\n`StringBuilder`.\n\nThis change replaces per-record `String`/`Rc<String>` and\n`HashSet<Rc<String>>` staging with `Copy` `StagedCandidate` entries and\n`(u32, u32)` spans:\n- `Format::Regex` and unescaped `Format::Json` (via\n`visit_borrowed_str`) stage zero-copy `(u32, u32)` byte spans directly\ninto the input Arrow string buffer (`arena.capacity() == 0`).\n- Escaped `Format::Json` and `Format::Csv` stage into a contiguous\ncontent-indexed `BodyArena` so identical decoded bodies (including\ndistinct dictionary keys or native rows differing only in ignored\nfields) retain one copy per batch; `DictionaryArray` inputs also cache\nparsed templates per dictionary key via\n`StringArrayAccessor::key_and_str_at` (bounded to `O(min(rows, keys))`),\npreserving `Timestamp`-before-`Severity` error priority and deferring\narena writes when the first row for a key fails `ObservedFallback`.\n- `severity` borrows static key references directly from\n`self.config.severity` via `get_key_value`, eliminating per-row severity\n`String` allocations.\n\n<details>\n<summary>Microbenchmarks (benchfmt.rs + benchstat: a8317eec0 vs\n3cad69181)</summary>\n\nComparing before\n([a8317eec0](https://github.com/open-telemetry/otel-arrow/commit/a8317eec064c0b7f93e288c151fbe0fb4f918901))\nvs after\n([3cad69181](https://github.com/open-telemetry/otel-arrow/commit/3cad69181f87389baafcdfd5e268837dd1ce41c4))\nusing a scratch [`benchfmt.rs`](https://github.com/bwplotka/benchfmt.rs)\n(`benchfmt::Suite` + `CountingAlloc`) harness run across 6 interleaved\n`-benchtime 500ms -count 1 -cpu 2 -benchmem` epochs:\n\n```text\ngoos: linux\ngoarch: amd64\npkg: log_parser_processor\ncpu: Intel(R) Xeon(R) CPU @ 2.20GHz\n                                                                │  before.txt   │              after.txt              │\n                                                                │    sec/op     │    sec/op     vs base               │\nParseRecord/format=regex-2                                         747.4n ±  4%   708.0n ± 44%        ~ (p=0.065 n=6)\nParseRecord/format=json_unescaped-2                                534.8n ± 23%   536.2n ± 38%        ~ (p=0.699 n=6)\nParseRecord/format=json_escaped-2                                  840.6n ± 21%   845.0n ±  4%        ~ (p=0.589 n=6)\nParseRecord/format=csv-2                                           508.5n ± 14%   510.9n ±  3%        ~ (p=0.900 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   1.624m ±  3%   1.134m ±  6%  -30.19% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2         1417.0µ ±  6%   980.6µ ±  8%  -30.80% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            1.656m ±  6%   1.416m ±  9%  -14.50% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     1.330m ±  6%   1.022m ± 25%  -23.12% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2         948.6µ ± 19%   196.3µ ±  5%  -79.31% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          1216.2µ ± 24%   199.9µ ± 34%  -83.56% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                    870.0µ ±  3%   193.1µ ± 26%  -77.81% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        2.750m ± 20%   2.666m ± 24%        ~ (p=0.093 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                 4.202m ± 19%   4.107m ±  4%   -2.28% (p=0.026 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    1.098m ± 52%   1.171m ±  7%        ~ (p=0.394 n=6)\ngeomean                                                            164.9µ         106.9µ        -35.16%\n\n                                                                │  before.txt   │               after.txt                │\n                                                                │      B/s      │      B/s        vs base                │\nParseRecord/format=regex-2                                        85.49Mi ±  4%    90.25Mi ± 31%         ~ (p=0.065 n=6)\nParseRecord/format=json_unescaped-2                               165.9Mi ± 19%    165.4Mi ± 27%         ~ (p=0.699 n=6)\nParseRecord/format=json_escaped-2                                 112.3Mi ± 17%    111.7Mi ±  3%         ~ (p=0.589 n=6)\nParseRecord/format=csv-2                                          138.8Mi ± 13%    138.1Mi ±  3%         ~ (p=0.937 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                  39.99Mi ±  3%    57.28Mi ±  6%   +43.25% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2         63.81Mi ±  6%    92.12Mi ±  8%   +44.36% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2           58.10Mi ±  5%    67.93Mi ±  9%   +16.92% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                    53.99Mi ±  6%    70.22Mi ± 20%   +30.07% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2        95.30Mi ± 16%   460.25Mi ±  5%  +382.97% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          79.09Mi ± 19%   481.32Mi ± 25%  +508.55% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                   82.51Mi ±  3%   371.75Mi ± 20%  +350.56% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2       397.4Mi ± 17%    409.9Mi ± 19%         ~ (p=0.093 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                251.2Mi ± 16%    257.1Mi ±  4%    +2.33% (p=0.026 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2   955.2Mi ± 34%    895.8Mi ±  6%         ~ (p=0.394 n=6)\ngeomean                                                           118.3Mi          182.4Mi         +54.20%\n\n                                                                │  before.txt   │                after.txt                 │\n                                                                │     B/op      │     B/op      vs base                    │\nParseRecord/format=regex-2                                           45.00 ± 0%      0.00 ± 0%  -100.00% (p=0.002 n=6)\nParseRecord/format=json_unescaped-2                                  954.0 ± 0%     909.0 ± 0%    -4.72% (p=0.002 n=6)\nParseRecord/format=json_escaped-2                                  1.022Ki ± 0%   1.018Ki ± 0%    -0.48% (p=0.002 n=6)\nParseRecord/format=csv-2                                             48.00 ± 0%     43.00 ± 0%   -10.42% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   377.5Ki ± 0%   336.8Ki ± 0%   -10.78% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2          1.256Mi ± 0%   1.216Mi ± 0%    -3.16% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            1.350Mi ± 0%   1.457Mi ± 0%    +7.98% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     383.5Ki ± 0%   493.8Ki ± 0%   +28.78% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2        1030.8Ki ± 0%   100.7Ki ± 0%   -90.23% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          1123.8Ki ± 0%   102.5Ki ± 0%   -90.88% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                   125.28Ki ± 0%   94.74Ki ± 0%   -24.38% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        4.052Mi ± 0%   3.105Mi ± 0%   -23.38% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                1126.6Ki ± 0%   161.6Ki ± 0%   -85.66% (p=0.002 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    3.966Mi ± 0%   3.023Mi ± 0%   -23.79% (p=0.002 n=6)\ngeomean                                                            86.86Ki                      ?                      ¹ ²\n¹ summaries must be >0 to compute geomean\n² ratios must be >0 to compute geomean\n\n                                                                │  before.txt  │                after.txt                │\n                                                                │  allocs/op   │  allocs/op   vs base                    │\nParseRecord/format=regex-2                                          2.000 ± 0%    0.000 ± 0%  -100.00% (p=0.002 n=6)\nParseRecord/format=json_unescaped-2                                 4.000 ± 0%    2.000 ± 0%   -50.00% (p=0.002 n=6)\nParseRecord/format=json_escaped-2                                   7.000 ± 0%    6.000 ± 0%   -14.29% (p=0.002 n=6)\nParseRecord/format=csv-2                                            2.000 ± 0%    1.000 ± 0%   -50.00% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   3196.0 ± 0%    113.0 ± 0%   -96.46% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2          5.244k ± 0%   2.161k ± 0%   -58.79% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            8.316k ± 0%   5.254k ± 0%   -36.82% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     3196.0 ± 0%    134.0 ± 0%   -95.81% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2         4207.0 ± 0%    115.0 ± 0%   -97.27% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2           7279.0 ± 0%    146.0 ± 0%   -97.99% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                    2159.0 ± 0%    106.0 ± 0%   -95.09% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        7.266k ± 0%   5.218k ± 0%   -28.19% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                2146.00 ± 0%    98.00 ± 0%   -95.43% (p=0.002 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    6.169k ± 0%   5.146k ± 0%   -16.58% (p=0.002 n=6)\ngeomean                                                             562.5                     ?                      ¹ ²\n¹ summaries must be >0 to compute geomean\n² ratios must be >0 to compute geomean\n```\n\n</details>\n\n<details>\n<summary>Verification & dhat heap profile</summary>\n\n- `cargo test -p otel-arrow-dfe-pdata --lib`: 841 passed, 0 failed\n- `cargo test -p otel-arrow-dfe-core-nodes --lib log_parser_processor`:\n60 passed, 0 failed\n- `cargo test -p otel-arrow-dfe-core-nodes --features bench --bench\nparse_logs`: all `dhat` heap-bound and cooperative scheduling assertions\npass (`format=regex` warm peak = `0` bytes; `format=csv` warm peak = `7`\nbytes; `native_batch` 1,024-row peak = `84 KB`)\n- `cargo clippy -p otel-arrow-dfe-pdata --lib --tests --no-deps -- -D\nwarnings`, `cargo clippy -p otel-arrow-dfe-core-nodes --lib --no-deps --\n-D warnings`, and `cargo clippy -p otel-arrow-dfe-core-nodes --lib\n--tests --features bench --no-deps -- -D warnings`: 0 warnings\n- `cargo fmt --all -- --check`, `make chlog-validate`, and `python3\ntools/sanitycheck.py`: clean\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-15T17:58:25Z",
+          "tree_id": "c5936755b56c2eec12576c61be5d4582d374a2fb",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/1cd6b7f23040e887c06e133686be58739c50aaa7"
+        },
+        "date": 1797360290992,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "dropped_logs_percentage",
+            "value": -0.05981830134987831,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 31.018954777143527,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 32.2364765878535,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 28.0609375,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 30.59375,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 94983.37076076638,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 95162.55448192533,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.001817,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 775718.8714417238,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 1124254.2641296615,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 8.151513751021255,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTAP-BATCH-OTAP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": 0,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.93531465374397,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 65.38217864587355,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 18.16640625,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 18.5,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 89990.45201304142,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 94989.9215693215,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.002122,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 2807099.328723349,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 3030452.977205214,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 29.551549073285546,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTLP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": -0.01992354355752468,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.90292344714119,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 65.14702836004932,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 17.716796875,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 18.078125,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 94983.5084743424,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 94983.5084743424,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.001788,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 2743447.3828716455,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 1137050.171443427,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 28.883407519240297,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTLP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": 0,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.91536287699562,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 65.1308315301391,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 16.8765625,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 17.14453125,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 95016.73018823692,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 94965.5349673108,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.001867,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 2877399.7515410664,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 3016157.544463087,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 30.299410754981057,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTLP-BATCH-OTLP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": -0.01991436816751957,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 38.80538567284142,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 39.27359926216278,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 17.43125,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 17.77734375,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 99989.53609504766,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 94990.05929029528,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.002093,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 1222193.3690244604,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 1144653.0900271018,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 12.866539700637144,
+            "unit": "bytes/log",
+            "extra": "CI 100kLRPS/OTAP-ATTR-OTAP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": 0,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.63793416588435,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 64.95137279206693,
+            "unit": "%",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 18.812890625,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 19.5,
+            "unit": "MiB",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 94990.69566135998,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 94990.69566135998,
+            "unit": "logs/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 20.001959,
+            "unit": "seconds",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 1214643.6666449388,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 3031498.7773958393,
+            "unit": "bytes/sec",
+            "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 12.786975168337753,
             "unit": "bytes/log",
             "extra": "CI 100kLRPS/OTLP-ATTR-OTAP - Egress Bytes Per Log"
           }
