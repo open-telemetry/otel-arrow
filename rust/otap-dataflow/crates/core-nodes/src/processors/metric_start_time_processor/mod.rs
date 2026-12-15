@@ -4634,14 +4634,20 @@ mod tests {
                 vec![num_dp(0, ts, vec![], v)],
             )])
         };
+        let gauge_b = one_batch(vec![
+            Metric::build()
+                .name("ineligible_gauge")
+                .data_gauge(Gauge::new(vec![num_dp(0, 15_000_000, vec![], 1)]))
+                .finish(),
+        ]);
+
+        // Seed 1 resource at t0, then drive two GC cycles via empty and gauge-only batches.
         assert_step(&mut proc, t0, idle_b(10_000_000, 50), (1, 0, 0), None);
         assert_eq!(proc.engine.cache.resource_count(), 1);
 
+        let t1 = t0 + Duration::from_secs(61);
         let mut empty = OtapArrowRecords::Metrics(Metrics::default());
-        let s_empty = proc
-            .engine
-            .process_metrics_batch(&mut empty, t0 + Duration::from_secs(10))
-            .unwrap();
+        let s_empty = proc.engine.process_metrics_batch(&mut empty, t1).unwrap();
         assert_eq!(
             (
                 s_empty.dropped_initial,
@@ -4650,9 +4656,17 @@ mod tests {
             ),
             (0, 0, 1)
         );
+
+        let t2 = t1 + Duration::from_secs(61);
+        assert_step(&mut proc, t2, gauge_b.clone(), (0, 0, 0), Some(gauge_b));
+        assert_eq!(proc.engine.cache.resource_count(), 0);
+
+        // Re-seed at t2, then jump > 2 * gc_interval to verify maybe_clear_stale evicts before processing.
+        assert_step(&mut proc, t2, idle_b(20_000_000, 60), (1, 0, 0), None);
+        assert_eq!(proc.engine.cache.resource_count(), 1);
         assert_step(
             &mut proc,
-            t0 + Duration::from_secs(121),
+            t2 + Duration::from_secs(121),
             idle_b(200_000_000, 75),
             (1, 0, 0),
             None,
