@@ -10,9 +10,9 @@ Tracking Issue: open-telemetry/otel-arrow#0000
 ## Summary
 
 The Dataflow Engine (DFE) is made of runtime components such as pipelines,
-nodes, and channels that are naturally described as entities. This RFC defines
-a DFE entity model and how the DFE communicates it through OpenTelemetry
-signals and its admin APIs.
+nodes, and channels that are naturally described as entities. This RFC defines a
+DFE entity model and how the DFE communicates it through OpenTelemetry signals
+and its admin APIs.
 
 For the sake of completeness, this RFC consolidates some information already
 present about entities in the following documents:
@@ -39,27 +39,25 @@ This model works well, but the current implementation is not without some
 shortcomings:
 
 - Relationships between entities are often modeled as new entities entirely,
-such as in the case of `NodeWithTopicAttributeSet` or
-`NodeWithProtocolAttributeSet`.
+  such as in the case of `NodeWithTopicAttributeSet` or
+  `NodeWithProtocolAttributeSet`.
 - There is a missed opportunity to assign Entities rather than Metric Sets to
-scopes. When taken together with a few modeling refactors, collapsing all
-signals for a scope into each entity yields ~45% savings in overall internal
-telemetry volume without any loss in fidelity
+  scopes. When taken together with a few modeling refactors, collapsing all
+  signals for a scope into each entity yields ~45% savings in overall internal
+  telemetry volume without any loss in fidelity
 - The full list of DFE Entities are not explicitly communicated by existing APIs
-and can only be rebuilt from telemetry signals combined with a priori knowledge
-of the DFE's Entity Model. This also extends to identifying the entity
-associated with a Signal.
+  and can only be rebuilt from telemetry signals combined with a priori
+  knowledge of the DFE's Entity Model. This also extends to identifying the
+  entity associated with a Signal.
 - Entity status information is available in a bespoke format and not exported
-through the Internal Telemetry System (ITS).
+  through the Internal Telemetry System (ITS).
 - Entity lifecycle information (creates, deletes) is unaccounted for.
 - Some entities are lacking necessary identifying information, for example a
-pipeline which is deleted and recreated under the same group and name shares
-all identifiers with the previous pipeline, even if it's completely different.
+  pipeline which is deleted and recreated under the same group and name shares
+  all identifiers with the previous pipeline, even if it's completely different.
 
 Additionally, OpenTelemetry is in the process of defining entities. The natural
 thing to do is to align the DFE model with the OTel model as much as possible.
-While the DFE model already shares some characteristics with the OTel model, 
-they are not defined in OTel entity terms.
 
 ### Goals
 
@@ -67,12 +65,12 @@ Define an efficient, simple entity model and corresponding entity APIs for the
 DFE with the following characteristics:
 
 - Entity types and their relationships are explicitly modeled and exposed for
-consumption
-- Scope and data point attributes for signals are derived via simple rules
-on the Model in a way that minimizes telemetry volume while maintaining
-information parity
+  consumption
+- Scope and data point attributes for signals are derived via simple rules on
+  the model in a way that minimizes telemetry volume while maintaining fidelity
+  of information
 - The Entity Model aligns with the OTel entity model as it exists (and is
-predicted to), to the extent possible 
+  predicted to), to the extent possible
 
 ## Guide-level explanation
 
@@ -93,8 +91,8 @@ The DFE distinguishes between two kinds of entities:
 
 The DFE entity model describes internal entities, along with the ambient
 entities they have relationships with, such as cores. The DFE keeps a registry
-of these entities. Each entity is described by a small set of common fields.
-Every other representation in this RFC (signal resources and scopes, data point
+of these entities. Each entity is described by a small set of common fields and
+every other representation in this RFC (signal resources and scopes, data point
 attributes, entity events, and the `/api/v1/entities` API) is a projection of
 these fields.
 
@@ -247,10 +245,14 @@ Data point attributes are derived exclusively from Metric Sets including:
 An attribute key may only come from one source, and may not repeat a scope
 attribute. Conflicts are rejected when the metric set is registered.
 
-For example, a channel owns its queue state and the send and receive metrics of
-each of its ports. Queue depth and capacity are reported once per channel. Each
-sending port registers the channel's sender metrics with its `node.id` and
-`port.id` as registration attributes:
+Part of this RFC is to propose changes to metric sets by moving scope attributes
+to data points which enables the merging of scopes per entity.
+
+For example, a channel should own its queue state and the send and receive
+metrics of each of its ports. Queue depth and capacity are reported once per
+channel. Each sending port registers the channel's sender metrics with its
+`node.id` and `port.id` as registration attributes which are placed on
+datapoints rather than scope.
 
 ```text
 InstrumentationScope:
@@ -368,7 +370,7 @@ the entity with the [shorter lifespan or higher
 churn][otel-relationship-placement], so that creating or deleting short-lived
 entities does not force state events for long-lived ones.
 
-The relationships in [Entity types](#entity-types) always follow this rule: a
+The relationships in [Entity types](#entity-types) generally follow this rule: a
 contained entity never outlives its container, a pipeline instance never
 outlives its core, and ports and channels share the lifetime of their pipeline
 instance.
@@ -529,11 +531,11 @@ relationships.
 Entity types are declared with an `#[entity]` attribute macro. Fields are either
 attributes or relationships, marked with their relationship type and holding the
 target's `Uid`. Attributes are tagged `#[scope]` or `#[metadata]`; the tags only
-determine how an attribute maps onto OTel signals and are not part of the
-entity itself. The `uid` itself is not declared; it is assigned by the registry.
-The `scope_uid` flag places the `uid` on scopes (see
-[Signal identity](#signal-identity)), and the `resource` flag places an entity on
-the signal resource instead of scopes.
+determine how an attribute maps onto OTel signals and are not part of the entity
+itself. The `uid` itself is not declared; it is assigned by the registry. The
+`scope_uid` flag places the `uid` on scopes (see
+[Signal identity](#signal-identity)), and the `resource` flag places an entity
+on the signal resource instead of scopes.
 
 ```rust
 #[entity(type = "engine", resource)]
@@ -633,10 +635,9 @@ impl EntityRegistry {
 - Relationship targets must be registered before the entities that reference
   them. A registered entity holds a reference on its `part_of` parent so the
   parent cannot be unregistered first.
-- Since relationships never change, the scope attributes (from the containment
-  chain and the `runs_on` and `member_of` targets along it, including the
-  targets' own containment chains) are computed once at registration and
-  cached.
+- The scope attributes (from the containment chain and the `runs_on` and
+  `member_of` targets along it, including the targets' own containment chains)
+  are computed once at registration and cached.
 - `extra_scope` carries additional scope attributes, such as user-configured
   node attributes, which are kept in their existing form.
 
@@ -647,6 +648,12 @@ declared with the existing `#[attribute_set(item, registration)]` mechanism.
 Registration rejects any registration or measurement attribute key that collides
 with a scope attribute of the entity, including those projected from `runs_on`
 and `member_of`.
+
+Multiple metrics sets will need to be changed to adopt this RFC. This section
+walks through changes to channel metrics to illustrate the general idea and
+other changes are of a similar flavor. In general places where we have a
+compound attribute set like `NodeChannelAttributeSet` that represents both a
+node and a channel need refactoring.
 
 Channel metrics register once per channel for queue state, and once per port for
 send and receive metrics:
@@ -682,38 +689,9 @@ struct ChannelQueueMetrics {
 }
 ```
 
-### Channel wiring
-
-The engine resolves each connection in the pipeline configuration into one
-runtime channel. At that point it has the channel, every source port, and every
-destination node, and it:
-
-1. Registers one `channel` entity, `part_of` the pipeline instance.
-2. Registers `ChannelQueueMetrics` once on the channel.
-3. For each source port, sets the port's `connected_to` to the channel and
-   registers `ChannelSenderMetrics` on the channel with that port's
-   `ChannelPortAttributes`.
-4. For each destination node, adds its `input` port to the channel's
-   `connected_to` targets and registers the receiver metrics on the channel with
-   that port's `ChannelPortAttributes`.
-
-This replaces the per-endpoint channel entities of the existing implementation.
-
-### Topics
-
-Topics are declared in configuration and referenced by name from the config of
-topic exporter and receiver nodes. Topics are not modeled as entities in this
-RFC. Topic exporter and receiver metrics are registered on their node with the
-topic name as a registration attribute.
-
-The admin UI derives the links between pipelines connected through a topic by
-joining topic exporter and receiver metric sets on the topic name. It keeps
-doing so as a special case for this exporter/receiver pair. The controller
-already resolves which nodes publish to and subscribe from each topic, so these
-could later be reported as relationships if topics become entities.
-
 ## Drawbacks
 
+- Many breaking changes to metrics
 - The reporting methods of ambient and internal entities are different and
   consumers have to interpret events to get internal DFE entities.
 - Scopes still contain some amount of redundant information that could be
@@ -721,19 +699,6 @@ could later be reported as relationships if topics become entities.
   using existing signals.
 - Scopes do not distinguish identifying attributes from additional scope
   attributes. Consumers must consult entity events or `/api/v1/entities`.
-- Using scope name as the entity is our own invention and undocumented
-- Scope names change to entity types, and some attributes move off the scope
-  (e.g. descriptive attributes such as `node.urn`) or onto data points (e.g. the
-  `node.id` and `port.id` of a channel endpoint). This is a breaking change for
-  existing dashboards and alerts on internal metrics.
-- A pipeline instance that is re-created in the same generation on the same
-  core (a resize or a restart after a failure) continues the series of the
-  previous instance, which consumers see as a counter reset. Telling the two
-  instances apart requires entity events or `/api/v1/entities`.
-- With `report_interval: 0`, where we don't report events, there's not a good
-  interval for the consumer to use to expire an entity. So if the delete event
-  is lost it's not clear how the consumer will expire it.
-
 
 ### Unresolved questions
 
@@ -743,15 +708,6 @@ could later be reported as relationships if topics become entities.
   signals, which include a `uid` only for entities that declare `scope_uid`.
 - Where should an entity's name (`<type>.id`) appear in entity events and
   `/api/v1/entities` output?
-- Where should descriptive attributes that do not identify a timeseries, such as
-  a node's `urn`, be placed on signals? They are tracked on the DFE entity
-  either way. Possibilities:
-  - Scope attributes - Determined by the entity's identity, so they do not
-    change stream cardinality, but they are not identifying.
-  - `Metric.metadata` - Intended for non-identifying metadata, but repeated on
-    every metric of the entity and only available for metrics.
-  - Data point attributes - Also cardinality neutral, but repeated on every
-    data point.
 - Do contained entities (nodes, channels) get their own delete events when their
   pipeline instance is deleted, or do consumers infer their deletion through the
   containment relationship?
@@ -767,8 +723,8 @@ could later be reported as relationships if topics become entities.
   moving toward the UUID-only end of the [telescoping
   identity][otel-telescoping] spectrum. Should this be configurable, and at what
   granularity?
-- 
-
+- Incorporating status information generically into the entity model and
+  registry
 
 [dfe-entity-model]: ../docs/telemetry/entity-model.md
 [dfe-attributes-guide]: ../docs/telemetry/attributes-guide.md
