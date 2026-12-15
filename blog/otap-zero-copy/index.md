@@ -40,7 +40,7 @@ by four Apache Arrow record batches.
 
 ![Log records and their resource, scope, and log attributes](otap-tables.svg)
 
-> [!NOTE]
+> Note:
 > OTAP aims for 100% round-trip compatibility with OTLP.
 > See the [OTAP/OTLP compatibility tracking issue](TODO).
 
@@ -65,12 +65,12 @@ OTAP is the preferred intermediate form in the OTel-Arrow Dataflow
 Engine. When we receive OTLP bytes in this system, they remain as OTLP
 bytes and pass through the pipeline until conversion is necessary.
 When we do convert the batch into OTAP, we "transpose unmarshal"
-directly from bytes into columns. When we convert back into OTLP we do
+directly from bytes into columns. When we convert back into OTLP, we do
 so directly from columns to bytes.
 
 ![Conventional message objects compared with OTLP pass-through and direct conversion in Rust](decode-paths.svg)
 
-> [!NOTE]
+> Note:
 > These images were originally presented at Observability Summit 2026
 > with [Cijo Thomas][CIJO], from the [slides][SLIDES].
 
