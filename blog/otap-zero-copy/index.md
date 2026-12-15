@@ -2,90 +2,88 @@
 title: Zero-copy telemetry transport with OpenTelemetry and Apache Arrow
 date: 2026-12-11
 description: >-
-  Zero copy means not converting between OTLP and OTAP
+  Computing directly with memory-mapped files
 author: >-
  [Joshua MacDonald](https://github.com/jmacd) (Microsoft, project maintainer)
 ---
 
-The OpenTelemetry Protocol with Apache Arrow project has designed a
-high-performance telemetry transport protocol for use in memory,
-network, and storage applications. The illustrations below help you
-quickly visualize how these OpenTelemetry Protocol (OTLP) compares
-with OpenTelemetry-Arrow Protocol (OTAP).
+We designed the OpenTelemetry Arrow Protocol (OTAP) for
+high-performance telemetry transport. The illustrations below show
+how the OpenTelemetry Protocol (OTLP) and OTAP represent the same
+three log records.
 
-## OTLP: standard for message-oriented telemetry exchange
+## OTLP: message-oriented telemetry exchange
 
-The [OpenTelemetry Protocol][OTLP] is a specification for the
-OpenTelemetry data model. Based on [Protocol Buffers][PROTOBUF], this
-specification encompasses a network protocol, an array-of-bytes
-representation, and a "message object" interface for handling data in
-memory.
+The [OpenTelemetry Protocol][OTLP] specifies how to encode and
+exchange OpenTelemetry data. These illustrations show the binary
+[Protocol Buffers][PROTOBUF] representation.
 
-The OpenTelemetry data model includes a hierarchical structure of
-[Resources][RESOURCES], inside them [Instrumentation Scopes][SCOPES],
-and inside them individual items of telemetry, for example
-[Logs][LOGS]. Using the Protocol Buffers protocol compiler, producers
-and consumers of the OTLP representation can easily marshal and
-unmarshal OpenTelemetry data as simple message objects.
+OTLP groups [log records][LOGS] by [Resource][RESOURCES] and within
+each resource by [Instrumentation Scope][SCOPES]. Using the Protocol
+Buffers compiler, we can generate code to marshal and unmarshal these
+records as message objects.
+
+Here are two small OTLP Logs export requests.
 
 ![OTLP bytes showing resources, scopes, log records, and attributes](./otlp-bytes.svg)
 
-## OTAP: standard for column-oriented telemetry exchange
+## OTAP: column-oriented telemetry exchange
 
-The [OTel-Arrow Protocol][OTELARROW] is a column-oriented
-specification for the OpenTelemetry data model. Based on Apache Arrow,
-[the industry standard for column-oriented data
-exchange][ARROWFORMAT], the OTel-Arrow project defines producers and
-consumers can easily marshal and unmarshal batches of OpenTelemetry
-data expressed as sets of columnar data.
+The [OpenTelemetry Arrow Protocol][OTELARROW] represents telemetry
+as a set of related [Apache Arrow][ARROW] record batches. OTAP
+exporters and receivers exchange [Arrow IPC][ARROWFORMAT] streams
+inside Protocol Buffers messages over gRPC streams.
 
-The OTel-Arrow representation includes multiple Apache Arrow record
-batches. Instead of message objects, an OTAP batch consists of
-multiple Apache Arrow "record batches" on the inside, a set of
-relationships that make up the data. Arrow includes a streaming
-serialization format for column-orented data called [Arrow
-IPC][ARROWFORMAT] that OTel-Arrow exporters and receivers use to
-transport the underlying records.
+Here are the same three log records in one OTAP batch, showing a
+few of the columns. In OTAP, a batch of log records are represented
+by four Apache Arrow record batches.
 
-![OTAP tables as related columnar tables](otap-tables.svg)
+![Log records and their resource, scope, and log attributes](otap-tables.svg)
 
 > [!NOTE]
-> OTAP is "complete" and 100% round-trip compatible with OpenTelemetry Protocol
-> as it was defined in 2024, before the introduction of Profiles and Entities.
-> We want to support these too.
+> OTAP aims for 100% round-trip compatibility with OTLP.
+> See the [OTAP/OTLP compatibility tracking issue](TODO).
 
-## Zero copy with OTAP
+## Zero copy in OTel-Arrow Dataflow Engine
 
-The Apache Arrow format is designed "zero copy" transport in
-mind. Here, it means we can read and decompress data from the network
-directly into memory, compute with the data directly, and then
-compress and write the data directly back out. With OTAP, we can take
-advantage of zero-copy throughout the telemetry collection pipeline.
+Working with OTLP means first we decompress the data into a stream of
+bytes, then we unmarshal it meaning to decode and copy the contents
+into relatively many message objects.
 
-We built the [OTel-Arrow Dataflow Engine][DFE] to realize the
-potential of a zero-copy telemetry pipeline using OTAP record batches
-as the native data type, but we know not to convert telemetry when it
-is not necessary and gave the engine a second native data type, the
-which is the array-of-bytes representation. We use this form for OTLP
-and other byte-oriented messages. The image below shows how when we
-convert OTLP bytes to OTAP records, we "transpose unmarshal" directly
-from message bytes into columns. When we convert OTAP records to OTLP
-bytes we "transpose marshal" from columns into message bytes.
+With the Arrow IPC stream format, we decompress bytes directly from
+the network directly into a usable form. With the Arrow format
+designed for direct memory access, OTAP batches can be decoded into
+relatively few arrays and used in computation without an intermediate
+representation.
 
-![OTAP records and OTLP bytes, both zero copy](decode-paths.svg)
+In the [Quiver][QUIVER] library, we use the Arrow IPC file format to
+store uncompressed bytes directly in the form they will be
+used. Quiver consumers receive OTAP batches through memory-mapped file
+access.
+
+OTAP is the preferred intermediate form in the OTel-Arrow Dataflow
+Engine. When we receive OTLP bytes in this system, they remain as OTLP
+bytes and pass through the pipeline until conversion is necessary.
+When we do convert the batch into OTAP, we "transpose unmarshal"
+directly from bytes into columns. When we convert back into OTLP we do
+so directly from columns to bytes.
+
+![Conventional message objects compared with OTLP pass-through and direct conversion in Rust](decode-paths.svg)
 
 > [!NOTE]
 > These images were originally presented at Observability Summit 2026
 > with [Cijo Thomas][CIJO], from the [slides][SLIDES].
 
-[ARROWFORMAT]: https://arrow.apache.org/docs/format/index.html
+[ARROWFORMAT]: https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format
 [ARROW]: https://arrow.apache.org/
 [CIJO]: https://github.com/cijothomas
 [DFE]: https://github.com/open-telemetry/otel-arrow/blob/main/README.md
+[GO]: https://github.com/open-telemetry/otel-arrow/blob/main/go/README.md
 [LOGS]: https://opentelemetry.io/docs/specs/otel/logs/
-[OTELARROW]: https://github.com/open-telemetry/otel-arrow/blob/main/docs/otap_basics.md
+[OTELARROW]: https://github.com/open-telemetry/otel-arrow/blob/main/docs/otap-spec.md
 [OTLP]: https://opentelemetry.io/docs/specs/otlp/
 [PROTOBUF]: https://protobuf.dev/overview/
+[QUIVER]: https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/crates/quiver/README.md
 [RESOURCES]: https://opentelemetry.io/docs/concepts/resources/
 [SCOPES]: https://opentelemetry.io/docs/concepts/instrumentation-scope/
 [SLIDES]: https://cijothomas.github.io/pipeline-conversion-cost-slides/
