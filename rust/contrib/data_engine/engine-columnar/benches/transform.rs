@@ -677,6 +677,72 @@ fn bench_length_transform(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_callback_failures(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let mut group = c.benchmark_group("transform/callback_failures");
+    group.throughput(Throughput::Elements(common::ROWS as u64));
+    for (name, stride) in [("none", 0), ("half", 2), ("all", 1)] {
+        let inputs = (0..common::ROWS)
+            .map(|row| {
+                let value = i64::try_from(row).expect("fixture row fits i64");
+                if stride != 0 && row % stride == 0 {
+                    -value - 1
+                } else {
+                    value
+                }
+            })
+            .collect::<Vec<_>>();
+        let dictionary = common::indexed(
+            common::ROWS,
+            Int64Array::from(inputs.clone()).into(),
+            common::ROWS,
+            0,
+        );
+        let transform = |value: &ValueOrRef<'_>| match value {
+            ValueOrRef::Integer(value) if *value < 0 => Err("negative transform input"),
+            ValueOrRef::Integer(value) => Ok(ValueOrRef::Integer(*value)),
+            value => panic!("unexpected callback fixture: {value:?}"),
+        };
+        let failures = inputs.iter().filter(|value| **value < 0).count();
+        for (level_name, level) in [
+            ("enabled", ColumnarEngineDiagnosticLevel::Warn),
+            ("disabled", ColumnarEngineDiagnosticLevel::Error),
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            let receiver = receiver.bind(&expression);
+            let actual = dictionary.clone().evaluate_into_any(&receiver, transform);
+            assert_eq!(actual.len(), inputs.len());
+            assert_eq!(actual.keys().data_type(), dictionary.keys().data_type());
+            for (row, value) in inputs.iter().enumerate() {
+                assert_eq!(
+                    actual.get_value(row),
+                    Ok(if *value < 0 {
+                        ValueOrRef::Null
+                    } else {
+                        ValueOrRef::Integer(*value)
+                    }),
+                );
+            }
+            let warnings = if level == ColumnarEngineDiagnosticLevel::Warn {
+                vec!["negative transform input".into(); failures]
+            } else {
+                vec![]
+            };
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(BenchmarkId::new(name, level_name), |b| {
+                b.iter(|| {
+                    black_box(
+                        black_box(dictionary.clone()).evaluate_into_any(&receiver, transform),
+                    );
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_warning_filtering(c: &mut Criterion) {
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
     let mut group = c.benchmark_group("transform/warning_filter");
@@ -792,7 +858,7 @@ mod benches {
         name = benches;
         config = Criterion::default();
         targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
-            bench_length_transform, bench_warning_filtering, bench_key_builder,
+            bench_length_transform, bench_callback_failures, bench_warning_filtering, bench_key_builder,
             bench_key_builder_overflow
     );
 }

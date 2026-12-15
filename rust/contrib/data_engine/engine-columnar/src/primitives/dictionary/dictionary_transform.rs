@@ -657,7 +657,10 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let outcome = values.evaluate_into_set(
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        &mut transform,
+    );
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(|key| key.as_usize())),
@@ -795,7 +798,10 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let outcome = values.evaluate_into_set(
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        &mut transform,
+    );
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(usize::from)),
@@ -1207,7 +1213,7 @@ fn transform_keys_into_boolean(
     )
 }
 
-fn dictionary_with_unchanged_keys<'a>(
+pub(crate) fn dictionary_with_unchanged_keys<'a>(
     keys: DictionaryKeyArray,
     values: ValueOrRefSet<'a>,
 ) -> Dictionary<'a> {

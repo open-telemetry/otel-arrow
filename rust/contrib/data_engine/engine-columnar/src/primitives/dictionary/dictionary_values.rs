@@ -126,8 +126,11 @@ impl<'a> DictionaryValueArray<'a> {
         }
     }
 
-    /// Deduplicates non-null values, retaining source-indexed conversion failures for the caller.
-    pub(crate) fn into_set(self) -> ValueEvaluationOutcome<'a, ExpressionError> {
+    /// Deduplicates non-null values, retaining source-indexed failures only when requested.
+    pub(crate) fn into_set(
+        self,
+        track_failures: bool,
+    ) -> ValueEvaluationOutcome<'a, ExpressionError> {
         let output = match self {
             DictionaryValueArray::Vec(a) => match Rc::try_unwrap(a) {
                 Ok(a) => iter_into_set(a.into_iter()),
@@ -136,7 +139,7 @@ impl<'a> DictionaryValueArray<'a> {
             DictionaryValueArray::Set(a) if !a.contains(&ValueOrRef::Null) => {
                 (Rc::unwrap_or_clone(a), None)
             }
-            values => return values.evaluate_into_set(Clone::clone),
+            values => return values.evaluate_into_set(track_failures, Clone::clone),
         };
 
         TransformOutcome {
@@ -155,7 +158,10 @@ impl<'a> DictionaryValueArray<'a> {
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> ValueOrRef<'a>,
     {
-        let outcome = self.evaluate_into_set(transform);
+        let outcome = self.evaluate_into_set(
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+            transform,
+        );
         report_comparison_failures(
             diagnostic_receiver,
             outcome.failures.into_iter().map(|failure| failure.error),
@@ -165,13 +171,17 @@ impl<'a> DictionaryValueArray<'a> {
 
     pub(crate) fn evaluate_into_set<FTransform, TResult>(
         self,
+        track_failures: bool,
         transform: FTransform,
     ) -> ValueEvaluationOutcome<'a, TResult::Error>
     where
         FTransform: FnMut(&ValueOrRef<'a>) -> TResult,
         TResult: ValueEvaluationResult<'a>,
     {
-        self.collect_values(SetValueCollector(transform))
+        self.collect_values(SetValueCollector {
+            transform,
+            track_failures,
+        })
     }
 
     pub(crate) fn evaluate_prefix_into_set<
@@ -189,10 +199,15 @@ impl<'a> DictionaryValueArray<'a> {
         TResult: ValueEvaluationResult<'a>,
     {
         debug_assert!(length <= self.len());
+        let collector = SetValueCollector {
+            transform,
+            track_failures: diagnostic_receiver
+                .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        };
         let outcome = if length == self.len() {
-            self.collect_values(SetValueCollector(transform))
+            self.collect_values(collector)
         } else {
-            self.collect_values(PrefixValueCollector(SetValueCollector(transform), length))
+            self.collect_values(PrefixValueCollector(collector, length))
         };
         report_comparison_failures(
             diagnostic_receiver,
@@ -662,7 +677,10 @@ trait DictionaryValueCollector<'a> {
         TValue: Borrow<ValueOrRef<'a>>;
 }
 
-struct SetValueCollector<FTransform>(FTransform);
+struct SetValueCollector<FTransform> {
+    transform: FTransform,
+    track_failures: bool,
+}
 
 pub(crate) trait ValueEvaluationResult<'a> {
     type Error: Display;
@@ -672,6 +690,7 @@ pub(crate) trait ValueEvaluationResult<'a> {
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
+        track_failures: bool,
     ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         Self: Sized,
@@ -681,7 +700,12 @@ pub(crate) trait ValueEvaluationResult<'a> {
     {
         let mut failures = Vec::new();
         let output = iter_into_set(values.enumerate().map(|(index, value)| {
-            record_value_result(transform(value.borrow()), index, &mut failures)
+            record_value_result(
+                transform(value.borrow()),
+                index,
+                &mut failures,
+                track_failures,
+            )
         }));
         TransformOutcome { output, failures }
     }
@@ -699,6 +723,7 @@ impl<'a> ValueEvaluationResult<'a> for ValueOrRef<'a> {
     fn collect_set<I, TValue, FTransform>(
         values: I,
         mut transform: FTransform,
+        _track_failures: bool,
     ) -> ValueEvaluationOutcome<'a, Self::Error>
     where
         I: ExactSizeIterator<Item = TValue>,
@@ -738,15 +763,22 @@ where
         let mut failures = Vec::new();
         let output = iter_into_set(values.enumerate().map(|(index, value)| {
             let value = recover_value_conversion(value, |error| {
-                record_indexed_failure(
-                    &mut failures,
-                    IndexedFailure {
-                        source_index: index,
-                        error: DictionaryComparisonFailure::Conversion(error),
-                    },
-                );
+                if self.track_failures {
+                    record_indexed_failure(
+                        &mut failures,
+                        IndexedFailure {
+                            source_index: index,
+                            error: DictionaryComparisonFailure::Conversion(error),
+                        },
+                    );
+                }
             });
-            record_value_result((self.0)(&value), index, &mut failures)
+            record_value_result(
+                (self.transform)(&value),
+                index,
+                &mut failures,
+                self.track_failures,
+            )
         }));
         TransformOutcome { output, failures }
     }
@@ -756,7 +788,7 @@ where
         I: Iterator<Item = TValue> + ExactSizeIterator,
         TValue: Borrow<ValueOrRef<'a>>,
     {
-        TResult::collect_set(values, &mut self.0)
+        TResult::collect_set(values, &mut self.transform, self.track_failures)
     }
 }
 
@@ -1061,15 +1093,18 @@ fn record_value_result<'a, TResult: ValueEvaluationResult<'a>>(
     result: TResult,
     source_index: usize,
     failures: &mut Vec<IndexedFailure<TResult::Error>>,
+    track_failures: bool,
 ) -> ValueOrRef<'a> {
     result.into_value(|error| {
-        record_indexed_failure(
-            failures,
-            IndexedFailure {
-                source_index,
-                error: DictionaryComparisonFailure::Comparison(error),
-            },
-        );
+        if track_failures {
+            record_indexed_failure(
+                failures,
+                IndexedFailure {
+                    source_index,
+                    error: DictionaryComparisonFailure::Comparison(error),
+                },
+            );
+        }
     })
 }
 
@@ -1904,10 +1939,13 @@ mod tests {
         };
         let mut calls = Vec::new();
         let outcome = collect_array_values(
-            SetValueCollector(|value: &ValueOrRef<'_>| {
-                calls.push(matches!(value, ValueOrRef::Null));
-                ValueOrRef::Integer(7)
-            }),
+            SetValueCollector {
+                transform: |value: &ValueOrRef<'_>| {
+                    calls.push(matches!(value, ValueOrRef::Null));
+                    ValueOrRef::Integer(7)
+                },
+                track_failures: true,
+            },
             &values,
         );
         assert_eq!(calls, vec![false, true, false, true]);
@@ -1930,6 +1968,62 @@ mod tests {
                 DictionaryValueError::IntegerConversionFailure { .. }
             ),
         )));
+    }
+
+    /// Scenario: Arrow and vector inputs produce both conversion and callback failures with failure tracking enabled or disabled.
+    /// Guarantees: Disabled tracking allocates no failure buffer while preserving callback order, null recovery, output values, and remapping.
+    #[test]
+    fn set_collection_discards_disabled_failures() {
+        let inputs = vec![
+            ValueOrRef::Integer(7),
+            ValueOrRef::Null,
+            ValueOrRef::Null,
+            ValueOrRef::Integer(9),
+        ];
+        for values in [
+            DictionaryValueArray::from(UInt64Array::from(vec![
+                Some(7),
+                Some(u64::MAX),
+                None,
+                Some(9),
+            ])),
+            inputs.clone().into(),
+        ] {
+            let arrow = matches!(&values, DictionaryValueArray::Array(_));
+            for track_failures in [false, true] {
+                let mut calls = Vec::new();
+                let outcome = values.clone().evaluate_into_set(track_failures, |value| {
+                    calls.push(value.clone());
+                    match value {
+                        ValueOrRef::Integer(9) => Err("rejected input"),
+                        ValueOrRef::Null => Ok(ValueOrRef::Integer(5)),
+                        value => Ok(value.clone()),
+                    }
+                });
+                assert_eq!(calls, inputs);
+                assert_eq!(
+                    outcome.output.0.into_iter().collect::<Vec<_>>(),
+                    vec![ValueOrRef::Integer(7), ValueOrRef::Integer(5)],
+                );
+                assert_eq!(
+                    outcome.output.1,
+                    Some(vec![Some(0), Some(1), Some(1), None]),
+                );
+                if track_failures {
+                    assert_eq!(
+                        outcome
+                            .failures
+                            .iter()
+                            .map(|failure| failure.source_index)
+                            .collect::<Vec<_>>(),
+                        if arrow { vec![1, 3] } else { vec![3] },
+                    );
+                } else {
+                    assert!(outcome.failures.is_empty());
+                    assert_eq!(outcome.failures.capacity(), 0);
+                }
+            }
+        }
     }
 
     /// Scenario: A general collector encounters repeated integer failures, a timestamp failure, and an unexpected conversion error.
@@ -1959,10 +2053,13 @@ mod tests {
                     Ok(ValueOrRef::Null),
                 ];
                 let mut calls = Vec::new();
-                let outcome = SetValueCollector(|value: &ValueOrRef<'_>| {
-                    calls.push(matches!(value, ValueOrRef::Null));
-                    ValueOrRef::Integer(7)
-                })
+                let outcome = SetValueCollector {
+                    transform: |value: &ValueOrRef<'_>| {
+                        calls.push(matches!(value, ValueOrRef::Null));
+                        ValueOrRef::Integer(7)
+                    },
+                    track_failures: true,
+                }
                 .collect(values.into_iter());
                 assert_eq!(calls, vec![false, true, true, true, true, true]);
                 assert_eq!(
@@ -2001,7 +2098,7 @@ mod tests {
             None,
             Some(9),
         ]))
-        .into_set();
+        .into_set(true);
         assert_eq!(
             outcome.output.0.into_iter().collect::<Vec<_>>(),
             vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)],
@@ -2026,7 +2123,7 @@ mod tests {
         ]);
         let shared = DictionaryValueArray::from(set.clone());
         for values in [DictionaryValueArray::from(set), shared.clone(), shared] {
-            let outcome = values.into_set();
+            let outcome = values.into_set(true);
             assert_eq!(
                 outcome.output.0.into_iter().collect::<Vec<_>>(),
                 vec![ValueOrRef::Integer(7), ValueOrRef::Integer(9)],
@@ -2034,7 +2131,7 @@ mod tests {
             assert_eq!(outcome.output.1, Some(vec![Some(0), None, Some(1)]));
             assert!(outcome.failures.is_empty());
         }
-        let outcome = DictionaryValueArray::Boolean.into_set();
+        let outcome = DictionaryValueArray::Boolean.into_set(true);
         assert_eq!(
             outcome.output.0.into_iter().collect::<Vec<_>>(),
             vec![ValueOrRef::Boolean(false), ValueOrRef::Boolean(true)],

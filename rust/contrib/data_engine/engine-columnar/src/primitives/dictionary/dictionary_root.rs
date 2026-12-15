@@ -9,7 +9,11 @@ use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
 use thiserror::Error;
 
-use crate::{dictionary_transform::report_referenced_comparison_failures, selection::*, *};
+use crate::{
+    dictionary_transform::{dictionary_with_unchanged_keys, report_referenced_comparison_failures},
+    selection::*,
+    *,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dictionary<'a> {
@@ -227,6 +231,7 @@ impl<'a> Dictionary<'a> {
     /// Replaces selected rows without changing the dictionary's key type or row count.
     /// Unconvertible sources and replacements become null; only referenced entries warn.
     /// Materialized indexes that do not fit the key type become null and warn per affected row.
+    /// Empty filters reuse unchanged non-scalar keys when value indexes need no remapping.
     pub fn with_values<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
@@ -301,6 +306,7 @@ impl<'a> Dictionary<'a> {
     /// Only referenced entries produce conversion warnings.
     /// Materialized indexes that do not fit the key type become null and warn per affected row.
     /// Canonical scalar inputs with scalar replacements and constant paths retain implicit keys.
+    /// Empty filters reuse unchanged non-scalar keys when value indexes need no remapping.
     pub fn with_values_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &TDiagnostics,
@@ -452,6 +458,13 @@ where
 
     let (mut source_values, source_value_lookup) =
         collect_update_source_values(diagnostic_receiver, &source_keys, source_values);
+    if key_filter.is_some_and(RoaringBitmap::is_empty)
+        && (source_values.is_empty()
+            || (source_value_lookup.is_none()
+                && !matches!(&source_keys, DictionaryKeyArray::SingleValue { .. })))
+    {
+        return dictionary_with_unchanged_keys(source_keys, source_values);
+    }
     let source_value_count = source_values.len();
     let mut visited_values = AHashMap::new();
     let mut key_overflows = 0;
@@ -526,7 +539,9 @@ fn collect_update_source_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiv
     }
 
     let value_count = values.len();
-    let outcome = values.into_set();
+    let outcome = values.into_set(
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+    );
     report_referenced_comparison_failures(
         diagnostic_receiver,
         (0..keys.len()).map(|key_index| {
@@ -618,6 +633,13 @@ where
 
     let (mut source_values, source_value_lookup) =
         collect_update_source_values(&bound_receiver, &source_keys, source_values);
+    if key_filter.is_some_and(RoaringBitmap::is_empty)
+        && (source_values.is_empty()
+            || (source_value_lookup.is_none()
+                && !matches!(&source_keys, DictionaryKeyArray::SingleValue { .. })))
+    {
+        return dictionary_with_unchanged_keys(source_keys, source_values);
+    }
     let source_value_count = source_values.len();
     let mut visited_values = AHashMap::new();
     let cache_updates = !path[1..]
@@ -837,6 +859,164 @@ mod tests {
             }
         }
         assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Empty filters apply to sliced primitive, Boolean, and implicit keys whose source values need no remapping.
+    /// Guarantees: Both update kernels reuse the original keys and validity buffers without evaluating invalid accessors or replacements.
+    #[test]
+    fn empty_update_filters_reuse_unchanged_keys() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let filter = RoaringBitmap::new();
+        let invalid = Dictionary::new_unique_values(
+            DictionaryKeyType::Int8,
+            UInt64Array::from(vec![u64::MAX; 3]).into(),
+        );
+        let values = || vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into();
+        for source in [
+            Dictionary::new(
+                Int8Array::from(vec![Some(1), Some(0), None, Some(1)])
+                    .slice(1, 3)
+                    .into(),
+                values(),
+            )
+            .unwrap(),
+            Dictionary::new(
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])
+                        .slice(1, 3),
+                },
+                values(),
+            )
+            .unwrap(),
+            Dictionary::new_unique_values(
+                DictionaryKeyType::Int8,
+                vec![
+                    ValueOrRef::Integer(10),
+                    ValueOrRef::Integer(20),
+                    ValueOrRef::Integer(30),
+                ]
+                .into(),
+            ),
+        ] {
+            for nested in [false, true] {
+                let output = if nested {
+                    source.clone().with_values_and_path(
+                        &receiver,
+                        Some(&filter),
+                        &[ColumnarEngineSelectionPath::Dictionary {
+                            expression: &expression,
+                            value: invalid.clone(),
+                        }],
+                        &invalid,
+                    )
+                } else {
+                    source
+                        .clone()
+                        .with_values(&receiver.bind(&expression), Some(&filter), &invalid)
+                };
+                assert_eq!(output.len(), source.len());
+                assert_eq!(output.keys(), source.keys());
+                for row in 0..source.len() {
+                    assert_eq!(output.get_value(row), source.get_value(row));
+                }
+                if !matches!(source.keys(), DictionaryKeyArray::UniqueValues(_)) {
+                    let data = |keys: &DictionaryKeyArray| match keys {
+                        DictionaryKeyArray::KeyArray(keys) => keys.as_array().to_data(),
+                        DictionaryKeyArray::BooleanArray { values, .. } => values.to_data(),
+                        other => panic!("expected array keys: {other:?}"),
+                    };
+                    assert!(data(source.keys()).ptr_eq(&data(output.keys())));
+                }
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Empty filters leave null or scalar rows untouched, including a synthetic index outside the Int8 range.
+    /// Guarantees: Fast returns preserve canonical null/scalar outputs and still null and warn for every overflowing materialized row.
+    #[test]
+    fn empty_update_filters_preserve_normalization_and_overflow_checks() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let filter = RoaringBitmap::new();
+        let null = Dictionary::new_null(DictionaryKeyType::Int8, 3);
+        for (source, expected, overflow) in [
+            (
+                Dictionary::new(Int8Array::from(vec![None; 3]).into(), vec![].into()).unwrap(),
+                null.clone(),
+                false,
+            ),
+            (
+                Dictionary::new(
+                    Int8Array::from(vec![0; 3]).into(),
+                    vec![ValueOrRef::Integer(10)].into(),
+                )
+                .unwrap(),
+                Dictionary::new_scalar(DictionaryKeyType::Int8, 3, ValueOrRef::Integer(10)),
+                false,
+            ),
+            (
+                Dictionary::new(
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int8,
+                        length: 3,
+                        value_index: Some(128),
+                    },
+                    (0..=128)
+                        .map(ValueOrRef::Integer)
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+                .unwrap(),
+                null.clone(),
+                true,
+            ),
+        ] {
+            for nested in [false, true] {
+                let output = if nested {
+                    source.clone().with_values_and_path(
+                        &receiver,
+                        Some(&filter),
+                        &[ColumnarEngineSelectionPath::Key {
+                            expression: &expression,
+                            value: StringValueOrRef::new_ref("unused"),
+                        }],
+                        &null,
+                    )
+                } else {
+                    source
+                        .clone()
+                        .with_values(&receiver.bind(&expression), Some(&filter), &null)
+                };
+                assert_eq!(output.len(), expected.len());
+                assert_eq!(output.keys().data_type(), expected.keys().data_type());
+                for row in 0..output.len() {
+                    assert_eq!(output.get_value(row), expected.get_value(row));
+                }
+                if !overflow {
+                    assert_eq!(output, expected);
+                }
+                let mut diagnostics = diagnostics.borrow_mut();
+                assert_eq!(diagnostics.len(), usize::from(overflow));
+                if overflow {
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Encountered 3 value(s) which could not be stored due to key overflow",
+                    );
+                }
+                diagnostics.clear();
+            }
+        }
     }
 
     /// Scenario: Whole-column scalar replacements use a different key type, extra rows, and valid, null, or unconvertible values.
