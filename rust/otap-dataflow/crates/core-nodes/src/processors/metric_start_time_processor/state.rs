@@ -1345,14 +1345,73 @@ mod tests {
         assert_eq!(hash_cbor_bytes(&f16_1_5), hash_cbor_bytes(&f32_1_5));
         assert_eq!(hash_cbor_bytes(&f16_1_5), hash_cbor_bytes(&f64_1_5));
 
-        // Indefinite chunked text string "ab" matches definite "ab".
+        // Indefinite chunked text and byte strings match definite encodings and remain distinct.
         let def_str = [0x62, b'a', b'b'];
         let indef_str = [0x7f, 0x61, b'a', 0x61, b'b', 0xff];
+        let def_bytes = [0x42, b'a', b'b'];
+        let indef_bytes = [0x5f, 0x41, b'a', 0x41, b'b', 0xff];
         assert_eq!(hash_cbor_bytes(&def_str), hash_cbor_bytes(&indef_str));
+        assert_eq!(hash_cbor_bytes(&def_bytes), hash_cbor_bytes(&indef_bytes));
+        assert_ne!(hash_cbor_bytes(&def_str), hash_cbor_bytes(&def_bytes));
 
-        // Truncated and over-nested payloads fall back to raw xxh3_128 without panicking.
-        let truncated = [0xa2, 0x61, b'a'];
-        assert_eq!(hash_cbor_bytes(&truncated), xxh3_128(&truncated));
+        // Multi-byte integer widths (ai = 24..=27) for the same value hash identically.
+        let u24_1 = [0x18, 24];
+        let u24_2 = [0x19, 0x00, 24];
+        let u24_4 = [0x1a, 0x00, 0x00, 0x00, 24];
+        let u24_8 = [0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 24];
+        for enc in [&u24_2[..], &u24_4[..], &u24_8[..]] {
+            assert_eq!(hash_cbor_bytes(&u24_1), hash_cbor_bytes(enc));
+        }
+
+        // Major 1 negative ints, major 6 semantic tags, and major 7 simple values (0..=23 and ai=24).
+        assert_ne!(hash_cbor_bytes(&[0x00]), hash_cbor_bytes(&[0x20]));
+        assert_ne!(hash_cbor_bytes(&[0x20]), hash_cbor_bytes(&[0x38, 24]));
+        assert_ne!(
+            hash_cbor_bytes(&[0xc0, 0x61, b'a']),
+            hash_cbor_bytes(&[0x61, b'a'])
+        );
+        assert_ne!(
+            hash_cbor_bytes(&[0xc0, 0x61, b'a']),
+            hash_cbor_bytes(&[0xc1, 0x61, b'a'])
+        );
+        assert_ne!(hash_cbor_bytes(&[0xf4]), hash_cbor_bytes(&[0xf5]));
+        assert_ne!(hash_cbor_bytes(&[0xf5]), hash_cbor_bytes(&[0xf6]));
+        assert_ne!(hash_cbor_bytes(&[0xf8, 32]), hash_cbor_bytes(&[0xf8, 33]));
+
+        // Float16 special values (+0.0, -0.0, +/-subnormal 2^-24, +/-Inf, qNaN) match float64.
+        let f64_cbor = |bits: u64| {
+            let mut buf = [0u8; 9];
+            buf[0] = 0xfb;
+            buf[1..].copy_from_slice(&bits.to_be_bytes());
+            buf
+        };
+        for (f16_bytes, f64_bits) in [
+            ([0xf9, 0x00, 0x00], 0.0f64.to_bits()),
+            ([0xf9, 0x80, 0x00], (-0.0f64).to_bits()),
+            ([0xf9, 0x00, 0x01], 0x3e70_0000_0000_0000u64),
+            ([0xf9, 0x80, 0x01], 0xbe70_0000_0000_0000u64),
+            ([0xf9, 0x7c, 0x00], f64::INFINITY.to_bits()),
+            ([0xf9, 0xfc, 0x00], f64::NEG_INFINITY.to_bits()),
+            ([0xf9, 0x7e, 0x00], 0x7ff8_0000_0000_0000u64),
+        ] {
+            assert_eq!(
+                hash_cbor_bytes(&f16_bytes),
+                hash_cbor_bytes(&f64_cbor(f64_bits))
+            );
+        }
+
+        // Truncated, malformed chunks, odd indefinite map, trailing bytes, invalid ai, and over-nested fall back to raw xxh3_128.
+        for bad in [
+            &[0xa2, 0x61, b'a'][..],
+            &[0x7f, 0x41, b'a', 0xff][..],
+            &[0x7f, 0x7f, 0xff, 0xff][..],
+            &[0xbf, 0x61, b'a', 0xff][..],
+            &[0x01, 0x00][..],
+            &[0x1c][..],
+            &[0xff][..],
+        ] {
+            assert_eq!(hash_cbor_bytes(bad), xxh3_128(bad));
+        }
         let mut deep = vec![0x81u8; MAX_CBOR_DEPTH + 4];
         deep.push(0x00);
         assert_eq!(hash_cbor_bytes(&deep), xxh3_128(&deep));
